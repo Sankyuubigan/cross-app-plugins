@@ -36,9 +36,11 @@ pub enum RouterKind {
         npm_package: &'static str,
         /// Нужен ли `npm install` поверх распакованного tgz.
         ///
-        /// 9router/extremerouter — standalone: все зависимости вшиты в пакет.
-        /// OmniRoute — Next.js-приложение: `server.js` делает `require('next')`,
-        /// поэтому зависимости обязаны быть в `dist/node_modules`.
+        /// Все текущие node-роутеры — standalone: зависимости вшиты в tgz.
+        /// Поле — задел под будущие node-роутеры с зависимостями (исторический
+        /// кейс — OmniRoute, Next.js-приложение: `server.js` делал
+        /// `require('next')`, поэтому зависимости обязаны были быть в
+        /// `dist/node_modules`; роутер выключен 28.11.2026).
         needs_npm_deps: bool,
         /// Точка входа относительно `dist/`.
         server_script: &'static str,
@@ -72,6 +74,12 @@ pub struct RouterSpec {
 }
 
 /// Таблица всех роутеров. Единственный источник правды.
+///
+/// ExtremeRouter и OmniRoute выключены 28.11.2026 (решение владельца: хватает
+/// Gateway как основного и 9Router как запасного). Их префиксы
+/// (`extremerouter:`, `omniroute:`) больше не распознаются —
+/// [`RouterId::from_model_path`] честно возвращает `None`, хост отвечает
+/// ошибкой и сбрасывает сохранённый выбор такой модели.
 pub const ROUTERS: &[RouterSpec] = &[
     RouterSpec {
         id: "9router",
@@ -82,28 +90,6 @@ pub const ROUTERS: &[RouterSpec] = &[
             npm_package: "9router",
             needs_npm_deps: false,
             server_script: "app/custom-server.js",
-        },
-    },
-    RouterSpec {
-        id: "extremerouter",
-        label: "ExtremeRouter",
-        dir_name: "extremerouter",
-        default_port: 20129,
-        kind: RouterKind::NodeBundle {
-            npm_package: "@rsalmn/extremerouter",
-            needs_npm_deps: false,
-            server_script: "app/custom-server.js",
-        },
-    },
-    RouterSpec {
-        id: "omniroute",
-        label: "OmniRoute",
-        dir_name: "omniroute",
-        default_port: 20130,
-        kind: RouterKind::NodeBundle {
-            npm_package: "omniroute",
-            needs_npm_deps: true,
-            server_script: "dist/server.js",
         },
     },
     RouterSpec {
@@ -120,20 +106,13 @@ pub const ROUTERS: &[RouterSpec] = &[
 #[serde(rename_all = "lowercase")]
 pub enum RouterId {
     NineRouter,
-    ExtremeRouter,
-    OmniRoute,
     /// Наш собственный шлюз (`cloud-routers-gateway`).
     Gateway,
 }
 
 impl RouterId {
     /// Все роутеры. Порядок совпадает с [`ROUTERS`].
-    pub const ALL: &'static [RouterId] = &[
-        RouterId::NineRouter,
-        RouterId::ExtremeRouter,
-        RouterId::OmniRoute,
-        RouterId::Gateway,
-    ];
+    pub const ALL: &'static [RouterId] = &[RouterId::NineRouter, RouterId::Gateway];
 
     /// Дескриптор роутера.
     pub fn spec(self) -> &'static RouterSpec {
@@ -149,9 +128,7 @@ impl RouterId {
     pub fn index(self) -> usize {
         match self {
             RouterId::NineRouter => 0,
-            RouterId::ExtremeRouter => 1,
-            RouterId::OmniRoute => 2,
-            RouterId::Gateway => 3,
+            RouterId::Gateway => 1,
         }
     }
 
@@ -333,10 +310,10 @@ mod tests {
         // Шлюз обязан занять свободный порт, иначе он не поднимется рядом с
         // остальными роутерами. Проверка на конкретных значениях, а не «уникально
         // в таблице»: таблица уникальна всегда, а совпадение с чужим сервисом
-        // на машине пользователя — не.
+        // на машине пользователя — не. Порты 20129/20130 освободились вместе с
+        // ExtremeRouter/OmniRoute (выключены 28.11.2026): переиспользовать их
+        // под новые роутеры можно, но осознанно.
         assert_eq!(RouterId::NineRouter.default_port(), 20128);
-        assert_eq!(RouterId::ExtremeRouter.default_port(), 20129);
-        assert_eq!(RouterId::OmniRoute.default_port(), 20130);
         assert_eq!(RouterId::Gateway.default_port(), 20131);
     }
 
@@ -379,6 +356,10 @@ mod tests {
         assert!(RouterId::from_model_path(r"D:\models\qwen3.gguf").is_none());
         assert!(RouterId::from_model_path("qwen3.gguf").is_none());
         assert!(RouterId::from_model_path("неизвестный:combo").is_none());
+        // Выключенные роутеры (28.11.2026): префикс больше не узнаётся —
+        // хост обязан отреагировать честной ошибкой, а не фоллбэком.
+        assert!(RouterId::from_model_path("extremerouter:combo").is_none());
+        assert!(RouterId::from_model_path("omniroute:combo").is_none());
         // Без двоеточия — это не облачная модель.
         assert!(RouterId::from_model_path("9router").is_none());
     }
