@@ -4,6 +4,7 @@
 
 const { execSync, spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { resolveTargetDir } = require('./config.cjs');
 
@@ -44,40 +45,128 @@ function tryRun(cfg, cmd, args, opts = {}) {
     }
 }
 
-// Запуск приложения отвязанным процессом (build.bat не блокирует скрипт).
-// После spawn ждём settleMs: если процесс уже умер (PANIC на старте,
-// missing DLL) — честно фиксируем фейл, а не печатаем безусловно "Launched:".
-// Async: event loop должен крутиться, иначе exit/error не сработают.
+// ── Запуск приложения ВНЕ Job Object ZCode (28.11.2026) ──
+//
+// Диагноз «тихих вылетов» (см. repos-control tasks/28.11.26 «Тихие вылеты —
+// причина и план.md»): runtime-host ZCode держит всё дерево процессов
+// (включая spawn-детей) в Windows Job Object. Закрытие job при выходе/авто-
+// обновлении ZCode → TerminateProcess всех членов job: приложение «тихо»
+// закрывается — ни паник-хук, ни RunEvent::Exit, ни WER не получают шанса.
+// DETACHED_PROCESS не выводит из job (замер: ребёнок IN_JOB);
+// CREATE_BREAKAWAY_FROM_JOB запрещён job'ом (Win32 error 5).
+//
+// Единственный проверенный способ побега — создание процесса через WMI
+// (Win32_Process.Create): процесс создаёт WmiPrvSE ВНЕ нашего job (замер:
+// NO_JOB), в сессии пользователя, с окном. Механика (замерена на этой машине,
+// скрипты-пробы в tasks/261128_0143-84de9331/):
+//   node → powershell (EncodedCommand) →
+//   [WMIClass] Win32_Process.Create(exe, cwd, startup), где
+//   startup.EnvironmentVariables — env нового процесса.
 //
 // Два важных решения (см. global_ai_docs/desktop_rust_tauri_rules.md §"cwd"):
-//   1. cwd = папка exe (НЕ корень репо) — иначе приложение «насрёт» DLL
-//      движка в исходниках.
-//   2. WEBVIEW2_USER_DATA_FOLDER — отдельный профиль для dev-инстанса.
-//      Иначе dev и установленная релизная копия делят один каталог
-//      %LOCALAPPDATA%\<имя exe>\EBWebView → конфликт при параллельной работе.
-function launchApp(cfg, exePath, opts = {}) {
-    if (!exePath) return Promise.resolve(false);
-    const settleMs = Number(opts.settleMs) > 0 ? Number(opts.settleMs) : 2000;
-    const exeDir = path.dirname(exePath);
-    const env = { ...process.env, ...(opts.env || {}) };
+//   1. cwd (CurrentDirectory) = папка exe (НЕ корень репо) — иначе приложение
+//      «насрёт» DLL движка в исходниках.
+//   2. WEBVIEW2_USER_DATA_FOLDER — отдельный профиль для dev-инстанса,
+//      ПОДПАПКА НА ПРИЛОЖЕНИЕ (webview2-dev/<appExe>). Общий webview2-dev на
+//      все приложения = сломанные окна (инцидент «repos-control не собирается,
+//      окна никакого нет» при запущенном king_orch).
+//   3. APPDATA НЕ подменяем: app_data_dir() хоста резолвится через WinAPI
+//      (SHGetKnownFolderPath), а плагины читают std::env::var_os("APPDATA").
+//      Dev и релиз делят один %APPDATA%\<app>\ — это осознанно: записи
+//      атомарны (json-store).
+//
+// Замечания по реализации:
+//   - EnvironmentVariables ЗАМЕНЯЕТ весь env-блок нового процесса (проба v3:
+//     процесс с урезанным набором умирает на %TEMP%) — передаём полный
+//     {...process.env, ...opts.env, WEBVIEW2_USER_DATA_FOLDER}.
+//   - env идёт через JSON-файл: полный env в EncodedCommand (~24 КБ base64)
+//     пробил бы лимит cmd.exe 8191 символов у execSync.
+//   - CreationFlags (CREATE_NO_WINDOW) не задаётся: свойство не назначается
+//     через PS-адаптер (проба: «Не найдено»). Не страшно: все приложения
+//     стека — GUI-подсистема (windows_subsystem=windows), консоль не
+//     аллоцируется.
+//   - PID приложения приходит в ответе Create ($r.ProcessId) — процесс не
+//     child, поэтому живость проверяем опросом tasklist, а не событием exit.
+//   - killApp не меняется: ищет по ExecutablePath в target-dir — работает и
+//     для WMI-запущенных (taskkill по PID не требует родства).
+const WMI_LAUNCH_ENV_PREFIX = 'rust-build-toolkit-launch-env-';
 
-    // 2. WEBVIEW2_USER_DATA_FOLDER — отдельный профиль для dev-инстанса,
-    //    ПОДПАПКА НА ПРИЛОЖЕНИЕ (webview2-dev/<appExe>). Общий webview2-dev на
-    //    все приложения = сломанные окна: WebView2 не поддерживает user-data-
-    //    folder, шареную между разными хост-приложениями — у второго приложения
-    //    создание среды фейлится, Tauri-окно не создаётся (процесс жив, окна
-    //    нет; репорт «repos-control не собирается, окна никакого нет» при
-    //    запущенном king_orch). Иначе dev и установленная релизная копия делили
-    //    бы один каталог %LOCALAPPDATA%\<имя exe>\EBWebView.
-    env.WEBVIEW2_USER_DATA_FOLDER = path.join(resolveTargetDir(cfg), 'webview2-dev', cfg.appExe || 'default');
+function launchViaWmi(cfg, exePath, exeDir, env) {
+    return new Promise((resolve) => {
+        const envFile = path.join(
+            os.tmpdir(),
+            `${WMI_LAUNCH_ENV_PREFIX}${Date.now()}-${process.pid}.json`,
+        );
+        const cleanup = () => {
+            try {
+                fs.unlinkSync(envFile);
+            } catch (e) {
+                /* файла уже нет — не ошибка */
+            }
+        };
+        let script;
+        try {
+            fs.writeFileSync(envFile, JSON.stringify(env), 'utf8');
+        } catch (e) {
+            console.error('[run] Не удалось записать env-файл для WMI-запуска:', e.message);
+            resolve({ ok: false, reason: `env file: ${e.message}` });
+            return;
+        }
+        try {
+            // PS-литерал в одинарных кавычках: экранируется только ' (удвоением);
+            // бэкслеши в путях НЕ экранируются (это не cmd).
+            const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
+            script = [
+                `$pairs = ConvertFrom-Json ([IO.File]::ReadAllText(${q(envFile)}, [Text.Encoding]::UTF8))`,
+                `$envArr = @($pairs.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" })`,
+                `$startup = ([WMIClass]'root\\cimv2:Win32_ProcessStartup').CreateInstance()`,
+                `$startup.EnvironmentVariables = [string[]]$envArr`,
+                `$r = ([WMIClass]'root\\cimv2:Win32_Process').Create(${q('"' + exePath + '"')}, ${q(exeDir)}, $startup)`,
+                `Write-Output ("RET=" + $r.ReturnValue)`,
+                `Write-Output ("PID=" + $r.ProcessId)`,
+            ].join('\n');
+        } catch (e) {
+            cleanup();
+            console.error('[run] Не удалось собрать WMI-скрипт запуска:', e.message);
+            resolve({ ok: false, reason: `script: ${e.message}` });
+            return;
+        }
+        let out;
+        try {
+            out = tryRun(cfg, 'powershell', [
+                '-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded(script),
+            ]);
+        } catch (e) {
+            cleanup();
+            resolve({ ok: false, reason: `powershell: ${e.message}` });
+            return;
+        }
+        cleanup();
+        if (!out) {
+            resolve({ ok: false, reason: 'powershell завершился с ошибкой или пустой вывод' });
+            return;
+        }
+        const ret = out.match(/^RET=(\d+)$/m);
+        const pid = out.match(/^PID=(\d+)$/m);
+        if (!ret || Number(ret[1]) !== 0 || !pid) {
+            resolve({ ok: false, reason: `Win32_Process.Create ReturnValue=${ret ? ret[1] : '?'}` });
+            return;
+        }
+        resolve({ ok: true, pid: Number(pid[1]) });
+    });
+}
 
-    // 3. APPDATA НЕ подменяем: app_data_dir() хоста резолвится через WinAPI
-    //    (SHGetKnownFolderPath) и игнорирует env APPDATA, а плагины читают
-    //    std::env::var_os("APPDATA") — подмена ломала плагины (инцидент
-    //    «Движок изображений не установлен»). Dev и релиз делят один
-    //    %APPDATA%\<app>\ — это осознанно: записи атомарны (json-store).
-    //    Stale target/dev-appdata не удаляем автоматически (мусор в target).
+// Проверка живости процесса по PID (процесс не child — событий exit нет).
+// tasklist CSV/NH: живой → строка с "<имя>","<pid>",…; мёртвый → INFO-строка.
+function pidAlive(cfg, pid) {
+    const out = tryRun(cfg, 'tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH']);
+    if (out === null) return null; // сам опрос не удался — решение не вынесено
+    return out.includes(`"${pid}"`);
+}
 
+// Старый путь: прямой spawn (fallback). Приложение остаётся в Job Object
+// ZCode — используется, только если WMI-запуск недоступен.
+function launchViaSpawn(exePath, exeDir, env, settleMs) {
     const p = spawn(exePath, [], { cwd: exeDir, detached: true, stdio: 'ignore', env });
     return new Promise((resolve) => {
         let settled = false;
@@ -90,7 +179,7 @@ function launchApp(cfg, exePath, opts = {}) {
         const timer = setTimeout(() => {
             // Процесс пережил settle-окно → успех.
             p.unref();
-            console.log('Launched:', exePath);
+            console.log('Launched (spawn fallback, в job ZCode):', exePath);
             finish(true);
         }, settleMs);
         p.on('error', (err) => {
@@ -102,6 +191,56 @@ function launchApp(cfg, exePath, opts = {}) {
             console.error(`App exited immediately (code=${code}):`, exePath);
             process.exitCode = 1;
             finish(false);
+        });
+    });
+}
+
+// Запуск приложения отвязанным процессом (build.bat не блокирует скрипт).
+// Сначала WMI (вне job ZCode — главный фикс тихих вылетов), при недоступности
+// WMI — fallback на прямой spawn (IN_JOB, но билд не падает). После запуска
+// ждём settleMs и опрашиваем живость PID: умер в окне (PANIC на старте,
+// missing DLL) — честно фиксируем фейл, а не печатаем безусловно "Launched:".
+function launchApp(cfg, exePath, opts = {}) {
+    if (!exePath) return Promise.resolve(false);
+    const settleMs = Number(opts.settleMs) > 0 ? Number(opts.settleMs) : 2000;
+    const exeDir = path.dirname(exePath);
+    const env = { ...process.env, ...(opts.env || {}) };
+
+    // WEBVIEW2_USER_DATA_FOLDER — отдельный профиль для dev-инстанса,
+    // ПОДПАПКА НА ПРИЛОЖЕНИЕ (webview2-dev/<appExe>). WebView2 не поддерживает
+    // user-data-folder, шареную между разными хост-приложениями — у второго
+    // приложения создание среды фейлится (процесс жив, окна нет). Иначе dev и
+    // установленная релизная копия делили бы один %LOCALAPPDATA%\<имя exe>.
+    env.WEBVIEW2_USER_DATA_FOLDER = path.join(resolveTargetDir(cfg), 'webview2-dev', cfg.appExe || 'default');
+
+    return launchViaWmi(cfg, exePath, exeDir, env).then((wmi) => {
+        if (!wmi.ok) {
+            console.warn(
+                `[run] WMI-запуск не удался (${wmi.reason}) — фолбэк на прямой spawn. ` +
+                `Приложение останется в Job Object ZCode и может быть убито при выходе ZCode.`,
+            );
+            return launchViaSpawn(exePath, exeDir, env, settleMs);
+        }
+        const pid = wmi.pid;
+        return new Promise((resolve) => {
+            setTimeout(() => {
+                const alive = pidAlive(cfg, pid);
+                if (alive === null) {
+                    // Опрос не удался — не заваливаем запуск из-за diagnostics-тула.
+                    console.warn('[run] Не удалось проверить живость PID, считаем запущенным.');
+                    console.log('Launched (WMI, вне job):', exePath, `pid=${pid}`);
+                    resolve(true);
+                    return;
+                }
+                if (!alive) {
+                    console.error(`App exited immediately (pid=${pid} не найден после settleMs):`, exePath);
+                    process.exitCode = 1;
+                    resolve(false);
+                    return;
+                }
+                console.log('Launched (WMI, вне job):', exePath, `pid=${pid}`);
+                resolve(true);
+            }, settleMs);
         });
     });
 }
