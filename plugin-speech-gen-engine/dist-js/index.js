@@ -137,6 +137,14 @@ export async function dialogSaveSettings(settings) {
 export async function dialogDownloadEngine(destDir) {
     return invoke('plugin:speech|dialog_download_engine', { destDir: destDir ?? '' });
 }
+/** Скачивает GGUF Haru напрямую с Hugging Face в destDir; возвращает путь к файлу. */
+export async function dialogDownloadModel(model, destDir) {
+    return invoke('plugin:speech|dialog_download_model', { model, destDir: destDir ?? '' });
+}
+/** Локальный статус модели (диск, без сети). */
+export async function dialogModelStatus(model, destDir) {
+    return invoke('plugin:speech|dialog_model_status', { model, destDir: destDir ?? '' });
+}
 /** Запускает (или переиспользует) `speech serve`, возвращает HTTP-порт. */
 export async function dialogStart() {
     return invoke('plugin:speech|dialog_start');

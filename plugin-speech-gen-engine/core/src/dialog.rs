@@ -39,6 +39,10 @@ pub struct DialogEngine {
     job: Mutex<Option<JobGuard>>,
     port: Mutex<u16>,
     status: Mutex<DialogStatus>,
+    /// «Завершить» нажали во время старта: `ensure` увидит флаг и не оставит
+    /// процесс жить (иначе stop() до spawn бесполезен — процесс род
+    /// ился уже после отмены).
+    cancel_start: std::sync::atomic::AtomicBool,
 }
 
 impl DialogEngine {
@@ -48,6 +52,7 @@ impl DialogEngine {
             job: Mutex::new(None),
             port: Mutex::new(0),
             status: Mutex::new(DialogStatus::Stopped),
+            cancel_start: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -127,6 +132,9 @@ impl DialogEngine {
 
         *self.status.lock().unwrap() = DialogStatus::Starting;
         Self::emit_status(&self.status.lock().unwrap());
+        // Новый запуск — снимаем возможную отмену от прошлого.
+        self.cancel_start
+            .store(false, std::sync::atomic::Ordering::SeqCst);
 
         let port = if settings.port != 0 {
             settings.port
@@ -135,9 +143,38 @@ impl DialogEngine {
                 .ok_or_else(|| "не удалось подобрать свободный порт".to_string())?
         };
 
+        // Модель передаём ТОЛЬКО путём к локальному .gguf (docs/models.md:
+        // `speech serve` принимает путь к файлу). Имя каталога передавать
+        // нельзя: тогда движок сам сходит на HF и положит GGUF в свой кэш
+        // `%LOCALAPPDATA%\speech.cpp\models` — на диск C. Качает кнопка в UI
+        // (напрямую с HF в выбранную папку).
+        let model_arg = match crate::download::resolve_haru_path(&settings.model, &settings.models_dir)
+        {
+            Some(path) if path.exists() => path.to_string_lossy().to_string(),
+            Some(path) => {
+                *self.status.lock().unwrap() = DialogStatus::Error("модель не скачана".into());
+                Self::emit_status(&self.status.lock().unwrap());
+                return Err(format!(
+                    "модель не найдена: {}\nСкачай её кнопкой «Скачать модель» — \
+                     файл тянется напрямую с Hugging Face в выбранную папку.",
+                    path.display()
+                ));
+            }
+            None => {
+                *self.status.lock().unwrap() = DialogStatus::Error("неизвестная модель".into());
+                Self::emit_status(&self.status.lock().unwrap());
+                return Err(format!(
+                    "«{}» — неизвестная модель. Укажи путь к локальному .gguf или \
+                     haru-4b / haru-4b:q8_0 / q6_k / q5_k / q4_k. Имя каталога \
+                     не передаётся движку: он скачал бы файл в кэш на диск C.",
+                    settings.model
+                ));
+            }
+        };
+
         let args = vec![
             "serve".to_string(),
-            settings.model.clone(),
+            model_arg,
             "--port".to_string(),
             port.to_string(),
         ];
@@ -156,6 +193,18 @@ impl DialogEngine {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("не удалось запустить speech.exe: {e}"))?;
+
+        // «Завершить» могло нажаться, пока шла подготовка (создание папки,
+        // чтение настроек): процесс только что родился — сразу убиваем.
+        if self
+            .cancel_start
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            kill_process_tree(&mut child);
+            *self.status.lock().unwrap() = DialogStatus::Stopped;
+            Self::emit_status(&self.status.lock().unwrap());
+            return Err("запуск отменён".to_string());
+        }
 
         let job = JobGuard::assign(&child);
 
@@ -176,18 +225,40 @@ impl DialogEngine {
             });
         }
 
+        // КРИТИЧНО: процесс попадает в состояние СРАЗУ после spawn, а не после
+        // health-check. Иначе `stop()` нечего убивать всё время прогрева модели
+        // (десятки секунд) — кнопка «Завершить» молча не работала.
+        *self.child.lock().unwrap() = Some(child);
+        *self.job.lock().unwrap() = job;
+
         let client = Client::new();
         let base = format!("http://127.0.0.1:{port}");
         let started = std::time::Instant::now();
         let mut ready = false;
         while started.elapsed() < HEALTH_TIMEOUT {
-            if let Ok(Some(_)) = child.try_wait() {
+            // Процесс мог быть убит кнопкой «Завершить» прямо во время ожидания.
+            let exited = {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                    None => {
+                        // reap() уже забрал процесс — это остановка пользователем.
+                        drop(guard);
+                        *self.status.lock().unwrap() = DialogStatus::Stopped;
+                        Self::emit_status(&self.status.lock().unwrap());
+                        return Err("запуск отменён: движок остановлен".to_string());
+                    }
+                }
+            };
+            if exited {
                 let log = err_log.lock().unwrap_or_else(|e| e.into_inner());
                 let joined = log.join("\n");
-                *self.status.lock().unwrap() =
-                    DialogStatus::Error("процесс завершился".into());
+                self.reap();
+                *self.status.lock().unwrap() = DialogStatus::Error("процесс завершился".into());
                 Self::emit_status(&self.status.lock().unwrap());
-                return Err(format!("speech.exe завершился сразу после старта. Лог: {joined}"));
+                return Err(format!(
+                    "speech.exe завершился сразу после старта. Лог: {joined}"
+                ));
             }
             for path in ["/health", "/"] {
                 if client
@@ -207,7 +278,7 @@ impl DialogEngine {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         if !ready {
-            Self::kill_now(child, job);
+            self.reap();
             *self.status.lock().unwrap() = DialogStatus::Error("таймаут старта".into());
             Self::emit_status(&self.status.lock().unwrap());
             return Err(format!(
@@ -216,8 +287,7 @@ impl DialogEngine {
             ));
         }
 
-        *self.child.lock().unwrap() = Some(child);
-        *self.job.lock().unwrap() = job;
+        // Процесс уже в состоянии (см. выше) — осталось запомнить порт.
         *self.port.lock().unwrap() = port;
         *self.status.lock().unwrap() = DialogStatus::Ready;
         Self::emit_status(&self.status.lock().unwrap());
@@ -228,6 +298,10 @@ impl DialogEngine {
     }
 
     pub async fn stop(&self) {
+        // Флаг ДО reap: если ensure сейчас между spawn и сохранением в state,
+        // он сам убьёт новорождённый процесс (см. проверку после spawn).
+        self.cancel_start
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.reap();
         *self.port.lock().unwrap() = 0;
         *self.status.lock().unwrap() = DialogStatus::Stopped;

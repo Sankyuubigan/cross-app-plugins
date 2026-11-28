@@ -687,6 +687,117 @@ pub fn resolve_speech_exe(engine_dir: &str) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+// ─── Haru (диалоговая модель): прямая загрузка GGUF с Hugging Face ─────
+
+/// Репозиторий Haru-4B на Hugging Face (docs/models.md: `haru-4b`).
+pub const HARU_HF_REPO: &str = "sakasegawa/Haru-4B-GGUF";
+
+/// Имя файла на HF и его размер (байт) по типу весов.
+///
+/// Размеры — из HF API (`/api/models/.../tree/main`), нужны для прогресс-бара:
+/// сервер отдаёт Content-Length, но при резюме `.part` полный размер знать
+/// полезнее (и это защита от HTML-заглушки вместо файла).
+fn haru_file(type_id: &str) -> Option<(&'static str, u64)> {
+    Some(match type_id {
+        "f16" => ("Haru-4B-F16.gguf", 10_561_406_688),
+        "q8_0" => ("Haru-4B-Q8_0.gguf", 6_623_102_720),
+        "q6_k" => ("Haru-4B-Q6_K.gguf", 5_605_707_520),
+        "q5_k" => ("Haru-4B-Q5_K.gguf", 5_047_781_120),
+        "q4_k" => ("Haru-4B-Q4_K.gguf", 4_522_673_920),
+        _ => return None,
+    })
+}
+
+/// Разбирает спецификацию модели (`haru-4b`, `haru-4b:q8_0`, путь к `.gguf`)
+/// в (файл на HF, размер) — для скачивания.
+///
+/// `None` — это не каталоговая модель (путь к локальному файлу или чужое имя).
+pub fn haru_target(model: &str) -> Option<(&'static str, u64)> {
+    let m = model.trim();
+    if m.is_empty() || m.to_ascii_lowercase().ends_with(".gguf") {
+        return None;
+    }
+    // Имя каталога или репозиторий HF; тип весов — после ':'.
+    // Без типа — файл из таблицы каталога (F16).
+    let type_id = m
+        .split_once(':')
+        .map(|(_, t)| t.to_ascii_lowercase())
+        .unwrap_or_else(|| "f16".to_string());
+    haru_file(&type_id)
+}
+
+/// Папка диалоговых моделей по умолчанию: `<exe_dir>/dialog_models`.
+///
+/// Оверрайд `default_dialog_models_dir` из конфига хоста — забота фасада.
+pub fn default_dialog_models_dir() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    exe.parent()
+        .map(|p| p.join("dialog_models"))
+        .unwrap_or_else(|| PathBuf::from("dialog_models"))
+}
+
+/// Качает GGUF Haru с Hugging Face в `models_dir` и возвращает путь к файлу.
+///
+/// Прямое скачивание с HF (`resolve/main/<файл>`), БЕЗ кэша speech.cpp:
+/// движку потом передаётся этот путь, и он не ходит в сеть вовсе.
+pub async fn download_haru_model(model: &str, models_dir: &str) -> Result<String, String> {
+    let (file, size) = haru_target(model).ok_or_else(|| {
+        format!(
+            "«{model}» — не каталоговая модель Haru. Ожидается haru-4b, \
+             haru-4b:q8_0 / q6_k / q5_k / q4_k или путь к .gguf"
+        )
+    })?;
+    let dir: PathBuf = if models_dir.trim().is_empty() {
+        default_dialog_models_dir()
+    } else {
+        PathBuf::from(models_dir.trim())
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать папку {}: {e}", dir.display()))?;
+
+    let dest = dir.join(file);
+    let url = format!("https://huggingface.co/{HARU_HF_REPO}/resolve/main/{file}?download=true");
+    crate::log::app_log(&format!(
+        "[dialog] скачивание модели Haru с HF: {url} -> {}",
+        dest.display()
+    ));
+
+    let opts = downloader_core::DownloadOptions {
+        label: format!("Haru {file}"),
+        kind: "model".into(),
+        expected_size: Some(size),
+        // GGUF-магия: ловит HTML-страницу/ошибку CDN вместо файла.
+        magic: Some(b"GGUF".to_vec()),
+        min_size: Some(1024 * 1024 * 1024), // меньше 1 ГБ — точно не модель
+        keep_partial: true,                 // докачка с `.part` при обрыве
+    };
+    downloader_core::download(&url, &dest, opts, None).await?;
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// Путь к локальному GGUF для спецификации модели.
+///
+/// - `...gguf` → сам путь;
+/// - каталоговая спецификация (`haru-4b`, `haru-4b:q8_0`) → `<models_dir>/<файл>`;
+/// - иначе `None`.
+pub fn resolve_haru_path(model: &str, models_dir: &str) -> Option<PathBuf> {
+    let m = model.trim();
+    if m.is_empty() {
+        return None;
+    }
+    if m.to_ascii_lowercase().ends_with(".gguf") {
+        return Some(PathBuf::from(m));
+    }
+    let (file, _) = haru_target(m)?;
+    let dir: PathBuf = if models_dir.trim().is_empty() {
+        default_dialog_models_dir()
+    } else {
+        PathBuf::from(models_dir.trim())
+    };
+    Some(dir.join(file))
+}
+
 /// Проверяет sha256 файла по строке SHA256SUMS (`"<hex>  <имя>"`).
 fn verify_sha256(path: &Path, sums_text: &str, asset_name: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};

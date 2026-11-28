@@ -16,6 +16,11 @@ serde_json = { workspace = true }
 # событий SpeechEvent → stt-*/tts-caps/dialog-status + команды).
 speech-core = { path = "core" }
 
+# Мост прогресса скачивания: ядро уже тянет downloader-core, а фасаду нужен
+# прямой доступ к хуку set_emit_hook/PROGRESS_EVENT, чтобы эмитить событие
+# `downloader:progress` в вебвью (прогресс-бар вкладки «Диалог»).
+downloader-core = { path = "../plugin-downloader/core" }
+
 [lib]
 name = "plugin_speech_gen_engine"
 path = "src/lib.rs"

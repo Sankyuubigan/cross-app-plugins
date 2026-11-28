@@ -727,11 +727,70 @@ pub async fn dialog_download_engine<R: Runtime>(
     Ok(exe)
 }
 
+/// Скачивает GGUF диалоговой модели (Haru) НАПРЯМУЮ с Hugging Face в
+/// `dest_dir` (пусто = дефолт хоста). Никакого кэша speech.cpp: движку потом
+/// передаётся путь к этому файлу (`speech serve <path.gguf>`).
+#[tauri::command]
+pub async fn dialog_download_model(
+    model: String,
+    dest_dir: String,
+) -> Result<String, String> {
+    let dir = if dest_dir.trim().is_empty() {
+        crate::dialog_models_dir_override()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(download::default_dialog_models_dir)
+    } else {
+        std::path::PathBuf::from(dest_dir.trim())
+    };
+    log::app_log(&format!(
+        "[dialog] загрузка модели {model} с HF в {}",
+        dir.display()
+    ));
+    let path = download::download_haru_model(&model, &dir.to_string_lossy())
+        .await
+        .map_err(|e| {
+            log::app_log(&format!("[dialog] ОШИБКА загрузки модели: {e}"));
+            e
+        })?;
+    log::app_log(&format!("[dialog] модель скачана: {path}"));
+    Ok(path)
+}
+
+/// Локальный статус диалоговой модели: есть ли файл, его размер, папка.
+/// Только диск, без сети (как `tts_get_engine_status`).
+#[tauri::command]
+pub fn dialog_model_status(model: String, dest_dir: String) -> Value {
+    let dir = if dest_dir.trim().is_empty() {
+        crate::dialog_models_dir_override()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(download::default_dialog_models_dir)
+    } else {
+        std::path::PathBuf::from(dest_dir.trim())
+    };
+    let path = download::resolve_haru_path(&model, &dir.to_string_lossy());
+    let meta = path.as_ref().and_then(|p| std::fs::metadata(p).ok());
+    json!({
+        "models_dir": dir.to_string_lossy(),
+        "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "installed": meta.is_some(),
+        "size": meta.map(|m| m.len()).unwrap_or(0),
+    })
+}
+
 /// Запускает (или переиспользует) `speech serve <модель>`, возвращает HTTP-порт.
 #[tauri::command]
 pub async fn dialog_start<R: Runtime>(app: AppHandle<R>) -> Result<u16, String> {
     let state = app.state::<PluginState>();
-    let settings = DialogSettings::load();
+    let mut settings = DialogSettings::load();
+    // Пустой models_dir → папка из конфига хоста. Иначе загрузка (которая
+    // резолвит пустое значение через override) и запуск искали бы файл в
+    // РАЗНЫХ папках: скачали в D:\nn\models\haru, а serve искал бы
+    // <exe_dir>/dialog_models. Ядро конфиг хоста не знает — резолвим здесь.
+    if settings.models_dir.trim().is_empty() {
+        if let Some(dir) = crate::dialog_models_dir_override() {
+            settings.models_dir = dir;
+        }
+    }
     state.dialog.ensure(&crate::config_dir(&app), &settings).await
 }
 

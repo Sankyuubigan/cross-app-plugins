@@ -30,6 +30,8 @@ const COMMANDS: &[&str] = &[
     "dialog_get_settings",
     "dialog_save_settings",
     "dialog_download_engine",
+    "dialog_download_model",
+    "dialog_model_status",
     "dialog_start",
     "dialog_stop",
     "dialog_status",

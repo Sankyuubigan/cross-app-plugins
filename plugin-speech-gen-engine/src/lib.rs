@@ -14,6 +14,7 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 const DEFAULT_CONFIG: Config = Config {
     default_engine_dir: None,
     default_models_dir: None,
+    default_dialog_models_dir: None,
 };
 
 pub(crate) fn set_config(c: Config) {
@@ -45,6 +46,9 @@ pub struct Config {
     /// Оверрайд общей папки моделей TTS (по умолчанию `<exe_dir>/tts_models`).
     #[serde(default)]
     pub default_models_dir: Option<String>,
+    /// Оверрайд папки диалоговых моделей Haru (по умолчанию `<exe_dir>/dialog_models`).
+    #[serde(default)]
+    pub default_dialog_models_dir: Option<String>,
 }
 
 /// Оверрайд папки движка из конфига хоста (None = exe-дефолт ядра).
@@ -60,6 +64,15 @@ pub(crate) fn engine_dir_override() -> Option<String> {
 pub(crate) fn models_dir_override() -> Option<String> {
     config()
         .default_models_dir
+        .as_ref()
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+}
+
+/// Оверрайд папки диалоговых моделей Haru (None = exe-дефолт ядра).
+pub(crate) fn dialog_models_dir_override() -> Option<String> {
+    config()
+        .default_dialog_models_dir
         .as_ref()
         .filter(|v| !v.trim().is_empty())
         .cloned()
@@ -131,6 +144,18 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
                 dialog: DialogEngine::new(),
             };
             app.manage(state);
+            // Мост прогресса скачивания: ядро (downloader-core) зовёт глобальный
+            // хук, а фасад эмитит событие `downloader:progress` — его слушает
+            // прогресс-бар «Диалога». Без этого слота кнопки качали молча.
+            {
+                use tauri::Emitter;
+                let handle = app.clone();
+                let hook: downloader_core::EmitHook =
+                    std::sync::Arc::new(move |payload: &downloader_core::ProgressPayload| {
+                        let _ = handle.emit(downloader_core::PROGRESS_EVENT, payload.clone());
+                    });
+                downloader_core::set_emit_hook(Some(hook));
+            }
             // Мост событий ядра в те же tauri-emit (Шаг 4e: ядро эмитит через
             // хук SpeechEvent, формы payload прежние).
             let handle = app.clone();
@@ -200,6 +225,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
             commands::dialog_get_settings,
             commands::dialog_save_settings,
             commands::dialog_download_engine,
+            commands::dialog_download_model,
+            commands::dialog_model_status,
             commands::dialog_start,
             commands::dialog_stop,
             commands::dialog_status,

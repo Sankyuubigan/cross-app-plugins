@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the dialog_download_engine command without any pre-configured scope."
         },
         {
+          "description": "Enables the dialog_download_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dialog-download-model",
+          "markdownDescription": "Enables the dialog_download_model command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dialog_download_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dialog-download-model",
+          "markdownDescription": "Denies the dialog_download_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the dialog_get_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-dialog-get-settings",
@@ -317,6 +329,18 @@
           "type": "string",
           "const": "deny-dialog-get-settings",
           "markdownDescription": "Denies the dialog_get_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the dialog_model_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dialog-model-status",
+          "markdownDescription": "Enables the dialog_model_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dialog_model_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dialog-model-status",
+          "markdownDescription": "Denies the dialog_model_status command without any pre-configured scope."
         },
         {
           "description": "Enables the dialog_save_settings command without any pre-configured scope.",
@@ -703,10 +727,10 @@
           "markdownDescription": "Denies the tts_voice_trimmed_audio command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the speech plugin (CrispASR TTS/STT engine).\n#### This default permission set includes:\n\n- `allow-tts-speak`\n- `allow-tts-presets`\n- `allow-tts-capabilities`\n- `allow-tts-unload`\n- `allow-tts-save-mp3`\n- `allow-tts-download-engine`\n- `allow-tts-delete-engine`\n- `allow-tts-get-engine-status`\n- `allow-tts-download-model`\n- `allow-tts-engine-backends`\n- `allow-tts-list-models`\n- `allow-tts-list-voices`\n- `allow-tts-add-voice`\n- `allow-tts-delete-voice`\n- `allow-tts-update-voice`\n- `allow-tts-voice-avatar`\n- `allow-tts-voice-audio`\n- `allow-tts-voice-trimmed-audio`\n- `allow-tts-check-update`\n- `allow-tts-default-dirs`\n- `allow-tts-get-settings`\n- `allow-tts-save-settings`\n- `allow-stt-get-settings`\n- `allow-stt-save-settings`\n- `allow-stt-start`\n- `allow-stt-stop`\n- `allow-stt-get-status`\n- `allow-stt-inject-text`\n- `allow-dialog-get-settings`\n- `allow-dialog-save-settings`\n- `allow-dialog-download-engine`\n- `allow-dialog-start`\n- `allow-dialog-stop`\n- `allow-dialog-status`",
+          "description": "Default permissions for the speech plugin (CrispASR TTS/STT engine).\n#### This default permission set includes:\n\n- `allow-tts-speak`\n- `allow-tts-presets`\n- `allow-tts-capabilities`\n- `allow-tts-unload`\n- `allow-tts-save-mp3`\n- `allow-tts-download-engine`\n- `allow-tts-delete-engine`\n- `allow-tts-get-engine-status`\n- `allow-tts-download-model`\n- `allow-tts-engine-backends`\n- `allow-tts-list-models`\n- `allow-tts-list-voices`\n- `allow-tts-add-voice`\n- `allow-tts-delete-voice`\n- `allow-tts-update-voice`\n- `allow-tts-voice-avatar`\n- `allow-tts-voice-audio`\n- `allow-tts-voice-trimmed-audio`\n- `allow-tts-check-update`\n- `allow-tts-default-dirs`\n- `allow-tts-get-settings`\n- `allow-tts-save-settings`\n- `allow-stt-get-settings`\n- `allow-stt-save-settings`\n- `allow-stt-start`\n- `allow-stt-stop`\n- `allow-stt-get-status`\n- `allow-stt-inject-text`\n- `allow-dialog-get-settings`\n- `allow-dialog-save-settings`\n- `allow-dialog-download-engine`\n- `allow-dialog-download-model`\n- `allow-dialog-model-status`\n- `allow-dialog-start`\n- `allow-dialog-stop`\n- `allow-dialog-status`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the speech plugin (CrispASR TTS/STT engine).\n#### This default permission set includes:\n\n- `allow-tts-speak`\n- `allow-tts-presets`\n- `allow-tts-capabilities`\n- `allow-tts-unload`\n- `allow-tts-save-mp3`\n- `allow-tts-download-engine`\n- `allow-tts-delete-engine`\n- `allow-tts-get-engine-status`\n- `allow-tts-download-model`\n- `allow-tts-engine-backends`\n- `allow-tts-list-models`\n- `allow-tts-list-voices`\n- `allow-tts-add-voice`\n- `allow-tts-delete-voice`\n- `allow-tts-update-voice`\n- `allow-tts-voice-avatar`\n- `allow-tts-voice-audio`\n- `allow-tts-voice-trimmed-audio`\n- `allow-tts-check-update`\n- `allow-tts-default-dirs`\n- `allow-tts-get-settings`\n- `allow-tts-save-settings`\n- `allow-stt-get-settings`\n- `allow-stt-save-settings`\n- `allow-stt-start`\n- `allow-stt-stop`\n- `allow-stt-get-status`\n- `allow-stt-inject-text`\n- `allow-dialog-get-settings`\n- `allow-dialog-save-settings`\n- `allow-dialog-download-engine`\n- `allow-dialog-start`\n- `allow-dialog-stop`\n- `allow-dialog-status`"
+          "markdownDescription": "Default permissions for the speech plugin (CrispASR TTS/STT engine).\n#### This default permission set includes:\n\n- `allow-tts-speak`\n- `allow-tts-presets`\n- `allow-tts-capabilities`\n- `allow-tts-unload`\n- `allow-tts-save-mp3`\n- `allow-tts-download-engine`\n- `allow-tts-delete-engine`\n- `allow-tts-get-engine-status`\n- `allow-tts-download-model`\n- `allow-tts-engine-backends`\n- `allow-tts-list-models`\n- `allow-tts-list-voices`\n- `allow-tts-add-voice`\n- `allow-tts-delete-voice`\n- `allow-tts-update-voice`\n- `allow-tts-voice-avatar`\n- `allow-tts-voice-audio`\n- `allow-tts-voice-trimmed-audio`\n- `allow-tts-check-update`\n- `allow-tts-default-dirs`\n- `allow-tts-get-settings`\n- `allow-tts-save-settings`\n- `allow-stt-get-settings`\n- `allow-stt-save-settings`\n- `allow-stt-start`\n- `allow-stt-stop`\n- `allow-stt-get-status`\n- `allow-stt-inject-text`\n- `allow-dialog-get-settings`\n- `allow-dialog-save-settings`\n- `allow-dialog-download-engine`\n- `allow-dialog-download-model`\n- `allow-dialog-model-status`\n- `allow-dialog-start`\n- `allow-dialog-stop`\n- `allow-dialog-status`"
         },
         {
           "description": "Allow text-to-speech synthesis via the CrispASR engine (returns WAV bytes).",
@@ -893,6 +917,18 @@
           "type": "string",
           "const": "allow-dialog-download-engine",
           "markdownDescription": "Allow downloading the speech.cpp engine binary (SHA-256 verified)."
+        },
+        {
+          "description": "Allow downloading the Haru GGUF model directly from Hugging Face into a chosen folder.",
+          "type": "string",
+          "const": "allow-dialog-download-model",
+          "markdownDescription": "Allow downloading the Haru GGUF model directly from Hugging Face into a chosen folder."
+        },
+        {
+          "description": "Allow reading the local Haru model file status (path/size, no network).",
+          "type": "string",
+          "const": "allow-dialog-model-status",
+          "markdownDescription": "Allow reading the local Haru model file status (path/size, no network)."
         },
         {
           "description": "Allow starting the dialog engine process (speech.cpp serve).",

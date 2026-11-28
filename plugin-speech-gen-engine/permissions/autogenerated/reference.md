@@ -35,6 +35,8 @@ Default permissions for the speech plugin (CrispASR TTS/STT engine).
 - `allow-dialog-get-settings`
 - `allow-dialog-save-settings`
 - `allow-dialog-download-engine`
+- `allow-dialog-download-model`
+- `allow-dialog-model-status`
 - `allow-dialog-start`
 - `allow-dialog-stop`
 - `allow-dialog-status`
@@ -77,6 +79,32 @@ Denies the dialog_download_engine command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-speech-gen-engine:allow-dialog-download-model`
+
+</td>
+<td>
+
+Enables the dialog_download_model command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-speech-gen-engine:deny-dialog-download-model`
+
+</td>
+<td>
+
+Denies the dialog_download_model command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-speech-gen-engine:allow-dialog-get-settings`
 
 </td>
@@ -96,6 +124,32 @@ Enables the dialog_get_settings command without any pre-configured scope.
 <td>
 
 Denies the dialog_get_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-speech-gen-engine:allow-dialog-model-status`
+
+</td>
+<td>
+
+Enables the dialog_model_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-speech-gen-engine:deny-dialog-model-status`
+
+</td>
+<td>
+
+Denies the dialog_model_status command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1331,6 +1385,32 @@ Allow saving the dialog (speech.cpp/Haru) engine settings.
 <td>
 
 Allow downloading the speech.cpp engine binary (SHA-256 verified).
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-speech-gen-engine:allow-dialog-download-model`
+
+</td>
+<td>
+
+Allow downloading the Haru GGUF model directly from Hugging Face into a chosen folder.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-speech-gen-engine:allow-dialog-model-status`
+
+</td>
+<td>
+
+Allow reading the local Haru model file status (path/size, no network).
 
 </td>
 </tr>

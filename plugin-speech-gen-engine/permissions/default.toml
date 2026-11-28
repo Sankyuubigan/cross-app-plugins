@@ -156,6 +156,16 @@ description = "Allow downloading the speech.cpp engine binary (SHA-256 verified)
 commands.allow = ["dialog_download_engine"]
 
 [[permission]]
+identifier = "allow-dialog-download-model"
+description = "Allow downloading the Haru GGUF model directly from Hugging Face into a chosen folder."
+commands.allow = ["dialog_download_model"]
+
+[[permission]]
+identifier = "allow-dialog-model-status"
+description = "Allow reading the local Haru model file status (path/size, no network)."
+commands.allow = ["dialog_model_status"]
+
+[[permission]]
 identifier = "allow-dialog-start"
 description = "Allow starting the dialog engine process (speech.cpp serve)."
 commands.allow = ["dialog_start"]
@@ -204,6 +214,8 @@ permissions = [
   "allow-dialog-get-settings",
   "allow-dialog-save-settings",
   "allow-dialog-download-engine",
+  "allow-dialog-download-model",
+  "allow-dialog-model-status",
   "allow-dialog-start",
   "allow-dialog-stop",
   "allow-dialog-status",

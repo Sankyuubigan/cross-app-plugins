@@ -170,20 +170,35 @@ export declare function sttInjectText(text: string): Promise<void>;
 /** Настройки диалогового движка (dialog_settings.json рядом с exe). */
 export interface DialogSettings {
     engine_exe?: string;
+    /** `haru-4b` / `haru-4b:q8_0` или путь к локальному .gguf. */
     model?: string;
+    /** Папка GGUF; кнопка «Скачать модель» тянет файл с HF сюда. */
+    models_dir?: string;
     port?: number;
     language?: string;
     name?: string;
     persona?: string;
+    other_name?: string;
+    backchannel?: string;
     voice?: string;
     seed?: number;
     speak_first?: boolean;
     max_seconds?: number;
+    mic_device?: string;
 }
 export declare function dialogGetSettings(): Promise<DialogSettings>;
 export declare function dialogSaveSettings(settings: DialogSettings): Promise<void>;
 /** Скачивает движок speech.cpp (SHA-256 контроль) и возвращает путь к speech.exe. */
 export declare function dialogDownloadEngine(destDir?: string): Promise<string>;
+/** Скачивает GGUF Haru напрямую с Hugging Face в destDir; возвращает путь к файлу. */
+export declare function dialogDownloadModel(model: string, destDir?: string): Promise<string>;
+/** Локальный статус модели (диск, без сети). */
+export declare function dialogModelStatus(model: string, destDir?: string): Promise<{
+    models_dir: string;
+    path: string;
+    installed: boolean;
+    size: number;
+}>;
 /** Запускает (или переиспользует) `speech serve`, возвращает HTTP-порт. */
 export declare function dialogStart(): Promise<number>;
 export declare function dialogStop(): Promise<void>;

@@ -11,8 +11,18 @@ use serde::{Deserialize, Serialize};
 pub struct DialogSettings {
     /// Путь к speech.exe (пусто = авторезолв `<engine_dir>/speechcpp/<версия>/speech.exe`).
     pub engine_exe: String,
-    /// Спецификация модели для `speech serve` (например `haru-4b:q8_0`).
+    /// Спецификация модели (`haru-4b` = F16, `haru-4b:q8_0` — для карт
+    /// ≤ 10 ГБ VRAM) ИЛИ путь к локальному `.gguf`.
+    ///
+    /// Спецификация каталога резолвится в `<models_dir>/Haru-4B-<TYPE>.gguf`:
+    /// движку передаётся ПУТЬ к файлу, поэтому speech.cpp ничего не качает
+    /// сам и не пишет в свой кэш (`%LOCALAPPDATA%` на диске C).
     pub model: String,
+    /// Папка GGUF диалоговой модели. Кнопка «Скачать модель» тянет файл
+    /// напрямую с Hugging Face сюда, и отсюда же путь уходит в `speech serve`.
+    /// Пусто = дефолт из конфига хоста (`default_dialog_models_dir`).
+    #[serde(default)]
+    pub models_dir: String,
     /// HTTP/WS порт сервера (0 = автоподбор свободного).
     pub port: u16,
     /// Язык карточки персонажа (ISO-код, например "ru"). Обязателен при любой карточке;
@@ -47,7 +57,12 @@ impl Default for DialogSettings {
     fn default() -> Self {
         Self {
             engine_exe: String::new(),
-            model: "haru-4b:q8_0".into(),
+            // F16, не q8_0: таблица точности haru.md — у q8_0 деградирует
+            // решение «speak or not» (40.7 дБ против 74.8 у F16), из-за чего
+            // модель плохо понимает, когда слушать, а когда говорить. F16
+            // (10.56 ГБ) влезает в 16 ГБ VRAM. q8_0 — для карт ≤ 10 ГБ.
+            model: "haru-4b".into(),
+            models_dir: String::new(),
             port: 0,
             language: "ru".into(),
             // Дефолтная карточка НЕ пустая: без name/persona карточки нет и
