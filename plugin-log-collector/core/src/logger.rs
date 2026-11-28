@@ -2,9 +2,10 @@
 //!
 //! Каждая запись:
 //! 1. дублируется в stderr;
-//! 2. дописывается в exe-файл лога (`king_orch.log`, если настроен; truncate на
-//!    старте сессии) и в dev-зеркало `test/last_logs.txt` (если есть каталог `test/`);
-//! 3. кладётся в кольцевой буфер flight-recorder (`crash_dump.log`);
+//! 2. дописывается в exe-файл лога (`king_orch.log`, если настроен; прошлый
+//!    файл уезжает в `<имя>.prev.log` — см. `crate::session`) и в dev-зеркало
+//!    `test/last_logs.txt` (если есть каталог `test/`, truncate на старте);
+//! 3. кладётся в кольцевой буфер flight-recorder (`<имя>.crash.log`);
 //! 4. эмитится фронту как событие `logs:message` (вкладка «Логи»).
 //!
 //! Ранний pre-Tauri период пишется через `early_init` / `early_log` — краш-лог
@@ -81,8 +82,16 @@ fn append_file(file: &Path, line: &str) {
 }
 
 /// Открыть файл начисто (create + truncate). Каждый файл лога начинается с
-/// чистого состояния на старте сессии (core rules §2.5.1).
+/// чистого состояния на старте сессии (core rules §2.5.1). Родительские
+/// каталоги создаём: явный путь хоста (quant-bot, install_standalone_at)
+/// может лежать в ещё не существующих каталогах — файл обязан появиться
+/// «по явному пути, с каталогами».
 fn fresh_file(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -119,9 +128,10 @@ fn write_entries_to_files(entries: &[String]) {
     }
 }
 
-/// Запись только в файлы (без stderr и события) — для panic-hook и early-пути,
-/// чтобы не рисковать вторичной паникой внутри уже паникующего потока.
-fn write_files(level: &str, msg: &str) {
+/// Запись только в файлы (без stderr и события) — для panic-hook, early-пути
+/// и WARN о прошлой сессии (`session::report_previous_session`), чтобы не
+/// рисковать вторичной паникой внутри уже паникующего потока.
+pub(crate) fn write_files(level: &str, msg: &str) {
     let entries = entries_for(level, msg);
     if entries.is_empty() {
         return;
@@ -181,14 +191,17 @@ pub fn read_tail(max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
-/// Exe-файл лога (`king_orch.log`, если настроен): настраиваем ОДИН раз. Каждый
-/// запуск начинается с чистого файла (truncate), как и `test/last_logs.txt`
-/// (core rules §2.5.1) — исключается неконтролируемый рост между сессиями.
+/// Exe-файл лога (`king_orch.log`, если настроен): настраиваем ОДИН раз.
+/// Прошлая сессия переезжает в `<имя>.prev.log` и анализируется на обрыв
+/// (WARN в новый лог при внешнем kill — см. `crate::session`); `test/last_logs.txt`
+/// по-прежнему обнуляется на старте (dev-зеркало).
 fn ensure_log_file(name: &str) {
     if LOG_FILE.get().is_none() {
         let path = crate::path::resolve_log_file(name);
         if LOG_FILE.set(path.clone()).is_ok() {
+            let report = crate::session::prepare_log_session(&path);
             fresh_file(&path);
+            crate::session::report_previous_session(&report);
         }
     }
 }
@@ -281,6 +294,15 @@ fn writes(record: &Record) -> bool {
         && !is_noisy_walk_debug(record.metadata())
 }
 
+/// ERROR-записи зеркала шлюза cloud-routers — это внешние события шлюза,
+/// отзеркаленные в лог хоста (`plugin_cloud_routers::router::gateway_events`),
+/// а не сбой самого приложения. Строка в логе остаётся, но crash-дамп под них
+/// не пишем: 49 дампов/сутки от спама шлюза вытесняли чужие и свои дампы из
+/// общего файла (диагноз 28.11.26, PRP «Тихие вылеты», шаг 2).
+fn is_gateway_mirror(target: &str) -> bool {
+    target.contains("gateway_events")
+}
+
 impl Log for AppLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         !is_noisy_http_debug(metadata)
@@ -303,9 +325,6 @@ impl Log for AppLogger {
         let raw = record.args().to_string();
         write_regular(record.level().as_str(), &raw);
         if record.level() == Level::Error {
-            // Дамп контекста в постоянной crash_dump.log (переживает рестарт)
-            // + отправка в облако (если включено). Стек извлекаем на месте —
-            // единственная здоровая точка захвата (ошибки редки, ловим все).
             let location = record
                 .file()
                 .map(|f| {
@@ -315,8 +334,14 @@ impl Log for AppLogger {
                         .unwrap_or_else(|| f.to_string())
                 })
                 .unwrap_or_else(|| "<нет файла:строка>".to_string());
-            let bt = capture_backtrace();
-            crate::flight::dump_error(&format!("{} ({})", location, record.target()), &bt);
+            // Дамп контекста в постоянный `<имя>.crash.log` (переживает рестарт),
+            // кроме внешних событий шлюза (см. `is_gateway_mirror`). Стек
+            // извлекаем на месте — единственная здоровая точка захвата
+            // (ошибки редки, ловим все), поэтому только когда дампим.
+            if !is_gateway_mirror(record.target()) {
+                let bt = capture_backtrace();
+                crate::flight::dump_error(&format!("{} ({})", location, record.target()), &bt);
+            }
             crate::error_reporting::report_handled(record.target(), &bounded_message(&raw));
         }
     }
@@ -344,6 +369,11 @@ fn install_logger() {
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(LevelFilter::Debug);
     }
+    // Heartbeat: `[INFO] heartbeat pid=… uptime=…с` раз в минуту — точное окно
+    // смерти приложения при внешнем/job-убийстве, когда никакие маркеры не
+    // успевают писаться (диагноз 28.11.26: смерти падали в 60-секундный
+    // интервал между heartbeat'ами).
+    crate::session::start_heartbeat();
 }
 
 /// Ранняя (pre-Tauri) инициализация — вызывается в самом начале `main()` хоста,
@@ -400,6 +430,35 @@ pub fn install_standalone(last_logs: bool, log_file_name: Option<&str>) {
     }
     if let Some(name) = log_file_name {
         ensure_log_file(name);
+    }
+    install_panic_hook();
+    install_logger();
+}
+
+/// Установка логгера с **явными** путями (26.11.26, кейс quant-bot).
+///
+/// Авто-резолв (`path::resolve_log_file` / `resolve_last_logs_file`) ищет
+/// файл рядом с exe и поднимается вверх от него. Если exe лежит в общем
+/// target-dir (`D:/Programs/cargo-target/release`), а dev-зеркало должно
+/// жить в корне проекта — эти пути не находятся никогда. Хост передаёт их
+/// сам; старый API продолжает работать как раньше.
+///
+/// Оба пути создаются заново; для лог-файла прошлый уезжает в `.prev.log` с
+/// анализом обрыва — как в авто-резолве (`ensure_log_file`). Зеркало —
+/// truncate. `None` — соответствующий приёмник не настраивается вовсе
+/// (например, в релизе dev-зеркало не нужно).
+pub fn install_standalone_at(log_file: Option<&Path>, last_logs: Option<&Path>) {
+    if let Some(path) = last_logs {
+        if LAST_LOGS.get().is_none() && LAST_LOGS.set(path.to_path_buf()).is_ok() {
+            fresh_file(path);
+        }
+    }
+    if let Some(path) = log_file {
+        if LOG_FILE.get().is_none() && LOG_FILE.set(path.to_path_buf()).is_ok() {
+            let report = crate::session::prepare_log_session(path);
+            fresh_file(path);
+            crate::session::report_previous_session(&report);
+        }
     }
     install_panic_hook();
     install_logger();
@@ -606,5 +665,33 @@ mod tests {
         install_standalone(true, None);
         install_standalone(true, None);
         assert_eq!(log::max_level(), LevelFilter::Debug);
+    }
+
+    #[test]
+    fn gateway_mirror_target_is_detected_by_substring() {
+        // Таргет log::error! в зеркале шлюза — module path, содержит
+        // `gateway_events`; именно его фильтруем из crash-дампов.
+        assert!(is_gateway_mirror("plugin_cloud_routers::router::gateway_events"));
+        assert!(is_gateway_mirror("gateway_events"));
+        // Свои таргеты приложения и чужие модули — не зеркало.
+        assert!(!is_gateway_mirror("app_core::domain"));
+        assert!(!is_gateway_mirror("plugin_cloud_routers::router::other"));
+        assert!(!is_gateway_mirror(""));
+    }
+
+    #[test]
+    fn explicit_paths_are_used_verbatim_and_truncated() {
+        // Явные пути (кейс quant-bot): файлы создаются ровно там, где сказал
+        // хост, и старт сессии обнуляет их — даже если exe в общем target-dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("nested").join("app.log");
+        let mirror = tmp.path().join("test").join("last_logs.txt");
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        std::fs::write(&mirror, "прошлая сессия\n").unwrap();
+
+        install_standalone_at(Some(&log), Some(&mirror));
+
+        assert!(log.exists(), "файл лога создан по явному пути (с каталогами)");
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "", "зеркало обнулено на старте");
     }
 }

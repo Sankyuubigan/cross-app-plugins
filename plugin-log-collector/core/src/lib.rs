@@ -15,3 +15,4 @@ pub mod error_reporting;
 pub mod flight;
 pub mod logger;
 pub mod path;
+pub mod session;
