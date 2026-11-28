@@ -1,0 +1,14 @@
+[package]
+name = "platform-contract"
+version = "0.1.0"
+edition = "2021"
+description = "L1-контракт платформенного слоя (PRP 261128_0153 Android, Фаза A1): Capability/ReasonCode/MemoryBudget/PathLayout. Ноль тяжёлых deps — собирается на Win/Linux/Android/iOS."
+license = "MIT"
+
+[dependencies]
+serde = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = { workspace = true }

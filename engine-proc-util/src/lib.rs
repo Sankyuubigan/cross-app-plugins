@@ -49,17 +49,38 @@ pub fn kill_pid_tree(pid: u32) {
 }
 
 /// Убить процесс по PID вместе со всем деревом потомков.
-#[cfg(not(windows))]
+///
+/// Настольный unix (pkill/kill). На Android/iOS выключен: cfg(unix) там
+/// ИСТИННО (проверено `rustc --print cfg`), и прежний гейт `not(windows)`
+/// активировал бы pkill-заглушку на мобилке.
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
 pub fn kill_pid_tree(pid: u32) {
     let _ = std::process::Command::new("pkill").args(["-P", &pid.to_string()]).output();
     let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
 }
 
 /// Убить непосредственного ребёнка вместе со всем его деревом.
+#[cfg(windows)]
 pub fn kill_process_tree(child: &mut std::process::Child) {
     let pid = child.id();
     kill_pid_tree(pid);
-    // Fallback, если taskkill/pkill недоступны.
+    // Fallback, если taskkill недоступен.
+    let _ = child.kill();
+}
+
+/// Настольный unix: дерево через pkill.
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
+pub fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    kill_pid_tree(pid);
+    // Fallback, если pkill недоступен.
+    let _ = child.kill();
+}
+
+/// Android/iOS: userspace-убийства дерева нет (низкоуровневое гашение дерева —
+/// зона Фазы E движка); гасим только непосредственного ребёнка.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 

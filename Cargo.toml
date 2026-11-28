@@ -34,6 +34,10 @@ members = [
     "plugin-tauri-window-icon/core",
     "tauri-plugin-system1",
     "json-store",
+    # L1-контракт платформенного слоя (PRP 261128_0153 Android, Фаза A1):
+    # Capability/ReasonCode/MemoryBudget/PathLayout. Ноль тяжёлых deps
+    # (serde+log), собирается на Win/Linux/Android/iOS.
+    "platform-contract",
     # gpui-kit — НЕ член workspace: его опциональные депы gpui-webview/lb-wry
     # (webkit2gtk =2.0.1) несовместимы с wry 0.54.x tauri-плагинов (=2.0.2) в
     # одном lock. Кит — отдельный workspace (gpui-kit/Cargo.lock), ядра
