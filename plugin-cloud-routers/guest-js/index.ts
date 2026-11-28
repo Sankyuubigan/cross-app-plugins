@@ -30,7 +30,7 @@ export { LOGIN_STATE_EVENT, onLoginState } from './login_events'
 export type { LoginStatePayload } from './login_events'
 
 /** Идентификаторы роутеров — единственный источник истины (тип выводится из списка). */
-export const ROUTER_IDS = ['9router', 'extremerouter', 'omniroute', 'gateway'] as const
+export const ROUTER_IDS = ['9router', 'gateway'] as const
 
 /** Идентификатор роутера. */
 export type RouterId = (typeof ROUTER_IDS)[number]

@@ -767,7 +767,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        save_config_file(&path, RouterId::OmniRoute, &cfg).expect("сохранить");
+        save_config_file(&path, RouterId::NineRouter, &cfg).expect("сохранить");
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("failed_update"), "запись обязана попасть в файл: {}", raw);
         assert!(
@@ -781,8 +781,8 @@ mod tests {
         let root: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let section = root
             .get("cloud_routers")
-            .and_then(|c| c.get(RouterId::OmniRoute.as_str()))
-            .expect("секция omniroute")
+            .and_then(|c| c.get(RouterId::NineRouter.as_str()))
+            .expect("секция 9router")
             .clone();
         let back: RouterConfig = serde_json::from_value(section).unwrap();
         assert_eq!(back.installed_version.as_deref(), Some("3.8.50"));
@@ -794,8 +794,6 @@ mod tests {
     #[test]
     fn default_ports() {
         assert_eq!(RouterId::NineRouter.default_port(), 20128);
-        assert_eq!(RouterId::ExtremeRouter.default_port(), 20129);
-        assert_eq!(RouterId::OmniRoute.default_port(), 20130);
         assert_eq!(RouterId::Gateway.default_port(), 20131);
     }
 
@@ -805,11 +803,6 @@ mod tests {
         // `None` здесь защищает `check_router_update` от похода по
         // несуществующему адресу.
         assert_eq!(RouterId::NineRouter.npm_package(), Some("9router"));
-        assert_eq!(
-            RouterId::ExtremeRouter.npm_package(),
-            Some("@rsalmn/extremerouter")
-        );
-        assert_eq!(RouterId::OmniRoute.npm_package(), Some("omniroute"));
         assert_eq!(RouterId::Gateway.npm_package(), None);
     }
 
@@ -817,8 +810,6 @@ mod tests {
     fn test_server_script_paths() {
         let dist = PathBuf::from("D:\\test\\dist");
         assert_eq!(server_script(&dist, RouterId::NineRouter), dist.join("app/custom-server.js"));
-        assert_eq!(server_script(&dist, RouterId::ExtremeRouter), dist.join("app/custom-server.js"));
-        assert_eq!(server_script(&dist, RouterId::OmniRoute), dist.join("dist/server.js"));
     }
 
     #[test]

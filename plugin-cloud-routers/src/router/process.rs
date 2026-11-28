@@ -957,18 +957,18 @@ mod tests {
     #[test]
     fn stop_one_router_keeps_other_router_pids() {
         // Глобальный clear() стирал учёт соседних роутеров. Теперь учёт
-        // per-router: stop(NineRouter) не трогает ACTIVE[OmniRoute].
+        // per-router: stop(NineRouter) не трогает ACTIVE[Gateway].
         let bogus = u32::MAX - 13;
-        register_server_pid(RouterId::OmniRoute, bogus);
+        register_server_pid(RouterId::Gateway, bogus);
         let data_dir = unique_scratch("isol_data");
         let router_dir = unique_scratch("isol_inst");
         let port = free_test_port();
         stop_server(RouterId::NineRouter, &router_dir, port, &data_dir)
             .expect("нечего останавливать — Ok");
         assert!(
-            test_active_snapshot(RouterId::OmniRoute).contains(&bogus),
+            test_active_snapshot(RouterId::Gateway).contains(&bogus),
             "учёт соседнего роутера обязан пережить чужую остановку"
         );
-        unregister_server_pid(RouterId::OmniRoute, bogus);
+        unregister_server_pid(RouterId::Gateway, bogus);
     }
 }

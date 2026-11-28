@@ -18,7 +18,7 @@ export const OPEN_DASHBOARD_EVENT = 'cloud-routers-open-dashboard';
 // API пакета. Причина переезда — TDZ-кейс 18.10.2026 (см. login_events.ts).
 export { LOGIN_STATE_EVENT, onLoginState } from './login_events';
 /** Идентификаторы роутеров — единственный источник истины (тип выводится из списка). */
-export const ROUTER_IDS = ['9router', 'extremerouter', 'omniroute', 'gateway'];
+export const ROUTER_IDS = ['9router', 'gateway'];
 // ─────────────────────────────── Команды ───────────────────────────────
 /** Статус шлюза (для индикатора). Сервер НЕ запускает. */
 export function getStatus(router) {

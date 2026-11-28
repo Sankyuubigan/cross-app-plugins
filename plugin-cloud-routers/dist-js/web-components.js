@@ -437,8 +437,6 @@ function logPlugin(msg) {
 }
 const ROUTER_LABELS = {
     '9router': '9Router',
-    extremerouter: 'ExtremeRouter',
-    omniroute: 'OmniRoute',
     gateway: 'Gateway',
 };
 const NATIVE_GATEWAY = 'gateway';

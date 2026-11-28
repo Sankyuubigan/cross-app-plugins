@@ -1,7 +1,10 @@
 # plugin-cloud-routers
 
 Переиспользуемый плагин Tauri v2: **шлюз облачных LLM через несколько роутеров**
-([9Router](https://github.com/decolua/9router), ExtremeRouter, OmniRoute).
+([9Router](https://github.com/decolua/9router), gateway).
+ExtremeRouter и OmniRoute выключены 28.11.2026 (решение владельца: хватает
+Gateway как основного и 9Router как запасного) — их префиксы моделей
+(`extremerouter:`, `omniroute:`) больше не распознаются.
 Работает без системных зависимостей и терминала — плагин сам скачивает портативный
 `node.exe` и standalone-бандл каждого роутера.
 
@@ -23,9 +26,10 @@
 | ID | Вид | Порт по умолчанию | Что запускается |
 |----|-----|-------------------|-----------------|
 | `9router` | node-бандл | 20128 | `node.exe` + `9router` из npm |
-| `extremerouter` | node-бандл | 20129 | `node.exe` + extremerouter из npm |
-| `omniroute` | node-бандл | 20130 | `node.exe` + omniroute из npm |
 | `gateway` | наш бинарь | 20131 | `cloud-routers-gateway` (см. ниже) |
+
+ExtremeRouter/OmniRoute удалены из таблицы 28.11.2026; порты 20129/20130
+освободились — переиспользовать под новые роутеры можно, но осознанно.
 
 ## Роутер `gateway` — собственный шлюз плагина
 
@@ -133,7 +137,7 @@ tauri::Builder::default()
 
 ## Команды
 
-Все команды принимают параметр `router: RouterId` (`"9router" | "extremerouter" | "omniroute"`).
+Все команды принимают параметр `router: RouterId` (`"9router" | "gateway"`).
 
 | Команда | Назначение |
 |---------|-----------|

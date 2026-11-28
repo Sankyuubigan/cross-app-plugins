@@ -20,7 +20,7 @@ export interface OpenDashboardPayload {
 export { LOGIN_STATE_EVENT, onLoginState } from './login_events';
 export type { LoginStatePayload } from './login_events';
 /** Идентификаторы роутеров — единственный источник истины (тип выводится из списка). */
-export declare const ROUTER_IDS: readonly ["9router", "extremerouter", "omniroute", "gateway"];
+export declare const ROUTER_IDS: readonly ["9router", "gateway"];
 /** Идентификатор роутера. */
 export type RouterId = (typeof ROUTER_IDS)[number];
 /** Вид роутера: node-бандл из npm либо наш собственный бинарь шлюза. */

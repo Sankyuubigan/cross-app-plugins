@@ -738,8 +738,8 @@ mod tests {
     fn normalize_router_dir_appends_subdir_for_parent_path() {
         let tmp = crate::router::test_scratch::scratch_dir("cr_test_parent");
         let _ = fs::remove_dir_all(&tmp);
-        let result = normalize_router_dir(tmp.to_str().unwrap(), RouterId::OmniRoute).unwrap();
-        assert_eq!(result, tmp.join("omniroute"));
+        let result = normalize_router_dir(tmp.to_str().unwrap(), RouterId::NineRouter).unwrap();
+        assert_eq!(result, tmp.join("9router"));
         assert!(result.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -748,9 +748,9 @@ mod tests {
     fn normalize_router_dir_keeps_correct_subdir() {
         let tmp = crate::router::test_scratch::scratch_dir("cr_test_correct");
         let _ = fs::remove_dir_all(&tmp);
-        let target = tmp.join("omniroute");
+        let target = tmp.join("9router");
         fs::create_dir_all(&target).unwrap();
-        let result = normalize_router_dir(target.to_str().unwrap(), RouterId::OmniRoute).unwrap();
+        let result = normalize_router_dir(target.to_str().unwrap(), RouterId::NineRouter).unwrap();
         assert_eq!(result, target);
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -759,23 +759,24 @@ mod tests {
     fn normalize_router_dir_case_insensitive() {
         let tmp = crate::router::test_scratch::scratch_dir("cr_test_case");
         let _ = fs::remove_dir_all(&tmp);
-        let target = tmp.join("OMNIROUTE");
+        let target = tmp.join("9ROUTER");
         fs::create_dir_all(&target).unwrap();
-        let result = normalize_router_dir(target.to_str().unwrap(), RouterId::OmniRoute).unwrap();
+        let result = normalize_router_dir(target.to_str().unwrap(), RouterId::NineRouter).unwrap();
         assert_eq!(result, target);
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn normalize_router_dir_empty_path_errors() {
-        assert!(normalize_router_dir("", RouterId::OmniRoute).is_err());
-        assert!(normalize_router_dir("   ", RouterId::OmniRoute).is_err());
+        assert!(normalize_router_dir("", RouterId::NineRouter).is_err());
+        assert!(normalize_router_dir("   ", RouterId::NineRouter).is_err());
     }
 
     #[test]
     fn server_script_relative_paths() {
+        // 9router — единственный оставшийся node-роутер; у шлюза точки входа
+        // относительно dist/ нет by design (он не распаковывается).
         assert_eq!(RouterId::NineRouter.server_script_relative(), Some("app/custom-server.js"));
-        assert_eq!(RouterId::ExtremeRouter.server_script_relative(), Some("app/custom-server.js"));
-        assert_eq!(RouterId::OmniRoute.server_script_relative(), Some("dist/server.js"));
+        assert_eq!(RouterId::Gateway.server_script_relative(), None);
     }
 }

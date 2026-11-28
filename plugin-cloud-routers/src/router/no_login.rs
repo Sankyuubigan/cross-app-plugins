@@ -466,8 +466,6 @@ mod tests {
     #[test]
     fn login_disable_only_for_nine_router() {
         assert!(supports_login_disable(RouterId::NineRouter));
-        assert!(!supports_login_disable(RouterId::ExtremeRouter));
-        assert!(!supports_login_disable(RouterId::OmniRoute));
         assert!(!supports_login_disable(RouterId::Gateway));
     }
 

@@ -500,8 +500,6 @@
   }
   var ROUTER_LABELS = {
     "9router": "9Router",
-    extremerouter: "ExtremeRouter",
-    omniroute: "OmniRoute",
     gateway: "Gateway"
   };
   var NATIVE_GATEWAY = "gateway";
@@ -1107,7 +1105,7 @@
   var PROGRESS_EVENT = "cloud-routers-progress";
   var CHUNK_EVENT = "cloud-routers-chunk";
   var OPEN_DASHBOARD_EVENT = "cloud-routers-open-dashboard";
-  var ROUTER_IDS = ["9router", "extremerouter", "omniroute", "gateway"];
+  var ROUTER_IDS = ["9router", "gateway"];
   function getStatus(router) {
     return invoke("plugin:cloud-routers|get_status", { router });
   }

@@ -458,8 +458,6 @@ function logPlugin(msg: string): void {
 
 const ROUTER_LABELS: Record<RouterId, string> = {
   '9router': '9Router',
-  extremerouter: 'ExtremeRouter',
-  omniroute: 'OmniRoute',
   gateway: 'Gateway',
 }
 

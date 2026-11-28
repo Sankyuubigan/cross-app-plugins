@@ -8,8 +8,8 @@
 //! APPDATA/cloud-routers/<id>/
 //! ├─ runtime/node.exe          ← портативный Node.js (zip c nodejs.org, LTS)
 //! └─ dist/...                  ← standalone роутер (tgz c registry.npmjs.org)
-//!    ├─ app/custom-server.js   (9router, extremerouter)
-//!    └─ server.js              (omniroute)
+//!    ├─ app/custom-server.js   (9router — единственный node-роутер таблицы;
+//!    │                            gateway — нативный бинарь, без node-бандла)
 //! ```
 //!
 //! SQLite для роутеров: на Node >= 22 используется встроенный `node:sqlite`
@@ -1806,34 +1806,23 @@ mod tests {
         assert_eq!(package_script(tmp.path(), "postinstall"), None);
     }
 
-    /// Только OmniRoute требует `npm install`; standalone-роутеры сшиты в tgz.
+    /// Все текущие node-роутеры — standalone: зависимости вшиты в tgz. Ветка
+    /// `npm install` живёт под флагом `needs_npm_deps` и после выключения
+    /// OmniRoute (28.11.2026) осталась заделом на будущие node-роутеры.
     #[test]
-    fn only_omniroute_requires_npm_deps() {
-        assert!(RouterId::OmniRoute.needs_npm_deps());
+    fn current_node_routers_are_standalone() {
         assert!(!RouterId::NineRouter.needs_npm_deps());
-        assert!(!RouterId::ExtremeRouter.needs_npm_deps());
+        assert!(!RouterId::Gateway.needs_npm_deps()); // шлюз и не node-бандл
     }
 
-    /// Прерванная установка не должна выдавать себя за успешную:
-    /// без маркера `node_modules/.package-lock.json` зависимостей нет.
+    /// Для standalone-роутеров deps_present всегда true: зависимости вшиты
+    /// в tgz, npm install не выполнялся. Гейт по маркеру npm
+    /// (`node_modules/.package-lock.json`) живёт под needs_npm_deps=true —
+    /// после выключения OmniRoute (28.11.2026) ни одна строка таблицы его
+    /// не включает.
     #[test]
-    fn deps_present_requires_npm_completion_marker() {
+    fn deps_present_true_for_standalone_routers() {
         let tmp = TempDir::new("deps_marker");
-        let dist = dist_dir(tmp.path());
-
-        assert!(!deps_present(tmp.path(), RouterId::OmniRoute), "до npm install deps нет");
-
-        fs::create_dir_all(dist.join("node_modules")).unwrap();
-        assert!(!deps_present(tmp.path(), RouterId::OmniRoute), "пустой node_modules — не установлено");
-
-        // npm прерван посередине: каталоги есть, маркера нет.
-        fs::create_dir_all(dist.join("node_modules").join("next")).unwrap();
-        assert!(!deps_present(tmp.path(), RouterId::OmniRoute), "прерванный npm install");
-
-        fs::write(deps_marker(&dist), "{}").unwrap();
-        assert!(deps_present(tmp.path(), RouterId::OmniRoute), "маркер создан — установлено");
-
-        // Standalone-роутерам зависимости не нужны.
         assert!(deps_present(tmp.path(), RouterId::NineRouter));
     }
 
@@ -1894,7 +1883,7 @@ fn install_locks_count_matches_router_table() {
     fn install_guard_blocks_start_until_install_finished() {
         use std::sync::mpsc;
 
-        let router = RouterId::OmniRoute;
+        let router = RouterId::NineRouter;
         let install_guard_held = install_locks()[router.index()].lock().unwrap();
 
         let (tx, rx) = mpsc::channel();
@@ -1918,7 +1907,7 @@ fn install_locks_count_matches_router_table() {
         worker.join().unwrap();
 
         // Другой роутер не блокируется.
-    let _nine = install_guard(RouterId::NineRouter);
+    let _gateway = install_guard(RouterId::Gateway);
     }
 
     // ───────────────────── Транзакционность обновления ─────────────────────
@@ -1936,7 +1925,7 @@ fn install_locks_count_matches_router_table() {
 
         let staging = staging_dir_for(&root, "2.0.0");
         {
-            let guard = StagingGuard::new(staging.clone(), RouterId::OmniRoute);
+            let guard = StagingGuard::new(staging.clone(), RouterId::NineRouter);
             fs::create_dir_all(staging.join("dist")).unwrap();
             // Попытка «упала»: выходим из области без commit().
             drop(guard);
@@ -1963,7 +1952,7 @@ fn install_locks_count_matches_router_table() {
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("version.txt"), "2.0.0").unwrap();
 
-        let mut guard = StagingGuard::new(staging.clone(), RouterId::OmniRoute);
+        let mut guard = StagingGuard::new(staging.clone(), RouterId::NineRouter);
         swap_dirs(&root, &staging).expect("подмена");
         guard.commit();
 
@@ -2015,7 +2004,7 @@ fn install_locks_count_matches_router_table() {
         fs::create_dir_all(&staging).unwrap();
         fs::create_dir_all(&old).unwrap();
 
-        cleanup_staging(&root, RouterId::OmniRoute, None);
+        cleanup_staging(&root, RouterId::NineRouter, None);
 
         assert!(dist.exists(), "рабочая папка неприкосновенна");
         assert!(!staging.exists(), "staging прошлой попытки должен быть снесён");
@@ -2035,7 +2024,7 @@ fn install_locks_count_matches_router_table() {
         fs::create_dir_all(&mine).unwrap();
         fs::create_dir_all(&foreign).unwrap();
 
-        cleanup_staging(&root, RouterId::OmniRoute, Some(&mine));
+        cleanup_staging(&root, RouterId::NineRouter, Some(&mine));
 
         assert!(mine.exists(), "свою папку версии снесли — работа потеряна");
         assert!(!foreign.exists(), "папка чужой версии — мусор, её сносим");
@@ -2067,13 +2056,21 @@ fn install_locks_count_matches_router_table() {
     /// версия пакета, маркер завершённого `npm install` и серверный скрипт.
     fn make_staging(root: &Path, version: &str) -> PathBuf {
         let staging = staging_dir_for(root, version);
-        fs::create_dir_all(staging.join("dist")).unwrap();
+        fs::create_dir_all(&staging).unwrap();
         fs::write(
             staging.join("package.json"),
             format!(r#"{{"version":"{}"}}"#, version),
         )
         .unwrap();
-        fs::write(staging.join("dist").join("server.js"), "//").unwrap();
+        // Серверный скрипт — по таблице роутера, а не литералом: фикстура
+        // живёт на 9router (app/custom-server.js), а не на OmniRoute.
+        let script = staging.join("dist").join(
+            RouterId::NineRouter
+                .server_script_relative()
+                .expect("9router — node-бандл"),
+        );
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "//").unwrap();
         fs::create_dir_all(deps_marker(&staging).parent().unwrap()).unwrap();
         fs::write(deps_marker(&staging), b"{}").unwrap();
         staging
@@ -2084,12 +2081,12 @@ fn install_locks_count_matches_router_table() {
         let root = crate::router::test_scratch::scratch_dir("reuse_ok");
         let staging = make_staging(&root, "3.8.51");
         assert_eq!(
-            staging_reusable(&staging, "3.8.51", RouterId::OmniRoute),
+            staging_reusable(&staging, "3.8.51", RouterId::NineRouter),
             StagingState::Reusable
         );
         assert!(
             matches!(
-                staging_reusable(&staging, "3.8.52", RouterId::OmniRoute),
+                staging_reusable(&staging, "3.8.52", RouterId::NineRouter),
                 StagingState::Rebuild(_)
             ),
             "чужая версия в папке обязана приводить к пересборке"
@@ -2097,16 +2094,14 @@ fn install_locks_count_matches_router_table() {
     }
 
     #[test]
-    fn staging_reusable_requires_completed_npm_tree() {
+    fn staging_reusable_ignores_deps_marker_for_standalone() {
         let root = crate::router::test_scratch::scratch_dir("reuse_deps");
         let staging = make_staging(&root, "3.8.51");
         fs::remove_file(deps_marker(&staging)).unwrap();
-        assert!(
-            matches!(
-                staging_reusable(&staging, "3.8.51", RouterId::OmniRoute),
-                StagingState::Rebuild(_)
-            ),
-            "недоустановленное дерево обязано приводить к пересборке"
+        assert_eq!(
+            staging_reusable(&staging, "3.8.51", RouterId::NineRouter),
+            StagingState::Reusable,
+            "standalone-роутер не зависит от npm-маркера (зависимости вшиты в tgz)"
         );
     }
 
@@ -2114,9 +2109,14 @@ fn install_locks_count_matches_router_table() {
     fn staging_reusable_requires_server_script() {
         let root = crate::router::test_scratch::scratch_dir("reuse_server");
         let staging = make_staging(&root, "3.8.51");
-        fs::remove_file(staging.join("dist").join("server.js")).unwrap();
+        let script = staging.join("dist").join(
+            RouterId::NineRouter
+                .server_script_relative()
+                .expect("9router — node-бандл"),
+        );
+        fs::remove_file(script).unwrap();
         assert!(matches!(
-            staging_reusable(&staging, "3.8.51", RouterId::OmniRoute),
+            staging_reusable(&staging, "3.8.51", RouterId::NineRouter),
             StagingState::Rebuild(_)
         ));
     }
@@ -2127,7 +2127,7 @@ fn install_locks_count_matches_router_table() {
         let staging = staging_dir_for(&root, "3.8.51");
         fs::create_dir_all(&staging).unwrap();
         assert!(matches!(
-            staging_reusable(&staging, "3.8.51", RouterId::OmniRoute),
+            staging_reusable(&staging, "3.8.51", RouterId::NineRouter),
             StagingState::Rebuild(_)
         ));
     }
@@ -2136,7 +2136,7 @@ fn install_locks_count_matches_router_table() {
     #[test]
     fn tgz_cache_roundtrip() {
         let root = crate::router::test_scratch::scratch_dir("tgz_cache");
-        let path = tgz_cache_path(&root, "3.8.51", RouterId::OmniRoute);
+        let path = tgz_cache_path(&root, "3.8.51", RouterId::NineRouter);
         assert!(read_cached_tgz(&path).is_none(), "кэша ещё нет");
 
         let payload = b"tgz-bytes".to_vec();
@@ -2153,7 +2153,7 @@ fn install_locks_count_matches_router_table() {
     #[test]
     fn empty_cache_file_is_not_a_cache_hit() {
         let root = crate::router::test_scratch::scratch_dir("tgz_cache_empty");
-        let path = tgz_cache_path(&root, "3.8.51", RouterId::OmniRoute);
+        let path = tgz_cache_path(&root, "3.8.51", RouterId::NineRouter);
         write_cached_tgz(&path, b"").unwrap();
         assert!(read_cached_tgz(&path).is_none());
     }
@@ -2162,12 +2162,12 @@ fn install_locks_count_matches_router_table() {
     #[test]
     fn prune_keeps_only_current_version() {
         let root = crate::router::test_scratch::scratch_dir("tgz_prune");
-        let current = tgz_cache_path(&root, "3.8.51", RouterId::OmniRoute);
-        let old = tgz_cache_path(&root, "3.8.50", RouterId::OmniRoute);
+        let current = tgz_cache_path(&root, "3.8.51", RouterId::NineRouter);
+        let old = tgz_cache_path(&root, "3.8.50", RouterId::NineRouter);
         write_cached_tgz(&current, b"new").unwrap();
         write_cached_tgz(&old, b"old").unwrap();
 
-        prune_tgz_cache(&root, &current, RouterId::OmniRoute);
+        prune_tgz_cache(&root, &current, RouterId::NineRouter);
 
         assert!(current.exists(), "кэш текущей версии должен остаться");
         assert!(!old.exists(), "кэш прошлой версии должен быть убран");
@@ -2207,7 +2207,7 @@ fn install_locks_count_matches_router_table() {
     #[test]
     fn scratch_dir_is_created_and_usable() {
         let root = crate::router::test_scratch::scratch_dir("scratch");
-        let scratch = ensure_scratch(&root, RouterId::OmniRoute).expect("папка сбора");
+        let scratch = ensure_scratch(&root, RouterId::NineRouter).expect("папка сбора");
         assert!(scratch.exists());
         assert_eq!(scratch, scratch_dir(&root), "путь обязан быть детерминированным");
         let probe = scratch.join("t.txt");
@@ -2288,7 +2288,7 @@ fn install_locks_count_matches_router_table() {
     #[test]
     fn package_script_command_puts_our_node_on_path() {
         let dist = crate::router::test_scratch::scratch_dir("pkg_cmd_path");
-        let node = Path::new("C:/routers/omniroute/runtime/node.exe");
+        let node = Path::new("C:/routers/9router/runtime/node.exe");
         let cmd = package_script_command(node, &dist, "node scripts/build/postinstall.mjs", Path::new("C:/scratch"));
 
         let path = cmd
@@ -2327,7 +2327,7 @@ fn install_locks_count_matches_router_table() {
         let path = InstallLock::path_for(&root);
         fs::write(&path, std::process::id().to_string()).unwrap();
 
-        let err = InstallLock::acquire(&root, RouterId::OmniRoute)
+        let err = InstallLock::acquire(&root, RouterId::NineRouter)
             .expect_err("лок живого процесса обязан блокировать");
         assert!(err.contains("уже выполняется"), "неясная ошибка: {}", err);
         assert!(path.exists(), "чужой лок сносить нельзя");
@@ -2342,7 +2342,7 @@ fn install_locks_count_matches_router_table() {
         // PID 0 не существует как процесс — имитация упавшего окна.
         fs::write(&path, "0").unwrap();
 
-        let lock = InstallLock::acquire(&root, RouterId::OmniRoute).expect("мёртвый лок снимается");
+        let lock = InstallLock::acquire(&root, RouterId::NineRouter).expect("мёртвый лок снимается");
         drop(lock);
         assert!(!path.exists(), "лок снимается при выходе");
     }
@@ -2352,9 +2352,9 @@ fn install_locks_count_matches_router_table() {
     #[test]
     fn install_lock_is_exclusive_while_held() {
         let root = crate::router::test_scratch::scratch_dir("lock_hold");
-        let _held = InstallLock::acquire(&root, RouterId::OmniRoute).expect("первый лок");
+        let _held = InstallLock::acquire(&root, RouterId::NineRouter).expect("первый лок");
         assert!(
-            InstallLock::acquire(&root, RouterId::OmniRoute).is_err(),
+            InstallLock::acquire(&root, RouterId::NineRouter).is_err(),
             "второй acquire обязан отказать, пока лок удерживается"
         );
     }
