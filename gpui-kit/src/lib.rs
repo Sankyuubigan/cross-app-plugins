@@ -19,6 +19,7 @@
 pub mod card;
 pub mod checkbox;
 pub mod palette;
+pub mod scroll;
 pub mod shell;
 pub mod theme;
 
@@ -57,6 +58,7 @@ pub use window_icon::{install_window_icon, TrayIconHandle};
 
 pub use card::AppCard;
 pub use checkbox::Checkbox;
+pub use scroll::{h_scroll_row, v_scroll_list};
 pub use gpui_kit::component::theme::ThemeMode;
 pub use shell::{AppShell, AppTab, window_options};
 pub use theme::setup_theme;
