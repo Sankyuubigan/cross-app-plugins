@@ -1721,6 +1721,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
+name = "engine-proc-util"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "enum-iterator"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4261,11 +4268,13 @@ name = "llama-engine-core"
 version = "0.1.0"
 dependencies = [
  "downloader-core",
+ "engine-proc-util",
  "futures-util",
  "json-store",
  "log",
  "minijinja",
  "nvml-wrapper",
+ "platform-contract",
  "reqwest",
  "serde",
  "serde_json",
@@ -4668,6 +4677,7 @@ dependencies = [
  "log-collector-core",
  "raw-window-handle",
  "tokio",
+ "window-icon-core",
  "windows 0.58.0",
 ]
 
@@ -5852,6 +5862,14 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "platform-contract"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+]
 
 [[package]]
 name = "png"
@@ -8934,6 +8952,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
+name = "window-icon-core"
+version = "0.2.0"
+dependencies = [
+ "log",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "windows"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9317,6 +9343,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]

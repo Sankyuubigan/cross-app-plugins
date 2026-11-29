@@ -24,6 +24,10 @@ llama = ["dep:llama-engine-core"]
 webview = ["dep:gpui-webview", "dep:wry"]
 # AboutUpdatesCard: проверка/установка обновлений (about-updates-core, без tauri).
 about-updates = ["dep:about-updates-core", "dep:tokio"]
+# Иконка окна/панели задач: тонкий фасад window-icon-core (WM_SETICON SMALL+BIG,
+# HICON для трея). Хост вызывает window_icon::install(&window) в open_window.
+window-icon = ["dep:window-icon-core"]
+
 
 [dependencies]
 # GPUI-фреймворк: тот же репо longbridge, семья 0.9.1. Жёсткий пин (правило
@@ -36,6 +40,8 @@ log-collector-core = { path = "../plugin-log-collector/core", optional = true }
 arboard = { version = "3", optional = true }
 llama-engine-core = { path = "../plugin-llama-engine/core", optional = true }
 about-updates-core = { path = "../plugin-about-updates/core", optional = true }
+# Иконки: framework-независимое ядро (ОДНА реализация для GPUI/Tauri/других).
+window-icon-core = { path = "../plugin-tauri-window-icon/core", optional = true }
 # rt-multi-thread — долгоживущий tokio-runtime для сетевых вызовов ядра в
 # about_updates_card (reqwest тянет тот же tokio; фича нужна только для Runtime::new).
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"], optional = true }

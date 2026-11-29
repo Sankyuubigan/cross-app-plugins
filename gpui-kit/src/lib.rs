@@ -8,8 +8,9 @@
 //!
 //! Состав (фичи — чтобы хост тянул только нужное):
 //! - default: тема [`setup_theme`] + SSOT-палитра [`palette`] (Шаг 1);
-//! - `"log-collector"`: LogsPanel (Шаг 3); `"llama"`: LlamaSettingsCard (Шаг 3);
-//!   `"webview"`: LegacyWebViewHost (Шаг 4) — добавляются по мере реализации.
+//! - `"log-collector"`: LogsPanel; `"llama"`: LlamaSettingsCard;
+//!   `"webview"`: LegacyWebViewHost; `"about-updates"`: AboutUpdatesCard;
+//!   `"window-icon"`: иконка окна/панели задач (одна строка в open_window).
 //!
 //! Ключевое правило темы (урок VibeBridge): `Theme::change` сбрасывает colors
 //! на дефолт registered-темы — палитра ставится ТОЛЬКО после change через
@@ -37,6 +38,8 @@ pub mod llama_settings;
 pub mod webview_host;
 #[cfg(feature = "about-updates")]
 pub mod about_updates_card;
+#[cfg(feature = "window-icon")]
+pub mod window_icon;
 
 #[cfg(feature = "log-collector")]
 pub use logs_panel::LogsPanel;
@@ -49,6 +52,8 @@ pub use about_updates_card::{
     progress_line, watch_updates, AboutUpdatesCard, AboutUpdatesConfig, UpdatePhase,
     UpdatesSnapshot,
 };
+#[cfg(feature = "window-icon")]
+pub use window_icon::{install_window_icon, TrayIconHandle};
 
 pub use card::AppCard;
 pub use checkbox::Checkbox;

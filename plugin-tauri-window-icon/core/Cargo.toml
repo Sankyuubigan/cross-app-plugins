@@ -1,12 +1,19 @@
 [package]
 name = "window-icon-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Pure win32 core of plugin-tauri-window-icon: sets ICON_SMALL+ICON_BIG from the exe resources onto a window handle (hwnd) before the taskbar button is created - a workaround for the tauri/tao gap (tao set_window_icon is hardcoded to IconType::Small). No Tauri, no AppHandle."
+description = "Framework-independent SSOT for Windows window/taskbar/tray icons: embedding resource 1 ICON into the exe at build time, runtime WM_SETICON (SMALL+BIG) from exe resources, and a tray HICON helper. No Tauri, no GPUI."
 license = "MIT"
+
+[features]
+default = []
+# Только для build.rs хоста: встраивание ресурса `1 ICON` через winresource.
+# Опционально, чтобы runtime-потребители (Tauri/GPUI) не тянули build-утилиту.
+embed = ["dep:winresource"]
 
 [dependencies]
 log = { workspace = true }
+winresource = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

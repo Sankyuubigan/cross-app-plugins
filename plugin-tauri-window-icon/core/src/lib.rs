@@ -1,25 +1,29 @@
-//! 🪟 Ядро иконки панели задач: чистый win32, БЕЗ Tauri.
+//! 🪟 window-icon-core — единый контракт иконок Windows, БЕЗ Tauri и БЕЗ GPUI.
 //!
-//! Обход пробела tauri/tao (доказано по исходникам resolved-версий, 21.11.2026):
-//! кнопка панели задач Windows запрашивает иконки окна (WM_GETICON) один раз —
-//! в момент создания кнопки — и больше их не перечитывает. Единственный путь
-//! иконки в tauri — tao `set_window_icon` — захардкожен на `IconType::Small`
-//! (tao-0.34.8 window.rs:882-891), `IconType::Big` в tao существует, но никем
-//! не вызывается; WM_SETICON в tauri отсутствует даже в 2.12.5. Итог: ICON_BIG
-//! остаётся NULL, и кнопка рисует фолбэк Explorer — shell-иконку по пути exe
-//! из кэша. В дев-сборке exe заменяется при каждой пересборке → кэш протухает
-//! → плавающая заглушка (диагностика 06.11.26, king_orch_3
-//! tasks/261104_2259-6ec77ce6/handoff.md).
+//! Три РАЗНЫХ слоя — их смешение и есть причина «иконка с 7 попытки»:
 //!
-//! Решение: окно создаётся скрытым (`visible: false`), хост выставляет на него
-//! обе иконки из ресурсов самого exe ДО показа — кнопка создаётся уже с нашей
-//! иконкой, кэш Explorer больше ни при чём. У GPUI этого пробела нет (class
-//! icon из ресурсов своего exe при каждом запуске, gpui-pre-windows 0.3.12
-//! platform.rs:1686-1700), поэтому ядро нужно только таури-хостам; сам крейт —
-//! чистый win32 и таури не тянет.
+//! | Слой | API | Когда | Что даёт |
+//! |---|---|---|---|
+//! | exe / панель задач / проводник | [`embed::embed_exe_icon`] | build.rs хоста | ресурс `1 ICON` внутри exe |
+//! | окно / кнопка панели задач | [`apply_window_icons`] | runtime, до показа окна | WM_SETICON SMALL+BIG |
+//! | трей | [`tray::TrayIconHandle`] | runtime, отдельный цикл | HICON для Shell_NotifyIcon |
 //!
-//! HICON, переданный в WM_SETICON, принадлежит окну (система освободит при
-//! уничтожении); хэндлы живут до смерти процесса — выставляются один раз.
+//! Третий слой НЕ ставит иконку панели задач и НЕ заменяет первые два.
+//!
+//! ## Факты (проверено по исходникам 21.11.26)
+//! Кнопка панели задач запрашивает иконки окна один раз — при создании кнопки.
+//! В Tauri/tao `set_window_icon` захардкожен на `IconType::Small`
+//! (tao-0.34.8 window.rs:882-891), `ICON_BIG` не выставляется нигде. Поэтому
+//! выставляем оба типа сами через WM_SETICON до показа окна.
+//! GPUI на Windows берёт иконку через `LoadImageW(module, MAKEINTRESOURCE(1),
+//! IMAGE_ICON)` (gpui-pre-windows 0.3.12 platform.rs) — без ресурса `1 ICON`
+//! панель задач пустая; тут помогает build-time [`embed::embed_exe_icon`].
+//!
+//! HICON, переданный в WM_SETICON, принадлежит окну (система освободит его при
+//! уничтожении). HICON трея освобождается в `Drop` нашего хэндла.
+
+pub mod embed;
+pub mod tray;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::HWND;
@@ -31,9 +35,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Широкая (UTF-16) строка пути с нуль-терминатором — формат аргументов
 /// win32-API. Вынесена отдельно, чтобы покрыть юнит-тестом (сами win32-вызовы
-/// без живого окна и exe с иконками не тестируются — см. PRP, ЦИКЛ ВАЛИДАЦИИ
-/// п.6). Эквивалент `OsStr::encode_wide` для путей `current_exe` (валидный
-/// Unicode), но без платформенного импорта — компилируется везде.
+/// без живого окна и exe с иконками не тестируются). Эквивалент
+/// `OsStr::encode_wide` для путей `current_exe` (валидный Unicode), но без
+/// платформенного импорта — компилируется везде.
 pub fn to_wide(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = s.encode_utf16().collect();
     wide.push(0);
@@ -54,9 +58,7 @@ pub fn apply_window_icons(hwnd: isize) -> Result<(), String> {
             .to_string();
         log::info!("[WINDOW_ICON] hwnd={hwnd:#x} извлекаю иконки из {}", exe);
 
-        // Широкая (UTF-16) строка пути с нуль-терминатором.
         let exe_w = to_wide(&exe);
-
         let small = extract_icon(&exe_w, 32)?;
         let big = extract_icon(&exe_w, 256)?;
         log::info!(
@@ -78,7 +80,7 @@ pub fn apply_window_icons(hwnd: isize) -> Result<(), String> {
 
 /// Извлечь из exe один HICON заданного размера (первая иконка-ресурс).
 #[cfg(windows)]
-fn extract_icon(exe_wide: &[u16], size: i32) -> Result<HICON, String> {
+pub(crate) fn extract_icon(exe_wide: &[u16], size: i32) -> Result<HICON, String> {
     let mut hicon: HICON = std::ptr::null_mut();
     let mut icon_id: u32 = 0;
     let n = unsafe {

@@ -51,3 +51,20 @@
 - **Theme::change сбрасывает палитру**: кастом ставить только через `Theme::update`
   ПОСЛЕ change (всё внутри `setup_theme`).
 - Кнопки окна: `window.minimize_window() / zoom_window() / remove_window()`.
+
+## 4. Иконки окна: НЕ путать три разных слоя
+
+Именно смешение этих слоёв даёт «иконку с 7 попытки» в чужих проектах.
+
+| Слой | Одна строка в хосте | Что реально делает |
+|---|---|---|
+| Иконка exe/ярлыков/панели задач (GPUI) | `build.rs`: `window_icon_core::embed::embed_exe_icon("assets/icon.ico")` | вшивает ресурс `1 ICON` — `LoadImageW(MAKEINTRESOURCE(1))` в gpui-pre |
+| Иконка окна/кнопки таскбара (runtime) | `open_window`: `my_gpui_kit::window_icon::install_window_icon(window)` | `WM_SETICON` SMALL+BIG из Resources exe |
+| Иконка трея | `my_gpui_kit::window_icon::TrayIconHandle::from_exe(16)` → `Shell_NotifyIconW` | отдельный HICON; **не заменяет** первые два |
+
+Правила:
+1. Не писать свой `build.rs` с `winresource` в хосте — только вызов `embed_exe_icon`.
+2. Не называть `apply_window_icons`/`install_window_icon` «иконкой трея» — это разные API.
+3. `window-icon` фича кита включается в `my-gpui-kit` корневого Cargo.toml хоста.
+4. Если иконка пустая: проверить ресурс `1 ICON` в exe, затем лог `[WINDOW_ICON]`;
+   не «пробовать ещё один вариант API» наугад. Контракт — `window-icon-core/README.md`.
