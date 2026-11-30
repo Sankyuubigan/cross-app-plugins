@@ -47,6 +47,42 @@ pub async fn download_with_fallback(
     }
     task.check_cancel()?;
 
+    // ── Уровни 2-6: desktop-фолбэки (PRP 261128_0153 C3) ──
+    // libcurl — C-деп (openssl/curl-sys не собираются под Android), PowerShell/
+    // bitsadmin/Deno/Chrome — Windows/десктоп-процессы, на Android/iOS их НЕ
+    // существует. §00.2: на мобильных отказ reqwest = структурно неизбежный
+    // честный Err (не «реже» — уровней просто нет), а не тихая деградация.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    match desktop_levels_2_to_6(task, url, dest, expected_size, &mut errors, on_log).await {
+        Ok(Some(outcome)) => return Ok(outcome),
+        Ok(None) => {}
+        Err(e) => return Err(e),
+    }
+
+    Err(format!(
+        "Скачивание не удалось ({}). Проверьте интернет/прокси.\n{}",
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            "уровень 1/6 reqwest — единственный на Android/iOS, фолбэки Windows-специфичны"
+        } else {
+            "все 6 методов"
+        },
+        errors.join("; ")
+    ))
+}
+
+/// Уровни 2-6 цепочки (curl lib → PowerShell → bitsadmin → MCP/Deno → Chrome
+/// CDP). Desktop-only: curl — C-зависимость, остальные — внешние процессы,
+/// отсутствующие на мобильных платформах. Возвращает Some(outcome) первого
+/// успешного уровня, None — если все отказали (тексты отказов в `errors`).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn desktop_levels_2_to_6(
+    task: &TaskHandle,
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    errors: &mut Vec<String>,
+    on_log: &(dyn Fn(String) + Send + Sync),
+) -> Result<Option<ChainOutcome>, String> {
     // ── 2/6 curl (синхронный libcurl; block_in_place, чтобы не блокировать рантайм) ──
     task.set_level(2, "curl");
     on_log("🔄 [2/6] Скачивание через curl (libcurl)...".into());
@@ -56,12 +92,12 @@ pub async fn download_with_fallback(
     match curl_res {
         Ok((bytes, total)) => {
             on_log(format!("✅ [2/6] curl: {} МБ", bytes / 1024 / 1024));
-            return Ok(ChainOutcome {
+            return Ok(Some(ChainOutcome {
                 bytes,
                 total: total.max(bytes),
                 level: 2,
                 level_name: "curl",
-            });
+            }));
         }
         Err(e) if e == "Отменено" => return Err(e),
         Err(e) => {
@@ -78,12 +114,12 @@ pub async fn download_with_fallback(
     match super::process_dl::powershell(task, url, dest).await {
         Ok(bytes) => {
             on_log(format!("✅ [3/6] PowerShell: {} МБ", bytes / 1024 / 1024));
-            return Ok(ChainOutcome {
+            return Ok(Some(ChainOutcome {
                 bytes,
                 total: expected_size.unwrap_or(bytes),
                 level: 3,
                 level_name: "PowerShell",
-            });
+            }));
         }
         Err(e) if e == "Отменено" => return Err(e),
         Err(e) => {
@@ -100,12 +136,12 @@ pub async fn download_with_fallback(
     match super::process_dl::bitsadmin(task, url, dest).await {
         Ok(bytes) => {
             on_log(format!("✅ [4/6] bitsadmin: {} МБ", bytes / 1024 / 1024));
-            return Ok(ChainOutcome {
+            return Ok(Some(ChainOutcome {
                 bytes,
                 total: expected_size.unwrap_or(bytes),
                 level: 4,
                 level_name: "bitsadmin",
-            });
+            }));
         }
         Err(e) if e == "Отменено" => return Err(e),
         Err(e) => {
@@ -122,12 +158,12 @@ pub async fn download_with_fallback(
     match super::process_dl::mcp_deno(task, url, dest).await {
         Ok(bytes) => {
             on_log(format!("✅ [5/6] MCP: {} МБ", bytes / 1024 / 1024));
-            return Ok(ChainOutcome {
+            return Ok(Some(ChainOutcome {
                 bytes,
                 total: expected_size.unwrap_or(bytes),
                 level: 5,
                 level_name: "MCP/Deno",
-            });
+            }));
         }
         Err(e) if e == "Отменено" => return Err(e),
         Err(e) => {
@@ -144,12 +180,12 @@ pub async fn download_with_fallback(
     match super::process_dl::chrome_cdp(task, url, dest).await {
         Ok(bytes) => {
             on_log(format!("✅ [6/6] Chrome CDP: {} МБ", bytes / 1024 / 1024));
-            return Ok(ChainOutcome {
+            return Ok(Some(ChainOutcome {
                 bytes,
                 total: expected_size.unwrap_or(bytes),
                 level: 6,
                 level_name: "Chrome CDP",
-            });
+            }));
         }
         Err(e) if e == "Отменено" => return Err(e),
         Err(e) => {
@@ -158,8 +194,5 @@ pub async fn download_with_fallback(
         }
     }
 
-    Err(format!(
-        "Все 6 методов скачивания не сработали. Проверьте интернет/прокси.\n{}",
-        errors.join("; ")
-    ))
+    Ok(None)
 }

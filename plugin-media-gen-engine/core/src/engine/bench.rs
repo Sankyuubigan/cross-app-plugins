@@ -97,17 +97,27 @@ impl VramSampler {
         let s_stop = stop.clone();
         let s_peak = peak_used.clone();
         let handle = std::thread::spawn(move || {
-            let Ok(nvml) = nvml_wrapper::Nvml::init() else { return };
-            let Ok(dev) = nvml.device_by_index(0) else { return };
-            while !s_stop.load(Ordering::SeqCst) {
-                if let Ok(mem) = dev.memory_info() {
-                    let used = (mem.total as f64 - mem.free as f64) / MIB;
-                    let mut p = s_peak.lock().unwrap();
-                    if used > *p {
-                        *p = used;
+            // NVML есть только вне мобильных ОС (PRP 261128_0153 A4.1): на
+            // Android/iOS сэмплер честно не стартует — поток сразу завершается,
+            // пик VRAM в отчёте бенча просто отсутствует.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let Ok(nvml) = nvml_wrapper::Nvml::init() else { return };
+                let Ok(dev) = nvml.device_by_index(0) else { return };
+                while !s_stop.load(Ordering::SeqCst) {
+                    if let Ok(mem) = dev.memory_info() {
+                        let used = (mem.total as f64 - mem.free as f64) / MIB;
+                        let mut p = s_peak.lock().unwrap();
+                        if used > *p {
+                            *p = used;
+                        }
                     }
+                    std::thread::sleep(VRAM_SAMPLE_INTERVAL);
                 }
-                std::thread::sleep(VRAM_SAMPLE_INTERVAL);
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = (&s_stop, &s_peak);
             }
         });
         Self { stop, peak_used, handle: Some(handle) }
@@ -128,6 +138,9 @@ impl Drop for VramSampler {
     }
 }
 
+/// Мгновенный замер VRAM через NVML. На мобильных NVML нет — честный ноль
+/// (сэмплер VRAM недоступен, замер в отчёте отсутствует).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn nvml_now() -> (f64, f64) {
     match nvml_wrapper::Nvml::init() {
         Ok(nvml) => match nvml.device_by_index(0).and_then(|d| d.memory_info()) {
@@ -136,6 +149,11 @@ pub(crate) fn nvml_now() -> (f64, f64) {
         },
         Err(_) => (0.0, 0.0),
     }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn nvml_now() -> (f64, f64) {
+    (0.0, 0.0)
 }
 
 /// Одна генерация бенча: файл, метрики, честная ошибка при провале.

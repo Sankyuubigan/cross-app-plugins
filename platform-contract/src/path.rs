@@ -64,6 +64,14 @@ pub trait PathLayout: Send + Sync {
     /// Ресурс из бандла. Some = файл жив на диске; None = нет (вызывающий
     /// обязан честно отработать отказ, не тишиной).
     fn bundled_resource(&self, rel: &str) -> Option<PathBuf>;
+    /// Каталог очищенных (материализованных) бандл-ресурсов. Desktop-реализации
+    /// возвращают `None`: у них ресурсы уже на диске и резолвятся напрямую через
+    /// `bundled_resource`. Android возвращает `<data_dir>/bundled/<version>` —
+    /// туда при первом запуске распаковываются `assets/` из APK. Слот в контракте
+    /// убирает второй резолвер в хосте (Desktop-раскладку на мобильной ОС).
+    fn bundled_data_dir(&self) -> Option<PathBuf> {
+        None
+    }
     /// Режим раскладки (для логов/UI).
     fn mode(&self) -> LayoutMode;
     /// База артефактов вида kind: `<база>/<kind_dir>` (для гейта источников

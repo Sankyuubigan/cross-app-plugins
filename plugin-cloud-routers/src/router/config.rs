@@ -20,9 +20,40 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use tauri::AppHandle;
 
 use crate::commands::RouterId;
+
+/// Корень данных плагина, заданный хостом (G6, PRP Android-gateway).
+///
+/// Desktop не вызывает сеттер — остаётся прежний общий `%APPDATA%/cloud-routers`
+/// (один каталог на все проекты, см. [`app_data_dir`]). На Android хост обязан
+/// передать песочницу `app.path().app_data_dir()` ДО первого чтения конфига:
+/// `%APPDATA%` там недоступен, а `current_exe()` указывает в APK. First-wins
+/// здесь нужен: второй хост с другим корнем развёл бы конфиг шлюза по приложениям.
+static SANDBOX_ROOT: OnceLock<Arc<Path>> = OnceLock::new();
+
+/// Задать корень данных плагина из песочницы хоста (только mobile).
+///
+/// Возвращает `Ok(false)`, если корень уже задан другим вызовом: молчаливая
+/// подмена развела бы конфиг шлюза по приложениям.
+pub fn set_sandbox_root(root: &Path) -> Result<bool, String> {
+    let proposed = root.to_string_lossy().to_string();
+    if proposed.trim().is_empty() {
+        return Err("Корень данных cloud-routers не может быть пустым".to_string());
+    }
+    let won = SANDBOX_ROOT.set(Arc::from(root)).is_ok();
+    if !won {
+        log::info!(
+            "cloud-routers: корень песочницы уже задан, предложенный {} не применён (first-wins)",
+            proposed
+        );
+    } else {
+        log::info!("cloud-routers: корень песочницы установлен: {}", proposed);
+    }
+    Ok(won)
+}
 
 /// Неудачная попытка обновления. Живёт в конфиге, а не в памяти, потому что
 /// пользователь возвращается к панели после перезапуска приложения: без записи
@@ -142,7 +173,16 @@ const MIGRATED_KEYS: &[&str] = &["cloud_routers", "nine_router"];
 /// уровня объекта, антивирус, квота), установка роутера падала с «отказано в
 /// доступе», и починить это на стороне хоста было невозможно.
 pub fn app_data_dir() -> PathBuf {
-    json_store::roots::plugin_dir(APP_DATA_DIR_NAME)
+    plugin_data_dir_from(SANDBOX_ROOT.get().map(|p| p.as_ref()))
+}
+
+/// Чистое разрешение каталога конфига по корню (без глобального состояния).
+/// `Some(root)` — песочница хоста, `None` —desktop-фоллбэк `%APPDATA%`.
+pub fn plugin_data_dir_from(root: Option<&Path>) -> PathBuf {
+    match root {
+        Some(r) => r.join(APP_DATA_DIR_NAME),
+        None => json_store::roots::plugin_dir(APP_DATA_DIR_NAME),
+    }
 }
 
 /// Разовый перенос настроек из старого per-app конфига хоста, если общего файла
@@ -387,10 +427,28 @@ pub fn choose_router_dir(
     install_root: Option<&str>,
     router_id: RouterId,
 ) -> PathBuf {
+    choose_router_dir_from(
+        SANDBOX_ROOT.get().map(|p| p.as_ref()),
+        dir_override,
+        install_root,
+        router_id,
+    )
+}
+
+/// То же разрешение приоритетов, но с ЯВНЫМ корнем песочницы — без чтения
+/// глобального [`SANDBOX_ROOT`]. Продуктовый [`choose_router_dir`] — тонкая
+/// обёртка над этой функцией; тесты приоритетов зовут её напрямую с `None`,
+/// чтобы не зависеть от порядка и параллельности прогона.
+pub fn choose_router_dir_from(
+    sandbox_root: Option<&Path>,
+    dir_override: Option<&str>,
+    install_root: Option<&str>,
+    router_id: RouterId,
+) -> PathBuf {
     if let Some(p) = dir_override.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
     }
-    default_router_dir(install_root, router_id)
+    default_router_dir_from(sandbox_root, install_root, router_id)
 }
 
 /// Папка установки роутера.
@@ -411,10 +469,26 @@ pub fn router_dir(app: &AppHandle, router_id: RouterId) -> PathBuf {
 /// Поэтому `install_root` живёт в общем конфиге плагина и записывается один
 /// раз (first-wins), а не в per-app конфиге каждого хоста.
 pub fn default_router_dir(install_root: Option<&str>, router_id: RouterId) -> PathBuf {
+    default_router_dir_from(
+        SANDBOX_ROOT.get().map(|p| p.as_ref()),
+        install_root,
+        router_id,
+    )
+}
+
+/// Умолчательная папка с ЯВНЫМ корнем песочницы. Читать глобальный
+/// `SANDBOX_ROOT` здесь нельзя: тесты приоритетов/path fallback обязаны
+/// проверять резолвер в чистом виде, иначе результат зависит от того, успел
+/// ли другой тест выставить корень (доказано падением 2 тестов 28.11.2026).
+pub fn default_router_dir_from(
+    sandbox_root: Option<&Path>,
+    install_root: Option<&str>,
+    router_id: RouterId,
+) -> PathBuf {
     let name = router_id.dir_name();
     match install_root.map(str::trim).filter(|s| !s.is_empty()) {
         Some(root) => PathBuf::from(root).join(name),
-        None => app_data_dir().join(name),
+        None => plugin_data_dir_from(sandbox_root).join(name),
     }
 }
 
@@ -440,9 +514,18 @@ pub fn server_script(dist: &std::path::Path, router_id: RouterId) -> PathBuf {
 
 // ────────────────────────────── Каталог данных ──────────────────────────────
 
+/// Чистое разрешение каталога данных роутера: `Some(root)` — песочница,
+/// `None` — desktop-fallback в общий `%APPDATA%/<router>`.
+pub fn router_data_dir_from(root: Option<&Path>, router_id: RouterId) -> PathBuf {
+    match root {
+        Some(r) => r.join(router_id.dir_name()),
+        None => json_store::roots::plugin_dir(router_id.dir_name()),
+    }
+}
+
 /// Путь к каталогу данных роутера: единый для всех приложений (`APPDATA/<id>`).
 pub fn router_data_dir(_app: &AppHandle, router_id: RouterId) -> PathBuf {
-    let data_dir = json_store::roots::plugin_dir(router_id.dir_name());
+    let data_dir = router_data_dir_from(SANDBOX_ROOT.get().map(|p| p.as_ref()), router_id);
     if let Err(e) = fs::create_dir_all(&data_dir) {
         log::error!(
             "cloud-routers: не удалось создать {} ({}) — установка и запуск роутера невозможны",
@@ -567,19 +650,42 @@ mod tests {
     /// Приоритет 1: путь, выбранный пользователем в панели, сильнее умолчания.
     /// Проверяется для обоих видов роутера — иначе «приоритет» оказался бы
     /// просто первым `if` где-то в середине.
+    /// G6: корень песочницы однократен на процесс — тест проверяет и
+    /// идемпотентность, и отказ пустого пути, не трогая настоящий `%APPDATA%`.
+    #[test]
+    fn sandbox_root_is_first_wins_and_rejects_empty() {
+        let tmp = unique_temp_dir("sandbox_root");
+        assert!(set_sandbox_root(Path::new("")).is_err());
+        assert!(set_sandbox_root(&tmp).unwrap_or(false));
+        assert!(!set_sandbox_root(Path::new(r"D:\Elsewhere")).unwrap_or(true));
+
+        // Конфиг и данные роутера обязаны лежать ВНУТРИ переданной песочницы:
+        // ни `%APPDATA%`, ни current_exe() в вычислении не участвуют.
+        assert_eq!(app_data_dir(), tmp.join(APP_DATA_DIR_NAME));
+        assert_eq!(
+            router_data_dir_from(Some(&tmp), RouterId::Gateway),
+            tmp.join(RouterId::Gateway.dir_name())
+        );
+    }
+
     #[test]
     fn router_dir_override_wins_over_plugin_default() {
         assert_eq!(
-            choose_router_dir(Some(r"D:\custom\9router"), None, RouterId::NineRouter),
+            choose_router_dir_from(None, Some(r"D:\custom\9router"), None, RouterId::NineRouter),
             PathBuf::from(r"D:\custom\9router")
         );
         assert_eq!(
-            choose_router_dir(Some(r"D:\custom\gateway"), None, RouterId::Gateway),
+            choose_router_dir_from(None, Some(r"D:\custom\gateway"), None, RouterId::Gateway),
             PathBuf::from(r"D:\custom\gateway")
         );
         // ...и сильнее уровня 2 (install_root), а не только фоллбэка.
         assert_eq!(
-            choose_router_dir(Some(r"D:\custom\gateway"), Some(r"D:\Storage"), RouterId::Gateway),
+            choose_router_dir_from(
+                None,
+                Some(r"D:\custom\gateway"),
+                Some(r"D:\Storage"),
+                RouterId::Gateway
+            ),
             PathBuf::from(r"D:\custom\gateway")
         );
     }
@@ -591,7 +697,7 @@ mod tests {
     #[test]
     fn install_root_gives_machine_default() {
         for router in RouterId::ALL.iter().copied() {
-            let expected = choose_router_dir(None, Some(r"D:\Programs\storage"), router);
+            let expected = choose_router_dir_from(None, None, Some(r"D:\Programs\storage"), router);
             assert_eq!(expected, PathBuf::from(r"D:\Programs\storage").join(router.dir_name()));
         }
     }
@@ -604,16 +710,17 @@ mod tests {
     /// работал бы у хоста».
     #[test]
     fn router_dir_defaults_to_plugin_dir() {
+        let plugin_dir = plugin_data_dir_from(None);
         for router in RouterId::ALL.iter().copied() {
-            let expected = default_router_dir(None, router);
-            assert_eq!(expected.parent(), Some(app_data_dir().as_path()), "роутер {}", router);
+            let expected = default_router_dir_from(None, None, router);
+            assert_eq!(expected.parent(), Some(plugin_dir.as_path()), "роутер {}", router);
             assert_eq!(
                 expected.file_name().and_then(|n| n.to_str()),
                 Some(router.dir_name()),
                 "подкаталог обязан называться как dir_name роутера"
             );
             // Пустой/пробельный install_root — тоже не выбор (фоллбэк).
-            assert_eq!(choose_router_dir(None, Some("   "), router), expected);
+            assert_eq!(choose_router_dir_from(None, None, Some("   "), router), expected);
         }
     }
 
@@ -621,20 +728,20 @@ mod tests {
     /// и пользователь не понимал, почему его путь проигнорирован.
     #[test]
     fn blank_override_is_treated_as_absent() {
-        let default = default_router_dir(None, RouterId::Gateway);
+        let default = default_router_dir_from(None, None, RouterId::Gateway);
         assert_eq!(
-            choose_router_dir(Some(""), None, RouterId::Gateway),
+            choose_router_dir_from(None, Some(""), None, RouterId::Gateway),
             default,
             "пустой dir обязан уйти на следующий уровень"
         );
         assert_eq!(
-            choose_router_dir(Some("   "), None, RouterId::Gateway),
+            choose_router_dir_from(None, Some("   "), None, RouterId::Gateway),
             default,
             "пробельный dir — тоже не выбор"
         );
         // Пустой override обязан уйти и на уровень 2 (install_root).
         assert_eq!(
-            choose_router_dir(Some(""), Some(r"D:\Storage"), RouterId::Gateway),
+            choose_router_dir_from(None, Some(""), Some(r"D:\Storage"), RouterId::Gateway),
             PathBuf::from(r"D:\Storage\gateway"),
             "пустой dir не должен глушить install_root"
         );

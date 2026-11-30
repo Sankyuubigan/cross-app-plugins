@@ -64,6 +64,14 @@ pub(crate) fn internal(message: impl Into<String>) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
+/// Отказ по состоянию шлюза: действие не существует в текущем режиме.
+///
+/// `409 Conflict`, а не `500`: это не поломка, а честный ответ «в этом режиме
+/// операция недоступна» (например `restart`/`shutdown` внутри процесса хоста).
+pub(crate) fn conflict(message: impl Into<String>) -> Response {
+    err(StatusCode::CONFLICT, message)
+}
+
 /// Ошибка в формате `Result<T, Response>` — чтобы обработчики не плодили `match`.
 type ApiResult<T> = Result<T, Response>;
 
@@ -2091,8 +2099,21 @@ pub(crate) fn notify_host(state: &AppState, kind: &str) {
 /// Нужен для смены порта и для применения изменений, которые читаются только
 /// при старте. Ответ — `202 Accepted`: сервер может не успеть дописать тело,
 /// процесс перезапустится и всё равно закроет соединение.
+///
+/// ## Embedded-режим (G2, PRP Android-gateway)
+///
+/// В процессе хоста перезапуска «себя» не существует: `spawn_replacement`
+/// запускает `cmd /C start` (Windows-only), а `wait_and_exit` завершает
+/// процесс — на Android это убило бы всё приложение. Режим проверяется ДО
+/// любой платформенной работы: отказ конструктивный, а не «не вызовут».
 async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     state.events().warn("запрошен перезапуск шлюза");
+    if !state.mode().may_exit_process() {
+        return Err(conflict(
+            "Шлюз работает внутри приложения: перезапуск процесса недоступен. \
+             Настройки, читаемые при старте, применит приложение при следующем запуске шлюза.",
+        ));
+    }
     let exe = std::env::current_exe()
         .map_err(|e| internal(format!("Не удалось определить путь к себе: {}", e)))?;
     let data_dir = state.data_dir().to_path_buf();
@@ -2119,8 +2140,16 @@ async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
 /// Ответ отдаётся сразу; выход — через 300 мс, чтобы TCP-ответ и строка
 /// event-лога успели уйти. `clear_server_record` перед `exit(0)` обязателен:
 /// exit не крутит деструкторы, и `server.json` иначе остался бы сиротой.
+///
+/// В embedded-режиме `exit` запрещён: жизнью задачи владеет хост, поэтому
+/// обработчик отвечает отказом, а не гасит приложение.
 async fn shutdown(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     state.events().warn("запрошена остановка шлюза по HTTP");
+    if !state.mode().may_exit_process() {
+        return Err(conflict(
+            "Шлюз работает внутри приложения: остановкой владеет приложение, а не сам шлюз.",
+        ));
+    }
     let data_dir = state.data_dir().to_path_buf();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

@@ -117,8 +117,10 @@ crispasr.exe
   `process_util::assign_child_to_kill_job`). CrispASR при TTS
   не плодит дочерних процессов, но Job Object страхует от «зомби», висящих в VRAM при
   насильственном закрытии приложения (см. `desktop_rust_tauri_rules.md` §6.5 глобальной доки).
-- Финальный сейфет: `kill_active_engines()` в обработчике `ExitRequested` в `main.rs`
-  (докиляет по сохранённому PID, если `Drop` не успел).
+- (28.11.26) Прежний «финальный сейфет» `kill_active_engines()` удалён как мёртвый
+  код: каллеров не было ни в ядре, ни в фасаде, ни в хосте (проверено rg). Зачистка
+  страховалась per-instance `JobGuard` и `kill_process_tree` — SSOT
+  `engine-proc-util` (PRP 261128_0153 A3.3).
 
 ---
 

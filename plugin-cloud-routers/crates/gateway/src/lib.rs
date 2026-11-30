@@ -1,0 +1,46 @@
+//! `cloud-routers-gateway` — локальный LLM-шлюз, библиотечная часть.
+//!
+//! ## Зачем lib + bin
+//!
+//! Исторически крейт был только бинарём: шлюз жил отдельным процессом, и
+//! Tauri-плагину он был не нужен. С PRP Android-gateway (G2) появился второй
+//! режим: на мобильных ОС отдельного `.exe` нет и быть не может — шлюз
+//! поднимается **внутри процесса приложения**. Оба режима обязаны обслуживаться
+//! ОДНИМ кодом: маршруты, прокси, ротация ключей и админка не должны
+//! разойтись между «процессом» и «в процессе».
+//!
+//! Поэтому серверное ядро вынесено в lib, а `main.rs` — тонкая обёртка,
+//! сохраняющая прежнее поведение desktop-бинаря (аргументы, лог-фасад, сигналы).
+//!
+//! ## Режим процесса — часть состояния
+//!
+//! `/api/restart` и `/api/shutdown` в standalone-режиме завершают процесс
+//! (`std::process::exit`). В embedded-режиме тот же вызов убил бы всё
+//! приложение-хост. Это не «крайний случай»: дашборд доступен и на телефоне.
+//! Поэтому режим объявлен типом [`app::ProcessMode`], и обработчики физически
+//! не могут выполнить exit в embedded-ветке — отказ конструктивный.
+
+pub mod admin;
+pub mod app;
+pub mod bodydump;
+pub mod combos_admin;
+pub mod eventstream;
+pub mod key_check;
+pub mod kiro_oauth;
+pub mod kiro_stream;
+pub mod logbuf;
+pub mod neterr;
+pub mod openrouter_check;
+pub mod protocol;
+pub mod protocol_kiro;
+pub mod proxy;
+pub mod relay;
+pub mod relay_cf;
+pub mod respawn;
+pub mod runner;
+pub mod server;
+pub mod streamprobe;
+pub mod upstream;
+
+#[cfg(test)]
+mod integration_tests;

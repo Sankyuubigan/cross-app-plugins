@@ -293,32 +293,32 @@ pub fn wait_node_gone(target: &Path, timeout: Duration) -> bool {
 
 /// PID процессов node.exe по точному пути исполняемого файла.
 ///
-/// Единственный источник правды о «кто ещё держит наш node»: тот же запрос,
-/// что и в `kill_node_processes`, поэтому «убили» и «действительно умерли»
-/// всегда про одно и то же множество процессов.
+/// Единственный источник правды о «кто ещё держит наш node»: `kill_node_processes`
+/// ходит сюда же, поэтому «убили» и «действительно умерли» всегда про одно и то
+/// же множество процессов.
+///
+/// PRP 261128_0153 A3.3: прежний спавн `powershell Get-CimInstance` заменён на
+/// in-process `sysinfo` — перечисление перестало зависеть от локали Windows
+/// (кракозябры OEM-CP866 в консольном выводе) и от старта powershell.exe на
+/// каждую проверку. Сравнение путей регистронезависимое — паритет `-eq`
+/// PowerShell.
 fn node_pids(target: &Path) -> Vec<u32> {
     #[cfg(windows)]
     {
-        let target_str = target.to_string_lossy().replace('\'', "''");
-        let ps = format!(
-            "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'node.exe' -and $_.ExecutablePath -eq '{t}' }} | ForEach-Object {{ $_.ProcessId }}",
-            t = target_str
+        use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
+
+        let target_str = target.to_string_lossy().to_lowercase();
+        let sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_processes(ProcessRefreshKind::new().with_exe(UpdateKind::Always)),
         );
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps]);
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        match cmd.output() {
-            Ok(out) => console_lossy(&out.stdout)
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-                .filter_map(|s| s.parse::<u32>().ok())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        sys.processes()
+            .values()
+            .filter_map(|p| {
+                let exe = p.exe()?.to_string_lossy().to_lowercase();
+                (exe == target_str).then(|| p.pid().as_u32())
+            })
+            .collect()
     }
     #[cfg(not(windows))]
     {
@@ -682,29 +682,25 @@ pub fn reconcile_server_state(app: &AppHandle, router_id: RouterId) {
     }
 }
 
+/// Остановить все node.exe с данным путём исполняемого файла.
+///
+/// PRP 261128_0153 A3.3: перечисление — через [`node_pids`] (sysinfo, тот же
+/// запрос, что и у ожидания смерти), убой — [`kill_pid_tree`] (дерево сильнее
+/// прежнего `Stop-Process`, отказы пишет он сам).
 pub fn kill_node_processes(target: &Path) {
-    let target_str = target.to_string_lossy().replace('\'', "''");
     #[cfg(windows)]
     {
-        let ps = format!(
-            "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'node.exe' -and $_.ExecutablePath -eq '{t}' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}",
-            t = target_str
-        );
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps]);
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+        let pids = node_pids(target);
+        if pids.is_empty() {
+            return;
         }
-        match cmd.output() {
-            Ok(out) if !out.status.success() => log::warn!(
-                "sweep node.exe ({}): powershell вернул {}: {}",
-                target.display(),
-                out.status,
-                truncate_detail(&console_lossy(&out.stderr), 300)
-            ),
-            Err(e) => log::warn!("sweep node.exe ({}): не запустился powershell: {}", target.display(), e),
-            _ => {}
+        log::info!(
+            "sweep node.exe ({}): найдено процессов {}",
+            target.display(),
+            pids.len()
+        );
+        for pid in pids {
+            kill_pid_tree(pid);
         }
     }
     #[cfg(not(windows))]

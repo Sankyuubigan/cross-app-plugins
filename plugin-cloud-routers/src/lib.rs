@@ -39,11 +39,13 @@
 //! проекта (переопределяется ключом `<id>.dir` в `APPDATA/cloud-routers/app_config.json`).
 
 pub mod commands;
+#[cfg(mobile)]
+pub mod mobile;
 pub mod router;
 pub mod spec;
 
 pub use commands::RouterId;
-pub use router::config::{set_app_data_dir_name, set_default_install_root};
+pub use router::config::{set_app_data_dir_name, set_default_install_root, set_sandbox_root};
 pub use spec::{RouterKind, RouterSpec, ROUTERS};
 
 use serde::Deserialize;
@@ -91,34 +93,48 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             }
             let handle = app.clone();
             router::config::migrate_legacy_config(&handle);
-            for router_id in spec::RouterId::ALL.iter().copied() {
-                match router_id.kind() {
-                    // Node-роутер: бесхозный инстанс останавливаем, чтобы не
-                    // держать на порту процесс из прошлой сессии.
-                    spec::RouterKind::NodeBundle { .. } => {
-                        router::process::reconcile_server_state(&handle, router_id)
-                    }
-                    // Свой шлюз переживает закрытие хоста — значит, в новой
-                    // сессии он закономерно остаётся живым, и его нужно принять,
-                    // а не убить.
-                    spec::RouterKind::NativeGateway { .. } => {
-                        router::gateway_process::reconcile(&handle, router_id)
+            // На мобильных ОС внешних процессов нет: ни node-роутера, ни
+            // отдельного бинаря шлюза. Сверка состояния процессов там
+            // бессмысленна (проверять нечего), а супервизор/зеркала читали бы
+            // `server.json`, который embedded-режим намеренно не пишет, — то
+            // есть вечно сообщали бы «шлюз мёртв». Поэтому платформенные
+            // наблюдатели поднимаются только на desktop.
+            #[cfg(not(mobile))]
+            {
+                for router_id in spec::RouterId::ALL.iter().copied() {
+                    match router_id.kind() {
+                        // Node-роутер: бесхозный инстанс останавливаем, чтобы не
+                        // держать на порту процесс из прошлой сессии.
+                        spec::RouterKind::NodeBundle { .. } => {
+                            router::process::reconcile_server_state(&handle, router_id)
+                        }
+                        // Свой шлюз переживает закрытие хоста — значит, в новой
+                        // сессии он закономерно остаётся живым, и его нужно принять,
+                        // а не убить.
+                        spec::RouterKind::NativeGateway { .. } => {
+                            router::gateway_process::reconcile(&handle, router_id)
+                        }
                     }
                 }
             }
-            // Зеркало журнала шлюза в лог приложения (запрос 25.10.2026):
-            // отказы и проверки ключей из процесса шлюза видны во вкладке
-            // «Логи», а не только в gateway.log и дашборде.
-            router::gateway_events::spawn_mirror(&handle);
-            // Зеркало server.log node-роутеров (инцидент 25.10.2026):
-            // обрывы стримов и фолбэки провайдера видны в логе приложения —
-            // без отдельной выгрузки консоли 9router у юзера.
-            router::server_log_mirror::spawn_mirror(&handle);
-            // Супервизор жизни шлюза: смерть/воскресение становятся событиями
-            // (лог хоста + `cloud-routers-status`), а не тишиной, которую
-            // замечают через 15-секундный опрос или страницу ошибки в iframe
-            // (инцидент 25.10.2026: тихая смерть 0.1.7 + застрявшая вкладка).
-            router::gateway_supervisor::spawn_supervisor(&handle);
+            // Зеркала журналов и супервизор читают файлы процессов и
+            // `server.json` — на мобильных их не существует (см. выше).
+            #[cfg(not(mobile))]
+            {
+                // Зеркало журнала шлюза в лог приложения (запрос 25.10.2026):
+                // отказы и проверки ключей из процесса шлюза видны во вкладке
+                // «Логи», а не только в gateway.log и дашборде.
+                router::gateway_events::spawn_mirror(&handle);
+                // Зеркало server.log node-роутеров (инцидент 25.10.2026):
+                // обрывы стримов и фолбэки провайдера видны в логе приложения —
+                // без отдельной выгрузки консоли 9router у юзера.
+                router::server_log_mirror::spawn_mirror(&handle);
+                // Супервизор жизни шлюза: смерть/воскресение становятся событиями
+                // (лог хоста + `cloud-routers-status`), а не тишиной, которую
+                // замечают через 15-секундный опрос или страницу ошибки в iframe
+                // (инцидент 25.10.2026: тихая смерть 0.1.7 + застрявшая вкладка).
+                router::gateway_supervisor::spawn_supervisor(&handle);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

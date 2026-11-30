@@ -1,0 +1,24 @@
+[package]
+name = "profile-transfer-core"
+version = "0.1.0"
+edition = "2021"
+description = "L1 ядро переноса профиля ПК↔Android: шифрование Argon2id+ChaCha20Poly1305 и одноразовая LAN-выдача по QR. Без Tauri и без знаний о King Orch."
+license = "MIT"
+
+[dependencies]
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+base64 = "0.22"
+rand = "0.9"
+log = { workspace = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
+axum = "0.7"
+# TLS не нужен: выдача идёт по LAN, а полезная нагрузка зашифрована
+# ChaCha20Poly1305 одноразовым ключом из QR. Отсутствие TLS-фичи убирает
+# rustls/ring из дерева зависимостей (и риск сборки под Android).
+reqwest = { version = "0.12", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

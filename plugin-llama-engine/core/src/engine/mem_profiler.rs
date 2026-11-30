@@ -163,6 +163,9 @@ fn sample_loop(server_pid: Option<u32>, stop: Arc<AtomicBool>) -> MemReport {
     }
 
     let mut report = MemReport::default();
+    // NVML-сэмплинг VRAM — desktop-only (PRP 261128_0153 C3): на Android/iOS
+    // NVML не существует — vram_ok=false (честное «замер недоступен»).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let mut nvml_enabled = true;
     let start = Instant::now();
 
@@ -178,6 +181,7 @@ fn sample_loop(server_pid: Option<u32>, stop: Arc<AtomicBool>) -> MemReport {
             }
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if nvml_enabled {
             match nvml_wrapper::Nvml::init() {
                 Ok(nvml) => match nvml.device_by_index(0).and_then(|d| d.memory_info()) {

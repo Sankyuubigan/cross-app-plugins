@@ -612,19 +612,14 @@ async fn route_provider(
                             // именно на этом разбор 27.11.2026 и застрял.
                             if matches!(
                                 reason,
-                                crate::streamprobe::PassReason::Idle
-                                    | crate::streamprobe::PassReason::HardCap
+                                crate::streamprobe::PassReason::HardCap
                             ) {
                                 state.events().warn(format!(
-                                    "ключ {} провайдера «{}» ({}): проба не дождалась контента за {} с ({}), отдаём поток как есть — поздняя ошибка апстрима клиенту не будет заменена",
+                                    "ключ {} провайдера «{}» ({}): проба не дождалась контента за {} с (потолок ожидания), отдаём поток как есть — поздняя ошибка апстрима клиенту не будет заменена",
                                     key_id,
                                     provider_id,
                                     route_note,
                                     attempt_started.elapsed().as_secs(),
-                                    match reason {
-                                        crate::streamprobe::PassReason::Idle => "тишина",
-                                        _ => "потолок ожидания",
-                                    }
                                 ));
                             }
                             build_stream_passthrough(

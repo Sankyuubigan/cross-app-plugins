@@ -18,9 +18,19 @@ export async function installRelease(downloadUrl, version) {
 export async function getInstallReport() {
     return invoke('plugin:about-updates|get_install_report');
 }
-/** Версия хост-приложения. */
+/** Версия хост-приложения.
+ *
+ * M2 (PRP Android-gateway): плагин на Android не регистрируется — его команда
+ * падает. Фолбэк — хост-команда `get_app_version` (тот же package_info.version,
+ * второй правды версии нет).
+ */
 export async function getAppVersion() {
-    return invoke('plugin:about-updates|get_app_version');
+    try {
+        return await invoke('plugin:about-updates|get_app_version');
+    }
+    catch {
+        return invoke('get_app_version');
+    }
 }
 /** Настроенная ссылка «Поддержать автора» (или null, если не задана). */
 export async function getSupportUrl() {

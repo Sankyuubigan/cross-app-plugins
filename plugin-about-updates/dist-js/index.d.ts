@@ -36,7 +36,12 @@ export declare function getReleaseHistory(): Promise<ReleaseInfo[]>;
 export declare function installRelease(downloadUrl: string, version: string): Promise<void>;
 /** Отчёт о последней установке (откат/обновление) с вердиктом, либо null. */
 export declare function getInstallReport(): Promise<InstallReport | null>;
-/** Версия хост-приложения. */
+/** Версия хост-приложения.
+ *
+ * M2 (PRP Android-gateway): плагин на Android не регистрируется — его команда
+ * падает. Фолбэк — хост-команда `get_app_version` (тот же package_info.version,
+ * второй правды версии нет).
+ */
 export declare function getAppVersion(): Promise<string>;
 /** Настроенная ссылка «Поддержать автора» (или null, если не задана). */
 export declare function getSupportUrl(): Promise<string | null>;

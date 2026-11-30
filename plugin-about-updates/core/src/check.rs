@@ -48,22 +48,32 @@ pub async fn check_for_update(
     current_version: &str,
 ) -> Result<Option<UpdateCandidate>, String> {
     // 1. Primary: latest.json.
+    //
+    // Честность вердикта: если latest.json ЗАДАН и не сработал (сеть/404/битый
+    // JSON/нет артефакта платформы), а Fallback-канала (repo) нет — это ОШИБКА
+    // проверки, а не «обновлений нет». Иначе хост показал бы «версия
+    // актуальна» при полностью нерабочем канале обновлений (поймано гейтом
+    // PRP Ф7: битый latest.json при пустом repo давал «нет обновлений», EXIT 0).
     if let Some(url) = &cfg.latest_json_url {
-        match latest::fetch_latest_json(url).await {
+        let primary_err: String = match latest::fetch_latest_json(url).await {
             Ok(parsed) => match primary_candidate(&parsed, current_version) {
                 Ok(Some(candidate)) => return Ok(Some(candidate)),
                 Ok(None) => return Ok(None),
-                Err(e) => {
-                    log::warn!(
-                        "[about-updates] Primary (latest.json) без артефакта платформы — фолбэк на GitHub: {}",
-                        e
-                    );
-                }
+                Err(e) => e,
             },
-            Err(e) => {
-                log::warn!("[about-updates] Primary (latest.json) недоступен — фолбэк на GitHub: {}", e);
-            }
+            Err(e) => e,
+        };
+        if cfg.repo.trim().is_empty() {
+            log::error!(
+                "[about-updates] единственный канал (latest.json) не сработал: {}",
+                primary_err
+            );
+            return Err(primary_err);
         }
+        log::warn!(
+            "[about-updates] Primary (latest.json) не сработал — фолбэк на GitHub: {}",
+            primary_err
+        );
     }
 
     // 2. Fallback: GitHub Releases.
@@ -261,5 +271,26 @@ mod tests {
             .unwrap();
         let out = rt.block_on(github_latest(&cfg, "26.11.5")).expect("graceful");
         assert!(out.is_none());
+    }
+
+    /// latest.json задан и не сработал, Fallback-канала нет → Err, НЕ Ok(None).
+    /// Регресс-сторож: «нет обновлений» при мёртвом канале = ложь хосту.
+    #[test]
+    fn broken_latest_json_without_fallback_is_error() {
+        let cfg = UpdateConfig {
+            repo: String::new(),
+            // Порт 1: соединение мгновенно отклоняется — без внешней сети.
+            latest_json_url: Some("http://127.0.0.1:1/latest.json".into()),
+            pubkey: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(check_for_update(&cfg, "26.11.5"));
+        assert!(
+            out.is_err(),
+            "мёртвый latest.json без фолбэка обязан быть ошибкой, а не «нет обновлений»"
+        );
     }
 }

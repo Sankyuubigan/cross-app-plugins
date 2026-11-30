@@ -130,4 +130,26 @@ mod tests {
         assert_eq!(compare_versions(" 26.11.5 ", "26.11.5"), Equal);
         assert_eq!(compare_versions("26.x.5", "26.0.5"), Equal);
     }
+
+    /// Гейт PRP Ф7 (Шаг 7.1): таблица 10 пар, включая формат YY.M.D, где
+    /// строковое сравнение ломается на «26.11.3 vs 26.11.28» и на смене месяца.
+    #[test]
+    fn prp_gate_table_ten_pairs() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let table: [(&str, &str, Ordering); 10] = [
+            ("26.11.28", "26.11.3", Greater), // день 28 > 3 (не «28» < «3» строкой)
+            ("26.11.3", "26.11.28", Less),
+            ("26.11.28", "26.11.28", Equal),
+            ("26.12.1", "26.11.28", Greater), // смена месяца: 12 > 11
+            ("26.11.28", "26.12.1", Less),
+            ("27.1.1", "26.12.31", Greater), // смена года
+            ("26.11", "26.11.0", Equal),     // разная длина
+            ("26.11", "26.11.1", Less),
+            ("v26.11.28", "26.11.3", Greater), // v-префикс тега GitHub
+            ("0.1.0", "0.2.0", Less),          // обычный semver-подобный
+        ];
+        for (a, b, want) in table {
+            assert_eq!(compare_versions(a, b), want, "{a} vs {b}");
+        }
+    }
 }

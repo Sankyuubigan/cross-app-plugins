@@ -21,26 +21,22 @@
 //! формат кадра вендор-специфичен. Модуль только читает байты, режет их на
 //! кадры и соблюдает лимиты. Кулдаун и ответ наружу — политика `proxy.rs`.
 //!
-//! ## Лимиты: тишина, а не абсолютный дедлайн
+//! ## Лимиты: тишина не заканчивает пробу, только потолок
 //!
 //! Проба не имеет права задерживать здоровый поток: она возвращает управление
-//! на первом содержательном кадре. Но «первый содержательный кадр» не обязан
+//! на первом containing-кадре. Но «первый содержательный кадр» не обязан
 //! приходить быстро: 100milionseek держит модель в очереди и шлёт
 //! `: waiting for the model` и `: ping` десятки секунд, а кадр-ошибку —
-//! только когда очередь дойдёт (живые замеры 26.11.2026: 34–69 с).
+//! только когда очередь дойдёт (живой замер 29.11.2026: 160 с до busy-кадра).
 //!
-//! Поэтому отсчёт идёт от **последней активности**, а не от старта: любой
-//! пришедший байт (включая `: ping`) его сдвигает. Пока апстрим «дышит»,
-//! проба ждёт; сдаётся она только на настоящей тишине
-//! ([`ProbeLimits::idle_timeout`]) или на абсолютном потолке
-//! ([`ProbeLimits::hard_cap`]).
+//! Историческая ошибка: проба сдавалась по тишине (idle) или 5-секундному
+//! абсолютному дедлайну, объявляла поток здоровым и отдавала клиенту 200,
+//! а кадр busy приходил позже — когда failover уже невозможен. Клиент
+//! получал неретраибельную ошибку при живом механизме повтора. Теперь
+//! тишина — не повод отдавать поток: единственный выход без контента —
+//! абсолютный [`ProbeLimits::hard_cap`].
 //!
-//! Абсолютный дедлайн в 5 с (первая версия модуля) был ошибкой: проба видела
-//! одни пинги, объявляла поток здоровым и отдавала клиенту 200, а кадр busy
-//! приходил через полминуты — когда failover уже невозможен. Клиент получал
-//! неретраибельную ошибку при живом механизме повтора.
-//!
-//! Сдача по тишине/потолку — **не ошибка**: накопленный префикс уходит
+//! Сдача по потолку — **не ошибка**: накопленный префикс уходит
 //! клиенту, поток продолжается как обычно. Но она видна: [`PassReason`]
 //! объясняет, почему проба не дождалась, и `proxy.rs` пишет это в журнал.
 //!
@@ -60,52 +56,44 @@ use crate::protocol::{StreamError, VendorProtocol};
 
 /// Пределы пробы.
 ///
-/// Время задано двумя границами, и обе нужны:
+/// Время задаётся одним потолком и одной границей объёма:
 ///
-/// - [`Self::idle_timeout`] — сколько терпеть **молчание**. Отсчитывается от
-///   последнего полученного байта, поэтому пинги и «waiting for the model»
-///   продлевают ожидание: апстрим в очереди — не сломанный апстрим.
-/// - [`Self::hard_cap`] — абсолютный потолок от старта пробы. Страховка от
-///   апстрима, который вечно шлёт пинги и никогда не присылает ни контента,
-///   ни ошибки: без него клиент не увидел бы ни байта.
+/// - [`Self::hard_cap`] — абсолютный потолок ожидания от старта пробы.
+///   Проба ждёт первый содержательный кадр или кадр-ошибку, сколько бы
+///   пингов ни пришло. Без потолка клиент не увидел бы ни байта от апстрима,
+///   который вечно «дышит», но never не отвечает.
+/// - [`Self::max_bytes`] — сколько байт максимум прочитать до решения.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeLimits {
     /// Сколько байт максимум прочитать до решения.
     pub max_bytes: usize,
-    /// Сколько терпеть тишину между чанками.
-    pub idle_timeout: Duration,
     /// Абсолютный потолок ожидания от начала пробы.
     pub hard_cap: Duration,
 }
 
 impl Default for ProbeLimits {
     fn default() -> Self {
-        // 30 с тишины — с большим запасом: живой апстрим шлёт пинг раз в
-        // несколько секунд, а между «waiting for the model» и первым токеном
-        // на 100milionseek проходило до 69 с при непрерывных пингах.
-        // 120 с потолка — дольше клиент (ZCode) сам оборвёт запрос по своему
-        // таймауту; ждать дольше смысла нет. 64 КБ — с запасом на пинги,
-        // кадры метаданных и SSE-заголовки, без риска копить ответ в памяти.
+        // 180 с — ровно read timeout апстрима (`app::READ_TIMEOUT`): дольше
+        // reqwest всё равно оборвёт чтение, а ZCode в живом прогоне дождался
+        // заголовков на 150-й секунде. 64 КБ — с запасом на пинги, кадры
+        // метаданных и SSE-заголовки, без риска копить ответ в памяти.
         Self {
             max_bytes: 64 * 1024,
-            idle_timeout: Duration::from_secs(30),
-            hard_cap: Duration::from_secs(120),
+            hard_cap: Duration::from_secs(180),
         }
     }
 }
 
 /// Почему проба отдала поток, не дождавшись контента.
 ///
-/// Нужен для журнала: сдача по тишине означает, что поздняя ошибка апстрима
+/// Нужен для журнала: сдача по потолку означает, что поздняя ошибка апстрима
 /// уйдёт клиенту как есть и failover не сработает. Без этой причины такой
-/// случай был неотличим от здорового потока — живой разбор 27.11.2026
-/// упёрся именно в молчание пробы.
+/// случай был неотличим от здорового потока — живой разбор 27–29.11.2026
+/// упёрся именно в преждевременную сдачу пробы.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassReason {
     /// Пришёл содержательный кадр — обычный, здоровый случай.
     Content,
-    /// Апстрим замолчал дольше `idle_timeout`.
-    Idle,
     /// Прочитан лимит объёма.
     ByteLimit,
     /// Поток закончился, не прислав контента (например, только `[DONE]`).
@@ -132,8 +120,10 @@ pub enum ProbeOutcome<S, E> {
 /// Прочитать начало потока и решить, можно ли отдавать его клиенту.
 ///
 /// Возвращает управление на первом содержательном кадре (обычный случай),
-/// на кадре-ошибке, по тишине, по лимиту объёма, на потолке или на конце
-/// потока. В каждом случае [`PassReason`] объясняет причину.
+/// на кадре-ошибке, по лимиту объёма, на потолке или на конце потока.
+/// В каждом случае [`PassReason`] объясняет причину. Тишина сама по себе
+/// пробу не завершает: пока есть время до [`ProbeLimits::hard_cap`], ждём
+/// содержательный кадр или кадр-ошибку.
 pub async fn probe_stream<S, E>(
     mut stream: S,
     adapter: &dyn VendorProtocol,
@@ -143,9 +133,6 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
     let started = Instant::now();
-    // Тишина отсчитывается от последнего байта, а не от старта: пинг — тоже
-    // признак жизни, и апстрим в очереди не должен считаться сломанным.
-    let mut last_activity = started;
     // Всё прочитанное: и разобранные кадры, и хвост без разделителя.
     let mut buf: Vec<u8> = Vec::new();
     // Начало ещё не разобранного хвоста: полные кадры уже проверены.
@@ -173,25 +160,17 @@ where
             return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::ByteLimit };
         }
 
-        // 3. Сколько ещё ждать: до тишины или до потолка — что раньше.
-        let idle_deadline = last_activity + limits.idle_timeout;
-        let hard_deadline = started + limits.hard_cap;
-        let deadline = idle_deadline.min(hard_deadline);
+        // 3. Ждём до абсолютного потолка. Тишина — не причина сдаваться:
+        //    производитель может держать модель в очереди две минуты, и
+        //    кадр-ошибка придёт позже любого «разумного» idle-таймаута.
+        let deadline = started + limits.hard_cap;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let prefix = Bytes::from(buf);
-            let reason = if idle_deadline <= hard_deadline {
-                PassReason::Idle
-            } else {
-                PassReason::HardCap
-            };
-            return ProbeOutcome::Pass { prefix, rest: stream, reason };
+            return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::HardCap };
         }
         match tokio::time::timeout(remaining, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
-                if !chunk.is_empty() {
-                    last_activity = Instant::now();
-                }
                 buf.extend_from_slice(&chunk);
             }
             // Обрыв до первого контента: клиенту ничего не ушло — можно
@@ -203,16 +182,11 @@ where
                 let prefix = Bytes::from(buf);
                 return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::EndOfStream };
             }
-            // Тишина или потолок — не ошибка: медленный провайдер не должен
-            // ломаться. Причина едет наружу, чтобы случай был виден в журнале.
+            // Потолок — не ошибка: медленный провайдер не должен ломаться.
+            // Причина едет наружу, чтобы случай был виден в журнале.
             Err(_) => {
                 let prefix = Bytes::from(buf);
-                let reason = if idle_deadline <= hard_deadline {
-                    PassReason::Idle
-                } else {
-                    PassReason::HardCap
-                };
-                return ProbeOutcome::Pass { prefix, rest: stream, reason };
+                return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::HardCap };
             }
         }
     }
@@ -372,25 +346,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_silence_passes_with_idle_reason() {
-        // Апстрим прислал пинг и замолчал: ждать вечно нельзя.
+    async fn silence_before_busy_waits_for_the_frame() {
+        // Живой случай 29.11.2026: `: waiting`/пинги, потом 11 с тишины,
+        // затем кадр upstream_busy. Старая проба сдавалась по тишине и
+        // отдавала клиенту 200; новая обязана дождаться ошибки.
         let stream = async_stream::stream! {
-            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b": ping\n\n"));
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"));
+            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b": waiting for the model\n\n"));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            yield Ok(Bytes::from_static(
+                b"data: {\"error\":{\"message\":\"busy\",\"code\":\"upstream_busy\"}}\n\n",
+            ));
         };
         let limits = ProbeLimits {
-            max_bytes: 1024,
-            idle_timeout: Duration::from_millis(60),
+            max_bytes: 64 * 1024,
             hard_cap: Duration::from_secs(30),
         };
         let outcome = probe_stream(Box::pin(stream), &OpenAiProtocol, limits).await;
         match outcome {
-            ProbeOutcome::Pass { prefix, reason, .. } => {
-                assert_eq!(prefix.as_ref(), b": ping\n\n");
-                assert_eq!(reason, PassReason::Idle);
+            ProbeOutcome::Error { error, .. } => {
+                assert_eq!(error.code.as_deref(), Some("upstream_busy"));
             }
-            _ => panic!("тишина не должна превращаться в ошибку"),
+            ProbeOutcome::Pass { reason, .. } => {
+                panic!("проба сдалась ({:?}) до кадра busy", reason)
+            }
+            ProbeOutcome::Broken(_) => panic!("неожиданный обрыв"),
         }
     }
 
@@ -419,7 +398,6 @@ mod tests {
         // времени пингов — так тест доказывает, что решает именно тишина.
         let limits = ProbeLimits {
             max_bytes: 64 * 1024,
-            idle_timeout: Duration::from_millis(150),
             hard_cap: Duration::from_secs(30),
         };
         let outcome = probe_stream(Box::pin(stream), &OpenAiProtocol, limits).await;
@@ -446,7 +424,6 @@ mod tests {
         };
         let limits = ProbeLimits {
             max_bytes: 64 * 1024,
-            idle_timeout: Duration::from_secs(30),
             hard_cap: Duration::from_millis(120),
         };
         let outcome = probe_stream(Box::pin(stream), &OpenAiProtocol, limits).await;
@@ -463,7 +440,6 @@ mod tests {
     async fn byte_limit_is_not_an_error() {
         let limits = ProbeLimits {
             max_bytes: 16,
-            idle_timeout: Duration::from_secs(30),
             hard_cap: Duration::from_secs(60),
         };
         let items = vec![

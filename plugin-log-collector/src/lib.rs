@@ -62,6 +62,9 @@ pub use error_reporting::ReportingConfig;
 /// например GPUI): тот же `log::Log` без emit-канала.
 /// См. `logger::install_standalone`.
 pub use logger::install_standalone;
+// Каталог лог-файла для песочниц без exe-соседства (Android, PRP 261128_0153
+// C5): хост вызывает ДО early_init — резолв лога ставит override первым.
+pub use log_collector_core::path::set_log_dir;
 
 /// Конфиг плагина (`plugins.logs` в `tauri.conf.json` хоста).
 #[derive(Deserialize, Clone)]

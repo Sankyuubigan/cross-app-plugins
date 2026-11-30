@@ -9,6 +9,14 @@ license = "MIT"
 name = "cloud-routers-gateway"
 path = "src/main.rs"
 
+# G2 (PRP Android-gateway): серверное ядро как библиотека. Тот же код
+# поднимается in-process на мобильных ОС (axum в tokio-таске внутри
+# приложения) — поэтому логика живёт в lib, а bin остаётся тонкой обёрткой
+# над ней (аргументы, лог-фасад, server.json, сигналы остановки).
+[lib]
+name = "cloud_routers_gateway"
+path = "src/lib.rs"
+
 [dependencies]
 # Domain layer (config, key rotation, preset catalog) lives in a separate crate so
 # a Tauri plugin can use it without linking axum/reqwest into the host binary.
@@ -35,8 +43,31 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls-native-roots",
 ] }
 
+# Мобильные цели: системных корней там НЕТ.
+#
+# `rustls-native-certs` на Android ищет ровно один путь —
+# `/data/data/com.termux/files/usr/etc/tls/cert.pem` (Termux), на iOS — macOS
+# keychain через Security.framework, которого в APK/IPA-окружении нет. Итог без
+# этой правки: любой HTTPS-запрос шлюза падал бы на проверке сертификата
+# («invalid peer certificate: UnknownIssuer»), то есть провайдеры были бы
+# недоступны ВСЕГДА, а не «иногда».
+#
+# Встроенные webpki-корни (Mozilla CA bundle, компилируется в бинарь) —
+# конструктивное решение: доверие не зависит от файловой раскладки ОС. На
+# desktop фича не включается: там системное хранилище есть, и подменять его
+# не нужно.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "http2",
+    "multipart",
+    "socks",
+    "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
+] }
+
 [dev-dependencies]
-# `tower::ServiceExt::oneshot` — прогон axum-роутера без настоящего сокета.
 tower = { version = "0.5", features = ["util"] }
 # Генератор потоков для потоковой передачи в мок-апстриме интеграционных тестов.
 async-stream = "0.3"

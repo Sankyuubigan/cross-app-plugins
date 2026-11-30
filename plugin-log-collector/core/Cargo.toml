@@ -11,8 +11,19 @@ chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-reqwest = { workspace = true }
 tokio = { workspace = true }
+
+# reqwest: TLS-бэкенд по целевой платформе (C3 PRP 261128_0153). Desktop —
+# workspace-декларация (native-tls → schannel, поведение без изменений).
+# Android/iOS — rustls: native-tls на мобилке тянет openssl-sys, который
+# без NDK-сборки OpenSSL не компилируется.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+reqwest = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "stream", "multipart", "rustls-tls-native-roots",
+] }
 
 [dev-dependencies]
 tempfile = "3"

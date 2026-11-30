@@ -38,6 +38,12 @@ members = [
     # Capability/ReasonCode/MemoryBudget/PathLayout. Ноль тяжёлых deps
     # (serde+log), собирается на Win/Linux/Android/iOS.
     "platform-contract",
+    # T1 (PRP Android-gateway): L1-ядро переноса профиля ПК↔Android по QR/LAN.
+    # Без Tauri и без платформенной специфики — только шифрование и одноразовая выдача.
+    "profile-transfer-core",
+    # CLI-сайдкар обновлений для НЕ-Tauri хостов (Godot 3d_game): тонкий exe
+    # поверх about-updates-core (SSOT) — --check/--apply, NSIS /P /UPDATE /R.
+    "updater-cli",
     # gpui-kit — НЕ член workspace: его опциональные депы gpui-webview/lb-wry
     # (webkit2gtk =2.0.1) несовместимы с wry 0.54.x tauri-плагинов (=2.0.2) в
     # одном lock. Кит — отдельный workspace (gpui-kit/Cargo.lock), ядра
@@ -141,3 +147,9 @@ fs2 = "0.4"
 ort = { version = "2.0.0-rc.9", features = ["load-dynamic", "ndarray"] }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 ndarray = "0.16"
+
+[profile.release]
+# Сайдкар updater.exe едет в билд игры (NSIS кладёт его рядом с ArenaGame.exe).
+strip = true
+lto = true
+codegen-units = 1

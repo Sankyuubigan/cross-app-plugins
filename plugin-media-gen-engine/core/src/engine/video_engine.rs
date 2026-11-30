@@ -725,6 +725,8 @@ pub fn preflight_video(
 
     // Фактов VRAM может не быть (не-NVIDIA/драйвер) — тогда VRAM-порог
     // пропускается с честной пометкой в лог, а RAM/диск проверяются всегда.
+    // На мобильных NVML нет — тот же путь «проверка пропущена» (PRP A4.1).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (vram_total_gb, vram_ok) = match nvml_wrapper::Nvml::init() {
         Ok(nvml) => nvml
             .device_by_index(0)
@@ -734,6 +736,8 @@ pub fn preflight_video(
             .unwrap_or((0.0, false)),
         Err(_) => (0.0, false),
     };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (vram_total_gb, vram_ok) = (0.0, false);
     if !vram_ok {
         log::warn!("[video-engine] NVML недоступен — preflight проверяет только RAM/диск.");
     } else if vram_total_gb < need_vram_gb {

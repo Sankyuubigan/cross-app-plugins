@@ -14,7 +14,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
-reqwest = { workspace = true }
 # Атомарная запись кеша/статистики (read_text/write_atomic).
 json-store = { path = "../../json-store" }
 # Метки времени lastOkTs/lastFailTs в сводке статистики.
@@ -32,3 +31,16 @@ url = "2"
 # кеше этой машины; flate2/brotli pure Rust, C не компилируется.
 flate2 = "1"
 brotli = "7"
+
+# reqwest TLS-бэкенд по целевой платформе (C3 PRP 261128_0153). Desktop —
+# workspace-декларация выше (native-tls → schannel, поведение без изменений).
+# Android/iOS — rustls: native-tls на мобилке тянет openssl-sys, который
+# без NDK-сборки OpenSSL не компилируется. Секции в конце файла: всё, что
+# ниже [target...], относится к соответствующей цели, не к [dependencies].
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+reqwest = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "stream", "multipart", "rustls-tls-native-roots",
+] }

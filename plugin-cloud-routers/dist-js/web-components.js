@@ -441,10 +441,25 @@ const ROUTER_LABELS = {
 };
 const NATIVE_GATEWAY = 'gateway';
 const isNativeGateway = (r) => r === NATIVE_GATEWAY;
+/**
+ * 9Router требует node.exe — на Android его нет (G5 PRP Android-gateway).
+ * Хост ставит `body.platform-mobile` до первого рендера; плагин не должен
+ * знать про хостовые capability-снимки, поэтому маркер — единый SSOT.
+ * Возвращаем хотя бы один роутер: пустой массив сломал бы панель.
+ */
+function visibleRouterIds() {
+    const mobile = typeof document !== 'undefined'
+        && document.body.classList.contains('platform-mobile');
+    const ids = ROUTER_IDS.filter((id) => !(mobile && !isNativeGateway(id)));
+    return ids.length ? ids : [NATIVE_GATEWAY];
+}
+function defaultRouterId() {
+    return visibleRouterIds()[0];
+}
 export class CloudRoutersPanel extends HTMLElement {
     constructor() {
         super();
-        this.router = '9router';
+        this.router = defaultRouterId();
         this.states = new Map();
         this.combosByRouter = new Map();
         this.offProgress = null;
@@ -912,6 +927,10 @@ export class CloudRoutersPanel extends HTMLElement {
         this.render();
     }
     switchRouter(router) {
+        // Скрытый на mobile роутер не должен активироваться stale-событием
+        // (например, поздно пришедшим кликом по уже перерисованной вкладке).
+        if (!visibleRouterIds().includes(router))
+            return;
         if (router === this.router)
             return;
         this.disarmReinstallArm();
@@ -1013,7 +1032,7 @@ export class CloudRoutersPanel extends HTMLElement {
 
       <!-- Табы -->
       <div class="tabs-nav">
-        ${ROUTER_IDS.map((id) => `<button class="${this.router === id ? 'active' : ''}" data-router="${id}">${ROUTER_LABELS[id]}</button>`).join('')}
+        ${visibleRouterIds().map((id) => `<button class="${this.router === id ? 'active' : ''}" data-router="${id}">${ROUTER_LABELS[id]}</button>`).join('')}
       </div>
 
       <!-- Главная статус-карточка -->

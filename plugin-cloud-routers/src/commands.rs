@@ -66,6 +66,86 @@ fn kind_str(router_id: RouterId) -> &'static str {
 }
 
 fn build_status(app: &AppHandle, router_id: RouterId) -> RouterStatus {
+    #[cfg(mobile)]
+    {
+        build_status_mobile(app, router_id)
+    }
+    #[cfg(not(mobile))]
+    {
+        build_status_desktop(app, router_id)
+    }
+}
+
+/// Статус на мобильных ОС.
+///
+/// Отличия от desktop продиктованы тем, чего на телефоне нет: внешнего
+/// бинаря, `server.json` и Node.js. Собственный шлюз встроен в приложение,
+/// поэтому «установлен» для него — всегда `true`, а «запущен» — по реестру
+/// in-process серверов.
+#[cfg(mobile)]
+fn build_status_mobile(app: &AppHandle, router_id: RouterId) -> RouterStatus {
+    let cfg = config::load_config(app, router_id);
+    let dir = router_dir(app, router_id);
+    let data_dir = config::router_data_dir(app, router_id);
+
+    // Node-роутер на телефоне отсутствует по решению владельца: отдельный
+    // процесс Node.js там не нужен и не устанавливается.
+    if !router_id.is_native_gateway() {
+        return RouterStatus {
+            installed: false,
+            running: false,
+            version: None,
+            node_version: None,
+            port: router_id.default_port(),
+            base_url: cfg.base_url(router_id),
+            path: dir.to_string_lossy().to_string(),
+            data_dir: data_dir.to_string_lossy().to_string(),
+            db_present: false,
+            node_present: false,
+            server_present: false,
+            message: crate::mobile::unavailable_router_message(router_id),
+            kind: kind_str(router_id),
+            can_install: false,
+            can_check_update: false,
+            has_npm_runtime: false,
+            failed_update: None,
+        };
+    }
+
+    let live = crate::mobile::in_process::endpoint();
+    let running = live.is_some();
+    let (port, base_url) = match &live {
+        Some((url, port)) => (*port, url.clone()),
+        None => (0, String::new()),
+    };
+    let message = match &live {
+        Some((url, port)) => format!("Активен на порту {} ({})", port, url),
+        None => "Встроенный шлюз готов к запуску".to_string(),
+    };
+    RouterStatus {
+        // Бинарь встроен в приложение: устанавливать нечего.
+        installed: true,
+        running,
+        version: Some(cloud_routers_core::VERSION.to_string()),
+        node_version: None,
+        port,
+        base_url,
+        path: dir.to_string_lossy().to_string(),
+        data_dir: data_dir.to_string_lossy().to_string(),
+        db_present: false,
+        node_present: false,
+        server_present: true,
+        message,
+        kind: kind_str(router_id),
+        can_install: false,
+        can_check_update: false,
+        has_npm_runtime: false,
+        failed_update: None,
+    }
+}
+
+#[cfg(not(mobile))]
+fn build_status_desktop(app: &AppHandle, router_id: RouterId) -> RouterStatus {
     // `mut` — gateway-ветка может кэшировать probe-версию бинаря в конфиге.
     let mut cfg = config::load_config(&app, router_id);
     let dir = router_dir(app, router_id);
@@ -238,22 +318,37 @@ pub async fn get_status(app: AppHandle, router: String) -> Result<RouterStatus, 
 #[tauri::command]
 pub async fn install_or_update(app: AppHandle, router: String, force: Option<bool>) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    let app_evt = app.clone();
-    let force = force.unwrap_or(false);
-    let app_work = app.clone();
-    let router_id_for_closure = router_id;
-    let info = tauri::async_runtime::spawn_blocking(move || {
-        // Держим блокировку установки весь прогон: сервер не должен
-        // стартовать поверх полураспакованного dist.
-        let _guard = installer::install_guard(router_id);
-        let progress: installer::ProgressFn = progress_emitter(app_evt, router_id_for_closure);
-        installer::install_or_update(&app_work, router_id, force, progress)
-    })
-    .await
-    .map_err(|e| format!("install task join error: {}", e))??;
+    #[cfg(mobile)]
+    {
+        // Устанавливать нечего: шлюз встроен в приложение, Node.js-роутера нет.
+        // Отказ, а не тихий «успех»: иначе UI показал бы ложное «установлено».
+        let _ = force;
+        if router_id.is_native_gateway() {
+            return Err(
+                "Встроенный шлюз не требует установки: он уже в приложении.".to_string(),
+            );
+        }
+        return Err(crate::mobile::unavailable_router_message(router_id));
+    }
+    #[cfg(not(mobile))]
+    {
+        let app_evt = app.clone();
+        let force = force.unwrap_or(false);
+        let app_work = app.clone();
+        let router_id_for_closure = router_id;
+        let info = tauri::async_runtime::spawn_blocking(move || {
+            // Держим блокировку установки весь прогон: сервер не должен
+            // стартовать поверх полураспакованного dist.
+            let _guard = installer::install_guard(router_id);
+            let progress: installer::ProgressFn = progress_emitter(app_evt, router_id_for_closure);
+            installer::install_or_update(&app_work, router_id, force, progress)
+        })
+        .await
+        .map_err(|e| format!("install task join error: {}", e))??;
 
-    log::info!("{} установлен: {}", router_id, info.version);
-    Ok(build_status(&app, router_id))
+        log::info!("{} установлен: {}", router_id, info.version);
+        Ok(build_status(&app, router_id))
+    }
 }
 
 /// Прогресс установки/переустановки → событие `cloud-routers-progress`.
@@ -275,20 +370,37 @@ fn progress_emitter(app_evt: AppHandle, router_id: RouterId) -> installer::Progr
 #[tauri::command]
 pub async fn reinstall(app: AppHandle, router: String) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    let app_evt = app.clone();
-    let app_work = app.clone();
-    let router_id_for_closure = router_id;
-    tauri::async_runtime::spawn_blocking(move || {
-        // Единая блокировка: параллельная установка, запуск сервера или второй
-        // проход переустановки не должны сойтись на полуснесённых папках.
-        let _guard = installer::install_guard(router_id);
-        let progress = progress_emitter(app_evt, router_id_for_closure);
-        crate::router::reinstall::reinstall(&app_work, router_id, progress)
-    })
-    .await
-    .map_err(|e| format!("reinstall task join error: {}", e))??;
+    #[cfg(mobile)]
+    {
+        // Переустановка стирает каталог данных роутера и ставит бинарь заново.
+        // На телефоне ни того, ни другого нет; стирание конфига встроенного
+        // шлюза — отдельное осознанное действие, а не побочный эффект кнопки,
+        // которой в мобильном UI не будет.
+        if router_id.is_native_gateway() {
+            return Err(
+                "Встроенный шлюз не переустанавливается: удалите его данные через настройки приложения."
+                    .to_string(),
+            );
+        }
+        return Err(crate::mobile::unavailable_router_message(router_id));
+    }
+    #[cfg(not(mobile))]
+    {
+        let app_evt = app.clone();
+        let app_work = app.clone();
+        let router_id_for_closure = router_id;
+        tauri::async_runtime::spawn_blocking(move || {
+            // Единая блокировка: параллельная установка, запуск сервера или второй
+            // проход переустановки не должны сойтись на полуснесённых папках.
+            let _guard = installer::install_guard(router_id);
+            let progress = progress_emitter(app_evt, router_id_for_closure);
+            crate::router::reinstall::reinstall(&app_work, router_id, progress)
+        })
+        .await
+        .map_err(|e| format!("reinstall task join error: {}", e))??;
 
-    Ok(build_status(&app, router_id))
+        Ok(build_status(&app, router_id))
+    }
 }
 
 /// Ленивый автозапуск по требованию: если сервер не запущен и установлен —
@@ -296,25 +408,43 @@ pub async fn reinstall(app: AppHandle, router: String) -> Result<RouterStatus, S
 #[tauri::command]
 pub async fn ensure_started(app: AppHandle, router: String) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    let status = build_status(&app, router_id);
-    if !status.installed {
-        return Err(format!("{} не установлен. Откройте Настройки и нажмите «Установить».", router_id));
+    #[cfg(mobile)]
+    {
+        // Node-роутера на телефоне нет: честный отказ, а не «не установлен».
+        if !router_id.is_native_gateway() {
+            return Err(crate::mobile::unavailable_router_message(router_id));
+        }
+        let data_dir = config::router_data_dir(&app, router_id);
+        let app_work = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::mobile::in_process::ensure_started(&data_dir)
+        })
+        .await
+        .map_err(|e| format!("start task join error: {}", e))??;
+        return Ok(build_status(&app, router_id));
     }
-    if status.running {
-        return Ok(status);
-    }
-    let app_work = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Ждём завершения установки, если она идёт: иначе сервер поднимется
-        // на неполном dist и упадёт с MODULE_NOT_FOUND.
-        let _guard = installer::install_guard(router_id);
-        let cfg = config::load_config(&app_work, router_id);
-        start_server_for(&app_work, router_id, &cfg)
-    })
-    .await
-    .map_err(|e| format!("start task join error: {}", e))??;
+    #[cfg(not(mobile))]
+    {
+        let status = build_status(&app, router_id);
+        if !status.installed {
+            return Err(format!("{} не установлен. Откройте Настройки и нажмите «Установить».", router_id));
+        }
+        if status.running {
+            return Ok(status);
+        }
+        let app_work = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Ждём завершения установки, если она идёт: иначе сервер поднимется
+            // на неполном dist и упадёт с MODULE_NOT_FOUND.
+            let _guard = installer::install_guard(router_id);
+            let cfg = config::load_config(&app_work, router_id);
+            start_server_for(&app_work, router_id, &cfg)
+        })
+        .await
+        .map_err(|e| format!("start task join error: {}", e))??;
 
-    Ok(build_status(&app, router_id))
+        Ok(build_status(&app, router_id))
+    }
 }
 
 /// Запуск сервера роутера с учётом его вида.
@@ -338,12 +468,25 @@ fn start_server_for(
 #[tauri::command]
 pub fn stop(app: AppHandle, router: String) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    let cfg = config::load_config(&app, router_id);
-    let port = cfg.port_or_default(router_id);
-    log::info!("🛑 {}: запрос остановки (порт {})", router_id, port);
-    let data_dir = config::router_data_dir(&app, router_id);
-    stop_server_for(&app, router_id, port, &data_dir)?;
-    Ok(build_status(&app, router_id))
+    #[cfg(mobile)]
+    {
+        if !router_id.is_native_gateway() {
+            return Err(crate::mobile::unavailable_router_message(router_id));
+        }
+        // Остановка идемпотентна: кнопка обязана работать и когда сервер уже
+        // погашен (иначе UI залипает в «активен»).
+        crate::mobile::in_process::stop();
+        return Ok(build_status(&app, router_id));
+    }
+    #[cfg(not(mobile))]
+    {
+        let cfg = config::load_config(&app, router_id);
+        let port = cfg.port_or_default(router_id);
+        log::info!("🛑 {}: запрос остановки (порт {})", router_id, port);
+        let data_dir = config::router_data_dir(&app, router_id);
+        stop_server_for(&app, router_id, port, &data_dir)?;
+        Ok(build_status(&app, router_id))
+    }
 }
 
 /// Нормализует пользовательский путь: гарантирует, что последний компонент
@@ -398,15 +541,31 @@ pub(crate) fn stop_server_for(
 #[tauri::command]
 pub fn set_router_dir(app: AppHandle, router: String, path: String) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    let normalized = normalize_router_dir(&path, router_id)?;
-    let data_dir = config::router_data_dir(&app, router_id);
-    let cfg_curr = config::load_config(&app, router_id);
-    stop_server_for(&app, router_id, cfg_curr.port_or_default(router_id), &data_dir)?;
-    let mut cfg = cfg_curr;
-    cfg.dir = Some(normalized.to_string_lossy().to_string());
-    config::save_config(&app, router_id, &cfg)?;
-    log::info!("{}: папка установки изменена: {}", router_id, cfg.dir.as_deref().unwrap_or(""));
-    Ok(build_status(&app, router_id))
+    #[cfg(mobile)]
+    {
+        // Папка установки — понятие desktop: на телефоне нет ни внешнего
+        // бинаря, ни выбираемой пользователем папки (песочница приложения).
+        let _ = path;
+        if router_id.is_native_gateway() {
+            return Err(
+                "Встроенный шлюз работает в папке приложения: папку установки менять не нужно."
+                    .to_string(),
+            );
+        }
+        return Err(crate::mobile::unavailable_router_message(router_id));
+    }
+    #[cfg(not(mobile))]
+    {
+        let normalized = normalize_router_dir(&path, router_id)?;
+        let data_dir = config::router_data_dir(&app, router_id);
+        let cfg_curr = config::load_config(&app, router_id);
+        stop_server_for(&app, router_id, cfg_curr.port_or_default(router_id), &data_dir)?;
+        let mut cfg = cfg_curr;
+        cfg.dir = Some(normalized.to_string_lossy().to_string());
+        config::save_config(&app, router_id, &cfg)?;
+        log::info!("{}: папка установки изменена: {}", router_id, cfg.dir.as_deref().unwrap_or(""));
+        Ok(build_status(&app, router_id))
+    }
 }
 
 /// Список комбо роутера (только LLM). Если сервер не запущен и установлен —
@@ -414,7 +573,24 @@ pub fn set_router_dir(app: AppHandle, router: String, path: String) -> Result<Ro
 #[tauri::command]
 pub async fn get_combos(app: AppHandle, router: String) -> Result<Vec<combos::ComboInfo>, String> {
     let router_id = router.parse::<RouterId>()?;
-    let status = build_status(&app, router_id);
+    #[cfg(mobile)]
+    {
+        if !router_id.is_native_gateway() {
+            return Err(crate::mobile::unavailable_router_message(router_id));
+        }
+        // У встроенного шлюза комбо читаются из его конфига (общая
+        // desktop-ветка ниже): сервер поднимать ради списка не нужно.
+        let combos = gateway_process::read_combos_from_config(&app, router_id)?;
+        log::info!(
+            "get_combos: {} отдал {} комбо из конфига (mobile, без старта сервера)",
+            router_id,
+            combos.len()
+        );
+        return Ok(combos);
+    }
+    #[cfg(not(mobile))]
+    {
+        let status = build_status(&app, router_id);
     if !status.installed {
         log::warn!("get_combos: {} не установлен", router_id);
         return Err(format!("{} не установлен.", router_id));
@@ -475,6 +651,7 @@ pub async fn get_combos(app: AppHandle, router: String) -> Result<Vec<combos::Co
             Err(format!("combos task join error: {}", e))
         }
     }
+    }
 }
 
 /// Tauri-событие «открой дашборд вкладкой внутри приложения».
@@ -493,7 +670,41 @@ pub const OPEN_DASHBOARD_EVENT: &str = "cloud-routers-open-dashboard";
 #[tauri::command]
 pub async fn open_dashboard(app: AppHandle, router: String) -> Result<(), String> {
     let router_id = router.parse::<RouterId>()?;
-    let cfg = config::load_config(&app, router_id);
+    #[cfg(mobile)]
+    {
+        if !router_id.is_native_gateway() {
+            return Err(crate::mobile::unavailable_router_message(router_id));
+        }
+        // На телефоне дашборд шлюза открывается тем же событием, но адрес —
+        // из реестра встроенного сервера (эферный порт, а не конфиг), и
+        // сервер при необходимости поднимается здесь же.
+        let data_dir = config::router_data_dir(&app, router_id);
+        let (base_url, _) = tauri::async_runtime::spawn_blocking(move || {
+            crate::mobile::in_process::ensure_started(&data_dir)
+        })
+        .await
+        .map_err(|e| format!("start task join error: {}", e))??;
+        let verify_url = base_url.clone();
+        let verified = tauri::async_runtime::spawn_blocking(move || {
+            wait_health(&verify_url, HEALTH_VERIFY_TIMEOUT)
+        })
+        .await
+        .map_err(|e| format!("health task join error: {}", e))?;
+        if !verified {
+            return Err(format!(
+                "Встроенный шлюз не отвечает на {} — вкладка не открыта.",
+                base_url
+            ));
+        }
+        let _ = app.emit(
+            OPEN_DASHBOARD_EVENT,
+            json!({ "router": router_id.as_str(), "base_url": base_url }),
+        );
+        return Ok(());
+    }
+    #[cfg(not(mobile))]
+    {
+        let cfg = config::load_config(&app, router_id);
     let base_url = cfg.base_url(router_id);
     let health_url = base_url.clone();
     let healthy = tauri::async_runtime::spawn_blocking(move || combos::is_healthy(&health_url))
@@ -546,6 +757,7 @@ pub async fn open_dashboard(app: AppHandle, router: String) -> Result<(), String
         json!({ "router": router_id.as_str(), "base_url": base_url }),
     );
     Ok(())
+    }
 }
 
 /// Окно верификации адреса перед открытием вкладки: порт локальный, если
@@ -577,6 +789,20 @@ fn wait_health(base_url: &str, timeout: std::time::Duration) -> bool {
 #[tauri::command]
 pub async fn check_router_update(app: AppHandle, router: String) -> Result<Option<String>, String> {
     let router_id = router.parse::<RouterId>()?;
+    #[cfg(mobile)]
+    {
+        // Обновлений нет ни у кого: шлюз встроен в приложение и обновляется
+        // вместе с ним, а Node.js-роутера на телефоне нет вовсе. `None` —
+        // честный ответ «обновлений нет», а не отказ: UI просто не покажет
+        // бейдж.
+        let _ = &app;
+        if !router_id.is_native_gateway() {
+            return Err(crate::mobile::unavailable_router_message(router_id));
+        }
+        return Ok(None);
+    }
+    #[cfg(not(mobile))]
+    {
     if router_id.is_native_gateway() {
         return tauri::async_runtime::spawn_blocking(move || {
             let exe_file = router_id.gateway_exe_file().ok_or_else(|| "not native".to_string())?;
@@ -630,6 +856,7 @@ pub async fn check_router_update(app: AppHandle, router: String) -> Result<Optio
     })
     .await
     .map_err(|e| format!("check update task error: {}", e))?
+    }
 }
 
 /// Чат через роутер (OpenAI-совместимый, стриминг).
@@ -645,43 +872,83 @@ pub async fn chat_completion(
     author: Option<String>,
 ) -> Result<String, String> {
     let router_id = router.parse::<RouterId>()?;
-    let cfg = config::load_config(&app, router_id);
-    if !build_status(&app, router_id).installed {
-        return Err(format!("{} не установлен.", router_id));
-    }
-    let api_key = cfg.api_key.clone();
-    let app_work = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = installer::install_guard(router_id);
-        let cfg_inner = config::load_config(&app_work, router_id);
-        start_server_for(&app_work, router_id, &cfg_inner)
-    })
-    .await
-    .map_err(|e| format!("start task join error: {}", e))??;
-
-    let base = cfg.base_url(router_id);
-    let req = ChatRequest {
-        model,
-        messages,
-        max_tokens,
-        temperature,
-        tools: None,
-        tool_choice: None,
-        stream: true,
-    };
-    let author = author.unwrap_or_default();
-    let full = tauri::async_runtime::spawn_blocking(move || {
-        client::chat_completion_stream(&base, api_key.as_deref(), &req, |delta| {
-            let _ = app.emit(
-                "cloud-routers-chunk",
-                json!({ "router": router_id, "text": delta, "author": author, "kind": "message" }),
-            );
+    #[cfg(mobile)]
+    {
+        // На телефоне есть только встроенный шлюз; Node-роутера нет.
+        if !router_id.is_native_gateway() {
+            return Err(crate::mobile::unavailable_router_message(router_id));
+        }
+        let data_dir = config::router_data_dir(&app, router_id);
+        let (base_url, port) = tauri::async_runtime::spawn_blocking(move || {
+            crate::mobile::in_process::ensure_started(&data_dir)
         })
-    })
-    .await
-    .map_err(|e| format!("chat task join error: {}", e))??;
+        .await
+        .map_err(|e| format!("start task join error: {}", e))??;
+        log::info!("gateway: чат через встроенный шлюз {} (порт {})", base_url, port);
+        let req = ChatRequest {
+            model,
+            messages,
+            max_tokens,
+            temperature,
+            tools: None,
+            tool_choice: None,
+            stream: true,
+        };
+        let author = author.unwrap_or_default();
+        // Встроенный шлюз аутентификации не требует: он слушает loopback, а
+        // ключи провайдеров живут в его конфиге, а не в запросе.
+        let full = tauri::async_runtime::spawn_blocking(move || {
+            client::chat_completion_stream(&base_url, None, &req, |delta| {
+                let _ = app.emit(
+                    "cloud-routers-chunk",
+                    json!({ "router": router_id, "text": delta, "author": author, "kind": "message" }),
+                );
+            })
+        })
+        .await
+        .map_err(|e| format!("chat task join error: {}", e))??;
+        return Ok(full);
+    }
+    #[cfg(not(mobile))]
+    {
+        let cfg = config::load_config(&app, router_id);
+        if !build_status(&app, router_id).installed {
+            return Err(format!("{} не установлен.", router_id));
+        }
+        let api_key = cfg.api_key.clone();
+        let app_work = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = installer::install_guard(router_id);
+            let cfg_inner = config::load_config(&app_work, router_id);
+            start_server_for(&app_work, router_id, &cfg_inner)
+        })
+        .await
+        .map_err(|e| format!("start task join error: {}", e))??;
 
-    Ok(full)
+        let base = cfg.base_url(router_id);
+        let req = ChatRequest {
+            model,
+            messages,
+            max_tokens,
+            temperature,
+            tools: None,
+            tool_choice: None,
+            stream: true,
+        };
+        let author = author.unwrap_or_default();
+        let full = tauri::async_runtime::spawn_blocking(move || {
+            client::chat_completion_stream(&base, api_key.as_deref(), &req, |delta| {
+                let _ = app.emit(
+                    "cloud-routers-chunk",
+                    json!({ "router": router_id, "text": delta, "author": author, "kind": "message" }),
+                );
+            })
+        })
+        .await
+        .map_err(|e| format!("chat task join error: {}", e))??;
+
+        Ok(full)
+    }
 }
 
 /// Сохранить API-ключ роутера (для `/v1/chat/completions`).

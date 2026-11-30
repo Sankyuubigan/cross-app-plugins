@@ -11,6 +11,7 @@
 //! производная для гейтов UI/графов.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Идентификатор возможности платформы. Один вариант = одна проверяемая вещь
 /// (установлен ли движок, есть ли железо, поддерживает ли ОС).
@@ -29,8 +30,12 @@ pub enum CapabilityId {
     Ytdlp,
     /// LibreOffice (recalc/PDF excel-тулов).
     LibreOffice,
-    /// Портативный Node.js (cloud-routers шлюз).
+    /// Портативный Node.js (9Router; на Android роутера нет).
     NodeRuntime,
+    /// Наш Gateway: на desktop отдельный бинарь, на Android in-process
+    /// (G2 PRP Android-gateway). Доступен на обеих платформах — в отличие от
+    /// `NodeRuntime`, с которым его нельзя гейтить одним флагом.
+    CloudGateway,
     /// Deno (MCP-серверы).
     DenoRuntime,
     /// Движок 3D-генерации trellis.cpp.
@@ -47,6 +52,77 @@ pub enum CapabilityId {
     ShellExec,
 }
 
+impl CapabilityId {
+    /// Полный список идентификаторов. Реестр B1 строится ОБЯЗАТЕЛЬНО по всем
+    /// вариантам (каждый id получает явный вердикт — пропустить нельзя).
+    /// Полнота охраняется тестом `all_is_exhaustive` (без wildcard-arms).
+    pub const ALL: [CapabilityId; 15] = [
+        CapabilityId::LocalInference,
+        CapabilityId::NvmlGpu,
+        CapabilityId::Vulkan,
+        CapabilityId::Ffmpeg,
+        CapabilityId::Ytdlp,
+        CapabilityId::LibreOffice,
+        CapabilityId::NodeRuntime,
+        CapabilityId::CloudGateway,
+        CapabilityId::DenoRuntime,
+        CapabilityId::MeshGen,
+        CapabilityId::MediaGen,
+        CapabilityId::Rigging,
+        CapabilityId::Diag,
+        CapabilityId::Updater,
+        CapabilityId::ShellExec,
+    ];
+}
+
+/// Реестр возможностей (PRP §B1): снимок при старте приложения.
+///
+/// Инвариант по построению: карта содержит РОВНО все [`CapabilityId::ALL`]
+/// — [`get`] не может вернуть «нет записи», поэтому у потребителя (B2/B3/B4)
+/// нет ветки «возможность не проверялась».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRegistry {
+    caps: BTreeMap<CapabilityId, Capability>,
+}
+
+impl CapabilityRegistry {
+    /// Строит снимок: `probe` вызывается для КАЖДОГО id из [`CapabilityId::ALL`].
+    pub fn build(mut probe: impl FnMut(CapabilityId) -> Capability) -> Self {
+        let caps = CapabilityId::ALL
+            .iter()
+            .copied()
+            .map(|id| (id, probe(id)))
+            .collect();
+        Self { caps }
+    }
+
+    /// Вердикт по id. Паники нет и не нужна: запись существует по построению.
+    pub fn get(&self, id: CapabilityId) -> &Capability {
+        self.caps
+            .get(&id)
+            .expect("реестр построен по CapabilityId::ALL — запись есть")
+    }
+
+    /// Модульный статус по набору id (агрегат атомарных — [`FeatureStatus::derive`]).
+    pub fn status_of(&self, ids: impl IntoIterator<Item = CapabilityId>) -> FeatureStatus {
+        FeatureStatus::derive(ids.into_iter().map(|id| (id, self.get(id).clone())))
+    }
+
+    /// Недоступные id в детерминированном порядке (для лога старта и UI).
+    pub fn unavailable_ids(&self) -> Vec<CapabilityId> {
+        self.caps
+            .iter()
+            .filter(|(_, cap)| !cap.is_available())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Парные обход (id, вердикт) в порядке id — сериализация снимка.
+    pub fn iter(&self) -> impl Iterator<Item = (CapabilityId, &Capability)> {
+        self.caps.iter().map(|(id, cap)| (*id, cap))
+    }
+}
+
 /// Машиночитаемая причина недоступности (`Capability::Unavailable.reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +137,9 @@ pub enum ReasonCode {
     DisabledByConfig,
     /// Есть всё, но упало в рантайме — причина в логах.
     RuntimeError,
+    /// Реестр (B1) не проверяет эту возможность при старте — дёшевого
+    /// честного пробника нет; факт выяснится при запуске движка.
+    NotProbed,
 }
 
 /// Атомарная возможность: доступна или нет — с честной причиной.
@@ -98,6 +177,7 @@ impl ReasonCode {
             ReasonCode::NoHardware => "no_hardware",
             ReasonCode::DisabledByConfig => "disabled_by_config",
             ReasonCode::RuntimeError => "runtime_error",
+            ReasonCode::NotProbed => "not_probed",
         }
     }
 }
@@ -124,21 +204,23 @@ impl FeatureStatus {
     where
         I: IntoIterator<Item = (CapabilityId, Capability)>,
     {
-        let mut missing: Vec<CapabilityId> = ops
-            .into_iter()
-            .filter(|(_, cap)| !cap.is_available())
-            .map(|(id, _)| id)
-            .collect();
+        let mut missing: Vec<CapabilityId> = Vec::new();
+        let mut any_available = false;
+        for (id, cap) in ops {
+            if cap.is_available() {
+                any_available = true;
+            } else if !missing.contains(&id) {
+                missing.push(id);
+            }
+        }
+        missing.sort();
         if missing.is_empty() {
             return FeatureStatus::Available;
         }
-        // Тот же итератор отфильтровал недоступные; доступны ли хоть какие-то —
-        // знает только полный набор, поэтому меряем ещё раз по количеству:
-        // derive принимает весь набор, значит «всё недоступно» ⇔ счётчик
-        // недоступных равен размеру набора. Считаем при сборе.
-        missing.sort();
-        missing.dedup();
-        // Продолжение в derive_count — нужен полный размер набора.
+        if !any_available {
+            // Ни одна атомарная операция не доступна — модуль недоступен целиком.
+            return FeatureStatus::Unavailable;
+        }
         FeatureStatus::Degraded { missing }
     }
 }
@@ -211,18 +293,93 @@ mod tests {
             cap_unavailable(CapabilityId::MediaGen, "нет движка"),
             cap_unavailable(CapabilityId::Vulkan, "нет GPU"),
         ];
-        // Дубликат id не должен размножаться в missing.
+        // Дубль id не размножается, но на вердикт не влияет: доступных ноль.
         let ops = ops.into_iter().chain(std::iter::once(cap_unavailable(
             CapabilityId::MediaGen,
             "нет движка (дубль)",
         )));
-        let status = FeatureStatus::derive(ops);
-        match &status {
-            FeatureStatus::Degraded { missing } => {
-                // 2 уникальных id, дубль MediaGen схлопнут.
-                assert_eq!(missing.len(), 2, "status: {status:?}");
+        assert_eq!(FeatureStatus::derive(ops), FeatureStatus::Unavailable);
+    }
+
+    #[test]
+    fn mixed_same_id_available_and_unavailable_is_degraded() {
+        // Один id и доступен, и нет в разных записях: есть хотя бы одна
+        // доступная → Degraded, а не Unavailable.
+        let ops = [
+            cap_available(CapabilityId::MediaGen),
+            cap_unavailable(CapabilityId::MediaGen, "дубль"),
+        ];
+        assert_eq!(
+            FeatureStatus::derive(ops),
+            FeatureStatus::Degraded {
+                missing: vec![CapabilityId::MediaGen]
             }
-            other => panic!("ожидали Degraded, получено {other:?}"),
+        );
+    }
+
+    /// Полнота ALL: новые варианты enum обязаны попасть в список —
+    /// wildcard-arms нет, добавленный вариант сломает компиляцию теста.
+    #[test]
+    fn all_is_exhaustive() {
+        assert_eq!(CapabilityId::ALL.len(), 15);
+        for id in CapabilityId::ALL {
+            match id {
+                CapabilityId::LocalInference => {}
+                CapabilityId::NvmlGpu => {}
+                CapabilityId::Vulkan => {}
+                CapabilityId::Ffmpeg => {}
+                CapabilityId::Ytdlp => {}
+                CapabilityId::LibreOffice => {}
+                CapabilityId::NodeRuntime => {}
+                CapabilityId::CloudGateway => {}
+                CapabilityId::DenoRuntime => {}
+                CapabilityId::MeshGen => {}
+                CapabilityId::MediaGen => {}
+                CapabilityId::Rigging => {}
+                CapabilityId::Diag => {}
+                CapabilityId::Updater => {}
+                CapabilityId::ShellExec => {}
+            }
         }
+    }
+
+    #[test]
+    fn registry_builds_all_ids_and_get_never_misses() {
+        let reg = CapabilityRegistry::build(|id| match id {
+            CapabilityId::LibreOffice => cap_unavailable(CapabilityId::LibreOffice, "нет").1,
+            _ => Capability::Available,
+        });
+        assert_eq!(reg.iter().count(), CapabilityId::ALL.len());
+        assert_eq!(
+            reg.get(CapabilityId::LibreOffice),
+            &Capability::Unavailable {
+                reason: ReasonCode::NotInstalled,
+                hint: "нет".to_string()
+            }
+        );
+        assert_eq!(reg.get(CapabilityId::Ffmpeg), &Capability::Available);
+    }
+
+    #[test]
+    fn registry_status_of_derives_module_status() {
+        let reg = CapabilityRegistry::build(|id| match id {
+            CapabilityId::LibreOffice | CapabilityId::Ffmpeg => {
+                cap_unavailable(id, "нет").1
+            }
+            _ => Capability::Available,
+        });
+        // Обе недоступны → Unavailable целиком.
+        assert_eq!(
+            reg.status_of([CapabilityId::Ffmpeg, CapabilityId::LibreOffice]),
+            FeatureStatus::Unavailable
+        );
+        // Только одна → Degraded с точным списком.
+        assert_eq!(
+            reg.status_of([CapabilityId::Ffmpeg, CapabilityId::ShellExec]),
+            FeatureStatus::Degraded {
+                missing: vec![CapabilityId::Ffmpeg]
+            }
+        );
+        assert_eq!(reg.unavailable_ids().len(), 2);
     }
 }

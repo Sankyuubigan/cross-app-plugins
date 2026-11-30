@@ -50,6 +50,20 @@ pub fn kill_pid_tree(pid: u32) {
 
 /// Убить процесс по PID вместе со всем деревом потомков.
 ///
+/// Android/iOS: движки (llama-server/sd-server/trellis и т.п.) на мобильных
+/// платформах не спавнятся (PRP 261128_0153 C3/C4) — реестр ACTIVE_ENGINE_PIDS
+/// обязан быть пуст, kill-механик (taskkill/pkill) на платформе отсутствует.
+/// Функция существует ради контрактной полноты (kill_active_engines); любой
+/// вызов = аномалия состояния и логируется честно.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn kill_pid_tree(pid: u32) {
+    log::warn!(
+        "[proc-util] kill_pid_tree({pid}) на мобильной платформе: движки не спавнятся — вызов аномален"
+    );
+}
+
+/// Убить процесс по PID вместе со всем деревом потомков.
+///
 /// Настольный unix (pkill/kill). На Android/iOS выключен: cfg(unix) там
 /// ИСТИННО (проверено `rustc --print cfg`), и прежний гейт `not(windows)`
 /// активировал бы pkill-заглушку на мобилке.
@@ -59,13 +73,16 @@ pub fn kill_pid_tree(pid: u32) {
     let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
 }
 
-/// Убить непосредственного ребёнка вместе со всем его деревом.
+/// Убить непосредственного ребёнка вместе со всем его деревом и ДОЖИДАТЬСЯ
+/// его смерти (reap + гарантия, что движок отпустил файлы/порт — семантика
+/// speech-копии; повторный `wait` у каллеров безвреден, llama игнорирует).
 #[cfg(windows)]
 pub fn kill_process_tree(child: &mut std::process::Child) {
     let pid = child.id();
     kill_pid_tree(pid);
     // Fallback, если taskkill недоступен.
     let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Настольный unix: дерево через pkill.
@@ -75,6 +92,7 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
     kill_pid_tree(pid);
     // Fallback, если pkill недоступен.
     let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Android/iOS: userspace-убийства дерева нет (низкоуровневое гашение дерева —
@@ -82,6 +100,7 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(windows)]
@@ -101,6 +120,11 @@ mod kill_job {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct JobObjectBasicLimitInformation {
+        // Раскладка Win32 x64 (diagnostic probe 28.11.26: без двух i64-полей
+        // размер структуры 128 вместо 144 → SetInformationJobObject отказывает
+        // «Неверный дескриптор», kill-job молча не работает):
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
         limit_flags: DWORD,
         minimum_working_set_size: usize,
         maximum_working_set_size: usize,
@@ -133,6 +157,7 @@ mod kill_job {
     extern "system" {
         fn CreateJobObjectW(lp_attributes: *mut c_void, lp_name: *const u16) -> HANDLE;
         fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
+        fn TerminateJobObject(h_job: HANDLE, u_exit_code: DWORD) -> BOOL;
         fn SetInformationJobObject(
             h_job: HANDLE,
             info_class: u32,
@@ -175,10 +200,84 @@ mod kill_job {
         let handle = child.as_raw_handle() as HANDLE;
         unsafe { AssignProcessToJobObject(job, handle) };
     }
+
+    /// RAII-гард per-instance Job Object: ОС убивает всё назначенное дерево при
+    /// дропе хендла (`KILL_ON_JOB_CLOSE`). В отличие от общего kill-job
+    /// приложения выше, каждый [`JobGuard`] владеет СВОИМ job —
+    /// [`JobGuard::terminate`] гасит только назначенного в него ребёнка
+    /// (механика dialog/stt/tts speech-плагина).
+    pub struct JobGuard {
+        handle: HANDLE,
+    }
+
+    impl JobGuard {
+        /// Создаёт job с `KILL_ON_JOB_CLOSE` и назначает ребёнка. Best-effort:
+        /// неудача любого шага → `None`, тогда убийство остаётся за
+        /// [`kill_process_tree`](crate::kill_process_tree).
+        pub fn assign(child: &std::process::Child) -> Option<JobGuard> {
+            use std::os::windows::io::AsRawHandle;
+
+            let job = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as DWORD,
+                )
+            };
+            if ok == 0 {
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) } == 0 {
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            Some(JobGuard { handle: job })
+        }
+
+        /// Немедленно убивает всё дерево процессов в job.
+        pub fn terminate(&self) {
+            unsafe { TerminateJobObject(self.handle, 1) };
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    // Job-хендл — описатель ОС без разделяемого состояния: доступ сериализован
+    // владением (`Mutex<Option<JobGuard>>` у каллеров), terminate принимает
+    // только `&self` (TerminateJobObject потокобезопасен как системный вызов).
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
 }
 
 #[cfg(windows)]
-pub use kill_job::assign_child_to_kill_job;
+pub use kill_job::{assign_child_to_kill_job, JobGuard};
+
+#[cfg(not(windows))]
+pub struct JobGuard;
+
+#[cfg(not(windows))]
+impl JobGuard {
+    /// На non-Windows Job Object не применяется — зачистка только через
+    /// [`kill_process_tree`](crate::kill_process_tree).
+    pub fn assign(_child: &std::process::Child) -> Option<JobGuard> {
+        None
+    }
+
+    /// No-op на non-Windows.
+    pub fn terminate(&self) {}
+}
 
 #[cfg(not(windows))]
 pub fn assign_child_to_kill_job(_child: &std::process::Child) {}
@@ -195,5 +294,32 @@ mod tests {
         // Повторное снятие — no-op (не паникует).
         unregister_engine_pid(pid);
         kill_active_engines(); // пустой реестр — no-op
+    }
+
+    /// Behavioral-гейт JobGuard: terminate гасит живого ребёнка немедленно,
+    /// а не «когда-нибудь» (регресс «движок остался висеть» недопустим).
+    /// Ребёнок — одиночный процесс без потомков: внук, запущенный cmd-обёрткой
+    /// ДО assign, попадает в job не гарантированно (race спавна), а тест
+    /// обязан проверять детерминированно одно звено.
+    #[cfg(windows)]
+    #[test]
+    fn job_guard_terminates_child_tree() {
+        use std::os::windows::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn ping");
+        let guard = JobGuard::assign(&child).expect("job создан и назначен");
+        let t0 = std::time::Instant::now();
+        guard.terminate();
+        let status = child.wait().expect("wait");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "terminate обязан убить ребёнка немедленно"
+        );
+        assert!(!status.success(), "убитый процесс не завершается с кодом 0");
     }
 }

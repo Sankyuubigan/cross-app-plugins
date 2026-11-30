@@ -16,6 +16,7 @@
 //!   мостит в `plugin_log_collector::track_event`).
 
 pub mod analytics;
+pub mod budget;
 pub mod config;
 pub mod detokenizer;
 #[cfg(test)]

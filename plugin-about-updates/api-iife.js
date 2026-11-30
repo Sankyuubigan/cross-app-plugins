@@ -545,6 +545,7 @@
     }
     async render() {
       if (!this.root) return;
+      const mobile = typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
       this.root.innerHTML = `
       <style>
         :host { display: block; color: var(--text, #333); font-family: var(--font, system-ui, sans-serif); }
@@ -562,7 +563,7 @@
       </style>
       <div>
         <div><strong>\u0412\u0435\u0440\u0441\u0438\u044F:</strong> <span id="ver">\u2026</span></div>
-        <div class="row">
+        <div class="row" ${mobile ? "hidden" : ""}>
           <button id="check">\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F</button>
           <button id="install" class="primary" hidden>\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C</button>
           <button id="rollback">\u0418\u0441\u0442\u043E\u0440\u0438\u044F / \u043E\u0442\u043A\u0430\u0442</button>
@@ -722,7 +723,11 @@
     return invoke("plugin:about-updates|install_release", { downloadUrl, version });
   }
   async function getAppVersion() {
-    return invoke("plugin:about-updates|get_app_version");
+    try {
+      return await invoke("plugin:about-updates|get_app_version");
+    } catch {
+      return invoke("get_app_version");
+    }
   }
   async function getSupportUrl() {
     return invoke("plugin:about-updates|get_support_url");

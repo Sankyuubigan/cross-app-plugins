@@ -181,6 +181,7 @@ pub fn requires_driver_update(info: &GpuInfo) -> bool {
     info.has_nvidia && info.cuda_major > 0 && info.cuda_major < MIN_CUDA_MAJOR
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn detect_via_nvml() -> Result<GpuInfo, String> {
     let nvml = nvml_wrapper::Nvml::init().map_err(|e| format!("NVML init: {}", e))?;
     let device = nvml.device_by_index(0).map_err(|e| format!("NVML device: {}", e))?;
@@ -207,6 +208,14 @@ fn detect_via_nvml() -> Result<GpuInfo, String> {
         compute_major,
         compute_minor,
     })
+}
+
+/// Android/iOS: NVML на платформе не существует (PRP 261128_0153 C3) —
+/// честный Err, detect_gpu() падает дальше по цепочке (nvidia-smi и т.п.)
+/// и возвращает has_nvidia=false.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn detect_via_nvml() -> Result<GpuInfo, String> {
+    Err("NVML на Android/iOS отсутствует (нет NVIDIA-детекции)".to_string())
 }
 
 fn detect_via_nvidia_smi() -> Result<GpuInfo, String> {

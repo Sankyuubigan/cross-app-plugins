@@ -1,0 +1,24 @@
+[package]
+name = "updater-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Тонкий CLI-сайдкар обновлений: check/apply поверх about-updates-core (SSOT). Универсален по хостам — Godot-игра зовёт его из OS.create_process."
+license = "MIT"
+
+[dependencies]
+about-updates-core = { path = "../plugin-about-updates/core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+# Stderr-логгер CLI: причины отказов ядра (log::error!/warn! в about-updates-core)
+# обязаны доехать до лога игры — иначе хост видит только «проверка не удалась».
+log = { workspace = true }
+# HEAD-запрос размера релиз-ассета для --check --json (SSOT скачивания —
+# downloader-core внутри about-updates-core; здесь только Content-Length).
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls-native-roots",
+] }
+
+# [profile.release] ЗАПРЕЩЁН здесь: это воркспейс-член, Cargo игнорирует
+# не-корневые профили с warning'ом. strip/lto/codegen-units живут в корневом
+# Cargo.toml воркспейса.

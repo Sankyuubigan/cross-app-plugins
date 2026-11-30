@@ -43,6 +43,9 @@ impl Default for ImageRequestProfile {
 
 /// Compute capability GPU 0 через NVML: `Some((major, minor))`, `None` —
 /// NVML недоступен (CPU-машина / не-NVIDIA) или GPU не отвечает.
+/// На мобильных NVML нет — честный `None` (адъютант FP32-множителя просто
+/// не применяется, как на CPU-машине).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn gpu_compute_capability() -> Option<(u32, u32)> {
     let nvml = nvml_wrapper::Nvml::init().ok()?;
     let device = nvml.device_by_index(0).ok()?;
@@ -51,6 +54,11 @@ pub fn gpu_compute_capability() -> Option<(u32, u32)> {
         return None;
     }
     Some((cap.major as u32, cap.minor as u32))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn gpu_compute_capability() -> Option<(u32, u32)> {
+    None
 }
 
 /// Честный буфер от запроса (Баг C, 21.11.2026 — формула спеца, ответ
@@ -151,6 +159,9 @@ pub fn estimate_image_memory_mb_for(
     let min_mb = diffusion_bytes(entry) as f64 / MIB + buffers_mb + SAFETY_RESERVE_MB;
     let ram_need_mb = disk_mb + SAFETY_RESERVE_MB;
 
+    // NVML только вне мобильных (PRP A4.1): на мобильных замера нет —
+    // те же нули, что и у не-NVIDIA машины (проверка VRAM честно пропускается).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (vram_free_mb, vram_total_mb) = match nvml_wrapper::Nvml::init() {
         Ok(nvml) => match nvml.device_by_index(0).and_then(|d| d.memory_info()) {
             Ok(mem) => (
@@ -161,6 +172,8 @@ pub fn estimate_image_memory_mb_for(
         },
         Err(_) => (0.0, 0.0),
     };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (vram_free_mb, vram_total_mb) = (0.0, 0.0);
 
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();

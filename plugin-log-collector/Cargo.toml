@@ -11,7 +11,6 @@ readme = "docs/README.md"
 tauri = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-reqwest = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
@@ -20,6 +19,20 @@ tokio = { workspace = true }
 # Чистое ядро логгера (SSOT, без tauri): logger/path/flight/error_reporting
 # живут здесь; Tauri-плагин — фасад совместимости (emit-хук + команды).
 log-collector-core = { path = "core" }
+
+# reqwest TLS-бэкенд по целевой платформе (C3 PRP 261128_0153). Desktop —
+# workspace-декларация (native-tls → schannel, поведение без изменений);
+# Android/iOS — rustls (native-tls на мобилке тянет openssl-sys без NDK).
+# ВАЖНО: target-таблицы — последние в [dependencies]; голый ключ после них
+# TOML проглатывает внутрь таблицы (инцидент: log-collector-core исчез из
+# десктоп-графа).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+reqwest = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "stream", "multipart", "rustls-tls-native-roots",
+] }
 
 [dev-dependencies]
 tempfile = "3"

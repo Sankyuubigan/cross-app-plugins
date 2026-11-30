@@ -947,14 +947,17 @@ async fn long_stream_survives_without_total_request_timeout() {
 // ───────────────── ошибка «занято» внутри SSE-потока (26.11.2026) ─────────────────
 
 /// SSE-поток с кадром-ошибкой «апстрим занят» — ровно так отвечает
-/// 100milionseek (подтверждено дампом шлюза 26.11.2026): HTTP 200,
-/// `text/event-stream`, ошибка внутри потока.
+/// 100milionseek (подтверждено дампом шлюза 26–29.11.2026): HTTP 200,
+/// `text/event-stream`, ошибка внутри потока. Задержка перед кадром нужна,
+/// чтобы проверить: проба не сдаётся по тишине и дожидается busy-кадра.
 fn busy_sse_behavior() -> MockBehavior {
     MockBehavior {
         chat_status: 200,
         chat_content_type: "text/event-stream".into(),
+        chat_chunk_delay_ms: 100,
         chat_body: concat!(
             ": waiting for the model\n\n",
+            ": ping\n\n",
             "data: {\"error\":{\"message\":\"The service is busy right now. Please try again in a moment.\",",
             "\"type\":\"server_error\",\"code\":\"upstream_busy\"}}\n\n"
         )

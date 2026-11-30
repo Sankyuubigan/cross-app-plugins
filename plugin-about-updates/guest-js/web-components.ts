@@ -56,6 +56,10 @@ class AboutUpdatesPanel extends HTMLElement {
 
   private async render() {
     if (!this.root) return
+    // M3 (Android-port): на телефоне updater структурно недоступен —
+    // показываем только версию и «Поддержать автора», без мёртвых кнопок.
+    const mobile = typeof document !== 'undefined'
+      && document.body.classList.contains('platform-mobile')
     this.root.innerHTML = `
       <style>
         :host { display: block; color: var(--text, #333); font-family: var(--font, system-ui, sans-serif); }
@@ -73,7 +77,7 @@ class AboutUpdatesPanel extends HTMLElement {
       </style>
       <div>
         <div><strong>Версия:</strong> <span id="ver">…</span></div>
-        <div class="row">
+        <div class="row" ${mobile ? 'hidden' : ''}>
           <button id="check">Проверить обновления</button>
           <button id="install" class="primary" hidden>Обновить</button>
           <button id="rollback">История / откат</button>

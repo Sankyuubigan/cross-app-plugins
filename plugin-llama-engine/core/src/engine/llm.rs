@@ -331,6 +331,11 @@ impl LlamaEngine {
         let gpu_info = crate::engine::gpu_detector::detect_gpu();
         log_cb(format!("   GPU: {}", crate::engine::gpu_detector::describe_gpu(&gpu_info)));
 
+        // NVML-пробник — desktop-only (PRP 261128_0153 C3): NVML на Android/iOS
+        // не существует. На мобильных vram_before=0 — все VRAM-ветки ниже
+        // гейтятся `vram_before > 0` и структурно не выполняются (GPU-движок
+        // на платформе отсутствует, use_gpu=false).
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let vram_before = match nvml_wrapper::Nvml::init() {
             Ok(nvml) => {
                 match nvml.device_by_index(0) {
@@ -355,6 +360,8 @@ impl LlamaEngine {
                 0
             }
         };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let vram_before: u64 = 0;
 
         let model_size_mb = std::fs::metadata(model_path).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
         log_cb(format!("💽 Файл модели: ~{:.1} МБ.", model_size_mb));
@@ -606,6 +613,10 @@ impl LlamaEngine {
         // 0 = GPU нет / память не читается: VRAM-сторона потолка не ограничивает.
         let mut preflight_free_vram_mb: f64 = 0.0;
         if use_gpu && vram_before > 0 {
+            // NVML-пробник — desktop-only (PRP 261128_0153 C3): NVML на
+            // Android/iOS не существует; на мобильных use_gpu=false и
+            // vram_before=0 — вся ветка недостижима структурно.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Ok(nvml) = nvml_wrapper::Nvml::init() {
                 if let Ok(device) = nvml.device_by_index(0) {
                     if let Ok(mem) = device.memory_info() {
@@ -1336,11 +1347,16 @@ impl LlamaEngine {
         // Порог «>100 МБ» сам по себе врёт (буферы CUDA ~400 МБ даже при ngl=0) —
         // сравниваем с долей весов, которую должны были загрузить в VRAM.
         if vram_before > 0 {
+            // NVML-пробник — desktop-only (PRP 261128_0153 C3): на мобильных
+            // vram_before=0 → ветка недостижима, vram_after=0 (замера нет).
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let vram_after = nvml_wrapper::Nvml::init().ok().and_then(|nvml| {
                 nvml.device_by_index(0)
                     .ok()
                     .and_then(|device| device.memory_info().ok().map(|mem| mem.used))
             }).unwrap_or(0);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let vram_after: u64 = 0;
 
             let diff = vram_after as i64 - vram_before as i64;
             let est = crate::engine::vram_estimate::estimate_vram_with_spec(&model_path, global_ctx_limit, &kv_spec);
@@ -2664,6 +2680,7 @@ impl LlamaEngine {
     /// Максимальное число GPU-слоёв, помещающихся в свободную VRAM СЕЙЧАС
     /// (единая формула vram_estimate + KV-spec источника). None — NVML недоступен
     /// или нет контекста.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn fitting_ngl_from_current_vram(&self) -> Option<u32> {
         let ctx = self.respawn_ctx.as_deref()?;
         let nvml = nvml_wrapper::Nvml::init().ok()?;
@@ -2678,6 +2695,14 @@ impl LlamaEngine {
             crate::engine::vram_estimate::vram_reserve_mb(), // WDDM-запас (B2)
             1.25,
         ))
+    }
+
+    /// Android/iOS: NVML на платформе не существует (PRP 261128_0153 C3) —
+    /// замер недоступен, честный None (движок на мобильных не спавнится,
+    /// step-up/respawn недостижимы).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn fitting_ngl_from_current_vram(&self) -> Option<u32> {
+        None
     }
 
     /// Освобождает VRAM перед тяжёлым внешним вычислением (image-движок):
@@ -3313,7 +3338,7 @@ struct ChatCompletionEvent {
     timings: Option<Timings>,
 }
 
-/// Объединение стоп-слов: статический список + стоп-слова формата промпта
+/// Объединение стоп-слов: статический список + стоп-слова формата промпта.
 pub(crate) fn merged_stop_words(format_words: &[&'static str]) -> Vec<String> {
     let mut stops: Vec<String> = DEFAULT_STOP_WORDS.iter().map(|s| s.to_string()).collect();
     for w in format_words {
@@ -3667,6 +3692,7 @@ fn vram_peak_mb_from_error(text: &str) -> Option<f64> {
 }
 
 /// (total, free) VRAM в МБ по NVML. None — NVML недоступен.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn current_vram_total_free_mb() -> Option<(f64, f64)> {
     let nvml = nvml_wrapper::Nvml::init().ok()?;
     let device = nvml.device_by_index(0).ok()?;
@@ -3675,6 +3701,13 @@ fn current_vram_total_free_mb() -> Option<(f64, f64)> {
         mem.total as f64 / (1024.0 * 1024.0),
         mem.free as f64 / (1024.0 * 1024.0),
     ))
+}
+
+/// Android/iOS: NVML на платформе не существует (PRP 261128_0153 C3) —
+/// честный None («замер недоступен»), потребители отрабатывают None.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn current_vram_total_free_mb() -> Option<(f64, f64)> {
+    None
 }
 
 /// Возвращает понятную формулировку ошибки, если llama-server реально упал

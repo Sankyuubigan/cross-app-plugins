@@ -504,10 +504,18 @@
   };
   var NATIVE_GATEWAY = "gateway";
   var isNativeGateway = (r) => r === NATIVE_GATEWAY;
+  function visibleRouterIds() {
+    const mobile = typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
+    const ids = ROUTER_IDS.filter((id) => !(mobile && !isNativeGateway(id)));
+    return ids.length ? ids : [NATIVE_GATEWAY];
+  }
+  function defaultRouterId() {
+    return visibleRouterIds()[0];
+  }
   var CloudRoutersPanel = class extends HTMLElement {
     constructor() {
       super();
-      this.router = "9router";
+      this.router = defaultRouterId();
       this.states = /* @__PURE__ */ new Map();
       this.combosByRouter = /* @__PURE__ */ new Map();
       this.offProgress = null;
@@ -890,6 +898,7 @@
       this.render();
     }
     switchRouter(router) {
+      if (!visibleRouterIds().includes(router)) return;
       if (router === this.router) return;
       this.disarmReinstallArm();
       this.router = router;
@@ -973,7 +982,7 @@
 
       <!-- \u0422\u0430\u0431\u044B -->
       <div class="tabs-nav">
-        ${ROUTER_IDS.map(
+        ${visibleRouterIds().map(
         (id) => `<button class="${this.router === id ? "active" : ""}" data-router="${id}">${ROUTER_LABELS[id]}</button>`
       ).join("")}
       </div>

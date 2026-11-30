@@ -42,9 +42,31 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// «если апстрим замолчал дольше 180 секунд — считаем его мёртвым».
 pub const READ_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Режим работы шлюза (G2, PRP Android-gateway).
+///
+/// Режим — часть состояния, а не флаг в аргументах: от него зависит право
+/// обработчиков завершать процесс. `Standalone` — отдельный бинарь (desktop),
+/// `Embedded` — сервер внутри процесса хоста (Android), где `process::exit`
+/// убил бы всё приложение.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessMode {
+    /// Отдельный процесс: `/api/restart` и `/api/shutdown` вправе его завершить.
+    Standalone,
+    /// Внутри процесса хоста: завершение процесса запрещено конструктивно.
+    Embedded,
+}
+
+impl ProcessMode {
+    /// Вправе ли обработчик завершить процесс.
+    pub fn may_exit_process(self) -> bool {
+        matches!(self, ProcessMode::Standalone)
+    }
+}
+
 /// Внутреннее состояние. `AppState` — клоновая обёртка над `Arc` на него.
 struct Inner {
     data_dir: PathBuf,
+    mode: ProcessMode,
     config: RwLock<GatewayConfig>,
     /// Сериализует read-modify-write конфигурации.
     write_lock: Mutex<()>,
@@ -67,8 +89,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Создать состояние и загрузить конфигурацию с диска.
+    /// Создать состояние для отдельного процесса (desktop-бинарь).
     pub fn new(data_dir: &Path) -> Result<Self, String> {
+        Self::with_mode(data_dir, ProcessMode::Standalone)
+    }
+
+    /// Создать состояние с явным режимом (G2, PRP Android-gateway).
+    pub fn with_mode(data_dir: &Path, mode: ProcessMode) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("Не удалось создать каталог данных {}: {}", data_dir.display(), e))?;
         let config = core_store::load(data_dir);
@@ -86,6 +113,7 @@ impl AppState {
         Ok(Self {
             inner: Arc::new(Inner {
                 data_dir: data_dir.to_path_buf(),
+                mode,
                 config: RwLock::new(config),
                 write_lock: Mutex::new(()),
                 rotation: KeyRotation::new(),
@@ -97,6 +125,11 @@ impl AppState {
                 started_at: Instant::now(),
             }),
         })
+    }
+
+    /// Режим работы шлюза.
+    pub fn mode(&self) -> ProcessMode {
+        self.inner.mode
     }
 
     pub fn data_dir(&self) -> &Path {

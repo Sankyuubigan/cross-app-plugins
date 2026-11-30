@@ -442,3 +442,29 @@ textarea { font-family: var(--mono); resize: vertical; }
 
 .gw-problems { border-color: var(--danger); }
 .gw-problems h3 { color: var(--danger); }
+
+/* ── Мобильный адаптив (D3, PRP 261128_0153 King Orch) ──────────────────
+ * Дашборд открывается в WebView телефона и в iframe хоста. На узком экране:
+ * вкладки прокручиваются по горизонтали (их 5+, перенос ломал бы порядок),
+ * поля не тянутся фиксированными ширинами, метки gw-kv не отжимают значение.
+ */
+@media (max-width: 560px) {
+  body { padding: 0 10px 28px; }
+  .gw-top { padding: 10px 0 8px; }
+  h1 { font-size: 15px; }
+  .gw-tabs {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
+  .gw-tabs::-webkit-scrollbar { display: none; }
+  .gw-tabs button { padding: 7px 10px; flex: 0 0 auto; }
+  .gw-kv { flex-direction: column; gap: 1px; }
+  .gw-kv span { min-width: 0; }
+  #models-search { flex: 1 1 auto; width: 100%; }
+  .gw-combo-member select { min-width: 0; flex: 1 1 auto; }
+  .gw-toast { left: 10px; right: 10px; max-width: none; }
+  .gw-modal { max-width: none; }
+  .gw-page > .gw-cards { gap: 8px; }
+}

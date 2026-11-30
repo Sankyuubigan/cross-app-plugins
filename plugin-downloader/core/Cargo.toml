@@ -12,6 +12,10 @@ log = { workspace = true }
 tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 futures-util = "0.3"
+# libcurl — C-деп (curl-sys/openssl-sys не собираются под Android, PRP 261128_0153
+# C3): уровень 2 цепочки скачивания desktop-only, мобильная цепочка — reqwest-only
+# (§00.2: мобильный отказ = структурный, фолбэки 2-6 на платформе не существуют).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 curl = "0.4"
 
 [lib]

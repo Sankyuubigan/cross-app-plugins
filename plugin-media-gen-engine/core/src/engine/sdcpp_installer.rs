@@ -142,6 +142,8 @@ pub fn select_variant() -> String {
 }
 
 /// Мажорная версия CUDA-драйвера через NVML (None — нет NVIDIA/драйвера).
+/// На мобильных NVML нет — честный None (select_variant уходит в CPU-вариант).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn detect_cuda_major() -> Option<u32> {
     let nvml = nvml_wrapper::Nvml::init().ok()?;
     let ver: u32 = nvml.sys_cuda_driver_version().ok()?.try_into().ok()?;
@@ -149,6 +151,11 @@ fn detect_cuda_major() -> Option<u32> {
         return None;
     }
     Some(ver / 1000)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn detect_cuda_major() -> Option<u32> {
+    None
 }
 
 /// Итоговый вариант по предпочтению юзера: "auto"/None → подбор по GPU,

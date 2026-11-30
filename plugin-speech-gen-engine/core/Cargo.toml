@@ -45,6 +45,11 @@ windows = { workspace = true }
 # Логи: через log! макросы в единый кастомный log::Log логгер хоста (core rules §2.5)
 log = { workspace = true }
 
+# SSOT жизненного цикла процессов движков (PRP 261128_0153 A3.3): kill_process_tree
+# (+wait), per-instance JobGuard. Своя копия process_util заменена реэкспортом;
+# осталась только crispasr-специфика engine_running.
+engine-proc-util = { path = "../../engine-proc-util" }
+
 # Сохранение озвучки в MP3 (tts_save_mp3). Pure Rust, ноль зависимостей,
 # без build.rs — сборка хоста не компилирует C++.
 rusty_mp3 = { workspace = true }

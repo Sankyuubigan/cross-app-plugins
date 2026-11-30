@@ -8,12 +8,15 @@
 //! - [`budget`] — MemoryBudget / MemoryKind (факт памяти, не оценка).
 //! - [`path`] — PathLayout / ArtifactKind / LayoutMode (замена current_exe-сайтов).
 //! - [`desktop`] — DesktopPathLayout (Win Portable/Standard, Linux XDG).
+//! - [`android`] — AndroidPathLayout (песочница filesDir/cacheDir, PRP §C5).
 
+pub mod android;
 pub mod budget;
 pub mod capability;
 pub mod desktop;
 pub mod path;
 
+pub use android::AndroidPathLayout;
 pub use budget::{MemoryBudget, MemoryKind};
 pub use capability::{Capability, CapabilityId, FeatureStatus, ReasonCode};
 pub use desktop::DesktopPathLayout;

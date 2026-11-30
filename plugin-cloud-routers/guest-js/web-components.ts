@@ -464,13 +464,30 @@ const ROUTER_LABELS: Record<RouterId, string> = {
 const NATIVE_GATEWAY: RouterId = 'gateway'
 const isNativeGateway = (r: RouterId): boolean => r === NATIVE_GATEWAY
 
+/**
+ * 9Router требует node.exe — на Android его нет (G5 PRP Android-gateway).
+ * Хост ставит `body.platform-mobile` до первого рендера; плагин не должен
+ * знать про хостовые capability-снимки, поэтому маркер — единый SSOT.
+ * Возвращаем хотя бы один роутер: пустой массив сломал бы панель.
+ */
+function visibleRouterIds(): readonly RouterId[] {
+  const mobile = typeof document !== 'undefined'
+    && document.body.classList.contains('platform-mobile')
+  const ids = ROUTER_IDS.filter((id) => !(mobile && !isNativeGateway(id)))
+  return ids.length ? ids : [NATIVE_GATEWAY]
+}
+
+function defaultRouterId(): RouterId {
+  return visibleRouterIds()[0]
+}
+
 type RouterState =
   | { kind: 'loading' }
   | { kind: 'error'; message: string }
   | { kind: 'ready'; status: RouterStatus }
 
 export class CloudRoutersPanel extends HTMLElement {
-  private router: RouterId = '9router'
+  private router: RouterId = defaultRouterId()
   private states = new Map<RouterId, RouterState>()
   private combosByRouter = new Map<RouterId, ComboInfo[]>()
   private offProgress: (() => void) | null = null
@@ -928,6 +945,9 @@ export class CloudRoutersPanel extends HTMLElement {
   }
 
   private switchRouter(router: RouterId) {
+    // Скрытый на mobile роутер не должен активироваться stale-событием
+    // (например, поздно пришедшим кликом по уже перерисованной вкладке).
+    if (!visibleRouterIds().includes(router)) return
     if (router === this.router) return
     this.disarmReinstallArm()
     this.router = router
@@ -1033,7 +1053,7 @@ export class CloudRoutersPanel extends HTMLElement {
 
       <!-- Табы -->
       <div class="tabs-nav">
-        ${ROUTER_IDS.map(
+        ${visibleRouterIds().map(
       (id) => `<button class="${this.router === id ? 'active' : ''}" data-router="${id}">${ROUTER_LABELS[id]}</button>`,
     ).join('')}
       </div>

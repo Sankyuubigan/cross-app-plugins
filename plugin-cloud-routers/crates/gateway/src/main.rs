@@ -4,8 +4,15 @@
 //!
 //! Шлюз обслуживает внешние IDE (Cursor, Cline, Roo Code, Aider) по протоколу
 //! OpenAI. Он должен **переживать закрытие приложения-хоста**: пользователь
-//! держит открытым только IDE, а хост — свёрнутым или уже закрытым. Если бы
-//! сервер жил внутри Tauri-приложения, закрытие окна убивало бы инференс.
+//! держит открытым только IDE, а хост — свёрнутым или уже закрытым.
+//!
+//! ## Где логика
+//!
+//! Вся серверная часть (маршруты, прокси, ротация ключей, админка) живёт в lib
+//! этого же крейта (`src/lib.rs`) — её использует и embedded-режим на мобильных
+//! ОС. Здесь остаётся только то, что относится к **отдельному процессу**:
+//! аргументы командной строки, лог-фасад, запись `server.json` и ожидание
+//! сигналов остановки.
 //!
 //! ## Запуск
 //!
@@ -23,33 +30,11 @@
 //! шлюз жив и не запускает второй. Поэтому запись удаляется на любом выходе:
 //! оставленная запись сделала бы статус неверным.
 
-mod admin;
-mod app;
-mod bodydump;
-mod combos_admin;
-mod eventstream;
-mod key_check;
-mod kiro_oauth;
-mod kiro_stream;
-mod logbuf;
-mod neterr;
-mod openrouter_check;
-mod protocol;
-mod protocol_kiro;
-mod proxy;
-mod relay;
-mod relay_cf;
-mod respawn;
-mod server;
-mod streamprobe;
-mod upstream;
-
-#[cfg(test)]
-mod integration_tests;
-
 use std::path::PathBuf;
 
 use cloud_routers_core::store as core_store;
+use cloud_routers_gateway::app::{AppState, ProcessMode};
+use cloud_routers_gateway::{respawn, server};
 
 /// Разобранные аргументы командной строки.
 #[derive(Debug, PartialEq)]
@@ -117,7 +102,7 @@ fn print_help() {
 
 /// Минимальный log-фасад: warn/error уходят в stderr.
 ///
-/// До 22.10.2026 фасада не было вовсе, и `log::error!` (например, причина
+/// До 22.10.2026 фасада не было вовсе, и `log::error!` (например причина
 /// провала sync каталога в admin.rs) не попадал **никуда**: gateway.log
 /// содержал только строку запуска, а пользователь видел пустой журнал и
 /// сломанный каталог. stdout/stderr перенаправляются плагином в gateway.log
@@ -156,8 +141,13 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args = parse_args()?;
-    std::fs::create_dir_all(&args.data_dir)
-        .map_err(|e| format!("Не удалось создать каталог данных {}: {}", args.data_dir.display(), e))?;
+    std::fs::create_dir_all(&args.data_dir).map_err(|e| {
+        format!(
+            "Не удалось создать каталог данных {}: {}",
+            args.data_dir.display(),
+            e
+        )
+    })?;
 
     let mut config = core_store::load(&args.data_dir);
     if let Some(p) = args.port_override {
@@ -179,12 +169,18 @@ async fn run() -> Result<(), String> {
 
     // Слушатель с повтором: при самоперезапуске порт ещё занят старым
     // экземпляром, и падать здесь означало бы «шлюз не запустился».
-    let listener = respawn::bind_with_retry(format!("{}:{}", host, port).parse().map_err(|e| {
-        format!("Неверный адрес «{}:{}»: {}", host, port, e)
-    })?)?;
+    let listener = respawn::bind_with_retry(
+        format!("{}:{}", host, port)
+            .parse()
+            .map_err(|e| format!("Неверный адрес «{}:{}»: {}", host, port, e))?,
+    )?;
 
-    let state = app::AppState::new(&args.data_dir)?;
-    let addr = listener.local_addr().map_err(|e| format!("Не удалось определить адрес: {}", e))?;
+    // Standalone — единственный режим, в котором /api/restart и /api/shutdown
+    // вправе завершать процесс.
+    let state = AppState::with_mode(&args.data_dir, ProcessMode::Standalone)?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("Не удалось определить адрес: {}", e))?;
     let effective_port = addr.port();
 
     core_store::write_server_record(
@@ -228,13 +224,12 @@ async fn run() -> Result<(), String> {
 /// На Windows `ctrl_c` не срабатывает, если процесс запущен без консоли
 /// (именно так его запускает плагин) — поэтому дополнительно ловим
 /// `CTRL_CLOSE_EVENT`/`CTRL_BREAK_EVENT` через консольные обработчики.
-/// Второй сигнал принудительно завершает процесс: пользователь не должен
-/// ждать, а мы не должны блокировать закрытие приложения-хоста.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
 
+    #[cfg(windows)]
     let ctrl_break = async {
         match tokio::signal::windows::ctrl_break() {
             Ok(mut stream) => {
@@ -247,7 +242,10 @@ async fn shutdown_signal() {
             }
         }
     };
+    #[cfg(not(windows))]
+    let ctrl_break = std::future::pending::<()>();
 
+    #[cfg(windows)]
     let ctrl_close = async {
         match tokio::signal::windows::ctrl_close() {
             Ok(mut stream) => {
@@ -259,6 +257,8 @@ async fn shutdown_signal() {
             }
         }
     };
+    #[cfg(not(windows))]
+    let ctrl_close = std::future::pending::<()>();
 
     tokio::select! {
         _ = ctrl_c => {}

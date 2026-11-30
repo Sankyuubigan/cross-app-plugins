@@ -27,6 +27,9 @@
 pub mod api;
 pub mod chain;
 pub mod chrome_cdp;
+// libcurl (уровень 2) — C-деп, desktop-only (PRP 261128_0153 C3): на Android/iOS
+// цепочка = reqwest-only с честным Err (chain.rs).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod curl_dl;
 pub mod process_dl;
 pub mod progress;
