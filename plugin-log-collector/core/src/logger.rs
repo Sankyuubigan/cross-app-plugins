@@ -286,12 +286,29 @@ fn is_noisy_walk_debug(metadata: &Metadata) -> bool {
         .any(|prefix| metadata.target().starts_with(prefix))
 }
 
+/// Таргеты GPUI: DEBUG `Sending a11y tree update: N nodes` пишется каждый
+/// кадр при активном accessibility-клиенте (инцидент 30.11.26 — файл лога
+/// заполнился тысячами одинаковых строк, полезные записи утонули). INFO/
+/// WARN/ERROR GPUI проходят: активация accessibility и реальные сбои окна
+/// остаются в логе.
+const NOISY_GPUI_DEBUG_TARGET_PREFIXES: [&str; 1] = ["gpui"];
+
+fn is_noisy_gpui_debug(metadata: &Metadata) -> bool {
+    if !matches!(metadata.level(), Level::Debug | Level::Trace) {
+        return false;
+    }
+    NOISY_GPUI_DEBUG_TARGET_PREFIXES
+        .iter()
+        .any(|prefix| metadata.target().starts_with(prefix))
+}
+
 /// Итоговое решение «пишем ли запись». Единая точка для `log()` и `enabled()`.
 fn writes(record: &Record) -> bool {
     !is_noisy_http_debug(record.metadata())
         && !is_noisy_browser_info(record.metadata())
         && !is_noisy_gpu_debug(record.metadata())
         && !is_noisy_walk_debug(record.metadata())
+        && !is_noisy_gpui_debug(record.metadata())
 }
 
 /// ERROR-записи зеркала шлюза cloud-routers — это внешние события шлюза,
@@ -309,6 +326,7 @@ impl Log for AppLogger {
             && !is_noisy_browser_info(metadata)
             && !is_noisy_gpu_debug(metadata)
             && !is_noisy_walk_debug(metadata)
+            && !is_noisy_gpui_debug(metadata)
     }
 
     fn log(&self, record: &Record) {
@@ -656,6 +674,23 @@ mod tests {
         assert!(logger.enabled(&make(Level::Error, "ignore")));
         // Префикс должен совпасть С НАЧАЛА: «signature» — не шум.
         assert!(logger.enabled(&make(Level::Debug, "signature")));
+    }
+
+    #[test]
+    fn noisy_gpui_debug_is_filtered_but_info_passes() {
+        fn make(level: Level, target: &str) -> Metadata<'_> {
+            Metadata::builder().level(level).target(target).build()
+        }
+        let logger = AppLogger;
+        // a11y-шум GPUI на DEBUG/TRACE — заглушён (инцидент 30.11.26).
+        assert!(!logger.enabled(&make(Level::Debug, "gpui::window")));
+        assert!(!logger.enabled(&make(Level::Trace, "gpui_windows::platform")));
+        // INFO о доступности и реальные сбои на WARN/ERROR — проходят.
+        assert!(logger.enabled(&make(Level::Info, "gpui::window")));
+        assert!(logger.enabled(&make(Level::Warn, "gpui::window")));
+        assert!(logger.enabled(&make(Level::Error, "gpui_windows::platform")));
+        // Префикс должен совпасть С НАЧАЛА: «quant_gpui» — не шум.
+        assert!(logger.enabled(&make(Level::Debug, "quant_gpui::app")));
     }
 
     #[test]
