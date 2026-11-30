@@ -628,6 +628,10 @@ async fn route_provider(
                                 prefix,
                                 rest,
                                 Some(dump_ctx),
+                                Some((
+                                    provider.protocol,
+                                    std::sync::Arc::from(provider.busy_error_codes.clone()),
+                                )),
                             )
                         }
                         crate::streamprobe::ProbeOutcome::Broken(e) => {
@@ -712,6 +716,10 @@ async fn route_provider(
                                     prefix,
                                     rest,
                                     Some(dump_ctx),
+                                    Some((
+                                        provider.protocol,
+                                        std::sync::Arc::from(provider.busy_error_codes.clone()),
+                                    )),
                                 ),
                             }
                         }
@@ -896,12 +904,23 @@ fn build_stream_passthrough<S>(
     prefix: Bytes,
     rest: S,
     dump: Option<crate::bodydump::DumpCtx>,
+    rewriter: Option<(
+        cloud_routers_core::protocol::VendorProtocol,
+        std::sync::Arc<[String]>,
+    )>,
 ) -> Passthrough
 where
-    S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
 {
     let stream = futures_util::stream::iter(std::iter::once(Ok::<Bytes, reqwest::Error>(prefix)))
         .chain(rest);
+    let stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        match rewriter {
+            Some((protocol, busy_extra)) => Box::pin(
+                crate::streamrewrite::StreamFrameRewriter::new(stream, protocol, busy_extra),
+            ),
+            None => Box::pin(stream),
+        };
     let body = match dump {
         Some(ctx) => {
             Body::from_stream(crate::bodydump::TeeBody::new(stream, status.as_u16(), ctx))

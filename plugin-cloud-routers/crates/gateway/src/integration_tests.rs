@@ -968,6 +968,27 @@ fn busy_sse_behavior() -> MockBehavior {
     }
 }
 
+/// Поздний отказ того же провайдера: сначала валидный контент, затем кадр
+/// `upstream_error`. HTTP 200 уже отдан, поэтому клиент должен увидеть не
+/// неизвестный код, а переписанный ретраибельный `rate_limit_error`.
+fn late_upstream_error_sse_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_chunk_delay_ms: 100,
+        chat_body: concat!(
+            ": waiting for the model\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"The model failed to answer. Try again; failed requests are not counted.\",",
+            "\"type\":\"server_error\",\"code\":\"upstream_error\"}}\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
 /// Здоровый SSE-поток с одним токеном и завершением.
 fn ok_sse_behavior() -> MockBehavior {
     MockBehavior {
@@ -1032,6 +1053,30 @@ async fn all_keys_busy_returns_429_with_original_code() {
     assert!(text.contains("upstream_busy"), "исходный код не теряется: {text}");
     assert!(text.contains("The service is busy"), "текст апстрима сохранён: {text}");
     assert_eq!(mock.chat_count(), 2, "оба ключа должны были попробоваться");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn late_upstream_error_frame_is_rewritten_to_retryable_code() {
+    // Живой случай 30.11.2026: заголовки 200 уже отданы, поэтому заменить
+    // статус на 429 нельзя. Кадр отказа переписывается в `rate_limit_error` —
+    // ZCode знает этот код как retryable:true.
+    let (base, mock) = start_mock(late_upstream_error_sse_behavior()).await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK, "заголовки уже отданы как HTTP 200");
+    let text = body_string(r).await;
+    assert!(text.contains("\"content\":\"ok\""), "контент до ошибки сохранён: {text}");
+    assert!(text.contains("rate_limit_error"), "код переписан: {text}");
+    assert!(!text.contains("\"code\":\"upstream_error\""), "неизвестный код не ушёл: {text}");
+    assert!(text.contains("исходный код upstream_error"), "диагностика сохранена: {text}");
+    assert_eq!(mock.chat_count(), 1, "ретраев по ключам нет: поток уже отдан");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

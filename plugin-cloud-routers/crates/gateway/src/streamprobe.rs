@@ -197,7 +197,7 @@ where
 /// Кадр SSE заканчивается пустой строкой: `\n\n` либо `\r\n\r\n`. Смешанные
 /// окончания (`\r\n\n`) тоже считаются разделителем — так велит спецификация
 /// SSE, а апстримы не обязаны быть аккуратными.
-fn frame_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn frame_end(buf: &[u8]) -> Option<usize> {
     let mut line_start = 0usize;
     let mut i = 0usize;
     while i < buf.len() {

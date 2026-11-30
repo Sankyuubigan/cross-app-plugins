@@ -87,12 +87,18 @@ pub const BUSY_COOLDOWN: Duration = Duration::from_secs(5);
 ///   у OpenAI-совместимых прокси;
 /// - `overloaded_error` / `engine_overloaded_error` — формы Anthropic-style,
 ///   уже известные клиентам ZCode как ретраибельные.
+/// - `upstream_stream_error` — обрыв генерации «The model failed mid-stream»
+///   от того же провайдера: приходит кадром после начала потока.
+/// - `upstream_error` — его же ответ «The model failed to answer. Try again;
+///   failed requests are not counted» (живой случай 30.11.2026).
 pub const BUSY_PROVIDER_CODES: &[&str] = &[
     "upstream_busy",
     "service_busy",
     "upstream_overloaded",
     "overloaded_error",
     "engine_overloaded_error",
+    "upstream_stream_error",
+    "upstream_error",
 ];
 
 /// Классифицировать код ошибки из тела ответа как «апстрим занят».
@@ -404,8 +410,10 @@ mod tests {
                 "краевые пробелы {code}"
             );
         }
-        // Живой код из дампов 26.11.2026 обязан быть в таблице.
+        // Живые коды из дампов 26–30.11.2026 обязаны быть в таблице.
         assert_eq!(busy_kind_for_code("upstream_busy", &[]), Some(FailureKind::Busy));
+        assert_eq!(busy_kind_for_code("upstream_stream_error", &[]), Some(FailureKind::Busy));
+        assert_eq!(busy_kind_for_code("upstream_error", &[]), Some(FailureKind::Busy));
     }
 
     #[test]

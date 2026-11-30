@@ -40,6 +40,7 @@ pub mod respawn;
 pub mod runner;
 pub mod server;
 pub mod streamprobe;
+pub mod streamrewrite;
 pub mod upstream;
 
 #[cfg(test)]
