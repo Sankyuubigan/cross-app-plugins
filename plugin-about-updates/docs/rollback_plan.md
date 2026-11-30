@@ -46,7 +46,7 @@ cmd /c "start \"\" /wait \"<installer>\" /S & start \"\" \"<app.exe>\""
 **Правильный запуск** (`installer::nsis_launch_plan` + `installer::spawn_installer`):
 
 ```
-<installer>.exe /P /UPDATE /R
+<installer>.exe /P /UPDATE /R /D=<каталог запущенной копии>
 ```
 
 | Флаг | Что делает в шаблоне `installer.nsi` |
@@ -54,6 +54,7 @@ cmd /c "start \"\" /wait \"<installer>\" /S & start \"\" \"<app.exe>\""
 | `/P` | passive: окно прогресса, авто-убийство ещё живой копии приложения, **видимые** ошибки (в `/S` неудачное убийство заканчивается тихим `Abort`) |
 | `/UPDATE` | установка поверх: без uninstall-диалога и без удаления данных приложения |
 | `/R` | `.onInstSuccess` → `nsis_tauri_utils::RunAsUser "$INSTDIR\<app>.exe"` — **инсталлер сам перезапускает приложение** |
+| `/D=` | явный `$INSTDIR` = каталог запущенной копии. Без него шаблон берёт путь из реестра (`RestorePreviousInstallLocation` → `MANUPRODUCTKEY`), и при запуске из standalone-копии обновляется другая папка, а ярлык продолжает стартовать старую версию (инцидент 29.11.2026). NSIS требует `/D` **последним и без кавычек** — поэтому он передаётся через `CommandExt::raw_arg`, а не через `args` |
 
 Приложение закрывается через `app.exit(0)` (штатный выход: `ExitRequested` → убийство
 движков, flush отчётов, строка «Приложение закрыто» в логе). Эталон — официальный

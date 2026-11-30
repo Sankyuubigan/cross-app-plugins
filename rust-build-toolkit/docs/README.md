@@ -49,6 +49,7 @@
    - `crateDir` — каталог крейта (где `Cargo.toml` с `[package]`). Дефолт: `src-tauri` для tauri; для cargo — автодетект (корень проекта или `src/`). Задавайте явно для нестандартной раскладки (воркспейс).
    - `signing.*` — переопределение пути ключа/пароля подписи (подробнее → `docs/build_release_rules.md` §3.1).
    - `syncPackageJsonVersion` — синхронизировать версию и в `package.json` (дефолт `false`; актуально только для tauri).
+   - `gatewayWorkspaceDir` / `gatewayCrateDir` (opt-in, 30.11.2026) — сборка `cloud-routers-gateway`. Пути относительно `projectRoot`; при наличии первого ключа toolkit собирает gateway в `prep()` **после** бампа версии и передаёт её как `GATEWAY_HOST_VERSION`. Версия бинаря = `<YY.M.P>+<hash8 исходников gateway+core>` (build.rs крейта). Без ключей проект ведёт себя как раньше — шаг целиком пропускается.
 4. **Запускай всё через `.bat`** (они инициализируют MSVC: vswhere → vcvarsall x64), либо:
    ```powershell
    node <toolkit>\cli.cjs doctor --project "D:\Projects\<my_app>"
@@ -90,7 +91,8 @@
   `[workspace.package]` корня; для нестандартной раскладки задайте `"crateDir"` в конфиге).
 - **Updater (клиентская часть)** — СУЩЕСТВУЮЩИЙ крейт `cross-app-plugins/plugin-about-updates/core`
   (about-updates-core, без Tauri: version compare, minisign verify + tauri base64-обёртка,
-  latest.json→GitHub API fallback, NSIS-установка `["/P","/UPDATE","/R"]`, install report/
+  latest.json→GitHub API fallback, NSIS-установка `["/P","/UPDATE","/R"]` + `/D=<каталог
+  запущенной копии>` (raw-аргумент, чтобы не ставить в реестровый InstallLocation), install report/
   rollback; для Tauri-хостов — фасад plugin-about-updates с web-компонентами UI).
   Серверная часть — тулкит (`release`/`latest.json`), формат манифеста и подписей без
   изменений. Отдельный updater-крейт НЕ создаётся (инцидент 16.11.26: дубль

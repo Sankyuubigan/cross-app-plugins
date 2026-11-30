@@ -38,7 +38,19 @@ pub fn begin<R: Runtime>(
 ) -> Result<(), String> {
     let dir = data_dir(app)?;
     let previous_version = app.package_info().version.to_string();
-    core::begin(&dir, kind, version, &previous_version, installer)
+    // Отчёт повторяет фактический запуск: инсталлер ставится в каталог
+    // запущенной копии (см. `installer::run_install`).
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    core::begin(
+        &dir,
+        kind,
+        version,
+        &previous_version,
+        installer,
+        install_dir.as_deref(),
+    )
 }
 
 /// Отметить, что установщик даже не запустился.

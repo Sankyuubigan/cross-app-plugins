@@ -221,6 +221,9 @@ async fn run(args: Args) -> i32 {
     let opts = InstallOptions {
         data_dir: &install_dir,
         previous_version: &args.current_version,
+        // Updater-CLI обновляет приложение в `--install-dir`: NSIS ставит
+        // ровно туда, без обращения к реестровому InstallLocation.
+        install_dir: Some(&install_dir),
         signature: c.signature.as_deref(),
         pubkey: if args.pubkey.is_empty() {
             None

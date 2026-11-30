@@ -33,9 +33,26 @@ pub async fn run_install<R: Runtime>(
         .map(|s| s.pubkey.clone())
         .unwrap_or(None);
 
+    // Обновление ставится в каталог ЗАПУЩЕННОЙ копии: без /D= NSIS берёт
+    // InstallLocation из реестра, и ярлык на standalone-копию продолжал бы
+    // запускать старую версию (инцидент 29.11.2026). Если путь приложения не
+    // определяется — честно отказываемся ставить, а не падаем в реестровый путь.
+    let exe = std::env::current_exe().map_err(|e| {
+        log::error!("[about-updates] нет пути запущенного приложения: {}", e);
+        format!("Не удалось определить каталог установки: {}", e)
+    })?;
+    let install_dir = exe
+        .parent()
+        .ok_or_else(|| {
+            log::error!("[about-updates] у пути {} нет каталога", exe.display());
+            "Не удалось определить каталог установки".to_string()
+        })?
+        .to_path_buf();
+
     let opts = core::InstallOptions {
         data_dir: &data_dir,
         previous_version: &previous_version,
+        install_dir: Some(&install_dir),
         // Подпись приходит с кандидатом из check-цепочки (latest.json/GitHub);
         // команды плагина её не передают (прежнее поведение Fallback-канала).
         signature: None,

@@ -20,6 +20,20 @@
 //! - `/R` — функция `.onInstSuccess` запускает `nsis_tauri_utils::RunAsUser
 //!   "$INSTDIR\<main>.exe"`, то есть приложение перезапускает сам инсталлер.
 //!
+//! ## Почему нужен ещё `/D=<каталог запущенной копии>` (инцидент 29.11.2026)
+//!
+//! Без явного `/D` шаблон Tauri берёт `$INSTDIR` из реестра
+//! (`RestorePreviousInstallLocation` → `ReadRegStr ... MANUPRODUCTKEY`). Если
+//! приложение запущено НЕ из реестровой папки (ярлык на standalone-копию),
+//! `/UPDATE` обновляет реестровую папку, `/R` перезапускает её, а ярлык
+//! продолжает запускать старую копию — «после обновления всё равно старая
+//! версия». `/D` выставляет `$INSTDIR` до `.onInit`, поэтому подмена из реестра
+//! не срабатывает: обновляется ровно та папка, из которой запущено приложение.
+//!
+//! NSIS требует, чтобы `/D=` был ПОСЛЕДНИМ и БЕЗ кавычек, поэтому он не входит
+//! в `NSIS_ARGS`: кавычки добавляет std-квотирование `Command::args`, а
+//! `raw_arg` дописывает аргумент в командную строку как есть.
+//!
 //! Эталон — официальный `tauri-plugin-updater`: `ShellExecuteW(installer, "/P /UPDATE /R")`.
 
 use std::ffi::OsString;
@@ -60,13 +74,21 @@ pub fn installer_path(download_url: &str) -> Result<(String, PathBuf), String> {
 pub struct LaunchPlan {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// Явный каталог установки (`/D=`). Передаётся отдельно от `args`, потому
+    /// что NSIS требует последний аргумент без кавычек, а `Command::args`
+    /// квотит значения с пробелами. Запускается через `CommandExt::raw_arg`.
+    pub raw_install_dir: Option<PathBuf>,
 }
 
 /// План запуска NSIS-инсталлера в пассивном режиме с перезапуском приложения.
-pub fn nsis_launch_plan(installer: &Path) -> LaunchPlan {
+///
+/// `install_dir` — каталог запущенной копии приложения. `None` оставляет
+/// прежнее поведение (путь из реестра) — только для не-Windows/стендов.
+pub fn nsis_launch_plan(installer: &Path, install_dir: Option<&Path>) -> LaunchPlan {
     LaunchPlan {
         program: installer.to_path_buf(),
         args: NSIS_ARGS.iter().map(OsString::from).collect(),
+        raw_install_dir: install_dir.map(Path::to_path_buf),
     }
 }
 
@@ -77,6 +99,9 @@ pub struct InstallOptions<'a> {
     pub data_dir: &'a Path,
     /// Версия, которая работает сейчас (для отчёта: previous_version).
     pub previous_version: &'a str,
+    /// Каталог запущенной копии приложения → NSIS `/D=`. `None` — старое
+    /// поведение (InstallLocation из реестра).
+    pub install_dir: Option<&'a Path>,
     /// Текст подписи (.sig) — проверка выполняется, если заданы подпись И pubkey.
     pub signature: Option<&'a str>,
     /// minisign-публичный ключ (plain minisign-текст или Base64-обёртка Tauri).
@@ -127,13 +152,21 @@ pub fn spawn_installer(plan: &LaunchPlan) -> Result<u32, String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     log::info!(
-        "[about-updates] запуск установщика: {} {:?}",
+        "[about-updates] запуск установщика: {} {:?} install_dir={:?}",
         plan.program.display(),
-        plan.args
+        plan.args,
+        plan.raw_install_dir
     );
 
-    let child = std::process::Command::new(&plan.program)
-        .args(&plan.args)
+    let mut cmd = std::process::Command::new(&plan.program);
+    cmd.args(&plan.args);
+    if let Some(dir) = &plan.raw_install_dir {
+        // `/D=` обязан быть последним и без кавычек (NSIS Reference): raw_arg
+        // дописывает значение в командную строку verbatim, args() — квотит.
+        cmd.raw_arg(format!("/D={}", dir.display()));
+    }
+
+    let child = cmd
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| {
@@ -196,9 +229,10 @@ pub async fn run_install(
         version,
         opts.previous_version,
         &installer_path,
+        opts.install_dir,
     )?;
 
-    let plan = nsis_launch_plan(&installer_path);
+    let plan = nsis_launch_plan(&installer_path, opts.install_dir);
     if let Err(e) = spawn_installer(&plan) {
         install_report::fail(opts.data_dir, &e);
         return Err(e);
@@ -236,12 +270,13 @@ mod tests {
     /// не участвует, а значит не может испортить команду (баг «Не найден сетевой путь»).
     #[test]
     fn nsis_plan_is_installer_plus_three_flags() {
-        let plan = nsis_launch_plan(Path::new(r"C:\Temp\App_1.0_x64-setup.exe"));
+        let plan = nsis_launch_plan(Path::new(r"C:\Temp\App_1.0_x64-setup.exe"), None);
         assert_eq!(plan.program, Path::new(r"C:\Temp\App_1.0_x64-setup.exe"));
         assert_eq!(
             plan.args,
             vec![OsString::from("/P"), OsString::from("/UPDATE"), OsString::from("/R")]
         );
+        assert_eq!(plan.raw_install_dir, None, "без каталога поведение прежнее");
 
         let rendered: Vec<String> = plan
             .args
@@ -254,10 +289,24 @@ mod tests {
         }
     }
 
+    /// `/D=` — каталог запущенной копии, а не реестровый InstallLocation.
+    /// Проверяем контракт плана: три флага неизменны, каталог отдельный и
+    /// сохраняется как путь (для `raw_arg` без квотирования).
+    #[test]
+    fn nsis_plan_pins_install_dir_of_running_copy() {
+        let dir = Path::new(r"C:\Users\A B\Desktop\мама");
+        let plan = nsis_launch_plan(Path::new(r"C:\Temp\App_1.0_x64-setup.exe"), Some(dir));
+        assert_eq!(
+            plan.args,
+            vec![OsString::from("/P"), OsString::from("/UPDATE"), OsString::from("/R")]
+        );
+        assert_eq!(plan.raw_install_dir.as_deref(), Some(dir));
+    }
+
     /// Строгая защита от возврата к `cmd /c ... start ...` (регрессия бага).
     #[test]
     fn nsis_plan_never_shells_out() {
-        let plan = nsis_launch_plan(Path::new(r"C:\Temp\App_1.0_x64-setup.exe"));
+        let plan = nsis_launch_plan(Path::new(r"C:\Temp\App_1.0_x64-setup.exe"), None);
         let program = plan.program.to_string_lossy().to_lowercase();
         for forbidden in ["cmd", "sh", "powershell", "start"] {
             assert!(

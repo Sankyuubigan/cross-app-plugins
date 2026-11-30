@@ -121,16 +121,22 @@ pub fn begin(
     version: &str,
     previous_version: &str,
     installer: &Path,
+    install_dir: Option<&Path>,
 ) -> Result<(), String> {
     let installer_bytes = std::fs::metadata(installer).map(|m| m.len()).unwrap_or(0);
     // Аргументы берём из того же плана, по которому реально запускаем инсталлер,
-    // чтобы в отчёте не могло оказаться не то, что было запущено.
-    let nsis_args = crate::installer::nsis_launch_plan(installer)
+    // чтобы в отчёте не могло оказаться не то, что было запущено. `/D=` живёт
+    // в `raw_install_dir` (без кавычек по требованию NSIS) — печатаем его так же.
+    let plan = crate::installer::nsis_launch_plan(installer, install_dir);
+    let mut rendered: Vec<String> = plan
         .args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect();
+    if let Some(dir) = &plan.raw_install_dir {
+        rendered.push(format!("/D={}", dir.display()));
+    }
+    let nsis_args = rendered.join(" ");
     let report = InstallReport {
         kind,
         target_version: version.to_string(),
@@ -310,6 +316,32 @@ mod tests {
         assert_eq!(InstallKind::Rollback.as_str(), "откат");
     }
 
+    /// Отчёт фиксирует ровно тот запуск, который произойдёт: `/D=` последним
+    /// и без кавычек, даже если в пути есть пробелы.
+    #[test]
+    fn report_records_explicit_install_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "about_updates_core_report_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        begin(
+            &dir,
+            InstallKind::Update,
+            "26.12.0",
+            "26.11.11",
+            Path::new("C:/nonexistent/setup.exe"),
+            Some(Path::new(r"C:\Users\A B\Desktop\мама")),
+        )
+        .expect("намерение записано");
+        let r = read(&dir).expect("отчёт читается");
+        assert_eq!(r.nsis_args, r"/P /UPDATE /R /D=C:\Users\A B\Desktop\мама");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Полный жизненный цикл отчёта через файлы: begin → read → resolve_pending.
     /// Проверяет именно `data_dir`-механику (у фасада её заменяет AppHandle).
     #[test]
@@ -321,8 +353,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        begin(&dir, InstallKind::Update, "26.12.0", "26.11.5", Path::new("C:/nonexistent/setup.exe"))
-            .expect("намерение записано");
+        begin(
+            &dir,
+            InstallKind::Update,
+            "26.12.0",
+            "26.11.5",
+            Path::new("C:/nonexistent/setup.exe"),
+            None,
+        )
+        .expect("намерение записано");
         let r = read(&dir).expect("отчёт читается");
         assert_eq!(r.state, InstallState::Pending);
         assert_eq!(r.previous_version, "26.11.5");

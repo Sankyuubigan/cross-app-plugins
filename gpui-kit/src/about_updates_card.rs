@@ -349,9 +349,16 @@ fn install_in_thread(
         g.progress = Some(p.clone());
         g.dirty = true;
     })));
+    // Карточка обновляет приложение, в котором она отрисована: NSIS `/D=`
+    // фиксирует каталог запущенной копии, иначе путь берётся из реестра и
+    // ярлык может продолжать запускать старую версию (инцидент 29.11.2026).
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
     let opts = InstallOptions {
         data_dir: &cfg.data_dir,
         previous_version: &cfg.current_version,
+        install_dir: install_dir.as_deref(),
         signature,
         pubkey: cfg.pubkey.as_deref(),
     };
