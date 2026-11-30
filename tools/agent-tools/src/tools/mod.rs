@@ -14,6 +14,7 @@ pub mod code;
 pub mod codemap;
 pub mod consult;
 pub mod vision;
+pub mod webfetch;
 pub mod websearch;
 
 /// Реестр инструментов: единственный список, по которому печатается справка
@@ -25,6 +26,7 @@ pub const ALL: &[Tool] = &[
     Tool::Websearch,
     Tool::Anim,
     Tool::Vision,
+    Tool::Webfetch,
 ];
 
 /// Инструмент набора.
@@ -42,6 +44,8 @@ pub enum Tool {
     Anim,
     /// Зрение для агентов без зрения: картинка/видео + промт → VLM (LFM3-VL-2B).
     Vision,
+    /// Загрузить URL и отдать тело/текст страницы агенту (HTML → текст по умолчанию).
+    Webfetch,
 }
 
 impl Tool {
@@ -54,6 +58,7 @@ impl Tool {
             Tool::Websearch => "websearch",
             Tool::Anim => "anim",
             Tool::Vision => "vision",
+            Tool::Webfetch => "webfetch",
         }
     }
 
@@ -78,6 +83,9 @@ impl Tool {
             Tool::Vision => {
                 "Зрение для агентов без зрения: картинка/видео + промт → ответ VLM (LFM3-VL-2B)"
             }
+            Tool::Webfetch => {
+                "Загрузить URL: тело или текст страницы (HTML → текст), с лимитом вывода"
+            }
         }
     }
 
@@ -93,6 +101,7 @@ impl Tool {
             Some("websearch") => Some(Tool::Websearch),
             Some("anim") => Some(Tool::Anim),
             Some("vision") => Some(Tool::Vision),
+            Some("webfetch") => Some(Tool::Webfetch),
             _ => None,
         }
     }
@@ -107,6 +116,7 @@ impl Tool {
             Tool::Websearch => websearch::run(args),
             Tool::Anim => anim::run(args),
             Tool::Vision => vision::run(args),
+            Tool::Webfetch => webfetch::run(args),
         }
     }
 }
@@ -147,6 +157,8 @@ mod tests {
         assert!(!Tool::Websearch.about().is_empty());
         assert_eq!(Tool::Vision.name(), "vision");
         assert!(!Tool::Vision.about().is_empty());
+        assert_eq!(Tool::Webfetch.name(), "webfetch");
+        assert!(!Tool::Webfetch.about().is_empty());
     }
 
     #[test]
@@ -159,7 +171,8 @@ mod tests {
                 Tool::Code,
                 Tool::Websearch,
                 Tool::Anim,
-                Tool::Vision
+                Tool::Vision,
+                Tool::Webfetch
             ],
             "новый инструмент обязан попасть в ALL"
         );
