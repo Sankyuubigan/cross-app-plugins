@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-list-gateway-versions"
+description = "Enables the list_gateway_versions command without any pre-configured scope."
+commands.allow = ["list_gateway_versions"]
+
+[[permission]]
+identifier = "deny-list-gateway-versions"
+description = "Denies the list_gateway_versions command without any pre-configured scope."
+commands.deny = ["list_gateway_versions"]

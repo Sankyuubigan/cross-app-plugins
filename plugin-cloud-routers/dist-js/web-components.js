@@ -1,8 +1,18 @@
-import { ensureStarted, getCombos, getStatus, installOrUpdate, onProgress, onStatusChange, openDashboard, reinstall, ROUTER_IDS, setRouterDir, stop, } from './index';
+import { ensureStarted, getCombos, getStatus, installOrUpdate, listGatewayVersions, onProgress, onStatusChange, openDashboard, reinstall, rollbackGateway, ROUTER_IDS, setRouterDir, stop, } from './index';
 import { checkUpdate, getUpdateState, onUpdateState, setUpdateState } from './updates';
 import { onLoginState } from './login_events';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
+/** Человеко-читаемая строка состояния: обе версии + причина, без догадок. */
+export function updateStateLabel(s) {
+    const fmt = (v) => (v ? `v${v}` : 'неизвестна');
+    if (s.hasUpdate) {
+        return `🔥 Доступно обновление: ${fmt(s.installed)} → ${fmt(s.available)}. ${s.reason}`;
+    }
+    if (s.reason)
+        return `Установлена актуальная версия ${fmt(s.installed)}. ${s.reason}`;
+    return `Установлена актуальная версия ${fmt(s.installed)}`;
+}
 const STYLE = `
   :host {
     --bg-base: #0c0e14;
@@ -219,6 +229,30 @@ const STYLE = `
     gap: 8px;
     align-items: center;
     margin-bottom: 14px;
+  }
+
+  /* Inline-выбор версии для отката: появляется только по клику «Откатить…»,
+     чтобы панель не дёргала --version при каждом рендере. */
+  .rollback-panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: -6px 0 14px;
+    padding: 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.18);
+  }
+  .rollback-panel select {
+    flex: 1 1 260px;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--bg-surface);
+    color: var(--text-main);
+    font: inherit;
   }
   
   button {
@@ -484,6 +518,13 @@ export class CloudRoutersPanel extends HTMLElement {
         /** Роутер, у которого «Переустановить» ожидает второй клик-подтверждения. */
         this.reinstallArm = null;
         this.reinstallArmTimer = null;
+        /** Роутер, для которого открыт inline-выбор версии отката. */
+        this.rollbackOpen = null;
+        /** Список версий для отката, полученный по клику (не при каждом рендере). */
+        this.versionsByRouter = new Map();
+        /** `content_id`, для которого «Вернуть» ожидает второй клик (окно 6 с). */
+        this.rollbackArm = null;
+        this.rollbackArmTimer = null;
         /**
          * Слушатель postMessage от дашборда шлюза. Дашборд (в iframe или отдельной
          * вкладке) после изменения конфигурации шлёт `{source: 'cloud-routers-gateway',
@@ -803,15 +844,13 @@ export class CloudRoutersPanel extends HTMLElement {
         const box = this.root.querySelector('.progress-container');
         if (btn)
             btn.disabled = true;
-        this.renderUpdateState({ hasUpdate: false });
+        this.renderUpdateState({ hasUpdate: false, installed: null, available: null, reason: '' });
         try {
             const next = await checkUpdate(router);
             if (box)
                 box.classList.add('on');
             if (label) {
-                label.textContent = next.hasUpdate
-                    ? `🔥 Доступно обновление: v${next.tag ?? ''}`
-                    : `Установлена актуальная версия ${this.status?.version ? `(v${this.status.version})` : ''}`;
+                label.textContent = updateStateLabel(next);
             }
         }
         catch (e) {
@@ -860,7 +899,12 @@ export class CloudRoutersPanel extends HTMLElement {
             // было прямой ложью — «обновлений нет» после неудачного обновления.
             return;
         }
-        setUpdateState(router, { hasUpdate: false });
+        setUpdateState(router, {
+            hasUpdate: false,
+            installed: this.status?.version ?? null,
+            available: null,
+            reason: 'Обновление установлено',
+        });
     }
     /**
      * Снять «armed»-состояние кнопки «Переустановить» (таймер отката).
@@ -926,6 +970,116 @@ export class CloudRoutersPanel extends HTMLElement {
         this.notifyCombosChanged(router);
         this.render();
     }
+    disarmRollbackArm() {
+        if (this.rollbackArmTimer !== null) {
+            window.clearTimeout(this.rollbackArmTimer);
+            this.rollbackArmTimer = null;
+        }
+        this.rollbackArm = null;
+    }
+    /**
+     * «Откатить…»: запросить у плагина список версий (архив + комплект).
+     *
+     * Список запрашивается по клику, а не при каждом рендере: каждая команда
+     * проверяет кандидатов запуском `--version`, и 15-секундный refresh не
+     * должен плодить процессы. Пустой список — честный тост, а не пустой селект.
+     */
+    async onRollbackOpen() {
+        const router = this.router;
+        if (this.installing.has(router))
+            return;
+        try {
+            const versions = await listGatewayVersions(router);
+            if (!versions.length) {
+                toast('Предыдущих версий для отката нет: архив пуст, версия комплекта недоступна.', 'error');
+                return;
+            }
+            this.versionsByRouter.set(router, versions);
+            this.rollbackOpen = router;
+            this.render();
+        }
+        catch (e) {
+            toast(`Не удалось получить список версий: ${String(e)}`, 'error');
+        }
+    }
+    /** Inline-выбор версии для отката (список уже получен кликом). */
+    renderRollbackPanel() {
+        const versions = this.versionsByRouter.get(this.router) ?? [];
+        if (!versions.length)
+            return '';
+        const options = versions
+            .map((v) => {
+            const source = v.source === 'bundled' ? 'комплект' : 'архив';
+            const when = v.archivedAt
+                ? ` · ${new Date(v.archivedAt * 1000).toLocaleDateString()}`
+                : '';
+            return `<option value="${esc(v.contentId)}">v${esc(v.version)} · ${source}${when}</option>`;
+        })
+            .join('');
+        return `
+      <div class="rollback-panel">
+        <span style="color:var(--text-muted);font-size:12px;">Вернуть версию:</span>
+        <select class="rollback-select">${options}</select>
+        <button class="rollback-go" ${this.installing.has(this.router) ? 'disabled' : ''}>Вернуть</button>
+        <button class="rollback-cancel">Отмена</button>
+      </div>`;
+    }
+    /**
+     * «Вернуть»: подтверждение 6 секунд, затем откат на выбранный `content_id`.
+     *
+     * Бейдж/кнопка обновления после отката НЕ трогаются (решение владельца):
+     * пользователь сам решает, ставить ли предложенную версию снова.
+     */
+    async onRollbackGo() {
+        const router = this.router;
+        if (this.installing.has(router))
+            return;
+        const select = this.root.querySelector('.rollback-select');
+        const contentId = select?.value ?? '';
+        const info = this.versionsByRouter.get(router)?.find((v) => v.contentId === contentId);
+        if (!contentId || !info) {
+            toast('Выберите версию для отката', 'error');
+            return;
+        }
+        if (this.rollbackArm !== contentId) {
+            this.rollbackArm = contentId;
+            const label = this.root.querySelector('.progress-status');
+            const box = this.root.querySelector('.progress-container');
+            if (box)
+                box.classList.add('on');
+            if (label) {
+                label.innerHTML = `<span>Шлюз будет остановлен и заменён на <b>v${esc(info.version)}</b>. Данные шлюза сохраняются в резервной копии. Нажмите <b>«Вернуть»</b> ещё раз в течение 6 секунд.</span><span></span>`;
+            }
+            if (this.rollbackArmTimer !== null)
+                window.clearTimeout(this.rollbackArmTimer);
+            this.rollbackArmTimer = window.setTimeout(() => {
+                this.disarmRollbackArm();
+                this.render();
+            }, 6000);
+            return;
+        }
+        this.disarmRollbackArm();
+        this.installing.add(router);
+        this.setBtnBusy('.rollback-go', true);
+        try {
+            this.setStatus(router, await rollbackGateway(router, contentId));
+            this.progressByRouter.delete(router);
+            this.versionsByRouter.delete(router);
+            this.rollbackOpen = null;
+            toast(`Шлюз откатан на v${this.status?.version ?? info.version}`);
+        }
+        catch (e) {
+            this.reportInstallError(router, 'отката', String(e));
+            const fresh = await getStatus(router).catch(() => null);
+            if (fresh)
+                this.setStatus(router, fresh);
+        }
+        finally {
+            this.installing.delete(router);
+            this.setBtnBusy('.rollback-go', false);
+        }
+        this.render();
+    }
     switchRouter(router) {
         // Скрытый на mobile роутер не должен активироваться stale-событием
         // (например, поздно пришедшим кликом по уже перерисованной вкладке).
@@ -934,6 +1088,8 @@ export class CloudRoutersPanel extends HTMLElement {
         if (router === this.router)
             return;
         this.disarmReinstallArm();
+        this.disarmRollbackArm();
+        this.rollbackOpen = null;
         this.router = router;
         this.render();
         void this.refresh(router);
@@ -1025,6 +1181,13 @@ export class CloudRoutersPanel extends HTMLElement {
             Переустановить
           </button>
         ` : ''}
+
+        ${native && installed ? `
+          <button class="rollback-open" title="Вернуть предыдущую версию шлюза (архив установок или версия комплекта)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+            Откатить…
+          </button>
+        ` : ''}
       `
             : `<span style="color:var(--text-dim)"><span class="spinner"></span> Загрузка действий...</span>`;
         this.root.innerHTML = `
@@ -1089,6 +1252,8 @@ export class CloudRoutersPanel extends HTMLElement {
         ${actions}
       </div>
 
+      ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ''}
+
       <!-- Уведомления/Баннеры -->
       ${failedBanner}
 
@@ -1141,6 +1306,14 @@ export class CloudRoutersPanel extends HTMLElement {
         this.root.querySelector('.open')?.addEventListener('click', () => void this.onOpen());
         this.root.querySelector('.setdir')?.addEventListener('click', () => void this.onSetDir());
         this.root.querySelector('.reinstall')?.addEventListener('click', () => void this.onReinstall());
+        this.root.querySelector('.rollback-open')?.addEventListener('click', () => void this.onRollbackOpen());
+        this.root.querySelector('.rollback-go')?.addEventListener('click', () => void this.onRollbackGo());
+        this.root.querySelector('.rollback-cancel')?.addEventListener('click', () => {
+            this.disarmRollbackArm();
+            this.rollbackOpen = null;
+            this.versionsByRouter.delete(this.router);
+            this.render();
+        });
         this.renderUpdateState(getUpdateState(this.router));
         // Прогресс установки восстанавливаем ПОСЛЕ пересоздания DOM: иначе каждые
         // 15 секунд (refresh → render) полоса прогресса сбрасывалась бы, и на
@@ -1152,8 +1325,11 @@ export class CloudRoutersPanel extends HTMLElement {
         const badge = this.root.querySelector('#updateBadge');
         const updateBtn = this.root.querySelector('.install-update');
         const display = s.hasUpdate ? 'inline-flex' : 'none';
-        if (badge)
+        if (badge) {
             badge.style.display = display;
+            badge.textContent = s.hasUpdate ? 'Обновление' : '';
+            badge.title = updateStateLabel(s);
+        }
         if (updateBtn)
             updateBtn.style.display = display;
     }

@@ -1,9 +1,6 @@
-import { checkRouterUpdate, ROUTER_IDS, type RouterId } from './index'
+import { checkRouterUpdate, ROUTER_IDS, type RouterId, type RouterUpdateInfo } from './index'
 
-export interface PluginUpdateState {
-  hasUpdate: boolean
-  tag?: string
-}
+export interface PluginUpdateState extends RouterUpdateInfo {}
 
 /**
  * Состояние апдейта — keyed по роутеру: апдейт 9Router не должен светиться
@@ -17,8 +14,15 @@ const pending = new Set<RouterId>()
 
 /** Состояние апдейта: конкретного роутера, либо агрегат по всем (если router не передан). */
 export function getUpdateState(router?: RouterId): PluginUpdateState {
-  if (router) return states.get(router) ?? { hasUpdate: false }
-  return { hasUpdate: Array.from(states.values()).some((s) => s.hasUpdate) }
+  const empty: PluginUpdateState = {
+    hasUpdate: false,
+    installed: null,
+    available: null,
+    reason: '',
+  }
+  if (router) return states.get(router) ?? empty
+  const any = Array.from(states.values()).find((s) => s.hasUpdate)
+  return any ?? empty
 }
 
 /** Подписка на агрегат (для хоста). Панель читает своё состояние через `getUpdateState(router)`. */
@@ -46,8 +50,7 @@ export async function checkUpdate(router: RouterId): Promise<PluginUpdateState> 
   if (pending.has(router)) return getUpdateState(router)
   pending.add(router)
   try {
-    const tag = await checkRouterUpdate(router)
-    const next: PluginUpdateState = tag ? { hasUpdate: true, tag } : { hasUpdate: false }
+    const next = await checkRouterUpdate(router)
     setUpdateState(router, next)
     return next
   } finally {

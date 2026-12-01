@@ -148,8 +148,40 @@ export declare function getCombos(router: RouterId): Promise<ComboInfo[]>;
  * Пустая строка — очистить сохранённый ключ. Возвращает статус шлюза.
  */
 export declare function setApiKey(router: RouterId, key: string): Promise<RouterStatus>;
-/** Проверить наличие обновления роутера (npm registry). Возвращает версию или null. */
-export declare function checkRouterUpdate(router: RouterId): Promise<string | null>;
+/**
+ * Ответ проверки обновления: две версии и причина. Старый контракт с одной
+ * строкой показывал «доступно v0.1.9» при уже установленной v0.1.9.
+ */ export interface RouterUpdateInfo {
+    hasUpdate: boolean;
+    installed: string | null;
+    available: string | null;
+    reason: string;
+}
+/** Проверить наличие обновления роутера. Возвращает обе версии и причину. */
+export declare function checkRouterUpdate(router: RouterId): Promise<RouterUpdateInfo>;
+/** Версия шлюза, доступная для отката (ответ `listGatewayVersions`). */
+export interface GatewayVersionInfo {
+    /** Полная версия, как её печатает бинарь. */
+    version: string;
+    /** Идентификатор содержимого (хэш) — аргумент {@link rollbackGateway}. */
+    contentId: string;
+    /** `archive` — сохранена установщиком; `bundled` — версия комплекта хоста. */
+    source: 'archive' | 'bundled';
+    /** Unix-время архивации; у версии комплекта отсутствует. */
+    archivedAt: number | null;
+}
+/**
+ * Список версий, на которые можно откатить нативный шлюз (архив + комплект).
+ * Активная версия в список не входит.
+ */
+export declare function listGatewayVersions(router: RouterId): Promise<GatewayVersionInfo[]>;
+/**
+ * Откатить нативный шлюз на версию с указанным `contentId`.
+ *
+ * Сравнение по хэшу, а не по строке версии: дата хоста у двух записей одного
+ * кода может отличаться. Возвращает статус после отката.
+ */
+export declare function rollbackGateway(router: RouterId, contentId: string): Promise<RouterStatus>;
 /**
  * Запросить показ веб-дашборда роутера.
  *

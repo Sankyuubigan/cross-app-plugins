@@ -149,6 +149,8 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::open_dashboard,
             commands::chat_completion,
             commands::check_router_update,
+            commands::list_gateway_versions,
+            commands::rollback_gateway,
         ])
         .build()
 }

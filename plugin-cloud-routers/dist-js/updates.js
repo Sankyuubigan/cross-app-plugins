@@ -10,9 +10,16 @@ const subs = new Set();
 const pending = new Set();
 /** Состояние апдейта: конкретного роутера, либо агрегат по всем (если router не передан). */
 export function getUpdateState(router) {
+    const empty = {
+        hasUpdate: false,
+        installed: null,
+        available: null,
+        reason: '',
+    };
     if (router)
-        return states.get(router) ?? { hasUpdate: false };
-    return { hasUpdate: Array.from(states.values()).some((s) => s.hasUpdate) };
+        return states.get(router) ?? empty;
+    const any = Array.from(states.values()).find((s) => s.hasUpdate);
+    return any ?? empty;
 }
 /** Подписка на агрегат (для хоста). Панель читает своё состояние через `getUpdateState(router)`. */
 export function onUpdateState(fn) {
@@ -38,8 +45,7 @@ export async function checkUpdate(router) {
         return getUpdateState(router);
     pending.add(router);
     try {
-        const tag = await checkRouterUpdate(router);
-        const next = tag ? { hasUpdate: true, tag } : { hasUpdate: false };
+        const next = await checkRouterUpdate(router);
         setUpdateState(router, next);
         return next;
     }

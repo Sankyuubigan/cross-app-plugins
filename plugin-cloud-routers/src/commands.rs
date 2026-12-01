@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
@@ -780,26 +780,53 @@ fn wait_health(base_url: &str, timeout: std::time::Duration) -> bool {
     }
 }
 
+/// Ответ проверки обновления роутера.
+///
+/// Две версии и причина — не «украшение»: старый контракт `Option<String>`
+/// давал `🔥 Доступно обновление: v0.1.9` при уже установленной v0.1.9, и
+/// человеку было нечего сравнить. `reason` объясняет, почему бейдж горит
+/// (или почему нет), не заставляя догадываться.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterUpdateInfo {
+    pub has_update: bool,
+    /// Установленная версия (из конфига/живого процесса) — `null`, если неизвестна.
+    pub installed: Option<String>,
+    /// Версия, которую предлагаем поставить — `null`, если обновления нет.
+    pub available: Option<String>,
+    /// Причина решения, читаемая человеком.
+    pub reason: String,
+}
+
 /// Проверить наличие обновления роутера.
 ///
 /// Только для npm-роутеров: у нашего шлюза нет npm-пакета, и поход в registry
 /// по выдуманному имени молча проверял бы несуществующий адрес. Для шлюза
-/// возвращается `None` — «обновлений нет», а UI прячет кнопку по
-/// `RouterStatus::can_check_update`.
+/// обновление проверяется сравнением версии исходника (`find_source` +
+/// `probe_version`) с записанной при установке, без mtime/размера.
 #[tauri::command]
-pub async fn check_router_update(app: AppHandle, router: String) -> Result<Option<String>, String> {
+pub async fn check_router_update(app: AppHandle, router: String) -> Result<RouterUpdateInfo, String> {
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
         // Обновлений нет ни у кого: шлюз встроен в приложение и обновляется
-        // вместе с ним, а Node.js-роутера на телефоне нет вовсе. `None` —
-        // честный ответ «обновлений нет», а не отказ: UI просто не покажет
-        // бейдж.
+        // вместе с ним, а Node.js-роутера на телефоне нет вовсе. Честный
+        // ответ «обновлений нет», а не отказ: UI просто не покажет бейдж.
         let _ = &app;
+        let installed = if router_id.is_native_gateway() {
+            Some(cloud_routers_core::VERSION.to_string())
+        } else {
+            None
+        };
         if !router_id.is_native_gateway() {
             return Err(crate::mobile::unavailable_router_message(router_id));
         }
-        return Ok(None);
+        return Ok(RouterUpdateInfo {
+            has_update: false,
+            installed,
+            available: None,
+            reason: "Обновления встроенного шлюза приходят вместе с приложением".to_string(),
+        });
     }
     #[cfg(not(mobile))]
     {
@@ -809,28 +836,36 @@ pub async fn check_router_update(app: AppHandle, router: String) -> Result<Optio
             let source = crate::router::gateway_installer::find_source(exe_file)?;
             let source_ver = crate::router::gateway_installer::probe_version(&source)?;
             let cfg = config::load_config(&app, router_id);
-            
-            // Проверяем версию, а также mtime / размер файла для локальных сборок.
-            // Формула — единственная и общая с `install`
-            // (`gateway_installer::binary_differs`), чтобы бейдж и установка
-            // не расходились во мнении о «актуальности».
+
             let dir = config::router_dir(&app, router_id);
             let dest = dir.join(crate::router::gateway_installer::gateway_binary_name(exe_file));
-            let src_meta = std::fs::metadata(&source).ok();
-            let dst_meta = std::fs::metadata(&dest).ok();
-            let update_available = !dest.exists()
-                || crate::router::gateway_installer::binary_differs(
-                    &source_ver,
-                    cfg.installed_version.as_deref(),
-                    src_meta.as_ref(),
-                    dst_meta.as_ref(),
-                );
+            let dest_exists = dest.exists();
+            let installed = cfg.installed_version.clone();
+            let update_available = !dest_exists
+                || crate::router::gateway_installer::binary_differs(&source_ver, installed.as_deref());
 
-            if update_available {
-                Ok(Some(source_ver))
+            let reason = if !dest_exists {
+                format!("Шлюз не установлен: доступна версия {}", source_ver)
+            } else if update_available {
+                match &installed {
+                    Some(v) => format!("Код шлюза изменился: установлено {}, доступно {}", v, source_ver),
+                    None => format!("Установленная версия неизвестна: доступна {}", source_ver),
+                }
+            } else if installed.as_deref() == Some(source_ver.as_str()) {
+                format!("Установленная версия {} совпадает с исходником", source_ver)
             } else {
-                Ok(None)
-            }
+                format!(
+                    "Код шлюза не менялся (содержимое совпадает); версия исходника {} отличается только датой хоста",
+                    source_ver
+                )
+            };
+
+            Ok(RouterUpdateInfo {
+                has_update: update_available,
+                installed,
+                available: update_available.then_some(source_ver),
+                reason,
+            })
         })
         .await
         .map_err(|e| format!("check update task error: {}", e))?;
@@ -838,7 +873,12 @@ pub async fn check_router_update(app: AppHandle, router: String) -> Result<Optio
 
     let Some(_npm_package) = router_id.npm_package() else {
         log::debug!("check_router_update: {} не в npm, обновление не проверяем", router_id);
-        return Ok(None);
+        return Ok(RouterUpdateInfo {
+            has_update: false,
+            installed: config::load_config(&app, router_id).installed_version,
+            available: None,
+            reason: "Для этого роутера нет источника обновлений".to_string(),
+        });
     };
     tauri::async_runtime::spawn_blocking(move || {
         let client = reqwest::blocking::Client::builder()
@@ -847,15 +887,103 @@ pub async fn check_router_update(app: AppHandle, router: String) -> Result<Optio
             .map_err(|e| format!("HTTP client: {}", e))?;
         let latest = installer::latest_npm_version(&client, router_id)?;
         let cfg = config::load_config(&app, router_id);
-        if let Some(installed) = &cfg.installed_version {
-            if installed == &latest {
-                return Ok(None);
+        let installed = cfg.installed_version.clone();
+        let has_update = installed.as_deref() != Some(&latest);
+        let reason = if has_update {
+            match &installed {
+                Some(v) => format!("npm registry предлагает {} вместо установленной {}", latest, v),
+                None => format!("Установленная версия неизвестна: npm registry предлагает {}", latest),
             }
-        }
-        Ok(Some(latest))
+        } else {
+            format!("Установленная версия {} совпадает с версией в npm registry", latest)
+        };
+        Ok(RouterUpdateInfo {
+            has_update,
+            installed,
+            available: has_update.then_some(latest),
+            reason,
+        })
     })
     .await
     .map_err(|e| format!("check update task error: {}", e))?
+    }
+}
+
+/// Список версий, на которые можно откатить нативный шлюз.
+///
+/// Только desktop: у встроенного мобильного шлюза нет отдельного бинаря.
+/// Каждый кандидат проверяется запуском `--version` — битые записи архива и
+/// несуществующий бинарь комплекта в список не попадают.
+#[tauri::command]
+pub async fn list_gateway_versions(
+    app: AppHandle,
+    router: String,
+) -> Result<Vec<crate::router::gateway_installer::GatewayVersionInfo>, String> {
+    let router_id = router.parse::<RouterId>()?;
+    if !router_id.is_native_gateway() {
+        return Err(format!(
+            "{} не является нативным шлюзом: откат доступен только ему",
+            router_id
+        ));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err("Встроенный шлюз не откатывается: он уже в приложении.".to_string())
+    }
+    #[cfg(not(mobile))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::router::gateway_installer::list_versions(&app, router_id)
+        })
+        .await
+        .map_err(|e| format!("list gateway versions task join error: {}", e))?
+    }
+}
+
+/// Откатить нативный шлюз на версию с указанным `content_id` (хэш содержимого).
+///
+/// Сравнение по хэшу, а не по полной строке версии: дата хоста у двух записей
+/// одного кода может отличаться. Возвращает статус после отката.
+#[tauri::command]
+pub async fn rollback_gateway(
+    app: AppHandle,
+    router: String,
+    content_id: String,
+) -> Result<RouterStatus, String> {
+    let router_id = router.parse::<RouterId>()?;
+    if !router_id.is_native_gateway() {
+        return Err(format!(
+            "{} не является нативным шлюзом: откат доступен только ему",
+            router_id
+        ));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, content_id);
+        Err("Встроенный шлюз не откатывается: он уже в приложении.".to_string())
+    }
+    #[cfg(not(mobile))]
+    {
+        let app_evt = app.clone();
+        let app_work = app.clone();
+        let info = tauri::async_runtime::spawn_blocking(move || {
+            // Та же блокировка, что у установки: сервер не должен подняться
+            // поверх подменяемого файла.
+            let _guard = installer::install_guard(router_id);
+            let progress: installer::ProgressFn = progress_emitter(app_evt, router_id);
+            crate::router::gateway_installer::rollback(
+                &app_work,
+                router_id,
+                &content_id,
+                progress,
+            )
+        })
+        .await
+        .map_err(|e| format!("rollback task join error: {}", e))??;
+
+        log::info!("{} откатан: {}", router_id, info.version);
+        Ok(build_status(&app, router_id))
     }
 }
 

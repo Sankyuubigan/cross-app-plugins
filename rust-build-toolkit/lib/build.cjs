@@ -12,6 +12,7 @@ const { ensureIcons } = require('./icons.cjs');
 const { syncConfiguredResources, copySyncDirsTo } = require('./sync-resources.cjs');
 const { copyVcRedistIfConfigured } = require('./copy-vc-redist.cjs');
 const { checkProjectEncodings } = require('./encoding-check.cjs');
+const { buildGateway } = require('./gateway-build.cjs');
 
 const BUNDLE_DIR = (cfg) => path.join(resolveTargetDir(cfg), 'release', 'bundle');
 const RELEASE_EXE = (cfg) =>
@@ -158,13 +159,20 @@ function prep(cfg, opts = {}) {
     console.log('=== prep ===');
     checkProjectEncodings(cfg);
     const bump = opts.bump !== false;
+    let hostBase;
     if (bump) {
         const oldVersion = readVersion(cfg);
-        const newVersion = bumpVersion(cfg, { syncPackageJson: cfg.syncPackageJsonVersion });
-        console.log(`Version: ${oldVersion} -> ${newVersion}`);
+        hostBase = bumpVersion(cfg, { syncPackageJson: cfg.syncPackageJsonVersion });
+        console.log(`Version: ${oldVersion} -> ${hostBase}`);
     } else {
-        console.log(`Version: ${readVersion(cfg)} (kept)`);
+        hostBase = readVersion(cfg);
+        console.log(`Version: ${hostBase} (kept)`);
     }
+
+    // Gateway собирается ЗДЕСЬ, а не в .bat: prep — единственная точка, где
+    // известна только что бампнутая версия хоста (GATEWAY_HOST_VERSION). Для проектов
+    // без gateway ключ отсутствует и вызов — no-op.
+    buildGateway(cfg, hostBase);
     if (cfg.kind === 'cargo') {
         // cargo/GPUI-проекты: Tauri-ресурсов нет; syncDirs копируются рядом
         // с exe ПОСЛЕ сборки (copySyncDirsTo в run()) и в стейдж установщика

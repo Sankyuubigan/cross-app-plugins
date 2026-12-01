@@ -9,6 +9,7 @@ pub mod gateway_events;
 pub mod gateway_installer;
 pub mod gateway_process;
 pub mod gateway_supervisor;
+pub mod gateway_versions;
 pub mod installer;
 pub mod no_login;
 pub mod postinstall_contract;

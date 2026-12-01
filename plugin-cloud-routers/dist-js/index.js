@@ -69,9 +69,25 @@ export function getCombos(router) {
 export function setApiKey(router, key) {
     return invoke('plugin:cloud-routers|set_api_key', { router, key });
 }
-/** Проверить наличие обновления роутера (npm registry). Возвращает версию или null. */
+/** Проверить наличие обновления роутера. Возвращает обе версии и причину. */
 export function checkRouterUpdate(router) {
     return invoke('plugin:cloud-routers|check_router_update', { router });
+}
+/**
+ * Список версий, на которые можно откатить нативный шлюз (архив + комплект).
+ * Активная версия в список не входит.
+ */
+export function listGatewayVersions(router) {
+    return invoke('plugin:cloud-routers|list_gateway_versions', { router });
+}
+/**
+ * Откатить нативный шлюз на версию с указанным `contentId`.
+ *
+ * Сравнение по хэшу, а не по строке версии: дата хоста у двух записей одного
+ * кода может отличаться. Возвращает статус после отката.
+ */
+export function rollbackGateway(router, contentId) {
+    return invoke('plugin:cloud-routers|rollback_gateway', { router, contentId });
 }
 /**
  * Запросить показ веб-дашборда роутера.

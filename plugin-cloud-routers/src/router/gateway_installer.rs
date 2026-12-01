@@ -32,10 +32,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use tauri::AppHandle;
 
 use crate::commands::RouterId;
 use crate::router::config;
+use crate::router::gateway_versions;
 use crate::router::installer::{InstalledInfo, ProgressFn};
 
 /// Имя файла бинаря с расширением: `cloud-routers-gateway` → `….exe`.
@@ -233,40 +235,198 @@ pub fn probe_version(exe: &Path) -> Result<String, String> {
         })
 }
 
-/// Единая формула «установленному бинарю нужен свежий»: версия источника
-/// отличается (включая «установленная версия вообще не записана»), источник
-/// новее по времени или файлы различаются размером.
+/// Идентификатор содержимого версии: часть после `+` (хэш исходников
+/// gateway+core). Дата хоста слева от `+` — только для чтения человеком:
+/// бамп версии хоста не должен зажигать бейдж, если код шлюза не менялся.
+/// Версия без `+` (legacy 0.1.9) целиком считается идентификатором.
+pub fn content_id(version: &str) -> &str {
+    version.rsplit_once('+').map(|(_, hash)| hash).unwrap_or(version)
+}
+
+/// Единственный признак обновления — РАЗЛИЧИЕ СОДЕРЖИМОГО (хэша исходников),
+/// а не строки версии целиком. Одна формула для двух точек:
+/// `commands::check_router_update` (бейдж) и `install` (перезапись при
+/// force=false), чтобы они не расходились во мнении об «актуальности».
 ///
-/// Одна формула для двух точек, которые решают одно и то же:
-/// `commands::check_router_update` (бейдж «Доступно обновление») и
-/// `install` (нужна ли перезапись при force=false). Раньше правило было
-/// скопировано в обоих местах и могло разъехаться: проверка говорила бы
-/// «актуально», а установка при следующем запуске молча перезаписывала
-/// бинарь (или наоборот).
+/// Дата хоста в версии меняется при каждом релизе приложения; сравнение
+/// полной строки давало бы вечный бейдж при неизменном коде шлюза. mtime и
+/// размер не признак (30.11.2026): содержимое уже отражено хэшем.
+/// «Dest отсутствует» — отдельное условие вызывающего (у check это
+/// плюс-критерий, у install файл уже существует).
+pub fn binary_differs(source_version: &str, installed_version: Option<&str>) -> bool {
+    match installed_version {
+        None => true,
+        Some(installed) => content_id(installed) != content_id(source_version),
+    }
+}
+
+/// Версия, доступная для отката (ответ `list_gateway_versions`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayVersionInfo {
+    /// Полная версия, как её печатает сам бинарь.
+    pub version: String,
+    /// Идентификатор содержимого — аргумент `rollback_gateway`.
+    pub content_id: String,
+    /// `archive` — сохранена установщиком; `bundled` — версия комплекта хоста.
+    pub source: &'static str,
+    /// Unix-время архивации; у `bundled` отсутствует.
+    pub archived_at: Option<u64>,
+}
+
+/// Бинарь, встроенный в комплект приложения (рядом с exe хоста).
 ///
-/// Нечитаемые метаданные (`None` для source или dest) признак НЕ дают:
-/// отсутствие данных — не «обновление есть». «Dest отсутствует» — отдельное
-/// условие вызывающего (у check это плюс-критерий, у install файл к этому
-/// моменту уже существует).
-pub fn binary_differs(
-    source_version: &str,
-    installed_version: Option<&str>,
-    source_meta: Option<&fs::Metadata>,
-    dest_meta: Option<&fs::Metadata>,
-) -> bool {
-    if installed_version != Some(source_version) {
-        return true;
+/// В установленной раскладке он есть всегда (`tauri.windows.conf.json` кладёт
+/// его в корень, cleanup его не трогает). В dev-раскладке может отсутствовать —
+/// тогда кандидата просто нет, а не выдумывается путь.
+fn bundled_gateway_path(file_name: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let path = exe_dir.join(file_name);
+    path.is_file().then_some(path)
+}
+
+/// Атомарная подмена бинаря — единственный путь записи файла шлюза для
+/// установки и отката.
+///
+/// Копия сначала идёт во временный `.part` рядом с целью: обрыв на середине
+/// копирования не должен оставить «наполовину установленный» бинарь. Затем
+/// `dest → .old` и `.part → dest`: между удалением и переименованием нет окна,
+/// в котором рабочего бинаря нет вообще, а при сбое прежний файл возвращается.
+///
+/// Возвращает путь уходящего бинаря (`.old`), если он был: вызывающий решает,
+/// архивировать его или удалить.
+pub(crate) fn swap_binary(
+    dir: &Path,
+    source: &Path,
+    dest: &Path,
+    file_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Не удалось создать папку установки {}: {}", dir.display(), e))?;
+    let staged = dir.join(format!("{}.part", file_name));
+    fs::copy(source, &staged).map_err(|e| {
+        format!(
+            "Не удалось скопировать {} -> {}: {}",
+            source.display(),
+            staged.display(),
+            e
+        )
+    })?;
+
+    let backup = dir.join(format!("{}.old", file_name));
+    let had_dest = dest.exists();
+    if had_dest {
+        let _ = fs::remove_file(&backup);
+        fs::rename(dest, &backup).map_err(|e| {
+            format!(
+                "Не удалось освободить место под новый бинарь ({} -> {}): {}. \
+                 Прежний бинарь не тронут.",
+                dest.display(),
+                backup.display(),
+                e
+            )
+        })?;
     }
-    let (Some(src), Some(dst)) = (source_meta, dest_meta) else {
-        return false;
-    };
-    let (Ok(src_time), Ok(dst_time)) = (src.modified(), dst.modified()) else {
-        return false;
-    };
-    if src_time > dst_time {
-        return true;
+    if let Err(e) = fs::rename(&staged, dest) {
+        let restore = if !dest.exists() && had_dest && backup.exists() {
+            fs::rename(&backup, dest).err()
+        } else {
+            None
+        };
+        return Err(match restore {
+            Some(r) => format!(
+                "Не удалось подставить новый бинарь ({}): {}. Откат не удался: {}. \
+                 Прежний бинарь остался в {}.",
+                staged.display(),
+                e,
+                r,
+                backup.display()
+            ),
+            None => format!(
+                "Не удалось подставить новый бинарь ({}): {}. Прежний бинарь \
+                 восстановлен и продолжает работать.",
+                staged.display(),
+                e
+            ),
+        });
     }
-    src.len() != dst.len()
+    Ok(had_dest.then_some(backup))
+}
+
+/// Сохранить уходящий бинарь в архив версий.
+///
+/// Сбой архивации не проваливает установку/откат: файл остаётся `.old` на
+/// месте, а в лог уходит причина. Проглотить ошибку нельзя — иначе «истории
+/// нет» выглядела бы как норма.
+fn archive_outgoing(
+    router_id: RouterId,
+    backup: &Path,
+    file_name: &str,
+    version: Option<&str>,
+    data_dir: &Path,
+    source: &str,
+) {
+    let Some(version) = version else {
+        log::warn!(
+            "{}: прежний бинарь не ответил на --version, архив не создан; файл оставлен как {}",
+            router_id,
+            backup.display()
+        );
+        return;
+    };
+    let root = gateway_versions::versions_root(data_dir);
+    match gateway_versions::archive(&root, backup, file_name, version, source) {
+        Ok(dir) => {
+            log::info!(
+                "{}: прежняя версия v{} сохранена для отката ({})",
+                router_id,
+                version,
+                dir.display()
+            );
+            let removed =
+                gateway_versions::prune(&root, file_name, gateway_versions::KEEP_VERSIONS);
+            if removed > 0 {
+                log::info!("{}: архив версий сокращён на {} записей", router_id, removed);
+            }
+            if let Err(e) = fs::remove_file(backup) {
+                log::warn!(
+                    "{}: архивный файл {} не удалён: {}",
+                    router_id,
+                    backup.display(),
+                    e
+                );
+            }
+        }
+        Err(e) => log::warn!(
+            "{}: не удалось сохранить прежнюю версию ({}); файл оставлен как {}",
+            router_id,
+            e,
+            backup.display()
+        ),
+    }
+}
+
+/// Копия данных шлюза перед откатом (best-effort).
+///
+/// Сбой бэкапа логируется, но откат не блокирует: его цель — вернуть рабочий
+/// бинарь. Путь копии попадает в лог, поэтому ручной возврат данных возможен.
+fn backup_data_before_rollback(data_dir: &Path) -> Result<PathBuf, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = data_dir.join("rollback_backup").join(ts.to_string());
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать {}: {}", dir.display(), e))?;
+    for name in ["gateway.json", "oauth_sessions.json"] {
+        let src = data_dir.join(name);
+        if src.is_file() {
+            let dst = dir.join(name);
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("Не удалось скопировать {} -> {}: {}", src.display(), dst.display(), e))?;
+        }
+    }
+    Ok(dir)
 }
 
 /// Установить / обновить бинарь шлюза (блокирующая; вызывать из spawn_blocking).
@@ -288,19 +448,12 @@ pub fn install(
     if !force && dest.exists() {
         match probe_version(&dest) {
             Ok(version) => {
-                // Нужна ли перезапись: ниже-уровня формула с check_router_update
-                // (`binary_differs`): версия источника != установленной, источник
-                // свежее или размер различается. Для локальной разработки и апдейтов
-                // без бампа версии.
+                // Нужна ли перезапись: та же формула, что в check_router_update —
+                // строгое сравнение версий. mtime/size больше не признак.
                 let mut need_update = false;
                 if let Ok(source) = find_source(exe_file) {
                     if let Ok(source_ver) = probe_version(&source) {
-                        if binary_differs(
-                            &source_ver,
-                            Some(&version),
-                            fs::metadata(&source).ok().as_ref(),
-                            fs::metadata(&dest).ok().as_ref(),
-                        ) {
+                        if binary_differs(&source_ver, Some(&version)) {
                             need_update = true;
                         }
                     }
@@ -338,78 +491,31 @@ pub fn install(
     // который выглядел бы чужой ошибкой копирования.
     let cfg_now = config::load_config(app, router_id);
     let data_dir = config::router_data_dir(app, router_id);
+    let file_name = gateway_binary_name(exe_file);
+    // Версию уходящего снимаем ДО остановки: файл ещё на месте и отвечает.
+    let outgoing_version = if dest.exists() {
+        probe_version(&dest).ok()
+    } else {
+        None
+    };
     crate::router::gateway_process::stop_server(&dir, cfg_now.port_or_default(router_id), &data_dir)?;
 
     progress("binary", 0, 0, &format!("Ищем собранный бинарь {}...", exe_file));
     let source = find_source(exe_file)?;
     log::info!("{}: копируем {} -> {}", router_id, source.display(), dest.display());
 
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Не удалось создать папку установки {}: {}", dir.display(), e))?;
-
-    // Сначала во временный файл рядом с целью: обрыв на середине копирования
-    // не должен оставить «наполовину установленный» бинарь, который завтра
-    // посчитается рабочим (проверка `--version` его поймает, но файл-заготовка
-    // в папке сбивал бы пользователя с толку).
-    let file_name = gateway_binary_name(exe_file);
-    let staged = dir.join(format!("{}.part", file_name));
-    fs::copy(&source, &staged).map_err(|e| {
-        format!(
-            "Не удалось скопировать {} -> {}: {}",
-            source.display(),
-            staged.display(),
-            e
-        )
-    })?;
-    // Замена целиком через промежуточное имя, а не «удалить → переименовать»:
-// между удалением и переименованием есть окно, в котором рабочего бинаря
-// нет вообще. Переименование в `.old` → переименование нового на место →
-// удаление `.old` такого окна не создаёт, а при сбое возвращает прежний файл.
-    let backup = dir.join(format!("{}.old", file_name));
-    if dest.exists() {
-        let _ = fs::remove_file(&backup);
-        fs::rename(&dest, &backup).map_err(|e| {
-            format!(
-                "Не удалось освободить место под новый бинарь ({} -> {}): {}. \
-                 Прежний бинарь не тронут.",
-                dest.display(),
-                backup.display(),
-                e
-            )
-        })?;
-    }
-    if let Err(e) = fs::rename(&staged, &dest) {
-        let restore = if !dest.exists() && backup.exists() {
-            fs::rename(&backup, &dest).err()
-        } else {
-            None
-        };
-        return Err(match restore {
-            Some(r) => format!(
-                "Не удалось подставить новый бинарь ({}): {}. Откат не удался: {}. \
-                 Прежний бинарь остался в {}.",
-                staged.display(),
-                e,
-                r,
-                backup.display()
-            ),
-            None => format!(
-                "Не удалось подставить новый бинарь ({}): {}. Прежний бинарь \
-                 восстановлен и продолжает работать.",
-                staged.display(),
-                e
-            ),
-        });
-    }
-    if backup.exists() {
-        if let Err(e) = fs::remove_file(&backup) {
-            log::warn!(
-                "{}: прежний бинарь {} не удалён: {}",
-                router_id,
-                backup.display(),
-                e
-            );
-        }
+    let backup = swap_binary(&dir, &source, &dest, &file_name)?;
+    if let Some(backup) = backup {
+        // Прежний бинарь больше не удаляется молча: он становится первой
+        // записью архива версий (иначе откатываться было бы некуда).
+        archive_outgoing(
+            router_id,
+            &backup,
+            &file_name,
+            outgoing_version.as_deref(),
+            &data_dir,
+            "install",
+        );
     }
 
     let version = probe_version(&dest)?;
@@ -421,6 +527,221 @@ pub fn install(
     config::save_config(app, router_id, &cfg)?;
 
     Ok(InstalledInfo::of(version, &dir))
+}
+
+/// Список версий, доступных для отката: архив + бинарь комплекта хоста.
+///
+/// Активное содержимое в список не попадает — откатываться на него некуда.
+/// Каждый кандидат проверяется запуском `--version`: `meta.json` — не
+/// доказательство, что файл жив.
+pub fn list_versions(
+    app: &AppHandle,
+    router_id: RouterId,
+) -> Result<Vec<GatewayVersionInfo>, String> {
+    let exe_file = router_id
+        .gateway_exe_file()
+        .ok_or_else(|| format!("{} не является нативным роутером", router_id))?;
+    let file_name = gateway_binary_name(exe_file);
+    let dest = config::router_dir(app, router_id).join(&file_name);
+    let data_dir = config::router_data_dir(app, router_id);
+
+    let active = if dest.exists() {
+        probe_version(&dest)
+            .ok()
+            .map(|v| content_id(&v).to_string())
+    } else {
+        None
+    };
+
+    let root = gateway_versions::versions_root(&data_dir);
+    let mut out = Vec::new();
+    for entry in gateway_versions::list(&root, &file_name) {
+        match probe_version(&entry.binary) {
+            Ok(version) => {
+                let cid = content_id(&version).to_string();
+                if active.as_deref() == Some(cid.as_str()) {
+                    continue;
+                }
+                out.push(GatewayVersionInfo {
+                    version,
+                    content_id: cid,
+                    source: "archive",
+                    archived_at: Some(entry.meta.archived_at),
+                });
+            }
+            Err(e) => log::warn!(
+                "{}: архивная версия {} не отвечает и в список не попала: {}",
+                router_id,
+                entry.meta.version,
+                e
+            ),
+        }
+    }
+
+    if let Some(bundled) = bundled_gateway_path(&file_name) {
+        match probe_version(&bundled) {
+            Ok(version) => {
+                let cid = content_id(&version).to_string();
+                if active.as_deref() != Some(cid.as_str())
+                    && !out.iter().any(|i| i.content_id == cid)
+                {
+                    out.push(GatewayVersionInfo {
+                        version,
+                        content_id: cid,
+                        source: "bundled",
+                        archived_at: None,
+                    });
+                }
+            }
+            Err(e) => log::warn!(
+                "{}: бинарь комплекта {} не отвечает и в список не попал: {}",
+                router_id,
+                bundled.display(),
+                e
+            ),
+        }
+    }
+    Ok(out)
+}
+
+/// Откатить шлюз на версию с заданным содержимым.
+///
+/// Порядок важен: содержимое кандидата проверяется ДО остановки шлюза — ошибка
+/// выбора не должна гасить работающий процесс. Затем бэкап данных, штатный
+/// `stop_server` (тот же, что у обновления), общий `swap_binary`, архивация
+/// уходящей версии, повторная проверка и запись `installed_version`.
+pub fn rollback(
+    app: &AppHandle,
+    router_id: RouterId,
+    requested_content: &str,
+    progress: ProgressFn,
+) -> Result<InstalledInfo, String> {
+    let exe_file = router_id
+        .gateway_exe_file()
+        .ok_or_else(|| format!("{} не является нативным роутером", router_id))?;
+    let file_name = gateway_binary_name(exe_file);
+    let dir = config::router_dir(app, router_id);
+    let dest = dir.join(&file_name);
+    let data_dir = config::router_data_dir(app, router_id);
+    let requested = requested_content.trim();
+    if requested.is_empty() {
+        return Err("Не указан идентификатор версии для отката".to_string());
+    }
+
+    progress("rollback", 0, 0, "Ищем версию для отката...");
+    let candidate = find_rollback_candidate(&file_name, &data_dir, requested)?;
+    let candidate_version = probe_version(&candidate)?;
+    if content_id(&candidate_version) != requested {
+        return Err(format!(
+            "Кандидат {} имеет содержимое {}, а запрошено {}. Откат отменён, шлюз не тронут.",
+            candidate.display(),
+            content_id(&candidate_version),
+            requested
+        ));
+    }
+
+    let outgoing_version = if dest.exists() {
+        probe_version(&dest).ok()
+    } else {
+        None
+    };
+    if outgoing_version.as_deref().map(content_id) == Some(requested) {
+        return Err(format!(
+            "Версия с содержимым {} уже установлена",
+            requested
+        ));
+    }
+
+    match backup_data_before_rollback(&data_dir) {
+        Ok(path) => log::info!(
+            "{}: данные перед откатом сохранены в {}",
+            router_id,
+            path.display()
+        ),
+        Err(e) => log::warn!("{}: бэкап данных перед откатом не создан: {}", router_id, e),
+    }
+
+    let cfg_now = config::load_config(app, router_id);
+    crate::router::gateway_process::stop_server(&dir, cfg_now.port_or_default(router_id), &data_dir)?;
+
+    progress(
+        "binary",
+        0,
+        0,
+        &format!("Возвращаем версию {}...", candidate_version),
+    );
+    log::info!(
+        "{}: откат v{} -> v{}",
+        router_id,
+        outgoing_version.as_deref().unwrap_or("?"),
+        candidate_version
+    );
+    let backup = swap_binary(&dir, &candidate, &dest, &file_name)?;
+    if let Some(backup) = backup {
+        archive_outgoing(
+            router_id,
+            &backup,
+            &file_name,
+            outgoing_version.as_deref(),
+            &data_dir,
+            "rollback",
+        );
+    }
+
+    let version = probe_version(&dest)?;
+    if content_id(&version) != requested {
+        return Err(format!(
+            "После отката бинарь отвечает версией {} (содержимое {}), ожидалось {}. \
+             Проверьте папку {}.",
+            version,
+            content_id(&version),
+            requested,
+            dir.display()
+        ));
+    }
+
+    progress(
+        "done",
+        0,
+        0,
+        &format!("✅ {} откатан на v{}", router_id, version),
+    );
+    log::info!(
+        "✅ {} откатан на v{} ({})",
+        router_id,
+        version,
+        dest.display()
+    );
+
+    let mut cfg = cfg_now;
+    cfg.installed_version = Some(version.clone());
+    config::save_config(app, router_id, &cfg)?;
+
+    Ok(InstalledInfo::of(version, &dir))
+}
+
+/// Источник для отката: архив (ключ — `content_id`) либо бинарь комплекта.
+///
+/// Комплект — «заводская» версия, парная текущему хосту; в установленной
+/// раскладке доступна всегда и не занимает диска. Содержимое проверяет
+/// вызывающий: отсюда возвращается путь, а не обещание.
+fn find_rollback_candidate(
+    file_name: &str,
+    data_dir: &Path,
+    requested: &str,
+) -> Result<PathBuf, String> {
+    let root = gateway_versions::versions_root(data_dir);
+    let archive_err = match gateway_versions::resolve(&root, requested, file_name) {
+        Ok(path) => return Ok(path),
+        Err(e) => e,
+    };
+    if let Some(bundled) = bundled_gateway_path(file_name) {
+        return Ok(bundled);
+    }
+    Err(format!(
+        "Не найдено, куда откатываться: {}. Бинарь комплекта рядом с приложением также отсутствует.",
+        archive_err
+    ))
 }
 
 #[cfg(test)]
@@ -542,68 +863,24 @@ jobs = 12
         assert!(!err.is_empty());
     }
 
-    /// Три признака формулы `binary_differs`: различие версий, источник новее
-    /// и различие размеров. Не читаемые метаданные признак НЕ дают (22.10.26).
+    /// Формула сравнения: признак только различие СОДЕРЖИМОГО (хэша), дата
+    /// хоста слева от `+` не участвует. Равный хэш = актуально при любых
+    /// mtime/размерах и при любом бампе версии хоста (30.11.2026).
     #[test]
-    fn binary_differs_flags_version_change() {
-        let tmp = TempDir::new("diffver");
-        let file = tmp.path().join("same.meta");
-        fs::write(&file, b"identical content").unwrap();
-        let meta = fs::metadata(&file).expect("meta");
-
-        // Установленная версия не записана (нет запись в конфиге) — обновление предлагаем.
-        assert!(binary_differs("0.1.2", None, Some(&meta), Some(&meta)));
-        // Версии различаются — простейший признак (бамп Cargo-версии гейтвея).
-        assert!(binary_differs("0.1.2", Some("0.1.1"), Some(&meta), Some(&meta)));
-        // Полное совпадение — актуально, включать «обновление» было бы ложью.
-        assert!(!binary_differs("0.1.1", Some("0.1.1"), Some(&meta), Some(&meta)));
-    }
-
-    #[test]
-    fn binary_differs_flags_newer_source_mtime() {
-        let tmp = TempDir::new("diffmtime");
-        let dst = tmp.path().join("dest.bin");
-        let src = tmp.path().join("src.bin");
-        fs::write(&dst, b"AAAABBBB").unwrap();
-        // Гарантированный интервал между записями файлов: mtime-разрешение
-        // NTFS (~100 нс), но под нагрузкой планировщика sleep всё же надёжней.
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        fs::write(&src, b"AAAABBBB").unwrap();
-
-        let dst_meta = fs::metadata(&dst).expect("dst meta");
-        let src_meta = fs::metadata(&src).expect("src meta");
-        let version = "0.1.2";
-
-        // Источник свежее установленного файла — обновление обязано светиться.
-        assert!(binary_differs(version, Some(version), Some(&src_meta), Some(&dst_meta)));
-        // Обратный порядок (установленный новее источника) — не признак:
-        // так бьётся кейс «свежий бинарь скопировали, источник заменяли позже».
-        assert!(!binary_differs(version, Some(version), Some(&dst_meta), Some(&src_meta)));
-    }
-
-    #[test]
-    fn binary_differs_flags_size_mismatch() {
-        let tmp = TempDir::new("diffsize");
-        let src = tmp.path().join("src.bin");
-        let dst = tmp.path().join("dst.bin");
-        fs::write(&src, b"x").unwrap();
-        fs::write(&dst, b"yy").unwrap();
-        let src_meta = fs::metadata(&src).expect("src meta");
-        let dst_meta = fs::metadata(&dst).expect("dst meta");
-        assert!(binary_differs("0.1.2", Some("0.1.2"), Some(&src_meta), Some(&dst_meta)));
-        // Прерванное копирование (артефакт `.part` тупикового размера) ловится
-        // тем же признаком — иначе «установлено» и падение при старте.
-        assert!(binary_differs("0.1.2", Some("0.1.2"), Some(&dst_meta), Some(&src_meta)));
-        // Равные размеры и версии — актуально.
-        assert!(!binary_differs("0.1.2", Some("0.1.2"), Some(&src_meta), Some(&src_meta)));
-    }
-
-    #[test]
-    fn binary_differs_none_metadata_means_no_signal() {
-        // Нечитаемые метаданные НЕ признак: отсутствие данных ≠ «обновление есть»
-        // (запрет ложных срабатываний — иначе бинарь перезаписывали бы заново
-        // при каждом запуске, когда файл занят и мету прочесть нельзя).
-        assert!(!binary_differs("0.1.1", Some("0.1.1"), None, None));
+    fn binary_differs_compares_content_hash_only() {
+        // Нет записи об установленной версии — обновление предлагаем.
+        assert!(binary_differs("26.11.20+d3d13a12", None));
+        // Legacy-версия без хэша отличается от любой версии с хэшем.
+        assert!(binary_differs("26.11.20+d3d13a12", Some("0.1.9")));
+        // Другой хэш — код шлюза изменился, обновление нужно.
+        assert!(binary_differs("26.11.21+aaaaaaaa", Some("26.11.20+bbbbbbbb")));
+        // Тот же хэш, другая дата хоста — код не менялся, шума нет.
+        assert!(!binary_differs("26.11.21+d3d13a12", Some("26.11.20+d3d13a12")));
+        // Полное совпадение — актуально.
+        assert!(!binary_differs("26.11.20+d3d13a12", Some("26.11.20+d3d13a12")));
+        // Legacy-сравнение без `+` остаётся строгим.
+        assert!(!binary_differs("0.1.9", Some("0.1.9")));
+        assert!(binary_differs("0.1.9", Some("0.1.8")));
     }
 
     /// Настоящий разбор вывода настоящего бинаря.
@@ -630,6 +907,142 @@ jobs = 12
             version.starts_with(|c: char| c.is_ascii_digit()),
             "ожидалась версия цифрами, получено {:?}",
             version
+        );
+    }
+
+    #[test]
+    fn swap_binary_replaces_and_returns_outgoing() {
+        let tmp = TempDir::new("swap");
+        let dir = tmp.path().join("install");
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("cloud-routers-gateway.exe");
+        fs::write(&dest, b"old-content").unwrap();
+        let source = tmp.path().join("new.exe");
+        fs::write(&source, b"new-content").unwrap();
+
+        let backup = swap_binary(&dir, &source, &dest, "cloud-routers-gateway.exe")
+            .expect("swap обязан пройти");
+        assert_eq!(fs::read(&dest).unwrap(), b"new-content", "на месте новый бинарь");
+        let backup = backup.expect("прежний файл сохраняется как .old");
+        assert_eq!(fs::read(&backup).unwrap(), b"old-content");
+        assert!(
+            !dir.join("cloud-routers-gateway.exe.part").exists(),
+            "временный файл не остаётся после успешной подмены"
+        );
+    }
+
+    #[test]
+    fn swap_binary_without_previous_file_returns_none() {
+        let tmp = TempDir::new("swap_first");
+        let dir = tmp.path().join("install");
+        let dest = dir.join("cloud-routers-gateway.exe");
+        let source = tmp.path().join("new.exe");
+        fs::write(&source, b"new-content").unwrap();
+
+        let backup = swap_binary(&dir, &source, &dest, "cloud-routers-gateway.exe").expect("swap");
+        assert_eq!(fs::read(&dest).unwrap(), b"new-content");
+        assert!(backup.is_none(), "уходящего файла не было — архивировать нечего");
+    }
+
+    #[test]
+    fn archive_outgoing_preserves_previous_binary() {
+        let tmp = TempDir::new("archive_out");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let backup = tmp.path().join("cloud-routers-gateway.exe.old");
+        fs::write(&backup, b"old-binary").unwrap();
+
+        archive_outgoing(
+            RouterId::Gateway,
+            &backup,
+            "cloud-routers-gateway.exe",
+            Some("26.11.20+aaaabbbb"),
+            &data,
+            "install",
+        );
+
+        let root = gateway_versions::versions_root(&data);
+        let listed = gateway_versions::list(&root, "cloud-routers-gateway.exe");
+        assert_eq!(listed.len(), 1, "уходящая версия стала записью архива");
+        assert_eq!(listed[0].meta.version, "26.11.20+aaaabbbb");
+        assert!(!backup.exists(), "после успешного архива .old больше не нужен");
+    }
+
+    #[test]
+    fn archive_outgoing_keeps_old_file_when_version_unknown() {
+        let tmp = TempDir::new("archive_unknown");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let backup = tmp.path().join("cloud-routers-gateway.exe.old");
+        fs::write(&backup, b"old-binary").unwrap();
+
+        archive_outgoing(
+            RouterId::Gateway,
+            &backup,
+            "cloud-routers-gateway.exe",
+            None,
+            &data,
+            "install",
+        );
+
+        assert!(backup.exists(), "неизвестную версию не выбрасываем");
+        let root = gateway_versions::versions_root(&data);
+        assert!(gateway_versions::list(&root, "cloud-routers-gateway.exe").is_empty());
+    }
+
+    #[test]
+    fn backup_data_copies_gateway_state() {
+        let tmp = TempDir::new("data_backup");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("gateway.json"), b"{\"a\":1}").unwrap();
+        fs::write(data.join("oauth_sessions.json"), b"{}").unwrap();
+
+        let dir = backup_data_before_rollback(&data).expect("бэкап данных");
+        assert_eq!(fs::read(dir.join("gateway.json")).unwrap(), b"{\"a\":1}");
+        assert_eq!(fs::read(dir.join("oauth_sessions.json")).unwrap(), b"{}");
+    }
+
+    /// Smoke на НАСТОЯЩЕМ бинаре: архив → resolve по хэшу → тот же swap, что у
+    /// отката → версия совпадает. Всё в sandbox-каталоге; установленный шлюз
+    /// пользователя и его процесс не трогаются. Бинарь не собран — честный
+    /// skip, а не выдуманный результат.
+    #[test]
+    fn real_binary_survives_archive_and_swap() {
+        let Ok(source) = find_source("cloud-routers-gateway") else {
+            eprintln!("skip: cloud-routers-gateway не собран");
+            return;
+        };
+        let version = probe_version(&source).expect("версия источника");
+        let tmp = TempDir::new("real_smoke");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+
+        let root = gateway_versions::versions_root(&data);
+        gateway_versions::archive(
+            &root,
+            &source,
+            "cloud-routers-gateway.exe",
+            &version,
+            "install",
+        )
+        .expect("архив реального бинаря");
+        let archived = gateway_versions::resolve(
+            &root,
+            content_id(&version),
+            "cloud-routers-gateway.exe",
+        )
+        .expect("resolve по хэшу реального бинаря");
+
+        let install = tmp.path().join("install");
+        let dest = install.join("cloud-routers-gateway.exe");
+        let backup = swap_binary(&install, &archived, &dest, "cloud-routers-gateway.exe")
+            .expect("подмена реального бинаря");
+        assert!(backup.is_none(), "в пустой sandbox-папке уходящего файла нет");
+        assert_eq!(
+            probe_version(&dest).expect("проба после подмены"),
+            version,
+            "откат обязан вернуть ровно то содержимое, что запрошено"
         );
     }
 }

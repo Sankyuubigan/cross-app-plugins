@@ -9,6 +9,8 @@ const COMMANDS: &[&str] = &[
     "open_dashboard",
     "chat_completion",
     "check_router_update",
+    "list_gateway_versions",
+    "rollback_gateway",
 ];
 
 fn main() {

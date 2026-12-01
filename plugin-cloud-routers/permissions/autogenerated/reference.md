@@ -14,6 +14,8 @@ Default permissions for the cloud-routers plugin.
 - `allow-open-dashboard`
 - `allow-chat-completion`
 - `allow-check-router-update`
+- `allow-list-gateway-versions`
+- `allow-rollback-gateway`
 
 ## Permission Table
 
@@ -183,6 +185,32 @@ Denies the install_or_update command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-cloud-routers:allow-list-gateway-versions`
+
+</td>
+<td>
+
+Enables the list_gateway_versions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:deny-list-gateway-versions`
+
+</td>
+<td>
+
+Denies the list_gateway_versions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-cloud-routers:allow-open-dashboard`
 
 </td>
@@ -202,6 +230,32 @@ Enables the open_dashboard command without any pre-configured scope.
 <td>
 
 Denies the open_dashboard command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:allow-rollback-gateway`
+
+</td>
+<td>
+
+Enables the rollback_gateway command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:deny-rollback-gateway`
+
+</td>
+<td>
+
+Denies the rollback_gateway command without any pre-configured scope.
 
 </td>
 </tr>
@@ -410,6 +464,32 @@ Allow setting the cloud router API key.
 <td>
 
 Allow checking for cloud router updates from npm registry.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:allow-list-gateway-versions`
+
+</td>
+<td>
+
+Allow listing gateway versions available for rollback (archive + bundled).
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:allow-rollback-gateway`
+
+</td>
+<td>
+
+Allow rolling the gateway back to a previous version by content id.
 
 </td>
 </tr>

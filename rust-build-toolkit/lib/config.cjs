@@ -224,6 +224,16 @@ function loadProjectConfig(projectArg, cwd) {
         syncPackageJsonVersion: cfgRaw.syncPackageJsonVersion === true,
         releaseNotesTemplate: cfgRaw.releaseNotesTemplate || 'Auto release ${product} ${tag}',
 
+        // cloud-routers-gateway (opt-in, 30.11.2026): наличие ключа
+        // gatewayWorkspaceDir включает сборку gateway в prep(). Оба пути —
+        // относительно projectRoot; wallet без ключей не знает о gateway.
+        gatewayWorkspaceDir: typeof cfgRaw.gatewayWorkspaceDir === 'string' && cfgRaw.gatewayWorkspaceDir.trim()
+            ? path.resolve(projectRoot, cfgRaw.gatewayWorkspaceDir.trim())
+            : null,
+        gatewayCrateDir: typeof cfgRaw.gatewayCrateDir === 'string' && cfgRaw.gatewayCrateDir.trim()
+            ? path.resolve(projectRoot, cfgRaw.gatewayCrateDir.trim())
+            : null,
+
         latestJsonPath: path.join(projectRoot, 'latest.json'),
     };
 }

@@ -50,5 +50,7 @@ pub use protocol::{OAuthMethod, OAuthSession, OAuthSessionDto, ProviderAuth, Ven
 pub use relay_token::{generate_relay_token, is_usable_token, TokenError};
 pub use store::{ServerRecord, load as load_config, save as save_config};
 
-/// Версия крейта (совпадает с версией бинаря шлюза).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Версия шлюза (SSOT для `--version`, `/api/status`, `/api/health` и проверки
+/// обновления). Формат `<host-base YY.M.P>+<hash8 исходников gateway+core>`;
+/// вычисляется build.rs крейта. См. crates/core/build.rs.
+pub const VERSION: &str = env!("GATEWAY_VERSION");

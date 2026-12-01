@@ -1,3 +1,6 @@
+import { type PluginUpdateState } from './updates';
+/** Человеко-читаемая строка состояния: обе версии + причина, без догадок. */
+export declare function updateStateLabel(s: PluginUpdateState): string;
 export declare class CloudRoutersPanel extends HTMLElement {
     private router;
     private states;
@@ -26,6 +29,13 @@ export declare class CloudRoutersPanel extends HTMLElement {
     /** Роутер, у которого «Переустановить» ожидает второй клик-подтверждения. */
     private reinstallArm;
     private reinstallArmTimer;
+    /** Роутер, для которого открыт inline-выбор версии отката. */
+    private rollbackOpen;
+    /** Список версий для отката, полученный по клику (не при каждом рендере). */
+    private versionsByRouter;
+    /** `content_id`, для которого «Вернуть» ожидает второй клик (окно 6 с). */
+    private rollbackArm;
+    private rollbackArmTimer;
     /**
      * Слушатель postMessage от дашборда шлюза. Дашборд (в iframe или отдельной
      * вкладке) после изменения конфигурации шлёт `{source: 'cloud-routers-gateway',
@@ -89,6 +99,24 @@ export declare class CloudRoutersPanel extends HTMLElement {
      * предупреждение с 6-секундным окном, второй клик в этом окне — запуск.
      */
     private onReinstall;
+    private disarmRollbackArm;
+    /**
+     * «Откатить…»: запросить у плагина список версий (архив + комплект).
+     *
+     * Список запрашивается по клику, а не при каждом рендере: каждая команда
+     * проверяет кандидатов запуском `--version`, и 15-секундный refresh не
+     * должен плодить процессы. Пустой список — честный тост, а не пустой селект.
+     */
+    private onRollbackOpen;
+    /** Inline-выбор версии для отката (список уже получен кликом). */
+    private renderRollbackPanel;
+    /**
+     * «Вернуть»: подтверждение 6 секунд, затем откат на выбранный `content_id`.
+     *
+     * Бейдж/кнопка обновления после отката НЕ трогаются (решение владельца):
+     * пользователь сам решает, ставить ли предложенную версию снова.
+     */
+    private onRollbackGo;
     private switchRouter;
     private render;
     private renderUpdateState;

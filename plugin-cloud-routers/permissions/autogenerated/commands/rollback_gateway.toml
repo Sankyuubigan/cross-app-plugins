@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-rollback-gateway"
+description = "Enables the rollback_gateway command without any pre-configured scope."
+commands.allow = ["rollback_gateway"]
+
+[[permission]]
+identifier = "deny-rollback-gateway"
+description = "Denies the rollback_gateway command without any pre-configured scope."
+commands.deny = ["rollback_gateway"]

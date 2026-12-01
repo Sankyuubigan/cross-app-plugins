@@ -195,9 +195,49 @@ export function setApiKey(router: RouterId, key: string): Promise<RouterStatus> 
   return invoke<RouterStatus>('plugin:cloud-routers|set_api_key', { router, key })
 }
 
-/** Проверить наличие обновления роутера (npm registry). Возвращает версию или null. */
-export function checkRouterUpdate(router: RouterId): Promise<string | null> {
-  return invoke<string | null>('plugin:cloud-routers|check_router_update', { router })
+/**
+ * Ответ проверки обновления: две версии и причина. Старый контракт с одной
+ * строкой показывал «доступно v0.1.9» при уже установленной v0.1.9.
+ */export interface RouterUpdateInfo {
+  hasUpdate: boolean
+  installed: string | null
+  available: string | null
+  reason: string
+}
+
+/** Проверить наличие обновления роутера. Возвращает обе версии и причину. */
+export function checkRouterUpdate(router: RouterId): Promise<RouterUpdateInfo> {
+  return invoke<RouterUpdateInfo>('plugin:cloud-routers|check_router_update', { router })
+}
+
+/** Версия шлюза, доступная для отката (ответ `listGatewayVersions`). */
+export interface GatewayVersionInfo {
+  /** Полная версия, как её печатает бинарь. */
+  version: string
+  /** Идентификатор содержимого (хэш) — аргумент {@link rollbackGateway}. */
+  contentId: string
+  /** `archive` — сохранена установщиком; `bundled` — версия комплекта хоста. */
+  source: 'archive' | 'bundled'
+  /** Unix-время архивации; у версии комплекта отсутствует. */
+  archivedAt: number | null
+}
+
+/**
+ * Список версий, на которые можно откатить нативный шлюз (архив + комплект).
+ * Активная версия в список не входит.
+ */
+export function listGatewayVersions(router: RouterId): Promise<GatewayVersionInfo[]> {
+  return invoke<GatewayVersionInfo[]>('plugin:cloud-routers|list_gateway_versions', { router })
+}
+
+/**
+ * Откатить нативный шлюз на версию с указанным `contentId`.
+ *
+ * Сравнение по хэшу, а не по строке версии: дата хоста у двух записей одного
+ * кода может отличаться. Возвращает статус после отката.
+ */
+export function rollbackGateway(router: RouterId, contentId: string): Promise<RouterStatus> {
+  return invoke<RouterStatus>('plugin:cloud-routers|rollback_gateway', { router, contentId })
 }
 
 /**

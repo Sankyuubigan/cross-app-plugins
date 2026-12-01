@@ -33,8 +33,15 @@
   var subs = /* @__PURE__ */ new Set();
   var pending = /* @__PURE__ */ new Set();
   function getUpdateState(router) {
-    if (router) return states.get(router) ?? { hasUpdate: false };
-    return { hasUpdate: Array.from(states.values()).some((s) => s.hasUpdate) };
+    const empty = {
+      hasUpdate: false,
+      installed: null,
+      available: null,
+      reason: ""
+    };
+    if (router) return states.get(router) ?? empty;
+    const any = Array.from(states.values()).find((s) => s.hasUpdate);
+    return any ?? empty;
   }
   function onUpdateState(fn) {
     subs.add(fn);
@@ -52,8 +59,7 @@
     if (pending.has(router)) return getUpdateState(router);
     pending.add(router);
     try {
-      const tag = await checkRouterUpdate(router);
-      const next = tag ? { hasUpdate: true, tag } : { hasUpdate: false };
+      const next = await checkRouterUpdate(router);
       setUpdateState(router, next);
       return next;
     } finally {
@@ -70,6 +76,14 @@
   }
 
   // guest-js/web-components.ts
+  function updateStateLabel(s) {
+    const fmt = (v) => v ? `v${v}` : "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u0430";
+    if (s.hasUpdate) {
+      return `\u{1F525} \u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435: ${fmt(s.installed)} \u2192 ${fmt(s.available)}. ${s.reason}`;
+    }
+    if (s.reason) return `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)}. ${s.reason}`;
+    return `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)}`;
+  }
   var STYLE = `
   :host {
     --bg-base: #0c0e14;
@@ -286,6 +300,30 @@
     gap: 8px;
     align-items: center;
     margin-bottom: 14px;
+  }
+
+  /* Inline-\u0432\u044B\u0431\u043E\u0440 \u0432\u0435\u0440\u0441\u0438\u0438 \u0434\u043B\u044F \u043E\u0442\u043A\u0430\u0442\u0430: \u043F\u043E\u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E \u043A\u043B\u0438\u043A\u0443 \xAB\u041E\u0442\u043A\u0430\u0442\u0438\u0442\u044C\u2026\xBB,
+     \u0447\u0442\u043E\u0431\u044B \u043F\u0430\u043D\u0435\u043B\u044C \u043D\u0435 \u0434\u0451\u0440\u0433\u0430\u043B\u0430 --version \u043F\u0440\u0438 \u043A\u0430\u0436\u0434\u043E\u043C \u0440\u0435\u043D\u0434\u0435\u0440\u0435. */
+  .rollback-panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: -6px 0 14px;
+    padding: 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.18);
+  }
+  .rollback-panel select {
+    flex: 1 1 260px;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--bg-surface);
+    color: var(--text-main);
+    font: inherit;
   }
   
   button {
@@ -540,6 +578,13 @@
       /** Роутер, у которого «Переустановить» ожидает второй клик-подтверждения. */
       this.reinstallArm = null;
       this.reinstallArmTimer = null;
+      /** Роутер, для которого открыт inline-выбор версии отката. */
+      this.rollbackOpen = null;
+      /** Список версий для отката, полученный по клику (не при каждом рендере). */
+      this.versionsByRouter = /* @__PURE__ */ new Map();
+      /** `content_id`, для которого «Вернуть» ожидает второй клик (окно 6 с). */
+      this.rollbackArm = null;
+      this.rollbackArmTimer = null;
       /**
        * Слушатель postMessage от дашборда шлюза. Дашборд (в iframe или отдельной
        * вкладке) после изменения конфигурации шлёт `{source: 'cloud-routers-gateway',
@@ -802,12 +847,12 @@
       const label = this.root.querySelector(".progress-status");
       const box = this.root.querySelector(".progress-container");
       if (btn) btn.disabled = true;
-      this.renderUpdateState({ hasUpdate: false });
+      this.renderUpdateState({ hasUpdate: false, installed: null, available: null, reason: "" });
       try {
         const next = await checkUpdate(router);
         if (box) box.classList.add("on");
         if (label) {
-          label.textContent = next.hasUpdate ? `\u{1F525} \u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435: v${next.tag ?? ""}` : `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${this.status?.version ? `(v${this.status.version})` : ""}`;
+          label.textContent = updateStateLabel(next);
         }
       } catch (e) {
         const msg = `\u041E\u0448\u0438\u0431\u043A\u0430 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F: ${String(e)}`;
@@ -842,7 +887,12 @@
       } catch {
         return;
       }
-      setUpdateState(router, { hasUpdate: false });
+      setUpdateState(router, {
+        hasUpdate: false,
+        installed: this.status?.version ?? null,
+        available: null,
+        reason: "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E"
+      });
     }
     /**
      * Снять «armed»-состояние кнопки «Переустановить» (таймер отката).
@@ -897,10 +947,109 @@
       this.notifyCombosChanged(router);
       this.render();
     }
+    disarmRollbackArm() {
+      if (this.rollbackArmTimer !== null) {
+        window.clearTimeout(this.rollbackArmTimer);
+        this.rollbackArmTimer = null;
+      }
+      this.rollbackArm = null;
+    }
+    /**
+     * «Откатить…»: запросить у плагина список версий (архив + комплект).
+     *
+     * Список запрашивается по клику, а не при каждом рендере: каждая команда
+     * проверяет кандидатов запуском `--version`, и 15-секундный refresh не
+     * должен плодить процессы. Пустой список — честный тост, а не пустой селект.
+     */
+    async onRollbackOpen() {
+      const router = this.router;
+      if (this.installing.has(router)) return;
+      try {
+        const versions = await listGatewayVersions(router);
+        if (!versions.length) {
+          toast("\u041F\u0440\u0435\u0434\u044B\u0434\u0443\u0449\u0438\u0445 \u0432\u0435\u0440\u0441\u0438\u0439 \u0434\u043B\u044F \u043E\u0442\u043A\u0430\u0442\u0430 \u043D\u0435\u0442: \u0430\u0440\u0445\u0438\u0432 \u043F\u0443\u0441\u0442, \u0432\u0435\u0440\u0441\u0438\u044F \u043A\u043E\u043C\u043F\u043B\u0435\u043A\u0442\u0430 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430.", "error");
+          return;
+        }
+        this.versionsByRouter.set(router, versions);
+        this.rollbackOpen = router;
+        this.render();
+      } catch (e) {
+        toast(`\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A \u0432\u0435\u0440\u0441\u0438\u0439: ${String(e)}`, "error");
+      }
+    }
+    /** Inline-выбор версии для отката (список уже получен кликом). */
+    renderRollbackPanel() {
+      const versions = this.versionsByRouter.get(this.router) ?? [];
+      if (!versions.length) return "";
+      const options = versions.map((v) => {
+        const source = v.source === "bundled" ? "\u043A\u043E\u043C\u043F\u043B\u0435\u043A\u0442" : "\u0430\u0440\u0445\u0438\u0432";
+        const when = v.archivedAt ? ` \xB7 ${new Date(v.archivedAt * 1e3).toLocaleDateString()}` : "";
+        return `<option value="${esc(v.contentId)}">v${esc(v.version)} \xB7 ${source}${when}</option>`;
+      }).join("");
+      return `
+      <div class="rollback-panel">
+        <span style="color:var(--text-muted);font-size:12px;">\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0432\u0435\u0440\u0441\u0438\u044E:</span>
+        <select class="rollback-select">${options}</select>
+        <button class="rollback-go" ${this.installing.has(this.router) ? "disabled" : ""}>\u0412\u0435\u0440\u043D\u0443\u0442\u044C</button>
+        <button class="rollback-cancel">\u041E\u0442\u043C\u0435\u043D\u0430</button>
+      </div>`;
+    }
+    /**
+     * «Вернуть»: подтверждение 6 секунд, затем откат на выбранный `content_id`.
+     *
+     * Бейдж/кнопка обновления после отката НЕ трогаются (решение владельца):
+     * пользователь сам решает, ставить ли предложенную версию снова.
+     */
+    async onRollbackGo() {
+      const router = this.router;
+      if (this.installing.has(router)) return;
+      const select = this.root.querySelector(".rollback-select");
+      const contentId = select?.value ?? "";
+      const info = this.versionsByRouter.get(router)?.find((v) => v.contentId === contentId);
+      if (!contentId || !info) {
+        toast("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0432\u0435\u0440\u0441\u0438\u044E \u0434\u043B\u044F \u043E\u0442\u043A\u0430\u0442\u0430", "error");
+        return;
+      }
+      if (this.rollbackArm !== contentId) {
+        this.rollbackArm = contentId;
+        const label = this.root.querySelector(".progress-status");
+        const box = this.root.querySelector(".progress-container");
+        if (box) box.classList.add("on");
+        if (label) {
+          label.innerHTML = `<span>\u0428\u043B\u044E\u0437 \u0431\u0443\u0434\u0435\u0442 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D \u0438 \u0437\u0430\u043C\u0435\u043D\u0451\u043D \u043D\u0430 <b>v${esc(info.version)}</b>. \u0414\u0430\u043D\u043D\u044B\u0435 \u0448\u043B\u044E\u0437\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u044E\u0442\u0441\u044F \u0432 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u043E\u0439 \u043A\u043E\u043F\u0438\u0438. \u041D\u0430\u0436\u043C\u0438\u0442\u0435 <b>\xAB\u0412\u0435\u0440\u043D\u0443\u0442\u044C\xBB</b> \u0435\u0449\u0451 \u0440\u0430\u0437 \u0432 \u0442\u0435\u0447\u0435\u043D\u0438\u0435 6 \u0441\u0435\u043A\u0443\u043D\u0434.</span><span></span>`;
+        }
+        if (this.rollbackArmTimer !== null) window.clearTimeout(this.rollbackArmTimer);
+        this.rollbackArmTimer = window.setTimeout(() => {
+          this.disarmRollbackArm();
+          this.render();
+        }, 6e3);
+        return;
+      }
+      this.disarmRollbackArm();
+      this.installing.add(router);
+      this.setBtnBusy(".rollback-go", true);
+      try {
+        this.setStatus(router, await rollbackGateway(router, contentId));
+        this.progressByRouter.delete(router);
+        this.versionsByRouter.delete(router);
+        this.rollbackOpen = null;
+        toast(`\u0428\u043B\u044E\u0437 \u043E\u0442\u043A\u0430\u0442\u0430\u043D \u043D\u0430 v${this.status?.version ?? info.version}`);
+      } catch (e) {
+        this.reportInstallError(router, "\u043E\u0442\u043A\u0430\u0442\u0430", String(e));
+        const fresh = await getStatus(router).catch(() => null);
+        if (fresh) this.setStatus(router, fresh);
+      } finally {
+        this.installing.delete(router);
+        this.setBtnBusy(".rollback-go", false);
+      }
+      this.render();
+    }
     switchRouter(router) {
       if (!visibleRouterIds().includes(router)) return;
       if (router === this.router) return;
       this.disarmReinstallArm();
+      this.disarmRollbackArm();
+      this.rollbackOpen = null;
       this.router = router;
       this.render();
       void this.refresh(router);
@@ -976,6 +1125,13 @@
             \u041F\u0435\u0440\u0435\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C
           </button>
         ` : ""}
+
+        ${native && installed ? `
+          <button class="rollback-open" title="\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u043F\u0440\u0435\u0434\u044B\u0434\u0443\u0449\u0443\u044E \u0432\u0435\u0440\u0441\u0438\u044E \u0448\u043B\u044E\u0437\u0430 (\u0430\u0440\u0445\u0438\u0432 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043E\u043A \u0438\u043B\u0438 \u0432\u0435\u0440\u0441\u0438\u044F \u043A\u043E\u043C\u043F\u043B\u0435\u043A\u0442\u0430)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+            \u041E\u0442\u043A\u0430\u0442\u0438\u0442\u044C\u2026
+          </button>
+        ` : ""}
       ` : `<span style="color:var(--text-dim)"><span class="spinner"></span> \u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0439...</span>`;
       this.root.innerHTML = `
       <style>${STYLE}</style>
@@ -1041,6 +1197,8 @@
         ${actions}
       </div>
 
+      ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ""}
+
       <!-- \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F/\u0411\u0430\u043D\u043D\u0435\u0440\u044B -->
       ${failedBanner}
 
@@ -1090,6 +1248,14 @@
       this.root.querySelector(".open")?.addEventListener("click", () => void this.onOpen());
       this.root.querySelector(".setdir")?.addEventListener("click", () => void this.onSetDir());
       this.root.querySelector(".reinstall")?.addEventListener("click", () => void this.onReinstall());
+      this.root.querySelector(".rollback-open")?.addEventListener("click", () => void this.onRollbackOpen());
+      this.root.querySelector(".rollback-go")?.addEventListener("click", () => void this.onRollbackGo());
+      this.root.querySelector(".rollback-cancel")?.addEventListener("click", () => {
+        this.disarmRollbackArm();
+        this.rollbackOpen = null;
+        this.versionsByRouter.delete(this.router);
+        this.render();
+      });
       this.renderUpdateState(getUpdateState(this.router));
       this.applyProgress(this.router);
     }
@@ -1097,7 +1263,11 @@
       const badge = this.root.querySelector("#updateBadge");
       const updateBtn = this.root.querySelector(".install-update");
       const display = s.hasUpdate ? "inline-flex" : "none";
-      if (badge) badge.style.display = display;
+      if (badge) {
+        badge.style.display = display;
+        badge.textContent = s.hasUpdate ? "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435" : "";
+        badge.title = updateStateLabel(s);
+      }
       if (updateBtn) updateBtn.style.display = display;
     }
   };
@@ -1138,6 +1308,12 @@
   }
   function checkRouterUpdate(router) {
     return invoke("plugin:cloud-routers|check_router_update", { router });
+  }
+  function listGatewayVersions(router) {
+    return invoke("plugin:cloud-routers|list_gateway_versions", { router });
+  }
+  function rollbackGateway(router, contentId) {
+    return invoke("plugin:cloud-routers|rollback_gateway", { router, contentId });
   }
   function openDashboard(router) {
     return invoke("plugin:cloud-routers|open_dashboard", { router });

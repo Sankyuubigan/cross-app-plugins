@@ -367,6 +367,18 @@
           "markdownDescription": "Denies the install_or_update command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_gateway_versions command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-gateway-versions",
+          "markdownDescription": "Enables the list_gateway_versions command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_gateway_versions command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-gateway-versions",
+          "markdownDescription": "Denies the list_gateway_versions command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_dashboard command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-dashboard",
@@ -377,6 +389,18 @@
           "type": "string",
           "const": "deny-open-dashboard",
           "markdownDescription": "Denies the open_dashboard command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the rollback_gateway command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-rollback-gateway",
+          "markdownDescription": "Enables the rollback_gateway command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the rollback_gateway command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-rollback-gateway",
+          "markdownDescription": "Denies the rollback_gateway command without any pre-configured scope."
         },
         {
           "description": "Enables the set_api_key command without any pre-configured scope.",
@@ -415,10 +439,10 @@
           "markdownDescription": "Denies the stop command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-check-router-update`",
+          "description": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-check-router-update`"
+          "markdownDescription": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`"
         },
         {
           "description": "Allow reading the cloud router gateway status (installed/running/version/port).",
@@ -479,6 +503,18 @@
           "type": "string",
           "const": "allow-check-router-update",
           "markdownDescription": "Allow checking for cloud router updates from npm registry."
+        },
+        {
+          "description": "Allow listing gateway versions available for rollback (archive + bundled).",
+          "type": "string",
+          "const": "allow-list-gateway-versions",
+          "markdownDescription": "Allow listing gateway versions available for rollback (archive + bundled)."
+        },
+        {
+          "description": "Allow rolling the gateway back to a previous version by content id.",
+          "type": "string",
+          "const": "allow-rollback-gateway",
+          "markdownDescription": "Allow rolling the gateway back to a previous version by content id."
         }
       ]
     }

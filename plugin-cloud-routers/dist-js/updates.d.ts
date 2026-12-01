@@ -1,7 +1,5 @@
-import { type RouterId } from './index';
-export interface PluginUpdateState {
-    hasUpdate: boolean;
-    tag?: string;
+import { type RouterId, type RouterUpdateInfo } from './index';
+export interface PluginUpdateState extends RouterUpdateInfo {
 }
 /** Состояние апдейта: конкретного роутера, либо агрегат по всем (если router не передан). */
 export declare function getUpdateState(router?: RouterId): PluginUpdateState;

@@ -52,6 +52,16 @@ identifier = "allow-check-router-update"
 description = "Allow checking for cloud router updates from npm registry."
 commands.allow = ["check_router_update"]
 
+[[permission]]
+identifier = "allow-list-gateway-versions"
+description = "Allow listing gateway versions available for rollback (archive + bundled)."
+commands.allow = ["list_gateway_versions"]
+
+[[permission]]
+identifier = "allow-rollback-gateway"
+description = "Allow rolling the gateway back to a previous version by content id."
+commands.allow = ["rollback_gateway"]
+
 [default]
 description = "Default permissions for the cloud-routers plugin."
 permissions = [
@@ -65,4 +75,6 @@ permissions = [
   "allow-open-dashboard",
   "allow-chat-completion",
   "allow-check-router-update",
+  "allow-list-gateway-versions",
+  "allow-rollback-gateway",
 ]
