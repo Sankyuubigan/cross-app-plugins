@@ -31,42 +31,42 @@ pub mod drag_probe;
 // на время модального move/size-цикла — всегда активен, без env-гейта.
 pub mod drag_fix;
 
-#[cfg(feature = "log-collector")]
-pub mod logs_panel;
-#[cfg(feature = "llama")]
-pub mod llama_settings;
-#[cfg(feature = "webview")]
-pub mod webview_host;
 #[cfg(feature = "about-updates")]
 pub mod about_updates_card;
+#[cfg(feature = "llama")]
+pub mod llama_settings;
+#[cfg(feature = "log-collector")]
+pub mod logs_panel;
+#[cfg(feature = "webview")]
+pub mod webview_host;
 #[cfg(feature = "window-icon")]
 pub mod window_icon;
 
-#[cfg(feature = "log-collector")]
-pub use logs_panel::LogsPanel;
-#[cfg(feature = "llama")]
-pub use llama_settings::{LlamaModelItem, LlamaSettingsCard};
-#[cfg(feature = "webview")]
-pub use webview_host::LegacyWebViewHost;
 #[cfg(feature = "about-updates")]
 pub use about_updates_card::{
     progress_line, watch_updates, AboutUpdatesCard, AboutUpdatesConfig, UpdatePhase,
     UpdatesSnapshot,
 };
+#[cfg(feature = "llama")]
+pub use llama_settings::{LlamaModelItem, LlamaSettingsCard};
+#[cfg(feature = "log-collector")]
+pub use logs_panel::LogsPanel;
+#[cfg(feature = "webview")]
+pub use webview_host::LegacyWebViewHost;
 #[cfg(feature = "window-icon")]
 pub use window_icon::{install_window_icon, TrayIconHandle};
 
 pub use card::AppCard;
 pub use checkbox::Checkbox;
-pub use scroll::{h_scroll_row, v_scroll_list};
 pub use gpui_kit::component::theme::ThemeMode;
-pub use shell::{AppShell, AppTab, window_options};
+pub use scroll::{h_scroll_row, scroll_list};
+pub use shell::{window_options, AppShell, AppTab};
 pub use theme::setup_theme;
 
 // Хосты НЕ зависят от gpui-kit напрямую (он транзитивен): примитивы GPUI и
 // компонентный слой доступны через кит — my_gpui_kit::{div, px, Context, …},
 // my_gpui_kit::component::{ActiveTheme, button::Button, …}, my_gpui_kit::assets.
 pub use gpui_kit;
-pub use gpui_kit::*;
-pub use gpui_kit::component;
 pub use gpui_kit::assets;
+pub use gpui_kit::component;
+pub use gpui_kit::*;

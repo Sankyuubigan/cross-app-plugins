@@ -12,12 +12,12 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex};
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{h_flex, ActiveTheme};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, IntoElement, InteractiveElement as _, ParentElement, Pixels,
-    RenderOnce, SharedString, Styled, StyleRefinement, Window, WindowControlArea, div, px,
+    div, px, AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement, ParentElement,
+    Pixels, RenderOnce, SharedString, StyleRefinement, Styled, Window, WindowControlArea,
 };
 
 /// Обработчик клика шапки (вкладка/тема): в хосте передаётся `cx.listener(...)`.
@@ -26,16 +26,18 @@ type ClickHandler = Rc<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>;
 /// Вкладка шапки: `AppTab::new("tab_main", "Главная").active(true).on_click(cx.listener(...))`.
 pub struct AppTab {
     id: &'static str,
-    label: &'static str,
+    label: SharedString,
     active: bool,
     on_click: Option<ClickHandler>,
 }
 
 impl AppTab {
-    pub fn new(id: &'static str, label: &'static str) -> Self {
+    /// `label` — строка или `SharedString`: вкладка может показывать счётчик,
+    /// который меняется без утечки строк.
+    pub fn new(id: &'static str, label: impl Into<SharedString>) -> Self {
         Self {
             id,
-            label,
+            label: label.into(),
             active: false,
             on_click: None,
         }
@@ -47,10 +49,7 @@ impl AppTab {
         self
     }
 
-    pub fn on_click(
-        mut self,
-        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(Box::new(f)));
         self
     }
@@ -135,7 +134,11 @@ impl RenderOnce for AppShell {
         let mut tabs = h_flex().gap_2().items_center();
         for tab in self.tabs {
             let mut btn = Button::new(tab.id).label(tab.label);
-            btn = if tab.active { btn.primary() } else { btn.ghost() };
+            btn = if tab.active {
+                btn.primary()
+            } else {
+                btn.ghost()
+            };
             if let Some(on_click) = tab.on_click {
                 btn = btn.on_click(move |ev, window, cx| on_click(ev, window, cx));
             }
@@ -164,7 +167,11 @@ impl RenderOnce for AppShell {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().text_color(cx.theme().muted_foreground).child(self.title))
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.title),
+                    )
                     .child(tabs),
             )
             .child(drag);
@@ -209,10 +216,7 @@ impl RenderOnce for AppShell {
             .overflow_hidden()
             .children(self.children);
         if let Some(max_w) = self.max_content_w {
-            content = content
-                .max_w(max_w)
-                .mx_auto()
-                .w_full();
+            content = content.max_w(max_w).mx_auto().w_full();
         }
 
         div()
