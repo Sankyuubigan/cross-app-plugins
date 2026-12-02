@@ -216,11 +216,7 @@ fn normalize_to_area_cap(img: image::DynamicImage, max_area: u64) -> image::Dyna
     if target_w == w && target_h == h {
         return img;
     }
-    img.resize_exact(
-        target_w,
-        target_h,
-        image::imageops::FilterType::Lanczos3,
-    )
+    img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3)
 }
 
 /// Нормировать одиночный кадр под форму карточки: потолок площади — кап
@@ -371,12 +367,22 @@ pub fn save_refmod_card_images_in(
     for (index, (img, normalized)) in images.iter().zip(budgeted.iter()).enumerate() {
         let (src_w, src_h) = (img.width(), img.height());
         let dst = frames_dir.join(format!("frame_{:02}.png", index + 1));
-        normalized.save_with_format(&dst, image::ImageFormat::Png).map_err(|e| {
-            RefModError::Io(format!("refmod: не удалось сохранить кадр {}: {}", dst.display(), e))
-        })?;
+        normalized
+            .save_with_format(&dst, image::ImageFormat::Png)
+            .map_err(|e| {
+                RefModError::Io(format!(
+                    "refmod: не удалось сохранить кадр {}: {}",
+                    dst.display(),
+                    e
+                ))
+            })?;
         if (normalized.width(), normalized.height()) != (src_w, src_h) {
             report.resized.push(FrameResize {
-                frame_file: dst.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                frame_file: dst
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
                 src_w,
                 src_h,
                 dst_w: normalized.width(),
@@ -414,9 +420,7 @@ pub fn save_refmod_card_images_in(
             frames,
             // Голос: унаследованный при перезаписи, иначе нет. Новый голос —
             // только через voice-фн (set_card_voice_in и др.) — единая точка мутации.
-            voice: inherited_voice
-                .as_ref()
-                .map(|(f, _)| card_dir.join(f)),
+            voice: inherited_voice.as_ref().map(|(f, _)| card_dir.join(f)),
             voice_desc: inherited_voice.as_ref().and_then(|(_, d)| d.clone()),
         },
         report,
@@ -445,9 +449,8 @@ fn read_meta(card_dir: &Path) -> Result<RefModMeta, RefModError> {
     let meta_path = card_dir.join(META_FILE);
     let text = std::fs::read_to_string(&meta_path)
         .map_err(|e| RefModError::Io(format!("{}: {}", meta_path.display(), e)))?;
-    serde_json::from_str(&text).map_err(|e| {
-        RefModError::Usage(format!("{} повреждён: {}", meta_path.display(), e))
-    })
+    serde_json::from_str(&text)
+        .map_err(|e| RefModError::Usage(format!("{} повреждён: {}", meta_path.display(), e)))
 }
 
 /// Записать голос в карточку (voice.wav + meta read-modify-write) —
@@ -471,9 +474,8 @@ pub fn write_card_voice_in(
         )));
     }
     let wav_path = card_dir.join(VOICE_WAV_FILE);
-    std::fs::write(&wav_path, voice.to_wav_bytes()).map_err(|e| {
-        RefModError::Io(format!("{}: {}", wav_path.display(), e))
-    })?;
+    std::fs::write(&wav_path, voice.to_wav_bytes())
+        .map_err(|e| RefModError::Io(format!("{}: {}", wav_path.display(), e)))?;
     let mut meta = read_meta(&card_dir)?;
     meta.voice_file = Some(VOICE_WAV_FILE.to_string());
     meta.voice_desc = desc;
@@ -564,9 +566,8 @@ pub fn load_refmod_card_in(refmods_root: &Path, slug: &str) -> Result<RefModBund
     }
     let text = std::fs::read_to_string(&meta_path)
         .map_err(|e| RefModError::Io(format!("{}: {}", meta_path.display(), e)))?;
-    let meta: RefModMeta = serde_json::from_str(&text).map_err(|e| {
-        RefModError::Usage(format!("{} повреждён: {}", meta_path.display(), e))
-    })?;
+    let meta: RefModMeta = serde_json::from_str(&text)
+        .map_err(|e| RefModError::Usage(format!("{} повреждён: {}", meta_path.display(), e)))?;
 
     let frames_dir = card_dir.join(FRAMES_DIR);
     let mut frames: Vec<PathBuf> = Vec::new();
@@ -574,7 +575,11 @@ pub fn load_refmod_card_in(refmods_root: &Path, slug: &str) -> Result<RefModBund
         .map_err(|e| RefModError::Io(format!("{}: {}", frames_dir.display(), e)))?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")) == Some(true)
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("png"))
+            == Some(true)
         {
             frames.push(path);
         }

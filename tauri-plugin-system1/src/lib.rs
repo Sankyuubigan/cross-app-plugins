@@ -53,7 +53,6 @@ use serde::Deserialize;
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::Manager;
 
-
 /// Ошибка плагина с кодом, пригодным для показа пользователю.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum System1Error {
@@ -108,7 +107,8 @@ impl System1Error {
             System1Error::RuntimeMissing {
                 tried: vec![message.clone()],
             }
-        } else if message.contains("не найдена") || message.contains("не скачана") {
+        } else if message.contains("не найдена") || message.contains("не скачана")
+        {
             System1Error::ModelMissing { path: message }
         } else {
             System1Error::InferenceFailed { reason: message }

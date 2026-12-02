@@ -41,7 +41,9 @@ pub fn classify_source_body(raw: &str) -> SourceBodyKind {
         return SourceBodyKind::Unknown;
     };
     let map = root.get("providers").unwrap_or(&root);
-    let Some(map) = map.as_object() else { return SourceBodyKind::Unknown };
+    let Some(map) = map.as_object() else {
+        return SourceBodyKind::Unknown;
+    };
     if map.is_empty() {
         return SourceBodyKind::Unknown;
     }
@@ -49,10 +51,16 @@ pub fn classify_source_body(raw: &str) -> SourceBodyKind {
     let mut saw_litellm = false;
     let mut saw_models_json = false;
     for (key, entry) in map {
-        let Some(obj) = entry.as_object() else { continue };
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
         if obj.get("models").and_then(|v| v.as_object()).is_some() {
             saw_models_dev = true;
-        } else if obj.get("litellm_provider").and_then(|v| v.as_str()).is_some() {
+        } else if obj
+            .get("litellm_provider")
+            .and_then(|v| v.as_str())
+            .is_some()
+        {
             saw_litellm = true;
         } else if key.contains('/') {
             saw_models_json = true;
@@ -90,21 +98,32 @@ mod tests {
     fn classifier_tells_formats_apart() {
         let models_dev = r#"{"acme":{"name":"A","api":"https://a.example/v1","models":{"m":{}}}}"#;
         assert_eq!(classify_source_body(models_dev), SourceBodyKind::ModelsDev);
-        let wrapped = r#"{"providers":{"acme":{"name":"A","api":"https://a.example/v1","models":{"m":{}}}}}"#;
+        let wrapped =
+            r#"{"providers":{"acme":{"name":"A","api":"https://a.example/v1","models":{"m":{}}}}}"#;
         assert_eq!(classify_source_body(wrapped), SourceBodyKind::ModelsDev);
         let litellm = r#"{"m1":{"litellm_provider":"openai","mode":"chat"}}"#;
         assert_eq!(classify_source_body(litellm), SourceBodyKind::Litellm);
-        let models_json = r#"{"acme/m1":{"id":"acme/m1","modalities":{"input":["text"],"output":["text"]}}}"#;
-        assert_eq!(classify_source_body(models_json), SourceBodyKind::ModelsJson);
+        let models_json =
+            r#"{"acme/m1":{"id":"acme/m1","modalities":{"input":["text"],"output":["text"]}}}"#;
+        assert_eq!(
+            classify_source_body(models_json),
+            SourceBodyKind::ModelsJson
+        );
     }
 
     #[test]
     fn classifier_rejects_garbage() {
         assert_eq!(classify_source_body("nope"), SourceBodyKind::Unknown);
         assert_eq!(classify_source_body("{}"), SourceBodyKind::Unknown);
-        assert_eq!(classify_source_body(r#"{"providers":{}}"#), SourceBodyKind::Unknown);
+        assert_eq!(
+            classify_source_body(r#"{"providers":{}}"#),
+            SourceBodyKind::Unknown
+        );
         assert_eq!(classify_source_body("[1,2]"), SourceBodyKind::Unknown);
         // Карта без единого известного ключа — не формат, а мусор.
-        assert_eq!(classify_source_body(r#"{"a":1,"b":2}"#), SourceBodyKind::Unknown);
+        assert_eq!(
+            classify_source_body(r#"{"a":1,"b":2}"#),
+            SourceBodyKind::Unknown
+        );
     }
 }

@@ -43,4 +43,4 @@ pub use version::compare_versions;
 
 // Прогресс скачивания установщика идёт через хуки downloader-core (ССОТ);
 // реэкспорт — GPUI-хостам достаточно одного депа about-updates-core.
-pub use downloader_core::{DownloadProgress, ProgressHook, set_progress_hook};
+pub use downloader_core::{set_progress_hook, DownloadProgress, ProgressHook};

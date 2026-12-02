@@ -19,9 +19,9 @@ pub mod analytics;
 pub mod budget;
 pub mod config;
 pub mod detokenizer;
+pub mod downloader;
 #[cfg(test)]
 mod engine_liveness;
-pub mod downloader;
 pub mod gpu_detector;
 pub mod llamacpp_installer;
 pub mod llm;
@@ -45,16 +45,17 @@ pub use config::{
     ModelMeta, ModelParams,
 };
 pub use llm::{
+    auto_think_budget_chars, auto_think_budget_chars_with_envelope,
     build_json_object_grammar_with_keys, build_json_only_grammar, chain_err, estimate_vram_mb,
-    estimate_vram_mb_with_spec,
-    extract_f32_from_gguf, extract_gguf_arch, extract_model_filename, extract_u32_from_gguf,
-    extract_u32_with_arch, get_hybrid_grammar, get_hybrid_grammar_with_think_budget,
-    get_json_contract_grammar, auto_think_budget_chars, auto_think_budget_chars_with_envelope,
-    strict_json_string_rules,
-    ENVELOPE_TOKENS, CHARS_PER_TOKEN, THINK_BODY_RULE, ChatAttachment, GrammarSpec, LlamaEngine,
-    LlmMessage, PromptFormat, ToolDefinition, FunctionDef, ToolCall,
+    estimate_vram_mb_with_spec, extract_f32_from_gguf, extract_gguf_arch, extract_model_filename,
+    extract_u32_from_gguf, extract_u32_with_arch, get_hybrid_grammar,
+    get_hybrid_grammar_with_think_budget, get_json_contract_grammar, strict_json_string_rules,
+    ChatAttachment, FunctionDef, GrammarSpec, LlamaEngine, LlmMessage, PromptFormat, ToolCall,
+    ToolDefinition, CHARS_PER_TOKEN, ENVELOPE_TOKENS, THINK_BODY_RULE,
 };
-pub use llm_gguf::{extract_context_length, extract_i64_array_from_gguf, extract_i64_array_with_arch};
+pub use llm_gguf::{
+    extract_context_length, extract_i64_array_from_gguf, extract_i64_array_with_arch,
+};
 pub use mem_profiler::{current_process_rss, peak_line, MemGuard, MemSampler};
 pub use mmproj::ensure_mmproj_for_model;
 pub use startup_diagnosis::{
@@ -63,6 +64,6 @@ pub use startup_diagnosis::{
 };
 pub use vram::notify_vram;
 pub use vram_estimate::{
-    cache_type_bytes, current_kv_spec, estimate_vram, estimate_vram_with_spec,
-    kv_spec_from_source, max_fitting_ngl_safe_with_spec, vram_for_ngl_with_spec, KvQuantSpec,
+    cache_type_bytes, current_kv_spec, estimate_vram, estimate_vram_with_spec, kv_spec_from_source,
+    max_fitting_ngl_safe_with_spec, vram_for_ngl_with_spec, KvQuantSpec,
 };

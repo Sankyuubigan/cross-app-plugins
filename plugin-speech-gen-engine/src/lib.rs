@@ -81,15 +81,13 @@ pub(crate) fn dialog_models_dir_override() -> Option<String> {
 /// Папка конфига хоста (в ядре — параметр `config_dir`): app_config_dir,
 /// при недоступности — exe-относительный фолбэк.
 pub fn config_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
-    app.path()
-        .app_config_dir()
-        .unwrap_or_else(|_| {
-            std::env::current_exe()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .to_path_buf()
-        })
+    app.path().app_config_dir().unwrap_or_else(|_| {
+        std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    })
 }
 
 /// Состояние плагина, доступное командам и хосту во время выполнения.
@@ -110,8 +108,8 @@ pub use speech_core::{
     stt_settings, tts, voices, ws_client,
 };
 pub use speech_core::{
-    DialogEngine, DialogSettings, DialogStatus, SpeechEvent, SpeechEventHook, SttEngine, SttStatus,
-    SttSettings, TtsEngine, TtsSettings,
+    DialogEngine, DialogSettings, DialogStatus, SpeechEvent, SpeechEventHook, SttEngine,
+    SttSettings, SttStatus, TtsEngine, TtsSettings,
 };
 
 /// Мост настроек TTS с прежней сигнатурой (AppHandle): ядро берёт `config_dir`.

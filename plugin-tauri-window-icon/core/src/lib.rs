@@ -61,9 +61,7 @@ pub fn apply_window_icons(hwnd: isize) -> Result<(), String> {
         let exe_w = to_wide(&exe);
         let small = extract_icon(&exe_w, 32)?;
         let big = extract_icon(&exe_w, 256)?;
-        log::info!(
-            "[WINDOW_ICON] извлечены HICON: SMALL 32x32 = {small:p}, BIG 256x256 = {big:p}"
-        );
+        log::info!("[WINDOW_ICON] извлечены HICON: SMALL 32x32 = {small:p}, BIG 256x256 = {big:p}");
 
         send_set_icon(hwnd, ICON_SMALL, small, "SMALL")?;
         send_set_icon(hwnd, ICON_BIG, big, "BIG")?;
@@ -96,7 +94,9 @@ pub(crate) fn extract_icon(exe_wide: &[u16], size: i32) -> Result<HICON, String>
         )
     };
     if n < 1 || hicon.is_null() {
-        return Err(format!("PrivateExtractIconsW {size}x{size}: не извлекли (n={n})"));
+        return Err(format!(
+            "PrivateExtractIconsW {size}x{size}: не извлекли (n={n})"
+        ));
     }
     Ok(hicon)
 }
@@ -117,7 +117,9 @@ fn send_set_icon(hwnd: isize, kind: u32, hicon: HICON, label: &str) -> Result<()
         )
     };
     if sent == 0 {
-        return Err(format!("WM_SETICON {label}: SendMessageTimeoutW не доставил"));
+        return Err(format!(
+            "WM_SETICON {label}: SendMessageTimeoutW не доставил"
+        ));
     }
     Ok(())
 }

@@ -78,7 +78,9 @@ impl<'de> Deserialize<'de> for Config {
         D: serde::Deserializer<'de>,
     {
         Ok(Option::<ConfigInner>::deserialize(deserializer)?
-            .map(|c| Config { data_dir_name: c.data_dir_name })
+            .map(|c| Config {
+                data_dir_name: c.data_dir_name,
+            })
             .unwrap_or_default())
     }
 }

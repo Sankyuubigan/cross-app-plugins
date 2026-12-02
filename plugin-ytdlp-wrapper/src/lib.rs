@@ -51,16 +51,16 @@ impl<'de> Deserialize<'de> for Config {
         D: serde::Deserializer<'de>,
     {
         Ok(Option::<ConfigInner>::deserialize(deserializer)?
-            .map(|c| Config { data_dir_name: c.data_dir_name })
+            .map(|c| Config {
+                data_dir_name: c.data_dir_name,
+            })
             .unwrap_or_default())
     }
 }
 
 pub fn init() -> TauriPlugin<Wry, Config> {
     Builder::<Wry, Config>::new("ytdlp")
-        .setup(|_app, _api| {
-            Ok(())
-        })
+        .setup(|_app, _api| Ok(()))
         .on_event(|_app, event| {
             if let RunEvent::ExitRequested { .. } = event {
                 engine::downloader::kill_active_downloads();

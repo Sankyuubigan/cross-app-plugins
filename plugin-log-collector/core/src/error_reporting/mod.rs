@@ -21,11 +21,16 @@ mod aptabase;
 /// неудача сборки не фатальна: телеметрия пропускается, отказ виден в логе.
 pub(crate) fn try_runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    RT.get_or_init(|| match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(rt) => Some(rt),
-        Err(err) => {
-            log::error!("[log-collector-core] не удалось создать tokio-рантайм: {err}");
-            None
+    RT.get_or_init(|| {
+        match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => Some(rt),
+            Err(err) => {
+                log::error!("[log-collector-core] не удалось создать tokio-рантайм: {err}");
+                None
+            }
         }
     })
     .as_ref()
@@ -142,7 +147,11 @@ pub fn report_fatal(error_type: &str, message: &str, stack: &str) {
         ErrorReport {
             error_type: error_type.to_string(),
             message: message.to_string(),
-            stack: if stack.is_empty() { None } else { Some(stack.to_string()) },
+            stack: if stack.is_empty() {
+                None
+            } else {
+                Some(stack.to_string())
+            },
             severity: "fatal",
             kind: "crash",
             breadcrumbs: Vec::new(),
@@ -165,7 +174,11 @@ pub fn report_js(report: JsErrorReport) {
             error_type: report.error_type,
             message: report.message,
             stack: report.stack,
-            severity: if report.severity == "fatal" { "fatal" } else { "error" },
+            severity: if report.severity == "fatal" {
+                "fatal"
+            } else {
+                "error"
+            },
             kind: match report.kind.as_str() {
                 "crash" => "crash",
                 "unhandled" => "unhandled",

@@ -120,7 +120,11 @@ pub struct ProviderPresetsCatalog {
 
 impl Default for ProviderPresetsCatalog {
     fn default() -> Self {
-        Self { version: MIN_SUPPORTED_VERSION, updated_at: String::new(), providers: Vec::new() }
+        Self {
+            version: MIN_SUPPORTED_VERSION,
+            updated_at: String::new(),
+            providers: Vec::new(),
+        }
     }
 }
 
@@ -187,8 +191,8 @@ pub fn slugify(raw: &str) -> String {
 /// (`models.dev`, `litellm`) разбираются адаптерами из [`adapters`], а не здесь:
 /// иначе один `parse` отвечал бы за три несвязанных формата.
 pub fn parse(raw: &str) -> Result<ProviderPresetsCatalog, String> {
-    let catalog: ProviderPresetsCatalog =
-        serde_json::from_str(raw).map_err(|e| format!("Каталог провайдеров не является JSON: {}", e))?;
+    let catalog: ProviderPresetsCatalog = serde_json::from_str(raw)
+        .map_err(|e| format!("Каталог провайдеров не является JSON: {}", e))?;
     validate(&catalog)?;
     Ok(catalog)
 }
@@ -216,7 +220,9 @@ pub fn validate(catalog: &ProviderPresetsCatalog) -> Result<(), String> {
         if p.name.trim().is_empty() {
             return Err(format!("У провайдера «{}» пустое имя", p.id));
         }
-        if !(p.default_base_url.starts_with("http://") || p.default_base_url.starts_with("https://")) {
+        if !(p.default_base_url.starts_with("http://")
+            || p.default_base_url.starts_with("https://"))
+        {
             return Err(format!(
                 "У провайдера «{}» base_url должен начинаться с http:// или https://",
                 p.id
@@ -246,7 +252,11 @@ pub fn load_cache(data_dir: &Path) -> Option<ProviderPresetsCatalog> {
     match parse(&raw) {
         Ok(c) => Some(c),
         Err(e) => {
-            log::warn!("cloud-routers: {} невалиден ({}), используется встроенный каталог", path.display(), e);
+            log::warn!(
+                "cloud-routers: {} невалиден ({}), используется встроенный каталог",
+                path.display(),
+                e
+            );
             None
         }
     }
@@ -323,11 +333,19 @@ mod tests {
     #[test]
     fn embedded_catalog_is_valid() {
         let c = embedded();
-        assert!(c.providers.len() >= 20, "встроенный каталог слишком мал: {}", c.providers.len());
+        assert!(
+            c.providers.len() >= 20,
+            "встроенный каталог слишком мал: {}",
+            c.providers.len()
+        );
         assert!(c.version >= MIN_SUPPORTED_VERSION);
         // Список должен быть полезным, а не формальным.
         for want in ["openai", "groq", "deepseek", "mistral", "openrouter"] {
-            assert!(find(&c, want).is_some(), "встроенный каталог без «{}»", want);
+            assert!(
+                find(&c, want).is_some(),
+                "встроенный каталог без «{}»",
+                want
+            );
         }
     }
 
@@ -341,7 +359,8 @@ mod tests {
         assert_eq!(before, ids.len(), "дубликаты id во встроенном каталоге");
         for p in &c.providers {
             assert!(
-                p.default_base_url.starts_with("http://") || p.default_base_url.starts_with("https://"),
+                p.default_base_url.starts_with("http://")
+                    || p.default_base_url.starts_with("https://"),
                 "{}: подозрительный base_url «{}»",
                 p.id,
                 p.default_base_url
@@ -357,7 +376,10 @@ mod tests {
         assert!(!is_valid_provider_id(""));
         assert!(!is_valid_provider_id("Groq"), "верхний регистр недопустим");
         assert!(!is_valid_provider_id("groq/x"), "слэш ломает разбор комбо");
-        assert!(!is_valid_provider_id("-groq"), "не может начинаться с дефиса");
+        assert!(
+            !is_valid_provider_id("-groq"),
+            "не может начинаться с дефиса"
+        );
         assert!(!is_valid_provider_id("_groq"));
         assert!(!is_valid_provider_id("gro q"));
         assert!(!is_valid_provider_id(&"a".repeat(65)));
@@ -374,7 +396,10 @@ mod tests {
     #[test]
     fn parse_rejects_invalid_json() {
         assert!(parse("nope").is_err());
-        assert!(parse(r#"{"version":1,"providers":[]}"#).is_err(), "пустой каталог запрещён");
+        assert!(
+            parse(r#"{"version":1,"providers":[]}"#).is_err(),
+            "пустой каталог запрещён"
+        );
     }
 
     #[test]
@@ -446,7 +471,10 @@ mod tests {
         let (c, src) = load(&d);
         assert_eq!(src, CatalogSource::Embedded);
         assert!(c.providers.len() >= 20);
-        assert!(presets_cache_path(&d).exists(), "битый кэш нельзя молча удалять");
+        assert!(
+            presets_cache_path(&d).exists(),
+            "битый кэш нельзя молча удалять"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

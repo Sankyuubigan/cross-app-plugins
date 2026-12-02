@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn config_accepts_unknown_fields() {
-        let _c: Config = serde_json::from_str(r#"{"future_flag": true}"#)
-            .expect("unknown fields ignored");
+        let _c: Config =
+            serde_json::from_str(r#"{"future_flag": true}"#).expect("unknown fields ignored");
     }
 }

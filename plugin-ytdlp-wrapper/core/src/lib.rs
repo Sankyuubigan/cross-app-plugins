@@ -51,10 +51,18 @@ pub fn load_config(data_dir: &Path) -> YtdlpConfig {
         Ok(text) => {
             let mut cfg: YtdlpConfig = serde_json::from_str(&text).unwrap_or_default();
             // Merge defaults for missing fields
-            if cfg.auth_mode.is_none() { cfg.auth_mode = Some("none".to_string()); }
-            if cfg.auth_browser.is_none() { cfg.auth_browser = Some("chrome".to_string()); }
-            if cfg.download_format.is_none() { cfg.download_format = Some("mp4".to_string()); }
-            if cfg.download_quality.is_none() { cfg.download_quality = Some("max".to_string()); }
+            if cfg.auth_mode.is_none() {
+                cfg.auth_mode = Some("none".to_string());
+            }
+            if cfg.auth_browser.is_none() {
+                cfg.auth_browser = Some("chrome".to_string());
+            }
+            if cfg.download_format.is_none() {
+                cfg.download_format = Some("mp4".to_string());
+            }
+            if cfg.download_quality.is_none() {
+                cfg.download_quality = Some("max".to_string());
+            }
             cfg
         }
         Err(_) => YtdlpConfig {
@@ -73,10 +81,9 @@ pub fn save_config(data_dir: &Path, cfg: &YtdlpConfig) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Не удалось создать директорию: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("Ошибка сериализации: {e}"))?;
-    json_store::write_atomic(&path, &json)
-        .map_err(|e| format!("Ошибка записи конфига: {e}"))
+    let json =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("Ошибка сериализации: {e}"))?;
+    json_store::write_atomic(&path, &json).map_err(|e| format!("Ошибка записи конфига: {e}"))
 }
 
 fn config_path(data_dir: &Path) -> PathBuf {

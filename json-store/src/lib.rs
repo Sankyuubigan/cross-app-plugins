@@ -222,8 +222,8 @@ fn acquire_cross_process(file: File, lock_path: &Path) -> CrossLock {
 /// (его держит другой процесс) — не трогаем. Признак «хвоста» — отсутствие
 /// владельца, а НЕ «файл есть».
 pub fn sweep_stale_locks(dir: &Path) -> Result<usize, String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("json-store: свип {}: {}", dir.display(), e))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("json-store: свип {}: {}", dir.display(), e))?;
 
     let mut removed = 0usize;
     let mut busy = 0usize;
@@ -368,7 +368,12 @@ pub fn write_atomic_raw(path: &Path, content: &str) -> std::io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!("{}.{}.{}.tmp", file_name, std::process::id(), nanos));
+    let tmp = dir.join(format!(
+        "{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos
+    ));
 
     let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
@@ -412,7 +417,8 @@ pub fn read_json<T>(path: &Path) -> Result<T, String>
 where
     T: serde::de::DeserializeOwned + Default,
 {
-    let Some(raw) = read_text(path).map_err(|e| format!("json-store: чтение {}: {}", path.display(), e))?
+    let Some(raw) =
+        read_text(path).map_err(|e| format!("json-store: чтение {}: {}", path.display(), e))?
     else {
         return Ok(T::default());
     };
@@ -442,16 +448,15 @@ where
 
     let _process = acquire_in_process();
 
-    let _cross = match OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&lock_path)
-    {
+    let _cross = match OpenOptions::new().create(true).write(true).open(&lock_path) {
         Ok(file) => acquire_cross_process(file, &lock_path),
         Err(e) => {
             record_failure(
                 path,
-                &format!("НЕ ЗАПИСАНО: не удалось открыть lock {}", lock_path.display()),
+                &format!(
+                    "НЕ ЗАПИСАНО: не удалось открыть lock {}",
+                    lock_path.display()
+                ),
                 &e,
             );
             return Err(format!(

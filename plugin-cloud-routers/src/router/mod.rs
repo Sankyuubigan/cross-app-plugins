@@ -22,6 +22,6 @@ pub mod sse;
 pub mod test_scratch;
 
 pub use client::{ChatMessage, ChatRequest};
-pub use combos::{ComboInfo, get_combos, get_models, is_healthy};
 pub use client_error::{CloudStreamError, CLOUD_EMPTY_STREAM_MARKER};
+pub use combos::{get_combos, get_models, is_healthy, ComboInfo};
 pub use config::{load_config, router_dir, save_config, RouterConfig};

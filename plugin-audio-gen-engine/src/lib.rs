@@ -73,13 +73,25 @@ impl<'de> Deserialize<'de> for Config {
 /// Оверрайды из конфига хоста, прокинутые в настройки ядра.
 pub(crate) fn apply_config_overrides(settings: &mut audio_gen_core::AudioGenSettings) {
     let c = config();
-    if let Some(d) = c.default_engine_dir.as_ref().filter(|v| !v.trim().is_empty()) {
+    if let Some(d) = c
+        .default_engine_dir
+        .as_ref()
+        .filter(|v| !v.trim().is_empty())
+    {
         settings.engine_dir = d.clone();
     }
-    if let Some(d) = c.default_models_dir.as_ref().filter(|v| !v.trim().is_empty()) {
+    if let Some(d) = c
+        .default_models_dir
+        .as_ref()
+        .filter(|v| !v.trim().is_empty())
+    {
         settings.models_dir = d.clone();
     }
-    if let Some(d) = c.default_output_dir.as_ref().filter(|v| !v.trim().is_empty()) {
+    if let Some(d) = c
+        .default_output_dir
+        .as_ref()
+        .filter(|v| !v.trim().is_empty())
+    {
         settings.output_dir = d.clone();
     }
 }
@@ -87,15 +99,13 @@ pub(crate) fn apply_config_overrides(settings: &mut audio_gen_core::AudioGenSett
 /// Папка конфига хоста (в ядре — параметр `config_dir`): app_config_dir,
 /// при недоступности — exe-относительный фолбэк.
 pub fn config_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
-    app.path()
-        .app_config_dir()
-        .unwrap_or_else(|_| {
-            std::env::current_exe()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .to_path_buf()
-        })
+    app.path().app_config_dir().unwrap_or_else(|_| {
+        std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    })
 }
 
 /// Состояние плагина. Сервер движка живёт в рамках задачи генерации (spawn →
@@ -116,7 +126,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
     Builder::<R, Config>::new("audio-gen")
         .setup(|app, api| {
             set_config(api.config().clone());
-            app.manage(PluginState { config: api.config().clone() });
+            app.manage(PluginState {
+                config: api.config().clone(),
+            });
             // Мост событий ядра в tauri-emit (ядро не знает tauri — инъекция хука).
             let handle = app.clone();
             let hook: audio_gen_core::AudioGenEventHook = std::sync::Arc::new(move |e| {
