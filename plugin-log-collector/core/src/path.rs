@@ -23,6 +23,21 @@ pub fn set_log_dir(dir: PathBuf) {
     }
 }
 
+/// Переопределение dev-зеркала `last_logs.txt` (хост знает СВОЙ корень
+/// проекта). Раньше зеркало резолвилось только от exe/CWD, и при общем кэше
+/// сборки (`D:\Programs\cargo-target\release`) оно попадало в чужую папку
+/// `test/` — все приложения писали в один файл (инцидент 02.12.26).
+/// First-wins, как у `set_log_dir`.
+static LAST_LOGS_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Задать точный путь файла dev-зеркала ДО `early_init`. Хост передаёт свой
+/// `<проект>/test/last_logs.txt`; каталог создаётся при необходимости.
+pub fn set_last_logs_file(path: PathBuf) {
+    if LAST_LOGS_OVERRIDE.set(path).is_err() {
+        log::warn!("[logs] повторный set_last_logs_file проигнорирован (first-wins)");
+    }
+}
+
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -103,7 +118,16 @@ mod tests {
 
 /// Dev-зеркало: `test/last_logs.txt` ТОЛЬКО если существует каталог `test/`
 /// (CWD первым, затем подъём от каталога exe). Иначе `None`.
+/// Явный `set_last_logs_file` имеет абсолютный приоритет.
 pub fn resolve_last_logs_file() -> Option<PathBuf> {
+    if let Some(path) = LAST_LOGS_OVERRIDE.get() {
+        // Хост сказал точный путь — доверяем ему (каталог создаём сами:
+        // упакованное приложение или чистая машина могут не иметь test/).
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        return Some(path.clone());
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let dir = cwd.join("test");
         if dir.is_dir() {

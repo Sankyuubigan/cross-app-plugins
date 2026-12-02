@@ -65,6 +65,9 @@ pub use logger::install_standalone;
 // Каталог лог-файла для песочниц без exe-соседства (Android, PRP 261128_0153
 // C5): хост вызывает ДО early_init — резолв лога ставит override первым.
 pub use log_collector_core::path::set_log_dir;
+// Точный путь dev-зеркала от хоста: общий кэш сборки давал чужой test/
+// (все приложения писали в один last_logs.txt, инцидент 02.12.26).
+pub use log_collector_core::path::set_last_logs_file;
 
 /// Конфиг плагина (`plugins.logs` в `tauri.conf.json` хоста).
 #[derive(Deserialize, Clone)]

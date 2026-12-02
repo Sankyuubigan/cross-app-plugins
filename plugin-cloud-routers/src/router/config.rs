@@ -245,10 +245,27 @@ fn ensure_migrated(dest: &Path) {
         );
         return;
     }
-    log::info!(
-        "cloud-routers: общий конфиг создан пустым: {}",
-        dest.display()
-    );
+    // Донора нет — создаём пустой общий конфиг, чтобы файл СУЩЕСТВОВАЛ.
+    //
+    // Раньше здесь было только сообщение «общий конфиг создан пустым», а сам
+    // файл не писался: `ensure_migrated` вызывается из `get_config_path()` на
+    // КАЖДОЕ обращение к конфигу, поэтому отсутствие файла оставалось
+    // навсегда, и одна и та же строка печаталась в лог бесконечно (спам в
+    // logcat на устройстве). Создание файла здесь устраняет причину: со
+    // второго вызова срабатывает ранний `return` по `dest.exists()`.
+    let empty = "{}";
+    match json_store::write_atomic(dest, empty) {
+        Ok(()) => log::info!(
+            "cloud-routers: общий конфиг создан пустым: {}",
+            dest.display()
+        ),
+        // Честно: файл не создан — говорим об этом и не выдаём за успех.
+        Err(e) => log::warn!(
+            "cloud-routers: не удалось создать общий конфиг {}: {}",
+            dest.display(),
+            e
+        ),
+    }
 }
 
 /// Путь к `app_config.json` плагина (`APPDATA/cloud-routers/app_config.json`).
@@ -832,6 +849,39 @@ mod tests {
             "общий конфиг перезаписан: {}",
             kept
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Пустой общий конфиг обязан РЕАЛЬНО появиться на диске.
+    ///
+    /// `ensure_migrated` зовётся из `get_config_path()` на каждое обращение к
+    /// конфигу. Пока файл не создавался, условие `dest.exists()` не
+    /// выполнялось никогда, и одна и та же строка «конфиг создан пустым»
+    /// писалась в лог бесконечно (спам в logcat на телефоне). Тест-страж:
+    /// после первого вызова файл есть, после второго он не переписывается.
+    #[test]
+    fn ensure_migrated_creates_empty_config_file_once() {
+        let root = unique_temp_dir("cr_cfg_empty_once");
+        let appdata = root.join("appdata");
+        let dest = appdata.join("cloud-routers").join("app_config.json");
+
+        ensure_migrated(&dest);
+        assert!(
+            dest.exists(),
+            "общий конфиг обязан быть создан, иначе каждый вызов снова \
+             печатает «создан пустым» и файла так и нет"
+        );
+
+        // Второй вызов не трогает существующий файл (ранний return).
+        fs::write(&dest, r#"{"install_root":"D:\\KingOrchData"}"#).expect("write");
+        ensure_migrated(&dest);
+        let kept = fs::read_to_string(&dest).expect("read");
+        assert!(
+            kept.contains("KingOrchData"),
+            "существующий конфиг перезаписан пустым: {}",
+            kept
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 
