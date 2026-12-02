@@ -8,8 +8,8 @@
 use std::future::Future;
 use std::path::Path;
 
-use regex::Regex;
 use crate::stats;
+use regex::Regex;
 
 pub mod api_search;
 pub mod baidu;
@@ -27,8 +27,8 @@ pub mod marginalia;
 pub mod mdn;
 pub mod npm;
 pub mod sogou;
-pub mod startpage;
 pub mod stackexchange;
+pub mod startpage;
 pub mod text_util;
 pub mod wiby;
 pub mod wikimedia;
@@ -125,7 +125,11 @@ pub use text_util::clip_chars;
 pub use format::{format_multi_results, format_results};
 
 /// Диспатч вызова движка (аналог ENGINES[name](q, l)).
-pub async fn engine_search(name: &str, query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+pub async fn engine_search(
+    name: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchResult>, String> {
     let future: std::pin::Pin<Box<dyn Future<Output = _> + Send>> = match name {
         "duckduckgo" => Box::pin(duckduckgo::search(query, limit)),
         "wiby" => Box::pin(wiby::search(query, limit)),
@@ -261,9 +265,12 @@ pub fn clean_tracking_url(raw: &str) -> String {
     let Ok(mut url) = url::Url::parse(raw) else {
         return raw.to_string();
     };
-    let junk = Regex::new(r"(?i)^(ops_request_misc|request_id|biz_id|utm_|ttm_|spm|from|share_source|share_token)")
-        .expect("константная регулярка");
-    let pairs: Vec<(String, String)> = url.query_pairs()
+    let junk = Regex::new(
+        r"(?i)^(ops_request_misc|request_id|biz_id|utm_|ttm_|spm|from|share_source|share_token)",
+    )
+    .expect("константная регулярка");
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
         .filter(|(k, _)| !junk.is_match(&k))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -301,23 +308,47 @@ pub async fn run_chain(
             Err(_) => {
                 let msg = "движок завис (дедлайн)".to_string();
                 let sec = secs(t0.elapsed());
-                stats::record_engine_call(data_dir, name, false, t0.elapsed().as_millis() as u64, Some(&msg));
+                stats::record_engine_call(
+                    data_dir,
+                    name,
+                    false,
+                    t0.elapsed().as_millis() as u64,
+                    Some(&msg),
+                );
                 engine_log(name, &format!("ОШИБКА за {sec}с"), Some(&msg));
-                failures.push(Failure { name: name.clone(), message: msg.clone() });
+                failures.push(Failure {
+                    name: name.clone(),
+                    message: msg.clone(),
+                });
                 summary.push(format!("{name}:ERR"));
             }
             Ok(Err(msg)) => {
                 let sec = secs(t0.elapsed());
-                stats::record_engine_call(data_dir, name, false, t0.elapsed().as_millis() as u64, Some(&msg));
+                stats::record_engine_call(
+                    data_dir,
+                    name,
+                    false,
+                    t0.elapsed().as_millis() as u64,
+                    Some(&msg),
+                );
                 engine_log(name, &format!("ОШИБКА за {sec}с"), Some(&msg));
-                failures.push(Failure { name: name.clone(), message: msg });
+                failures.push(Failure {
+                    name: name.clone(),
+                    message: msg,
+                });
                 summary.push(format!("{name}:ERR"));
             }
             Ok(Ok(found)) => {
                 let sec = secs(t0.elapsed());
                 if !found.is_empty() {
                     let score = relevant_score(query, &found);
-                    stats::record_engine_call(data_dir, name, true, t0.elapsed().as_millis() as u64, None);
+                    stats::record_engine_call(
+                        data_dir,
+                        name,
+                        true,
+                        t0.elapsed().as_millis() as u64,
+                        None,
+                    );
                     let pct = (score * 100.0).round() as i64;
                     // Порог 0.5: при наивном 0.3 мусорный движок, набравший
                     // лимит, обрывал цепочку до DDG/brave (боевая регрессия).
@@ -356,8 +387,17 @@ pub async fn run_chain(
         }
     }
     let total_sec = secs(start.elapsed());
-    engine_log("", &format!("Итог по запросу \"{}\": {} | собрано {} рез. за {}с",
-        clip_chars(query, 60), summary.join(", "), all.len(), total_sec), None);
+    engine_log(
+        "",
+        &format!(
+            "Итог по запросу \"{}\": {} | собрано {} рез. за {}с",
+            clip_chars(query, 60),
+            summary.join(", "),
+            all.len(),
+            total_sec
+        ),
+        None,
+    );
     (all, failures)
 }
 
@@ -370,38 +410,60 @@ pub async fn run_parallel(
     limit: usize,
 ) -> (Vec<SearchResult>, Vec<Failure>) {
     let start = std::time::Instant::now();
-    let per_engine = std::cmp::max(2, (limit as f64 / engines.len().max(1) as f64).ceil() as usize);
+    let per_engine = std::cmp::max(
+        2,
+        (limit as f64 / engines.len().max(1) as f64).ceil() as usize,
+    );
     let engines = engines.to_vec();
     let futures = engines.iter().map(|name| {
         let name = name.clone();
         async move {
             let t0 = std::time::Instant::now();
-            match tokio::time::timeout(ENGINE_DEADLINE, engine_search(&name, query, per_engine)).await
+            match tokio::time::timeout(ENGINE_DEADLINE, engine_search(&name, query, per_engine))
+                .await
             {
                 Err(_) => {
                     let msg = "движок завис (дедлайн)".to_string();
                     let sec = secs(t0.elapsed());
-                    stats::record_engine_call(data_dir, &name, false, t0.elapsed().as_millis() as u64, Some(&msg));
+                    stats::record_engine_call(
+                        data_dir,
+                        &name,
+                        false,
+                        t0.elapsed().as_millis() as u64,
+                        Some(&msg),
+                    );
                     engine_log(&name, &format!("ОШИБКА за {sec}с"), Some(&msg));
                     (name, Vec::new(), Some(msg))
                 }
                 Ok(Err(msg)) => {
                     let sec = secs(t0.elapsed());
-                    stats::record_engine_call(data_dir, &name, false, t0.elapsed().as_millis() as u64, Some(&msg));
+                    stats::record_engine_call(
+                        data_dir,
+                        &name,
+                        false,
+                        t0.elapsed().as_millis() as u64,
+                        Some(&msg),
+                    );
                     engine_log(&name, &format!("ОШИБКА за {sec}с"), Some(&msg));
                     (name, Vec::new(), Some(msg))
                 }
-            Ok(Ok(found)) => {
-                let sec = secs(t0.elapsed());
-                let n = found.len();
-                if n > 0 {
-                    stats::record_engine_call(data_dir, &name, true, t0.elapsed().as_millis() as u64, None);
-                    engine_log(&name, &format!("OK ({n} рез. за {sec}с)"), None);
-                } else {
-                    engine_log(&name, &format!("пусто (0 рез. за {sec}с)"), None);
+                Ok(Ok(found)) => {
+                    let sec = secs(t0.elapsed());
+                    let n = found.len();
+                    if n > 0 {
+                        stats::record_engine_call(
+                            data_dir,
+                            &name,
+                            true,
+                            t0.elapsed().as_millis() as u64,
+                            None,
+                        );
+                        engine_log(&name, &format!("OK ({n} рез. за {sec}с)"), None);
+                    } else {
+                        engine_log(&name, &format!("пусто (0 рез. за {sec}с)"), None);
+                    }
+                    (name, found, None)
                 }
-                (name, found, None)
-            }
             }
         }
     });
@@ -414,7 +476,10 @@ pub async fn run_parallel(
         match error {
             Some(msg) => {
                 summary.push(format!("{}:ERR", name));
-                failures.push(Failure { name: name.clone(), message: msg });
+                failures.push(Failure {
+                    name: name.clone(),
+                    message: msg,
+                });
             }
             None => {
                 summary.push(format!("{}:{}", name, found.len()));
@@ -423,8 +488,17 @@ pub async fn run_parallel(
         }
     }
     let total_sec = secs(start.elapsed());
-    engine_log("", &format!("Итог по запросу \"{}\": {} | собрано {} рез. за {}с",
-        clip_chars(query, 60), summary.join(", "), all.len(), total_sec), None);
+    engine_log(
+        "",
+        &format!(
+            "Итог по запросу \"{}\": {} | собрано {} рез. за {}с",
+            clip_chars(query, 60),
+            summary.join(", "),
+            all.len(),
+            total_sec
+        ),
+        None,
+    );
     (all, failures)
 }
 
@@ -440,12 +514,21 @@ mod tests {
     use super::*;
 
     fn hit(url: &str) -> SearchResult {
-        SearchResult { title: "t".into(), url: url.into(), snippet: "s".into(), source: "".into() }
+        SearchResult {
+            title: "t".into(),
+            url: url.into(),
+            snippet: "s".into(),
+            source: "".into(),
+        }
     }
 
     #[test]
     fn dedupe_keeps_first_url_only() {
-        let out = dedupe(vec![hit("https://a/1"), hit("https://a/1"), hit("https://b/1")]);
+        let out = dedupe(vec![
+            hit("https://a/1"),
+            hit("https://a/1"),
+            hit("https://b/1"),
+        ]);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].url, "https://a/1");
     }
@@ -495,8 +578,10 @@ mod tests {
             source: "".into(),
         };
         // CSS-статья со словом `upright` из запроса про tarot dataset.
-        let score =
-            relevant_score("tarot card dataset upright reversed meanings github", &[css]);
+        let score = relevant_score(
+            "tarot card dataset upright reversed meanings github",
+            &[css],
+        );
         assert_eq!(score, 0.0);
         // MinIO-статья с портом `9001` из запроса про RFC QUIC.
         let minio = SearchResult {
@@ -559,10 +644,19 @@ mod tests {
 
     #[test]
     fn http_status_error_messages_match_ts() {
-        assert_eq!(http_status_error(429), "лимит запросов (rate-limit) — попробуй позже");
+        assert_eq!(
+            http_status_error(429),
+            "лимит запросов (rate-limit) — попробуй позже"
+        );
         assert_eq!(http_status_error(521), "антибот-защита сайта (521)");
-        assert_eq!(http_status_error(403), "доступ запрещён (403) — вероятна блокировка сервисом");
-        assert_eq!(http_status_error(404), "HTTP 404 (страница/эндпоинт не найден)");
+        assert_eq!(
+            http_status_error(403),
+            "доступ запрещён (403) — вероятна блокировка сервисом"
+        );
+        assert_eq!(
+            http_status_error(404),
+            "HTTP 404 (страница/эндпоинт не найден)"
+        );
         assert_eq!(http_status_error(503), "сервис временно недоступен (503)");
         assert_eq!(http_status_error(400), "HTTP 400");
     }

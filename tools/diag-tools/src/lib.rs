@@ -62,17 +62,29 @@ pub struct Section {
 
 impl Section {
     pub fn new_ok(title: impl Into<String>, body: impl Into<String>) -> Self {
-        Section { title: title.into(), status: CheckStatus::Ok, body: body.into() }
+        Section {
+            title: title.into(),
+            status: CheckStatus::Ok,
+            body: body.into(),
+        }
     }
 
     pub fn new_findings(title: impl Into<String>, body: impl Into<String>) -> Self {
-        Section { title: title.into(), status: CheckStatus::Findings, body: body.into() }
+        Section {
+            title: title.into(),
+            status: CheckStatus::Findings,
+            body: body.into(),
+        }
     }
 
     /// Секция с честным отказом: к телу автоматически приписывается причина.
     pub fn new_failed(title: impl Into<String>, reason: impl Into<String>) -> Self {
         let reason = reason.into();
-        Section { title: title.into(), status: CheckStatus::Failed, body: reason }
+        Section {
+            title: title.into(),
+            status: CheckStatus::Failed,
+            body: reason,
+        }
     }
 
     /// Статус человекочитаемой строкой (для рендера и тестов).
@@ -96,7 +108,10 @@ mod tests {
         let failed = Section::new_failed("t", "нет прав администратора");
         assert_eq!(failed.status_str(), "НЕ УДАЛОСЬ");
         // Причина отказа обязана попасть в тело (§2.2: молчаливых отказов нет).
-        assert!(failed.body.contains("нет прав"),
-            "причина отказа должна быть в теле секции: {}", failed.body);
+        assert!(
+            failed.body.contains("нет прав"),
+            "причина отказа должна быть в теле секции: {}",
+            failed.body
+        );
     }
 }

@@ -25,8 +25,8 @@
 //! существуют в одном экземпляре.
 
 pub mod body;
-pub mod clock;
 pub mod cli;
+pub mod clock;
 
 pub use cli::run;
 
@@ -36,8 +36,8 @@ pub mod graph;
 pub mod inventory;
 pub mod lang;
 pub mod lookup;
-pub mod md_lang;
 pub mod mcp;
+pub mod md_lang;
 pub mod model;
 pub mod parse;
 pub mod py_lang;
@@ -45,8 +45,8 @@ pub mod rank;
 pub mod render;
 pub mod rust_lang;
 pub mod scan;
-pub mod skeleton;
 pub mod search;
+pub mod skeleton;
 pub mod store;
 pub mod syntax;
 pub mod tags;

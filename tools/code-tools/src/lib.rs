@@ -16,8 +16,9 @@ pub mod fuzzy;
 pub mod pruner;
 pub mod search;
 pub mod shell;
+pub mod textio;
 
 pub use contract::{
-    AllowWithinRoot, CodeTool, LintGate, LintProblem, ToolCtx, ToolError, WriteAuthorizer,
     all_code_tools, is_within_root, resolve_path, schema_entries, take_utf8_start, truncate,
+    AllowWithinRoot, CodeTool, LintGate, LintProblem, ToolCtx, ToolError, WriteAuthorizer,
 };

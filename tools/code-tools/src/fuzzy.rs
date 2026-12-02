@@ -51,6 +51,8 @@ pub struct Candidate {
     pub start_byte: usize,
     /// Конец диапазона в исходнике (байтовая граница символа, исключительно).
     pub end_byte: usize,
+    /// Диапазон начинается с начала строки и включает ведущий отступ.
+    pub indent_included: bool,
     /// Текст кандидата — для показа в ошибке неоднозначности.
     pub text: String,
 }
@@ -147,10 +149,22 @@ pub fn find(content: &str, pattern: &str) -> FuzzyMatch {
         if len == 0 {
             continue;
         }
-        let start_byte = file.origin(start);
+        let mut start_byte = file.origin(start);
         let end_byte = file.origin(start + len - 1) + 1;
         if end_byte > content.len() || start_byte >= end_byte {
             continue;
+        }
+        // Если совпадение начинается с первым непробельным символом строки —
+        // включаем ведущий отступ в диапазон. Тогда замена пересчитывается
+        // вместе с ним и не задваивает отступ. Совпадение в середине строки
+        // (после кода) не расширяем: иначе съедим префикс строки.
+        let line_start = content[..start_byte]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let indent_included = content[line_start..start_byte].trim().is_empty();
+        if indent_included {
+            start_byte = line_start;
         }
         let start_line = line_of(content, start_byte);
         let end_line = line_of(content, end_byte.saturating_sub(1));
@@ -159,6 +173,7 @@ pub fn find(content: &str, pattern: &str) -> FuzzyMatch {
             end_line,
             start_byte,
             end_byte,
+            indent_included,
             text: content[start_byte..end_byte].to_string(),
         });
     }
@@ -180,24 +195,35 @@ pub fn indent_width(line: &str) -> usize {
     line.chars().take_while(|c| c.is_whitespace()).count()
 }
 
+/// Символ отступа строки: таб, если строка начинается с таба, иначе пробел.
+pub fn indent_char(line: &str) -> char {
+    match line.chars().next() {
+        Some('\t') => '\t',
+        _ => ' ',
+    }
+}
+
 /// Пересчитать отступ замены под отступ найденного фрагмента.
 ///
 /// `delta` — разница между отступом найденного кандидата и отступом образца
-/// в том файле, откуда образец взят. Положительная — добавить пробелов,
+/// в том файле, откуда образец взят. Положительная — добавить отступ,
 /// отрицательная — снять (но не больше, чем есть).
 ///
-/// **Первая строка не трогается.** Заменяемый диапазон начинается с первого
-/// непробельного символа, поэтому отступ первой строки остаётся в файле и
-/// добавлять его снова — значит задвоить его. А вот строки 2 и дальше
-/// вставляются целиком: их отступ нужен заново, иначе многострочная замена
-/// «съедет» на уровень образца.
-pub fn reindent(new_text: &str, delta: isize) -> String {
-    if delta == 0 {
-        return new_text.to_string();
-    }
+/// `indent_char` — символ отступа файла (`\t` для GDScript на табах,
+/// `' '` для пробелов). Смешивать нельзя: GDScript с пробелами вместо табов
+/// даёт `Parse Error`.
+///
+/// `include_first` — диапазон начинается с начала строки, поэтому отступ
+/// первой строки тоже надо пересчитать. Если false (совпадение в середине
+/// строки), первая строка вставляется как есть.
+pub fn reindent(new_text: &str, delta: isize, indent_char: char, include_first: bool) -> String {
     let mut out = String::with_capacity(new_text.len());
     for (index, line) in new_text.split_inclusive('\n').enumerate() {
         if index > 0 && line.is_empty() {
+            continue;
+        }
+        if index == 0 && !include_first {
+            out.push_str(line);
             continue;
         }
         let has_newline = line.ends_with('\n');
@@ -207,16 +233,13 @@ pub fn reindent(new_text: &str, delta: isize) -> String {
             continue;
         }
         let current = indent_width(body);
-        let new_indent = if index == 0 {
-            // Первая строка вставляется после отступа, который уже есть в файле.
-            current
-        } else if delta > 0 {
+        let new_indent = if delta > 0 {
             current + delta as usize
         } else {
             current.saturating_sub(delta.unsigned_abs())
         };
         let rest = &body[current..];
-        out.push_str(&" ".repeat(new_indent));
+        out.extend(std::iter::repeat(indent_char).take(new_indent));
         out.push_str(rest);
         if has_newline {
             out.push('\n');
@@ -252,7 +275,11 @@ fn main() {
             FuzzyMatch::Unique(candidate) => {
                 assert_eq!(candidate.start_line, 2, "первая строка кандидата");
                 assert_eq!(candidate.end_line, 5, "последняя строка кандидата");
-                assert!(candidate.text.contains("let x = 1;"), "текст кандидата: {}", candidate.text);
+                assert!(
+                    candidate.text.contains("let x = 1;"),
+                    "текст кандидата: {}",
+                    candidate.text
+                );
             }
             other => panic!("ожидался уникальный кандидат, получено {other:?}"),
         }
@@ -290,7 +317,10 @@ fn main() {
         match find(file, "let value = 42;") {
             FuzzyMatch::Unique(candidate) => {
                 assert_eq!(candidate.start_line, 1);
-                assert_eq!(candidate.text, "let  value   =   42;", "диапазон покрывает исходный текст");
+                assert_eq!(
+                    candidate.text, "let  value   =   42;",
+                    "диапазон покрывает исходный текст"
+                );
             }
             other => panic!("ожидался кандидат, получено {other:?}"),
         }
@@ -321,18 +351,22 @@ fn main() {
     }
 
     #[test]
-    fn reindent_adds_and_removes_spaces() {
-        // Первая строка не трогается (её отступ остаётся в файле), дальние —
-        // сдвигаются на дельту.
-        let added = reindent("let x = 1;\nlet y = 2;", 4);
-        assert_eq!(added, "let x = 1;\n    let y = 2;");
-        let removed = reindent("        let x = 1;", -4);
-        assert_eq!(removed, "        let x = 1;");
+    fn reindent_adds_removes_and_preserves_tabs() {
+        // Диапазон включает начало первой строки — её отступ тоже пересчитывается.
+        let added = reindent("let x = 1;\nlet y = 2;", 4, ' ', true);
+        assert_eq!(added, "    let x = 1;\n    let y = 2;");
+        let removed = reindent("        let x = 1;", -4, ' ', true);
+        assert_eq!(removed, "    let x = 1;");
         // Снять больше, чем есть, — нельзя: отступ не уходит в минус.
-        let floor = reindent("  let x = 1;", -8);
-        assert_eq!(floor, "  let x = 1;");
-        // Нулевая дельта — текст без изменений.
-        assert_eq!(reindent("let x = 1;", 0), "let x = 1;");
+        let floor = reindent("  let x = 1;", -8, ' ', true);
+        assert_eq!(floor, "let x = 1;");
+        // Нулевая дельта сохраняет табы и не добавляет пробелов.
+        assert_eq!(
+            reindent("\tvar x = 1;\n\tvar y = 2;", 0, '\t', true),
+            "\tvar x = 1;\n\tvar y = 2;"
+        );
+        // Без include_first первая строка вставляется как есть (совпадение в середине строки).
+        assert_eq!(reindent("x = 1;", 4, ' ', false), "x = 1;");
     }
 
     #[test]

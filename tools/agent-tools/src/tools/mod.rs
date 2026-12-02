@@ -134,7 +134,10 @@ mod tests {
         assert_eq!(Tool::from_args(&args(&["consult"])), Some(Tool::Consult));
         assert_eq!(Tool::from_args(&args(&["codemap"])), Some(Tool::Codemap));
         assert_eq!(Tool::from_args(&args(&["code"])), Some(Tool::Code));
-        assert_eq!(Tool::from_args(&args(&["websearch"])), Some(Tool::Websearch));
+        assert_eq!(
+            Tool::from_args(&args(&["websearch"])),
+            Some(Tool::Websearch)
+        );
         assert_eq!(Tool::from_args(&args(&["vision"])), Some(Tool::Vision));
     }
 

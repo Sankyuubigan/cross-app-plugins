@@ -18,5 +18,5 @@ pub mod search;
 pub mod stats;
 
 pub use search::{
-    SearchError, SearchOpts, parse_limit, resolve_engines, runtime, search, search_blocking,
+    parse_limit, resolve_engines, runtime, search, search_blocking, SearchError, SearchOpts,
 };

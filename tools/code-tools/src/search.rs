@@ -9,7 +9,7 @@ use std::path::Path;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
-use crate::contract::{CodeTool, ToolCtx, ToolError, resolve_path};
+use crate::contract::{resolve_path, CodeTool, ToolCtx, ToolError};
 
 mod listing;
 
@@ -25,7 +25,7 @@ const MAX_GREP_LINE_CHARS: usize = 2000;
 pub(crate) fn walker(path: &Path, max_depth: Option<usize>) -> ignore::Walk {
     let mut b = WalkBuilder::new(path);
     b.standard_filters(true); // .gitignore, .ignore, hidden
-    // Применяем .gitignore даже вне git-репозитория (тесты, произвольные папки).
+                              // Применяем .gitignore даже вне git-репозитория (тесты, произвольные папки).
     b.require_git(false);
     if let Some(d) = max_depth {
         b.max_depth(Some(d));
@@ -36,8 +36,8 @@ pub(crate) fn walker(path: &Path, max_depth: Option<usize>) -> ignore::Walk {
 fn is_text_file(path: &Path) -> bool {
     // Грубая эвристика: пропускаем бинарники по расширению.
     const BINARY_EXT: [&str; 20] = [
-        "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "gz",
-        "tar", "exe", "dll", "so", "dylib", "bin", "o", "obj", "woff", "ttf",
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "gz", "tar", "exe", "dll",
+        "so", "dylib", "bin", "o", "obj", "woff", "ttf",
     ];
     match path.extension().and_then(|e| e.to_str()) {
         Some(e) => !BINARY_EXT.contains(&e.to_lowercase().as_str()),
@@ -122,20 +122,24 @@ impl CodeTool for Grep {
         let pattern = args
             .get("pattern")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::Usage("параметр 'pattern' (строка) обязателен".to_string()))?;
+            .ok_or_else(|| {
+                ToolError::Usage("параметр 'pattern' (строка) обязателен".to_string())
+            })?;
         let mode = GrepMode::parse(args.get("mode").and_then(|v| v.as_str())).ok_or_else(|| {
-            ToolError::Usage("параметр 'mode' должен быть files_with_matches | content | count".to_string())
+            ToolError::Usage(
+                "параметр 'mode' должен быть files_with_matches | content | count".to_string(),
+            )
         })?;
         let max_results = args
             .get("max_results")
             .and_then(|v| v.as_u64())
             .unwrap_or(DEFAULT_MAX_RESULTS as u64)
             .clamp(1, 2000) as usize;
-        let offset = args
-            .get("offset")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let case_sensitive = args
+            .get("case_sensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let base = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -174,7 +178,10 @@ impl CodeTool for Grep {
                 }
             }
         } else {
-            return Err(ToolError::NotFound(format!("путь не найден: {}", base.display())));
+            return Err(ToolError::NotFound(format!(
+                "путь не найден: {}",
+                base.display()
+            )));
         }
 
         'outer: for path in &files {
@@ -273,7 +280,10 @@ impl CodeTool for Grep {
         let base_output = out;
         let capped = cap_output_bytes(&base_output, MAX_GREP_TOTAL_BYTES);
         if capped.len() < base_output.len() {
-            notices.push(format!("достигнут лимит вывода {}KB", MAX_GREP_TOTAL_BYTES / 1024));
+            notices.push(format!(
+                "достигнут лимит вывода {}KB",
+                MAX_GREP_TOTAL_BYTES / 1024
+            ));
         }
         let mut result = String::from(capped);
         if result.ends_with('\n') {
@@ -307,7 +317,10 @@ mod tests {
             .unwrap();
         assert!(r.contains("a.ts"));
         assert!(r.contains("const foo = 1;"), "дефолт mode=content: {}", r);
-        assert!(!r.contains("ignored.txt"), "gitignore должен исключать ignored.txt");
+        assert!(
+            !r.contains("ignored.txt"),
+            "gitignore должен исключать ignored.txt"
+        );
     }
 
     #[test]
@@ -319,10 +332,17 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth);
         let r = Grep
-            .execute(&serde_json::json!({"pattern": "foo", "mode": "files_with_matches"}), &ctx)
+            .execute(
+                &serde_json::json!({"pattern": "foo", "mode": "files_with_matches"}),
+                &ctx,
+            )
             .unwrap();
         assert!(r.contains("a.ts") && r.contains("b.txt"));
-        assert!(!r.contains("foo\n"), "не должно быть тел строк в files_with_matches: {}", r);
+        assert!(
+            !r.contains("foo\n"),
+            "не должно быть тел строк в files_with_matches: {}",
+            r
+        );
         assert!(!r.contains("c.md"));
     }
 
@@ -334,7 +354,10 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth);
         let r = Grep
-            .execute(&serde_json::json!({"pattern": "foo", "mode": "count"}), &ctx)
+            .execute(
+                &serde_json::json!({"pattern": "foo", "mode": "count"}),
+                &ctx,
+            )
             .unwrap();
         assert!(r.contains("a.ts: 3"), "три вхождения в a.ts: {}", r);
         assert!(!r.contains("b.txt"), "без совпадений не выводится: {}", r);
@@ -347,16 +370,26 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth);
         let r1 = Grep
-            .execute(&serde_json::json!({"pattern": "hit", "max_results": 2}), &ctx)
+            .execute(
+                &serde_json::json!({"pattern": "hit", "max_results": 2}),
+                &ctx,
+            )
             .unwrap();
         assert!(r1.contains("a.txt:1: hit"));
         assert!(r1.contains("a.txt:2: hit"));
         assert!(!r1.contains("a.txt:3: hit"));
         assert!(r1.contains("offset=2"), "hint продолжения: {}", r1);
         let r2 = Grep
-            .execute(&serde_json::json!({"pattern": "hit", "max_results": 2, "offset": 2}), &ctx)
+            .execute(
+                &serde_json::json!({"pattern": "hit", "max_results": 2, "offset": 2}),
+                &ctx,
+            )
             .unwrap();
-        assert!(r2.contains("a.txt:3: hit"), "offset должен продолжить: {}", r2);
+        assert!(
+            r2.contains("a.txt:3: hit"),
+            "offset должен продолжить: {}",
+            r2
+        );
         assert!(!r2.contains("a.txt:1: hit"));
     }
 
@@ -376,7 +409,11 @@ mod tests {
         assert_eq!(cap_output_bytes("abc\ndef", 100), "abc\ndef");
         // Обрезка попадает в середину строки → дроп до последнего '\n'.
         let capped = cap_output_bytes("abcdef\nghijkl", 12);
-        assert!(capped.ends_with("abcdef\n"), "оторванный хвост должен быть срезан: {}", capped);
+        assert!(
+            capped.ends_with("abcdef\n"),
+            "оторванный хвост должен быть срезан: {}",
+            capped
+        );
         // Кириллица (небезопасная байтовая граница) не паникует и не рвёт символы.
         let capped = cap_output_bytes("ююююю", 4);
         assert_eq!(capped, "юю", "ровно 4 байта на char-границе: {}", capped);

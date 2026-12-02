@@ -7,18 +7,18 @@ mod apply;
 mod parse;
 
 use self::apply::{apply_edits_fuzzy, apply_edits_sequential, split_byte_range};
-use self::parse::{EditSpec, parse_edits_array, strip_line_number_prefixes_from_block};
+use self::parse::{parse_edits_array, strip_line_number_prefixes_from_block, EditSpec};
 
 use std::fs;
-use std::io::Write;
 
 use serde_json::Value;
 
-use crate::contract::{CodeTool, ToolCtx, ToolError, resolve_path};
+use crate::contract::{resolve_path, CodeTool, ToolCtx, ToolError};
 use crate::fuzzy::{self, FuzzyMatch};
+use crate::textio::{self, Eol};
 
 use super::arg_str;
-use super::fs_lint::{LintBaseline, lint_baseline, run_lint_gate};
+use super::fs_lint::{lint_baseline, run_lint_gate, LintBaseline};
 
 /// `edit_file` — точечная правка по точному совпадению фрагмента (exact-match).
 pub struct EditFile;
@@ -60,7 +60,8 @@ impl CodeTool for EditFile {
         }
         if !has_edits && !has_legacy {
             return Err(ToolError::Usage(
-                "нужен либо edits[] (массив {oldText,newText}), либо old_string + new_string".to_string(),
+                "нужен либо edits[] (массив {oldText,newText}), либо old_string + new_string"
+                    .to_string(),
             ));
         }
 
@@ -72,12 +73,16 @@ impl CodeTool for EditFile {
             let old = arg_str(args, "old_string")?;
             if old.is_empty() {
                 return Err(ToolError::Usage(
-                    "old_string не может быть пустым — использовать write_file для создания файла".to_string(),
+                    "old_string не может быть пустым — использовать write_file для создания файла"
+                        .to_string(),
                 ));
             }
             let new = arg_str(args, "new_string")?;
-            let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !content.contains(&old) {
+            let replace_all = args
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if textio::find_exact(&content, &old).is_none() {
                 // Вторая жизнь того же правила: если точного вхождения нет, ищем
                 // нечёткое (нормализованные отступы/пробелы). При нескольких
                 // кандидатах — честный отказ, а не выбор «на глаз».
@@ -123,21 +128,32 @@ impl CodeTool for EditFile {
                     .find(|line| !line.trim().is_empty())
                     .unwrap_or_default();
                 let delta = fuzzy::indent_delta(candidate_first, pattern_first);
-                let new_text = fuzzy::reindent(&new, delta);
+                let new_text = fuzzy::reindent(
+                    &new,
+                    delta,
+                    fuzzy::indent_char(candidate_first),
+                    candidate.indent_included,
+                );
+                let eol = Eol::detect(&content).preferred(&content);
+                let new_text = textio::to_eol(&new_text, eol);
                 let (before, after) =
                     split_byte_range(&content, candidate.start_byte, candidate.end_byte);
                 let new_content = format!("{before}{new_text}{after}");
                 let baseline = lint_baseline(ctx, &path);
-                let mut f = fs::File::create(&path)
-                    .map_err(|e| ToolError::Io(format!("не удалось открыть {}: {}", path.display(), e)))?;
-                f.write_all(new_content.as_bytes())
-                    .map_err(|e| ToolError::Io(format!("не удалось записать {}: {}", path.display(), e)))?;
+                textio::atomic_write(&path, new_content.as_bytes()).map_err(|e| {
+                    ToolError::Io(format!("не удалось записать {}: {}", path.display(), e))
+                })?;
                 let mut message = format!(
                     "✅ Замена выполнена в {} (нечёткое совпадение: отступы/пробелы нормализованы; строки {}-{})",
                     path.display(),
                     candidate.start_line,
                     candidate.end_line
                 );
+                let diff = textio::mini_diff(&content, &new_content);
+                if !diff.is_empty() {
+                    message.push('\n');
+                    message.push_str(&diff);
+                }
                 return match run_lint_gate(ctx, &path, baseline, Some(&content), &new_content) {
                     Ok(None) => Ok(message),
                     Ok(Some(warning)) => {
@@ -149,21 +165,42 @@ impl CodeTool for EditFile {
                 };
             }
             let new_content = if replace_all {
-                content.replace(&old, &new)
+                textio::replace_all_eol(&content, &old, &new).ok_or_else(|| {
+                    ToolError::NotFound(format!(
+                        "фрагмент не найден в {}: {:?}",
+                        path.display(),
+                        &old.chars().take(80).collect::<String>()
+                    ))
+                })?
             } else {
-                content.replacen(&old, &new, 1)
+                let (start, end) =
+                    textio::find_exact(&content, &old).expect("exact уже проверен выше");
+                let eol = Eol::detect(&content).preferred(&content);
+                format!(
+                    "{}{}{}",
+                    &content[..start],
+                    textio::to_eol(&new, eol),
+                    &content[end..]
+                )
             };
             let baseline = lint_baseline(ctx, &path);
-            let mut f = fs::File::create(&path)
-                .map_err(|e| ToolError::Io(format!("не удалось открыть {}: {}", path.display(), e)))?;
-            f.write_all(new_content.as_bytes())
-                .map_err(|e| ToolError::Io(format!("не удалось записать {}: {}", path.display(), e)))?;
+            textio::atomic_write(&path, new_content.as_bytes()).map_err(|e| {
+                ToolError::Io(format!("не удалось записать {}: {}", path.display(), e))
+            })?;
             let mut message = format!(
                 "✅ Замена выполнена в {} ({} → {}; {} вхождений)",
                 path.display(),
                 old.chars().count(),
                 new.chars().count(),
-                if replace_all { content.matches(&old).count() } else { 1 }
+                if replace_all {
+                    // Считаем по LF-нормализованному тексту: иначе CRLF-файл
+                    // с LF-образцом даёт «0 вхождений» при реальной замене.
+                    let normalized = textio::to_lf(&content);
+                    let wanted = textio::to_lf(&old);
+                    normalized.matches(&wanted).count()
+                } else {
+                    1
+                }
             );
             return match run_lint_gate(ctx, &path, baseline, Some(&content), &new_content) {
                 Ok(None) => Ok(message),
@@ -183,10 +220,9 @@ impl CodeTool for EditFile {
             let (new_content, summary) =
                 apply_edits_sequential(&content, specs).map_err(ToolError::NotFound)?;
             let baseline = lint_baseline(ctx, &path);
-            let mut f = fs::File::create(&path)
-                .map_err(|e| ToolError::Io(format!("не удалось открыть {}: {}", path.display(), e)))?;
-            f.write_all(new_content.as_bytes())
-                .map_err(|e| ToolError::Io(format!("не удалось записать {}: {}", path.display(), e)))?;
+            textio::atomic_write(&path, new_content.as_bytes()).map_err(|e| {
+                ToolError::Io(format!("не удалось записать {}: {}", path.display(), e))
+            })?;
             Ok((summary, new_content, baseline))
         };
 
@@ -227,7 +263,13 @@ impl CodeTool for EditFile {
                                 summary,
                                 path.display()
                             );
-                            return match run_lint_gate(ctx, &path, baseline, Some(&content), &new_content) {
+                            return match run_lint_gate(
+                                ctx,
+                                &path,
+                                baseline,
+                                Some(&content),
+                                &new_content,
+                            ) {
                                 Ok(None) => Ok(message),
                                 Ok(Some(warning)) => {
                                     message.push('\n');
@@ -248,10 +290,7 @@ impl CodeTool for EditFile {
                 match apply_edits_fuzzy(&content, &fuzzy_edits) {
                     Ok((new_content, summary)) => {
                         let baseline = lint_baseline(ctx, &path);
-                        let mut f = fs::File::create(&path).map_err(|e| {
-                            ToolError::Io(format!("не удалось открыть {}: {}", path.display(), e))
-                        })?;
-                        f.write_all(new_content.as_bytes()).map_err(|e| {
+                        textio::atomic_write(&path, new_content.as_bytes()).map_err(|e| {
                             ToolError::Io(format!("не удалось записать {}: {}", path.display(), e))
                         })?;
                         let mut message = format!(
@@ -375,7 +414,10 @@ mod tests {
         assert!(matches!(err, ToolError::NotFound(_)));
         // Атомарность: первая правка НЕ применена, файл не изменён.
         let content = fs::read_to_string(d.join("n.rs")).unwrap();
-        assert!(content.contains("fn a(){}"), "частичная запись при провале!");
+        assert!(
+            content.contains("fn a(){}"),
+            "частичная запись при провале!"
+        );
         assert!(!content.contains("fn a2(){}"));
     }
 

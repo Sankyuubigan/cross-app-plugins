@@ -50,11 +50,11 @@ fn execute(args: &VisionArgs) -> Exit {
 
 fn execute_inner(args: &VisionArgs) -> Result<String, VisionError> {
     // 1. Промт.
-    let prompt = args
-        .resolve_prompt()
-        .map_err(VisionError::Input)?;
+    let prompt = args.resolve_prompt().map_err(VisionError::Input)?;
     if prompt.trim().is_empty() {
-        return Err(VisionError::Input("пустой промт — нечего спрашивать".into()));
+        return Err(VisionError::Input(
+            "пустой промт — нечего спрашивать".into(),
+        ));
     }
 
     // 2. Медиа.
@@ -78,12 +78,7 @@ fn execute_inner(args: &VisionArgs) -> Result<String, VisionError> {
     // 4. Инференс.
     let runner = LlamaCoreRunner::new(paths, args.verbose, engine::timeout_duration(args.timeout));
     let max_tokens = 2048usize;
-    let mut text = runner.infer(
-        &prompt,
-        &attachments,
-        max_tokens,
-        args.reasoning_budget(),
-    )?;
+    let mut text = runner.infer(&prompt, &attachments, max_tokens, args.reasoning_budget())?;
 
     // 5. Шапка с таймкодами (если видео) — в stdout перед ответом.
     if let Some(note) = media_note {
@@ -93,14 +88,23 @@ fn execute_inner(args: &VisionArgs) -> Result<String, VisionError> {
 }
 
 /// Картинки → attachments (+ опц. шапка таймкодов для видео).
-fn prepare_media(args: &VisionArgs) -> Result<(Vec<llama_engine_core::engine::ChatAttachment>, Option<String>), VisionError> {
+fn prepare_media(
+    args: &VisionArgs,
+) -> Result<
+    (
+        Vec<llama_engine_core::engine::ChatAttachment>,
+        Option<String>,
+    ),
+    VisionError,
+> {
     let mut attachments = Vec::new();
     for img in args.images() {
         attachments.push(image_to_attachment(img, args.max_dim, args.no_resize)?);
     }
     let mut note = None;
     if let Some(video) = &args.video {
-        let (frames, header) = video_to_frames(video, args.max_frames, args.max_dim, args.no_resize)?;
+        let (frames, header) =
+            video_to_frames(video, args.max_frames, args.max_dim, args.no_resize)?;
         for f in frames {
             attachments.push(f.attachment);
         }

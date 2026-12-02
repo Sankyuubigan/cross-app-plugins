@@ -15,6 +15,9 @@ globset = "0.4"
 # Логирование объёмов до/после трансформаций (write/edit/log-prune) — правило
 # «логирование до/после». Лёгкий крейт, без C-компиляции.
 log = { workspace = true }
+# JobGuard + kill_process_tree: bash/run_tests не должны оставлять внуков
+# (node/npm/godot) после таймаута или отмены. Нейтральный крейт, без tauri.
+engine-proc-util = { path = "../../engine-proc-util" }
 
 [lib]
 name = "code_tools"

@@ -80,7 +80,9 @@ fn execute(a: &AnimArgs) -> Result<String, String> {
     }
     let mut ok_dirs: Vec<(u64, PathBuf)> = Vec::new();
     for (seed, dir, mut child) in children {
-        let st = child.wait().map_err(|e| format!("wait seed {}: {}", seed, e))?;
+        let st = child
+            .wait()
+            .map_err(|e| format!("wait seed {}: {}", seed, e))?;
         if st.success() && data_files_present(&dir) {
             println!("anim: seed {} готов → {}", seed, dir.display());
             ok_dirs.push((seed, dir));
@@ -97,7 +99,12 @@ fn execute(a: &AnimArgs) -> Result<String, String> {
     if a.gate_type != "none" {
         for (seed, dir) in &ok_dirs {
             let pass = run_gate(a, &a.gate_type, dir)?;
-            println!("anim: гейт {} seed {} → {}", a.gate_type, seed, if pass { "PASS" } else { "FAIL" });
+            println!(
+                "anim: гейт {} seed {} → {}",
+                a.gate_type,
+                seed,
+                if pass { "PASS" } else { "FAIL" }
+            );
             if pass {
                 winner = Some((*seed, dir.clone()));
                 break;
@@ -116,7 +123,10 @@ fn execute(a: &AnimArgs) -> Result<String, String> {
     let (seed, dir) = winner.unwrap();
 
     // 4) Установка победителя в neuro_soma (без перезаписи без --force)
-    let dest = a.project.join("Graphics/Animations/neuro_soma").join(&a.name);
+    let dest = a
+        .project
+        .join("Graphics/Animations/neuro_soma")
+        .join(&a.name);
     if dest.exists() && !a.force {
         return Err(format!(
             "{} уже существует — укажите --force для перезаписи",
@@ -138,7 +148,13 @@ fn execute(a: &AnimArgs) -> Result<String, String> {
          \x20 \"{}\" --headless -s res://Generators/test_soma_invariants.gd\n\
          \x20 \"{}\" --headless -s res://Generators/test_cast_anims.gd\n\
          \x20 timeout 40 \"{}\" --headless res://Scenes/MainArena.tscn --quit-after 300",
-        a.name, seed, dir.display(), godot, godot, godot, godot
+        a.name,
+        seed,
+        dir.display(),
+        godot,
+        godot,
+        godot,
+        godot
     ))
 }
 

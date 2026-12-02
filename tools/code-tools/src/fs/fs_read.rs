@@ -7,7 +7,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::contract::{CodeTool, ToolCtx, ToolError, resolve_path, truncate};
+use crate::contract::{resolve_path, truncate, CodeTool, ToolCtx, ToolError};
+use crate::textio::Eol;
 
 use super::{arg_int, arg_str};
 
@@ -17,24 +18,106 @@ const MAX_READ_LINE_CHARS: usize = 2000;
 
 /// Резервные имена устройств Windows. Проверка по stem: `NUL.txt` тоже устройство.
 const DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CLOCK$",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CLOCK$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Бинарные расширения: модель читает только текст (как binary-guard у minimax-code).
 const BINARY_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "avif",
-    "mp4", "avi", "mkv", "mov", "webm", "flv", "wmv", "m4v", "mpg", "mpeg",
-    "mp3", "wav", "flac", "ogg", "oga", "aac", "m4a", "wma", "opus",
-    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "zst", "lz4",
-    "exe", "dll", "so", "dylib", "bin", "obj", "o", "class", "jar", "war",
-    "wasm", "pyc", "pyo", "pyd", "pdb", "deb", "rpm", "msi",
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "pdf",
-    "ttf", "otf", "woff", "woff2", "eot",
-    "db", "sqlite", "sqlite3", "mdb", "dbf", "accdb",
-    "gguf", "ggml", "safetensors", "ckpt", "onnx", "pb", "tflite", "mlmodel", "pt", "pth",
-    "iso", "img", "dmg", "lib", "a", "rlib",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tiff",
+    "tif",
+    "avif",
+    "mp4",
+    "avi",
+    "mkv",
+    "mov",
+    "webm",
+    "flv",
+    "wmv",
+    "m4v",
+    "mpg",
+    "mpeg",
+    "mp3",
+    "wav",
+    "flac",
+    "ogg",
+    "oga",
+    "aac",
+    "m4a",
+    "wma",
+    "opus",
+    "zip",
+    "rar",
+    "7z",
+    "tar",
+    "gz",
+    "bz2",
+    "xz",
+    "tgz",
+    "zst",
+    "lz4",
+    "exe",
+    "dll",
+    "so",
+    "dylib",
+    "bin",
+    "obj",
+    "o",
+    "class",
+    "jar",
+    "war",
+    "wasm",
+    "pyc",
+    "pyo",
+    "pyd",
+    "pdb",
+    "deb",
+    "rpm",
+    "msi",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "odt",
+    "ods",
+    "odp",
+    "pdf",
+    "ttf",
+    "otf",
+    "woff",
+    "woff2",
+    "eot",
+    "db",
+    "sqlite",
+    "sqlite3",
+    "mdb",
+    "dbf",
+    "accdb",
+    "gguf",
+    "ggml",
+    "safetensors",
+    "ckpt",
+    "onnx",
+    "pb",
+    "tflite",
+    "mlmodel",
+    "pt",
+    "pth",
+    "iso",
+    "img",
+    "dmg",
+    "lib",
+    "a",
+    "rlib",
 ];
 
 fn is_windows_device_path(path: &Path) -> bool {
@@ -101,8 +184,8 @@ fn guard_read_path(path: &Path) -> Result<(), ToolError> {
 /// Формат строки — `     N→ текст` (5-поз. номер + стрелка), как у minimax-code.
 fn read_file_with_lines(path: &Path, offset: usize, limit: usize) -> Result<String, ToolError> {
     guard_read_path(path)?;
-    let bytes = fs::read(path)
-        .map_err(|e| ToolError::NotFound(format!("{}: {}", path.display(), e)))?;
+    let bytes =
+        fs::read(path).map_err(|e| ToolError::NotFound(format!("{}: {}", path.display(), e)))?;
     if detect_binary_bytes(&bytes[..bytes.len().min(4096)]) {
         return Err(ToolError::Forbidden(format!(
             "{}: содержимое выглядит бинарным. Модель читает только текст — используй bash для работы с этим файлом",
@@ -120,6 +203,13 @@ fn read_file_with_lines(path: &Path, offset: usize, limit: usize) -> Result<Stri
     let start = offset.saturating_sub(1);
     let end = (start + limit).min(total);
     let mut out = String::new();
+    // Заголовок только для «не чистого LF»: модель должна знать, что файл
+    // CRLF/mixed, иначе скопированный в edit_file фрагмент с LF может
+    // разойтись с файлом по байтам.
+    let eol = Eol::detect(&content);
+    if eol != Eol::Lf {
+        out.push_str(&format!("[eol: {}]\n", eol.label()));
+    }
     let mut truncated: Vec<usize> = Vec::new();
     for (i, line) in lines.iter().enumerate().take(end).skip(start) {
         let lineno = i + 1;
@@ -140,7 +230,12 @@ fn read_file_with_lines(path: &Path, offset: usize, limit: usize) -> Result<Stri
             end + 1
         ));
     } else if start > 0 {
-        out.push_str(&format!("… [показаны строки {}-{} из {}]\n", start + 1, end, total));
+        out.push_str(&format!(
+            "… [показаны строки {}-{} из {}]\n",
+            start + 1,
+            end,
+            total
+        ));
     }
     if !truncated.is_empty() {
         let nums: Vec<String> = truncated.iter().map(|n| n.to_string()).collect();
@@ -164,7 +259,7 @@ impl CodeTool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Прочитать текстовый файл с номерами строк (формат '     N→ текст'). path — путь к файлу (абсолютный или относительно корня проекта). offset — номер строки, с которой начать (1-based, по умолчанию 1); limit — сколько строк прочитать (по умолчанию 200). Строки длиннее 2000 символов обрезаются с пометкой внизу. Если в конце вывода есть подсказка 'Продолжай с offset=N' — читай дальше диапазонами. Чтение доступно по любому пути. Бинарные файлы и устройства (NUL и т.п.) не читаются — вернётся 'Запрещено'; для них используй bash."
+        "Прочитать текстовый файл с номерами строк (формат '     N→ текст'). path — путь к файлу (абсолютный или относительно корня проекта). offset — номер строки, с которой начать (1-based, по умолчанию 1); limit — сколько строк прочитать (по умолчанию 200). Строки длиннее 2000 символов обрезаются с пометкой внизу. Если в конце вывода есть подсказка 'Продолжай с offset=N' — читай дальше диапазонами. У файла с CRLF/mixed переводами строк первая строка — заголовок '[eol: crlf]'/'[eol: mixed]'. Чтение доступно по любому пути. Бинарные файлы и устройства (NUL и т.п.) не читаются — вернётся 'Запрещено'; для них используй bash."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -214,12 +309,14 @@ impl CodeTool for ReadManyFiles {
         let paths = args
             .get("paths")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| ToolError::Usage("параметр 'paths' (массив строк) обязателен".to_string()))?;
+            .ok_or_else(|| {
+                ToolError::Usage("параметр 'paths' (массив строк) обязателен".to_string())
+            })?;
         let mut out = String::new();
         for p in paths {
-            let p_str = p
-                .as_str()
-                .ok_or_else(|| ToolError::Usage("элемент 'paths' должен быть строкой".to_string()))?;
+            let p_str = p.as_str().ok_or_else(|| {
+                ToolError::Usage("элемент 'paths' должен быть строкой".to_string())
+            })?;
             let abs = resolve_path(ctx.workspace_root, p_str);
             out.push_str(&format!("===== {} =====\n", abs.display()));
             match read_file_with_lines(&abs, 1, 2000) {
@@ -247,13 +344,46 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth);
         let r = ReadFile
-            .execute(&serde_json::json!({"path": "a.txt", "offset": 2, "limit": 2}), &ctx)
+            .execute(
+                &serde_json::json!({"path": "a.txt", "offset": 2, "limit": 2}),
+                &ctx,
+            )
             .unwrap();
         assert!(r.contains("    2→ l2"), "формат '     N→': {}", r);
         assert!(r.contains("    3→ l3"));
         assert!(!r.contains("    1→ l1"));
         assert!(r.contains("строки 2-3"), "произошла замена формата: {}", r);
-        assert!(r.contains("Продолжай с offset=4"), "hint продолжения: {}", r);
+        assert!(
+            r.contains("Продолжай с offset=4"),
+            "hint продолжения: {}",
+            r
+        );
+    }
+
+    #[test]
+    fn read_file_reports_crlf_and_mixed_eol() {
+        let d = tmpdir("fs", "read_eol");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        fs::write(d.join("crlf.gd"), "extends Node\r\nvar x = 1\r\n").unwrap();
+        let r = ReadFile
+            .execute(&serde_json::json!({"path": "crlf.gd"}), &ctx)
+            .unwrap();
+        assert!(r.starts_with("[eol: crlf]\n"), "заголовок CRLF: {}", r);
+        fs::write(d.join("mixed.gd"), "extends Node\r\nvar x = 1\n").unwrap();
+        let r = ReadFile
+            .execute(&serde_json::json!({"path": "mixed.gd"}), &ctx)
+            .unwrap();
+        assert!(r.starts_with("[eol: mixed]\n"), "заголовок mixed: {}", r);
+        fs::write(d.join("lf.gd"), "extends Node\nvar x = 1\n").unwrap();
+        let r = ReadFile
+            .execute(&serde_json::json!({"path": "lf.gd"}), &ctx)
+            .unwrap();
+        assert!(
+            !r.contains("[eol:"),
+            "чистый LF не получает заголовок: {}",
+            r
+        );
     }
 
     #[test]
@@ -266,8 +396,15 @@ mod tests {
         let r = ReadFile
             .execute(&serde_json::json!({"path": "long.txt"}), &ctx)
             .unwrap();
-        assert!(r.contains("Строки [1] обрезаны"), "должна быть пометка обрезки: {}", r);
-        assert!(!r.contains("x".repeat(2001).as_str()), "строка должна быть обрезана");
+        assert!(
+            r.contains("Строки [1] обрезаны"),
+            "должна быть пометка обрезки: {}",
+            r
+        );
+        assert!(
+            !r.contains("x".repeat(2001).as_str()),
+            "строка должна быть обрезана"
+        );
     }
 
     #[test]
@@ -294,14 +431,24 @@ mod tests {
             )
             .unwrap();
         assert!(r.contains("one.txt"), "первый файл прочитан: {}", r);
-        assert!(r.contains("⚠️"), "ошибка второго файла видна, не тихая: {}", r);
+        assert!(
+            r.contains("⚠️"),
+            "ошибка второго файла видна, не тихая: {}",
+            r
+        );
     }
 
     #[test]
     fn read_guard_rejects_windows_device_names() {
-        for name in ["NUL", "NUL.txt", "CON", "PRN", "AUX", "COM1", "LPT3", "CLOCK$"] {
+        for name in [
+            "NUL", "NUL.txt", "CON", "PRN", "AUX", "COM1", "LPT3", "CLOCK$",
+        ] {
             let err = guard_read_path(Path::new(name)).unwrap_err();
-            assert!(matches!(err, ToolError::Forbidden(_)), "{} должен быть device", name);
+            assert!(
+                matches!(err, ToolError::Forbidden(_)),
+                "{} должен быть device",
+                name
+            );
         }
         // Обычный файл — проходит.
         let d = tmpdir("fs", "device");

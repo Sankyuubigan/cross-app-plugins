@@ -2,6 +2,7 @@
 //! попытка — нечёткое совпадение по нормализованным отступам/пробелам.
 
 use crate::fuzzy::{self, FuzzyMatch};
+use crate::textio::{self, Eol};
 
 use super::parse::EditSpec;
 
@@ -31,23 +32,28 @@ pub(super) fn split_byte_range(text: &str, start: usize, end: usize) -> (String,
 ///
 /// Правило: кандидат должен быть РОВНО ОДИН. Два кандидата — отказ с
 /// перечислением, потому что выбор «на глаз» означал бы правку не того места.
-pub(super) fn apply_edits_fuzzy(original: &str, edits: &[EditSpec]) -> Result<(String, String), EditFailure> {
+pub(super) fn apply_edits_fuzzy(
+    original: &str,
+    edits: &[EditSpec],
+) -> Result<(String, String), EditFailure> {
+    let eol = Eol::detect(original).preferred(original);
     let mut result = String::with_capacity(original.len());
     let mut rest = original.to_string();
     let mut fuzzy_used = 0usize;
 
     for (index, edit) in edits.iter().enumerate() {
         // Точное совпадение и здесь имеет приоритет: нечёткий путь — запасной.
-        if let Some(pos) = rest.find(&edit.old) {
+        if let Some((pos, end)) = textio::find_exact(&rest, &edit.old) {
             result.push_str(&rest[..pos]);
-            result.push_str(&edit.new);
-            rest = rest[pos + edit.old.len()..].to_string();
+            result.push_str(&textio::to_eol(&edit.new, eol));
+            rest = rest[end..].to_string();
             continue;
         }
         match fuzzy::find(&rest, &edit.old) {
             FuzzyMatch::Unique(candidate) => {
                 // Отступ замены приводится к отступу найденного фрагмента:
-                // иначе код вложенности «поедет» на уровень образца.
+                // иначе код вложенности «поедет» на уровень образца. Символ
+                // отступа берём из файла: табы GDScript не заменяем пробелами.
                 let candidate_first = rest
                     .lines()
                     .nth(candidate.start_line.saturating_sub(1))
@@ -58,7 +64,13 @@ pub(super) fn apply_edits_fuzzy(original: &str, edits: &[EditSpec]) -> Result<(S
                     .find(|line| !line.trim().is_empty())
                     .unwrap_or_default();
                 let delta = fuzzy::indent_delta(candidate_first, pattern_first);
-                let new_text = fuzzy::reindent(&edit.new, delta);
+                let new_text = fuzzy::reindent(
+                    &edit.new,
+                    delta,
+                    fuzzy::indent_char(candidate_first),
+                    candidate.indent_included,
+                );
+                let new_text = textio::to_eol(&new_text, eol);
                 let (before, after) =
                     split_byte_range(&rest, candidate.start_byte, candidate.end_byte);
                 result.push_str(&before);
@@ -95,31 +107,43 @@ pub(super) fn apply_edits_fuzzy(original: &str, edits: &[EditSpec]) -> Result<(S
         }
     }
     result.push_str(&rest);
-    Ok((
-        result,
-        format!(
-            "применено {} правок (из них {} — нечётким совпадением по отступам/пробелам)",
-            edits.len(),
-            fuzzy_used
-        ),
-    ))
+    let mut summary = format!(
+        "применено {} правок (из них {} — нечётким совпадением по отступам/пробелам)",
+        edits.len(),
+        fuzzy_used
+    );
+    if fuzzy_used > 0 {
+        let diff = textio::mini_diff(original, &result);
+        if !diff.is_empty() {
+            summary.push('\n');
+            summary.push_str(&diff);
+        }
+    }
+    Ok((result, summary))
 }
 
 /// Атомарная мульти-правка: применения идут по порядку по ОСТАТКУ исходного
 /// контента. Любой oldText не найден → ошибка до записи (ничего не пишем).
-pub(super) fn apply_edits_sequential(original: &str, edits: &[EditSpec]) -> Result<(String, String), String> {
+pub(super) fn apply_edits_sequential(
+    original: &str,
+    edits: &[EditSpec],
+) -> Result<(String, String), String> {
+    let eol = Eol::detect(original).preferred(original);
     let mut result = String::with_capacity(original.len());
     let mut rest = original;
     for (i, e) in edits.iter().enumerate() {
-        match rest.find(&e.old) {
-            Some(pos) => {
+        match textio::find_exact(rest, &e.old) {
+            Some((pos, end)) => {
                 result.push_str(&rest[..pos]);
-                result.push_str(&e.new);
-                rest = &rest[pos + e.old.len()..];
+                result.push_str(&textio::to_eol(&e.new, eol));
+                rest = &rest[end..];
             }
             None => {
                 let preview: String = e.old.chars().take(80).collect();
-                return Err(format!("edits[{}] oldText не найден в файле: {:?}", i, preview));
+                return Err(format!(
+                    "edits[{}] oldText не найден в файле: {:?}",
+                    i, preview
+                ));
             }
         }
     }
@@ -130,8 +154,8 @@ pub(super) fn apply_edits_sequential(original: &str, edits: &[EditSpec]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::super::EditFile;
-    use crate::contract::CodeTool;
     use crate::contract::test_util::{auth_for, tmpdir};
+    use crate::contract::CodeTool;
     use crate::contract::ToolCtx;
     use std::fs;
 
@@ -198,7 +222,10 @@ mod tests {
             .unwrap();
         assert!(r.contains("нечёткое совпадение"), "отчёт о попытке: {r}");
         let content = fs::read_to_string(d.join("a.rs")).unwrap();
-        assert!(content.contains("let value = 2;"), "правка применена: {content}");
+        assert!(
+            content.contains("let value = 2;"),
+            "правка применена: {content}"
+        );
     }
 
     /// ГЕЙТ Г4: два кандидата → честный отказ с перечнем, файл НЕ изменён.
@@ -224,10 +251,16 @@ mod tests {
                 &ctx,
             )
             .unwrap_err();
-        assert!(matches!(err, crate::contract::ToolError::NotFound(_)), "неоднозначность — отказ: {err}");
+        assert!(
+            matches!(err, crate::contract::ToolError::NotFound(_)),
+            "неоднозначность — отказ: {err}"
+        );
         let text = err.to_string();
         assert!(text.contains("неоднозначно"), "причина названа: {text}");
-        assert!(text.contains("кандидатов 2"), "число кандидатов названо: {text}");
+        assert!(
+            text.contains("кандидатов 2"),
+            "число кандидатов названо: {text}"
+        );
         let content = fs::read_to_string(d.join("b.rs")).unwrap();
         assert_eq!(content, source, "файл не тронут");
     }
@@ -278,6 +311,9 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert!(!r.contains("нечёткое"), "точное совпадение не должно трактоваться как нечёткое: {r}");
+        assert!(
+            !r.contains("нечёткое"),
+            "точное совпадение не должно трактоваться как нечёткое: {r}"
+        );
     }
 }

@@ -95,11 +95,8 @@ fn execute(args: &cli::ConsultArgs) -> Exit {
                     return Exit::Input;
                 }
             };
-            let config = RouterConfig::resolve(
-                args.base_url.as_deref(),
-                args.model.as_deref(),
-                None,
-            );
+            let config =
+                RouterConfig::resolve(args.base_url.as_deref(), args.model.as_deref(), None);
             ask(&path, &config, &report)
         }
     }
@@ -199,11 +196,7 @@ pub enum ReportError {
     #[error("отчёт пуст ({what}) — нечего отправлять эксперту")]
     Empty { what: String },
     #[error("отчёт ({what}) больше {max} байт ({size} байт) — уменьшите его")]
-    TooLarge {
-        what: String,
-        max: u64,
-        size: u64,
-    },
+    TooLarge { what: String, max: u64, size: u64 },
 }
 
 /// Прочитать отчёт: из файла, из `-` или из stdin. Пустой отчёт — ошибка ввода.
@@ -299,7 +292,9 @@ mod tests {
         assert!(text.contains("ДИРЕКТИВА ДЛЯ АГЕНТА:"));
         assert!(text.contains("Тебе СТРОГО ЗАПРЕЩЕНО"));
         assert!(text.contains("Прекрати выполнение bash-команд и правок кода."));
-        assert!(text.trim_end().ends_with("=================================================================="));
+        assert!(text
+            .trim_end()
+            .ends_with("=================================================================="));
     }
 
     #[test]

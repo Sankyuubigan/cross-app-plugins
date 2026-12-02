@@ -2,21 +2,28 @@
 //! — авто, вне — запрос подтверждения хоста).
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::contract::{CodeTool, ToolCtx, ToolError, resolve_path};
+use crate::contract::{resolve_path, CodeTool, ToolCtx, ToolError};
+use crate::textio::{self, Eol};
 
 use super::arg_str;
 use super::fs_lint::{lint_baseline, run_lint_gate};
 
 fn write_diff_summary(path: &Path, old: &str, new: &str) -> String {
     if old.is_empty() {
-        format!("✅ Файл создан: {} ({} символов)", path.display(), new.chars().count())
+        format!(
+            "✅ Файл создан: {} ({} символов)",
+            path.display(),
+            new.chars().count()
+        )
     } else if old == new {
-        format!("ℹ️ Файл {} уже содержит это содержимое — запись не требуется.", path.display())
+        format!(
+            "ℹ️ Файл {} уже содержит это содержимое — запись не требуется.",
+            path.display()
+        )
     } else {
         let old_lines = old.lines().count();
         let new_lines = new.lines().count();
@@ -61,17 +68,25 @@ impl CodeTool for WriteFile {
         // тогда откат это удаление, а не восстановление.
         let previous = fs::read_to_string(&abs).ok();
         let old = previous.clone().unwrap_or_default();
+        // У существующего файла сохраняем его доминирующий EOL: запись LF в
+        // CRLF-файл перемешала бы переводы строк и сломала diff/парсеры.
+        let content = match &previous {
+            Some(prev) => textio::to_eol(&content, Eol::detect(prev).preferred(prev)),
+            None => content,
+        };
         if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| ToolError::Io(format!("не удалось создать папку {}: {}", parent.display(), e)))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                ToolError::Io(format!(
+                    "не удалось создать папку {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
         }
-        let bytes = content.as_bytes();
         // Baseline проверки качества снимается ДО записи: «до» и «после»
         // должны сравниваться по одному и тому же состоянию файла.
         let baseline = lint_baseline(ctx, &abs);
-        let mut f = fs::File::create(&abs)
-            .map_err(|e| ToolError::Io(format!("не удалось открыть {}: {}", abs.display(), e)))?;
-        f.write_all(bytes)
+        textio::atomic_write(&abs, content.as_bytes())
             .map_err(|e| ToolError::Io(format!("не удалось записать {}: {}", abs.display(), e)))?;
         let mut message = write_diff_summary(&abs, &old, &content);
         match run_lint_gate(ctx, &abs, baseline, previous.as_deref(), &content) {
@@ -99,15 +114,40 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth);
         let r1 = WriteFile
-            .execute(&serde_json::json!({"path": "b.ts", "content": "hello"}), &ctx)
+            .execute(
+                &serde_json::json!({"path": "b.ts", "content": "hello"}),
+                &ctx,
+            )
             .unwrap();
         assert!(r1.contains("создан"));
         assert_eq!(fs::read_to_string(d.join("b.ts")).unwrap(), "hello");
         let r2 = WriteFile
-            .execute(&serde_json::json!({"path": "b.ts", "content": "world"}), &ctx)
+            .execute(
+                &serde_json::json!({"path": "b.ts", "content": "world"}),
+                &ctx,
+            )
             .unwrap();
         assert!(r2.contains("обновлён"));
         assert_eq!(fs::read_to_string(d.join("b.ts")).unwrap(), "world");
+    }
+
+    #[test]
+    fn write_file_preserves_dominant_crlf_eol() {
+        let d = tmpdir("fs", "write_crlf");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        fs::write(d.join("w.gd"), "extends Node\r\nvar x = 1\r\n").unwrap();
+        WriteFile
+            .execute(
+                &serde_json::json!({"path": "w.gd", "content": "extends Node\nvar x = 2\n"}),
+                &ctx,
+            )
+            .unwrap();
+        let content = fs::read_to_string(d.join("w.gd")).unwrap();
+        assert_eq!(
+            content, "extends Node\r\nvar x = 2\r\n",
+            "EOL файла сохранён"
+        );
     }
 
     #[test]

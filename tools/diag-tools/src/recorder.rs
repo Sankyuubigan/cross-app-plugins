@@ -139,8 +139,8 @@ fn write_synced(file: &mut File, line: &str) -> Result<(), std::io::Error> {
 /// потерь имени при перезапуске хоста.
 fn next_recorder_file(dir: &Path) -> Result<PathBuf, String> {
     let mut max = 0u64;
-    let dir_read =
-        std::fs::read_dir(dir).map_err(|e| format!("каталог {} не читается: {e}", dir.display()))?;
+    let dir_read = std::fs::read_dir(dir)
+        .map_err(|e| format!("каталог {} не читается: {e}", dir.display()))?;
     for entry in dir_read {
         let entry = entry.map_err(|e| format!("запись каталога не читается: {e}"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -188,7 +188,14 @@ pub fn start_recording(dir: &Path, cfg: RecorderConfig) -> Result<RecorderContro
     let th_path = path.clone();
     let th_cfg = cfg.clone();
     let join = thread::spawn(move || {
-        record_loop(th_path, th_cfg, th_stopped, th_ticks, th_write_error, th_auto_stopped)
+        record_loop(
+            th_path,
+            th_cfg,
+            th_stopped,
+            th_ticks,
+            th_write_error,
+            th_auto_stopped,
+        )
     });
 
     log::info!(
@@ -293,7 +300,10 @@ fn spawn_line_decision(
         None => {
             throttle.insert(
                 name.to_string(),
-                SpawnThrottle { last_logged: Instant::now(), suppressed: 0 },
+                SpawnThrottle {
+                    last_logged: Instant::now(),
+                    suppressed: 0,
+                },
             );
             Some(format!(
                 "[{now_line}] + НОВЫЙ ПРОЦЕСС: {name} (PID {pid}, {memory_mb} МБ)"
@@ -327,7 +337,12 @@ fn record_loop(
     write_error_slot: Arc<Mutex<Option<String>>>,
     auto_stopped_slot: Arc<Mutex<Option<String>>>,
 ) {
-    let mut file = match OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) => {
             *write_error_slot.lock().unwrap() = Some(format!("файл рекордера не открыт: {e}"));
@@ -436,7 +451,10 @@ fn record_loop(
 
         // Лимиты: рекордер не может остаться забытым навечно.
         if started.elapsed() >= cfg.max_duration {
-            let msg = format!("авто-остановка: лимит ВРЕМЕНИ {} сек", cfg.max_duration.as_secs());
+            let msg = format!(
+                "авто-остановка: лимит ВРЕМЕНИ {} сек",
+                cfg.max_duration.as_secs()
+            );
             let _ = write_synced(&mut file, &format!("[{now}] === {msg} ==="));
             *auto_stopped_slot.lock().unwrap() = Some(msg);
             stopped_flag.store(true, Ordering::Relaxed);
@@ -444,7 +462,10 @@ fn record_loop(
         }
         if let Ok(meta) = file.metadata() {
             if meta.len() >= cfg.max_file_bytes {
-                let msg = format!("авто-остановка: лимит РАЗМЕРА {} КБ", cfg.max_file_bytes / 1024);
+                let msg = format!(
+                    "авто-остановка: лимит РАЗМЕРА {} КБ",
+                    cfg.max_file_bytes / 1024
+                );
                 let _ = write_synced(&mut file, &format!("[{now}] === {msg} ==="));
                 *auto_stopped_slot.lock().unwrap() = Some(msg);
                 stopped_flag.store(true, Ordering::Relaxed);
