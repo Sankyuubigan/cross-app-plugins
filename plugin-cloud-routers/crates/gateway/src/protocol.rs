@@ -28,10 +28,10 @@
 //! весь существующий сьют зелёный без изменений.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use cloud_routers_core::config::{GatewayConfig, ProviderConfig};
 use cloud_routers_core::config::DiscoveredModel;
+use cloud_routers_core::config::{GatewayConfig, ProviderConfig};
 
-use crate::upstream::{Route, resolve_route, CHAT_COMPLETIONS_PATH, MODELS_PATH};
+use crate::upstream::{resolve_route, Route, CHAT_COMPLETIONS_PATH, MODELS_PATH};
 
 /// Запрос к апстриму, готовый к отправке через `reqwest`.
 ///
@@ -131,12 +131,30 @@ pub trait VendorProtocol: Send + Sync {
 ///
 /// `code` — код апстрима (`upstream_busy`, `rate_limit_error`, ...): по нему
 /// [`crate::proxy`] решает, какой [`cloud_routers_core::FailureKind`] применить.
+/// `status` — второе обозначение того же отказа, если вендор его прислал
+/// (Google: gRPC-имя `"UNAVAILABLE"` рядом с числовым `code: 503`).
 /// `message` — текст для журнала и для тела ответа клиенту; апстрим часто
 /// кладёт туда ссылку на биллинг, и терять её нельзя.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamError {
     pub code: Option<String>,
+    pub status: Option<String>,
     pub message: String,
+}
+
+/// Строковое обозначение кода ошибки из JSON-поля.
+///
+/// Поле `code` у разных вендоров бывает строкой (`"upstream_busy"`) **и**
+/// числом (`503` у Google). Обе формы означают одно и то же — код отказа, —
+/// поэтому приводятся к строке здесь, в единственной точке разбора. Пока
+/// число отбрасывалось, кадр Google оставался «без кода»: проба не могла
+/// решить, что это «занято», и отдавала его клиенту.
+fn code_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// Разобрать тело ошибки апстрима (JSON) в [`StreamError`].
@@ -149,16 +167,26 @@ pub struct StreamError {
 /// `None` — тело не про ошибку (нет `error`, нет `type: error`): вызывающий
 /// решает сам.
 pub fn error_from_value(value: &serde_json::Value) -> Option<StreamError> {
+    // Релей google завернул ту же ошибку в массив: `[{"error":{...}}]`
+    // (живой дамп 01.12.2026). Разбор один — снимаем массив верхнего уровня,
+    // не заводя второй ветки классификации.
+    let value = match value {
+        serde_json::Value::Array(items) => items.first()?,
+        other => other,
+    };
     let obj = value.as_object()?;
 
     // Обёртка `error` — основной путь. `error` строкой тоже бывает
     // (`{"error":"busy"}`): тогда это и код, и сообщение.
-    let (code, message) = match obj.get("error") {
+    let (code, status, message) = match obj.get("error") {
         Some(serde_json::Value::Object(err)) => (
-            err.get("code").and_then(|v| v.as_str()),
-            err.get("message").and_then(|v| v.as_str()),
+            err.get("code").and_then(code_text),
+            err.get("status").and_then(code_text),
+            err.get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         ),
-        Some(serde_json::Value::String(text)) => (Some(text.as_str()), Some(text.as_str())),
+        Some(serde_json::Value::String(text)) => (Some(text.clone()), None, Some(text.clone())),
         _ => {
             // Тело без обёртки: `{"type":"error","message":"..."}`.
             let is_error_frame = obj
@@ -173,14 +201,20 @@ pub fn error_from_value(value: &serde_json::Value) -> Option<StreamError> {
             (
                 obj.get("code")
                     .or_else(|| obj.get("error_code"))
-                    .and_then(|v| v.as_str()),
-                obj.get("message").and_then(|v| v.as_str()),
+                    .and_then(code_text),
+                obj.get("status").and_then(code_text),
+                obj.get("message")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
             )
         }
     };
 
     Some(StreamError {
         code: code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
+        status: status
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         message: message
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
@@ -315,20 +349,30 @@ impl VendorProtocol for OpenAiProtocol {
         else {
             return false;
         };
-        if choice.get("finish_reason").map(|v| !v.is_null()).unwrap_or(false) {
+        if choice
+            .get("finish_reason")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+        {
             return true;
         }
         let Some(delta) = choice.get("delta").and_then(|d| d.as_object()) else {
             return false;
         };
-        ["content", "reasoning_content", "reasoning", "tool_calls", "function_call"]
-            .iter()
-            .any(|field| match delta.get(*field) {
-                Some(serde_json::Value::String(s)) => !s.is_empty(),
-                Some(serde_json::Value::Array(a)) => !a.is_empty(),
-                Some(serde_json::Value::Object(o)) => !o.is_empty(),
-                _ => false,
-            })
+        [
+            "content",
+            "reasoning_content",
+            "reasoning",
+            "tool_calls",
+            "function_call",
+        ]
+        .iter()
+        .any(|field| match delta.get(*field) {
+            Some(serde_json::Value::String(s)) => !s.is_empty(),
+            Some(serde_json::Value::Array(a)) => !a.is_empty(),
+            Some(serde_json::Value::Object(o)) => !o.is_empty(),
+            _ => false,
+        })
     }
 }
 
@@ -337,7 +381,11 @@ impl VendorProtocol for OpenAiProtocol {
 /// Кадр может содержать несколько строк `data:` (многострочный JSON) — они
 /// склеиваются, как требует SSE. Комментарии (`: ping`) и прочие поля
 /// (`event:`, `id:`) игнорируются. `[DONE]` и пустой payload — `None`.
-fn sse_payload(frame: &[u8]) -> Option<String> {
+///
+/// `pub(crate)`: разбор кадра нужен наблюдателю метрик
+/// ([`crate::observe::inspect_frame`]) — второй такой парсер разошёлся бы с
+/// боевым разбором пробы.
+pub(crate) fn sse_payload(frame: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(frame).ok()?;
     let mut data = String::new();
     for line in text.lines() {
@@ -388,7 +436,12 @@ mod tests {
             base_url: "https://api.groq.com/openai/v1".into(),
             is_enabled: true,
             use_relay: false,
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         }
     }
@@ -399,9 +452,16 @@ mod tests {
         let cfg = GatewayConfig::default();
         let req = p.models_request(&provider(), &cfg, "gsk-1").expect("req");
         assert_eq!(req.method, reqwest::Method::GET);
-        assert_eq!(req.route.request_url(), "https://api.groq.com/openai/v1/models");
         assert_eq!(
-            req.headers.get("authorization").expect("auth").to_str().expect("str"),
+            req.route.request_url(),
+            "https://api.groq.com/openai/v1/models"
+        );
+        assert_eq!(
+            req.headers
+                .get("authorization")
+                .expect("auth")
+                .to_str()
+                .expect("str"),
             "Bearer gsk-1"
         );
         assert!(req.body.is_empty(), "у GET /models тела быть не должно");
@@ -428,7 +488,10 @@ mod tests {
         };
         let req = p.models_request(&provider, &cfg, "gsk-1").expect("req");
         assert!(req.route.is_relay());
-        assert_eq!(req.route.request_url(), "https://relay.workers.dev/api/gateway/models");
+        assert_eq!(
+            req.route.request_url(),
+            "https://relay.workers.dev/api/gateway/models"
+        );
         assert_eq!(
             req.headers
                 .get(crate::upstream::HDR_RELAY_TOKEN)
@@ -455,7 +518,14 @@ mod tests {
         let cfg = GatewayConfig::default();
         let payload = serde_json::json!({"model": "groq/llama", "messages": []});
         let req = p
-            .chat_request(&provider(), &cfg, "gsk-1", &HeaderMap::new(), &payload, "llama")
+            .chat_request(
+                &provider(),
+                &cfg,
+                "gsk-1",
+                &HeaderMap::new(),
+                &payload,
+                "llama",
+            )
             .expect("req");
         assert_eq!(req.method, reqwest::Method::POST);
         assert_eq!(
@@ -465,7 +535,11 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
         assert_eq!(body["model"], "llama", "модель подставлена апстримная");
         assert_eq!(
-            req.headers.get("content-type").expect("ct").to_str().expect("str"),
+            req.headers
+                .get("content-type")
+                .expect("ct")
+                .to_str()
+                .expect("str"),
             "application/json"
         );
     }
@@ -485,7 +559,14 @@ mod tests {
         or.base_url = "https://openrouter.ai/api/v1".into();
         let payload = serde_json::json!({"model": "openrouter/free", "messages": []});
         let req = p
-            .chat_request(&or, &cfg, "sk-or", &HeaderMap::new(), &payload, "openrouter/free")
+            .chat_request(
+                &or,
+                &cfg,
+                "sk-or",
+                &HeaderMap::new(),
+                &payload,
+                "openrouter/free",
+            )
             .expect("req");
         assert_eq!(
             req.route.request_url(),
@@ -522,10 +603,13 @@ mod tests {
             .classify_stream_frame(br#"data: {"error":{"message":"boom"}}"#)
             .expect("ошибка распознана");
         assert_eq!(err.code, None);
+        assert_eq!(err.status, None);
         assert_eq!(err.message, "boom");
 
         // error строкой: строка служит и кодом, и сообщением.
-        let err = p.classify_stream_frame(br#"data: {"error":"busy"}"#).expect("распознана");
+        let err = p
+            .classify_stream_frame(br#"data: {"error":"busy"}"#)
+            .expect("распознана");
         assert_eq!(err.code.as_deref(), Some("busy"));
 
         // Кадр без обёртки, но с type=error.
@@ -533,6 +617,45 @@ mod tests {
             .classify_stream_frame(br#"data: {"type":"error","code":"x","message":"bad"}"#)
             .expect("распознана");
         assert_eq!(err.code.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn numeric_code_and_grpc_status_are_read() {
+        // Живая форма Google (дамп шлюза 01.12.2026): код числом, статус —
+        // gRPC-именем. Раньше число отбрасывалось и кадр оставался без кода.
+        let frame = br#"data: {"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"#;
+        let err = OpenAiProtocol
+            .classify_stream_frame(frame)
+            .expect("ошибка распознана");
+        assert_eq!(
+            err.code.as_deref(),
+            Some("503"),
+            "числовой код приводится к строке"
+        );
+        assert_eq!(err.status.as_deref(), Some("UNAVAILABLE"));
+        assert!(err.message.contains("high demand"), "{}", err.message);
+
+        // Числовой код без status — тоже код.
+        let err = OpenAiProtocol
+            .classify_stream_frame(br#"data: {"error":{"code":500,"message":"boom"}}"#)
+            .expect("распознана");
+        assert_eq!(err.code.as_deref(), Some("500"));
+        assert_eq!(err.status, None);
+    }
+
+    #[test]
+    fn relay_array_wrapper_is_unwrapped() {
+        // Живая форма релея google (дамп 01.12.2026): тело — массив из одного
+        // объекта с той же ошибкой внутри.
+        let value: serde_json::Value = serde_json::from_str(
+            r#"[{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}]"#,
+        )
+        .expect("json");
+        let err = error_from_value(&value).expect("ошибка распознана");
+        assert_eq!(err.code.as_deref(), Some("503"));
+        assert_eq!(err.status.as_deref(), Some("UNAVAILABLE"));
+        // Пустой массив — не ошибка (нечего разбирать).
+        assert_eq!(error_from_value(&serde_json::json!([])), None);
     }
 
     #[test]
@@ -551,10 +674,16 @@ mod tests {
         // [DONE], пинг и мусор — не ошибки (и не паника).
         assert_eq!(p.classify_stream_frame(b"data: [DONE]"), None);
         assert_eq!(p.classify_stream_frame(b": ping"), None);
-        assert_eq!(p.classify_stream_frame("data: {битый json".as_bytes()), None);
+        assert_eq!(
+            p.classify_stream_frame("data: {битый json".as_bytes()),
+            None
+        );
         assert_eq!(p.classify_stream_frame(b""), None);
         // Валидный JSON без error и без type=error.
-        assert_eq!(p.classify_stream_frame(br#"data: {"usage":{"total_tokens":5}}"#), None);
+        assert_eq!(
+            p.classify_stream_frame(br#"data: {"usage":{"total_tokens":5}}"#),
+            None
+        );
     }
 
     #[test]
@@ -564,12 +693,10 @@ mod tests {
         assert!(p.frame_has_content(
             r#"data: {"choices":[{"delta":{"reasoning_content":"думаю"}}]}"#.as_bytes()
         ));
-        assert!(p.frame_has_content(
-            br#"data: {"choices":[{"delta":{"tool_calls":[{"id":"1"}]}}]}"#
-        ));
-        assert!(p.frame_has_content(
-            br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#
-        ));
+        assert!(
+            p.frame_has_content(br#"data: {"choices":[{"delta":{"tool_calls":[{"id":"1"}]}}]}"#)
+        );
+        assert!(p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#));
         // Пустая delta / только role — ещё не контент.
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#));
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{"content":""}}]}"#));
@@ -598,7 +725,10 @@ mod tests {
     fn kiro_stream_frames_are_never_errors() {
         // Kiro не переопределяет метод: бинарный EventStream ведёт себя как раньше.
         let kiro = crate::protocol_kiro::KiroProtocol;
-        assert_eq!(kiro.classify_stream_frame(br#"data: {"error":{"code":"x"}}"#), None);
+        assert_eq!(
+            kiro.classify_stream_frame(br#"data: {"error":{"code":"x"}}"#),
+            None
+        );
         // И любой кадр считается контентом — проба не ждёт лишнего.
         assert!(kiro.frame_has_content(b""));
     }

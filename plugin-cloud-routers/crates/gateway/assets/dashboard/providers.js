@@ -83,6 +83,138 @@ function checkResultsBlock(p) {
   return `<div class="gw-keys gw-check-results" id="check-results-${esc(p.id)}" hidden></div>`;
 }
 
+// ───────────────────── метрики скорости и стабильности ─────────────────────
+//
+// Источник — `GET /api/metrics` (RAM-кольцо N=50 попыток на provider+model,
+// см. src/metrics.rs). Кольцо живёт с запуска шлюза и сбрасывается при его
+// перезапуске, поэтому все подписи говорят «с запуска ЧЧ:ММ», а не «за сутки».
+//
+// Правила честности (вердикт эксперта 01.12.26):
+//  - 1..4 попыток — цифра ориентировочная: серая капсула и `~` в подписи;
+//  - `is_dead` (токенов ноль, отказы есть, usage приходил) — честный `0/min`
+//    красным: это факт, а не «мало данных»;
+//  - `is_usage_unknown` / Kiro — `—`: скорость НЕИЗВЕСТНА, а не нулевая;
+//  - отказы ключей (`key_fails`) — отдельная капсула: в `fail_rate` их нет
+//    по построению (мёртвый ключ — свойство ключа, не канала).
+
+/** Скорость в токенах/мин: `850/min`, `1,2К/min`, `14К/min`. */
+function fmtSpeed(v) {
+  if (v >= 10000) return `${Math.round(v / 1000)}К/min`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1).replace('.', ',')}К/min`;
+  return `${Math.round(v)}/min`;
+}
+
+/** «С запуска ЧЧ:ММ» — общая подпись окна метрик. */
+function startedLabel() {
+  const m = state.metrics;
+  if (!m || typeof m.started_unix !== 'number') return '';
+  const d = new Date(m.started_unix * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** Подробности снимка — в тултип капсулы (видны при наведении). */
+function metricsDetails(m) {
+  const parts = [`попыток ${m.attempts}`];
+  if (m.fails) parts.push(`отказов провайдера ${m.fails}`);
+  if (m.key_fails) parts.push(`отказов ключей ${m.key_fails}`);
+  if (m.cancelled) parts.push(`отменено ${m.cancelled}`);
+  if (m.no_usage) parts.push(`без usage ${m.no_usage}`);
+  if (m.model_unavailable) parts.push(`модель недоступна ${m.model_unavailable}`);
+  if (m.fail_rate != null) parts.push(`доля отказов ${Math.round(m.fail_rate * 100)}%`);
+  if (m.speed_gen_tok_min != null) parts.push(`генерация ${fmtSpeed(m.speed_gen_tok_min)}`);
+  if (m.ttft_ms_med != null) parts.push(`TTFT ${m.ttft_ms_med} мс`);
+  if (m.cache_hit_ratio != null) parts.push(`кэш ${Math.round(m.cache_hit_ratio * 100)}%`);
+  return parts.join(', ');
+}
+
+function cap(cls, title, text) {
+  return `<span class="gw-capsule ${cls}" title="${esc(title)}">${text}</span>`;
+}
+
+/**
+ * Капсулы одной карточки. `null`-снимок — попыток с запуска не было:
+ * у обычного провайдера метрику прячем, у Kiro показываем честный прочерк
+ * (его usage в ответах не приходит). Элемент обновляется на месте —
+ * карточки при поллинге не перерисовываются.
+ */
+function renderMetricsCapsule(el, p, m) {
+  if (!m) {
+    if (p.protocol !== 'kiro') {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    el.innerHTML = cap('gw-capsule--gray',
+      'Kiro: usage в ответах не приходит — скорость неизвестна (это не ноль)',
+      '⚡ —');
+    return;
+  }
+
+  const head = `с запуска ${startedLabel()}, окно ${state.metrics.window} попыток (RAM). `;
+  const few = m.attempts < 5;
+  const details = metricsDetails(m);
+  const caps = [];
+
+  if (m.is_dead) {
+    caps.push(cap('gw-capsule--err',
+      `${head}Токены не приходят ни в одной попытке при отказах — провайдер не работает. ${details}`,
+      '⚡ 0/min'));
+  } else if (m.speed_eff_tok_min != null) {
+    caps.push(cap(few ? 'gw-capsule--gray' : '',
+      `${head}${few ? `Мало данных (попыток ${m.attempts}) — цифра ориентировочная. ` : ''}` +
+      `Эффективная скорость: completion-токены / (время ответа + ожидание). ${details}`,
+      `⚡ ${few ? '~' : ''}${fmtSpeed(m.speed_eff_tok_min)}`));
+  } else if (m.is_usage_unknown) {
+    caps.push(cap('gw-capsule--gray',
+      `${head}usage не приходит — скорость неизвестна (это не ноль). ${details}`,
+      '⚡ —'));
+  } else {
+    caps.push(cap('gw-capsule--gray',
+      `${head}Нет попыток, годных для расчёта скорости. ${details}`,
+      '⚡ —'));
+  }
+
+  if (m.fails > 0) {
+    const red = (m.fail_rate ?? 0) >= 0.5;
+    caps.push(cap(red ? 'gw-capsule--err' : 'gw-capsule--warn',
+      `${head}Отказы провайдера: ${m.fails} из ${m.attempts}. ${details}`,
+      `⚠ ${m.fails}/${m.attempts}`));
+  }
+  if (m.key_fails > 0) {
+    caps.push(cap('gw-capsule--warn',
+      `${head}Отказы ключей (мёртвые/исчерпанные) — в долю отказов провайдера не входят. ${details}`,
+      `🔑 ${m.key_fails}`));
+  }
+
+  el.hidden = false;
+  el.innerHTML = caps.join('');
+}
+
+/** Разложить последний снимок по карточкам (после рендера и по поллингу). */
+export function applyMetrics() {
+  if (!state.metrics || !state.config) return;
+  const caption = $('#metrics-caption');
+  if (caption) {
+    const st = startedLabel();
+    caption.textContent = st
+      ? `⚡ метрики: с запуска ${st} · окно ${state.metrics.window} попыток · RAM`
+      : '';
+  }
+  for (const p of state.config.providers || []) {
+    const el = document.getElementById(`metrics-${p.id}`);
+    if (el) renderMetricsCapsule(el, p, (state.metrics.providers || {})[p.id]);
+  }
+}
+
+/** Перечитать `/api/metrics`. Отказ не критичен: капсулы просто не обновятся. */
+export async function refreshMetrics() {
+  try {
+    state.metrics = await api('/api/metrics');
+  } catch { return; }
+  applyMetrics();
+}
+
 function providerCard(p) {
   const status = p.routable
     ? '<span class="gw-badge gw-ok">используется</span>'
@@ -134,6 +266,17 @@ function providerCard(p) {
       ` data-kind="${esc(p.key_check)}"${p.keys.length ? '' : ' disabled'}>Проверить ключи</button>`
     : '';
 
+  // Режим ключей — только при ≥2 ключах: при одном различие не наблюдаемо.
+  // `fill_first` — по очереди до лимита токенов, `equal_distribution` — сессия
+  // закрепляется за ключом, нагрузка распределяется по RPM (Q5 эксперта).
+  const keyModeSelect = p.keys.length >= 2
+    ? `<label class="gw-inline">ключи ` +
+      `<select class="gw-prov-key-mode" data-provider="${esc(p.id)}">` +
+      `<option value="fill_first"${p.key_mode === 'equal_distribution' ? '' : ' selected'}>по очереди (лимит токенов)</option>` +
+      `<option value="equal_distribution"${p.key_mode === 'equal_distribution' ? ' selected' : ''}>равномерно по сессиям (RPM)</option>` +
+      `</select></label>`
+    : '';
+
   return (
     `<div class="gw-card ${p.is_enabled ? '' : 'gw-off'}">` +
     `<div class="gw-card-head">` +
@@ -146,10 +289,12 @@ function providerCard(p) {
     `${p.is_enabled ? ' checked' : ''}> включён</label>` +
     relaySelect +
     `</div>` +
+    `<div class="gw-metrics" id="metrics-${esc(p.id)}" hidden></div>` +
     `<div class="gw-kv"><span>Адрес</span><b class="gw-break">${esc(p.base_url)}</b></div>` +
     authBlock(p) +
     `<div class="gw-kv"><span>Моделей</span><b>${p.models_count}</b></div>` +
     `<div class="gw-kv"><span>Ключей</span><b>${p.keys.length} (активных ${p.keys.filter(k => k.is_active).length})</b></div>` +
+    keyModeSelect +
     models +
     `<div class="gw-row">` +
     `<button class="gw-primary gw-btn-models" data-provider="${esc(p.id)}">Обновить модели</button>` +
@@ -177,6 +322,10 @@ export function renderProviders() {
       `и нажмите «Обновить модели».</div>`;
   list.innerHTML = problems + body;
   bindProviderButtons();
+  // Капсулы метрик — после вставки карточек: снимок мог прийти раньше
+  // рендера (поллинг стартовал до refreshAll), а `renderProviders`
+  // пересоздаёт DOM и обязан вернуть капсулы на место.
+  applyMetrics();
 }
 
 function bindProviderButtons() {
@@ -185,6 +334,9 @@ function bindProviderButtons() {
   // Привязка релея: пустое значение — «напрямую» (null), непустое — id слота.
   $$('.gw-prov-relay').forEach(el => el.addEventListener('change', () =>
     patchProvider(el.dataset.provider, { relay_id: el.value === '' ? null : el.value })));
+  // Режим ключей: fill_first ↔ equal_distribution (пишет в конфиг провайдера).
+  $$('.gw-prov-key-mode').forEach(el => el.addEventListener('change', () =>
+    patchProvider(el.dataset.provider, { key_mode: el.value })));
 
   $$('.gw-btn-models').forEach(el => el.addEventListener('click', () => refreshModels(el)));
   $$('.gw-btn-test').forEach(el => el.addEventListener('click', () => testProvider(el)));
@@ -545,9 +697,14 @@ async function saveKeys() {
       { method: 'POST', body: JSON.stringify({ keys: keySpecsForPayload(parsed) }) },
     );
     closeKeysModal();
-    const added = r.added_keys.length;
+    // Ключи уже записаны на диск (ответ 2xx), поэтому форма ответа не повод
+    // объявлять ошибку. `added_keys` приходит с новой версии шлюза: старый его
+    // не слал, и `r.added_keys.length` бросал TypeError уже ПОСЛЕ записи —
+    // пользователь видел «не удалось», повторял и упирался в дедуп.
+    const addedKeys = Array.isArray(r.added_keys) ? r.added_keys : [];
+    const added = typeof r.added === 'number' ? r.added : addedKeys.length;
     toast(`Добавлено ${added} ${plural(added, 'ключ', 'ключа', 'ключей')}` +
-      (added ? `: ${r.added_keys.join(', ')}` : ''));
+      (addedKeys.length ? `: ${addedKeys.join(', ')}` : ''));
     await refreshAll();
     notifyHost('keys-added');
   } catch (e) { fail('Не удалось добавить ключи', e); }

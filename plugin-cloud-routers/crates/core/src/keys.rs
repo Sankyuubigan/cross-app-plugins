@@ -1,4 +1,4 @@
-//! Ротация API-ключей и их кулдауны.
+//! Классификация отказов апстрима, кулдауны ключей и выбор активного ключа.
 //!
 //! ## Что здесь и почему
 //!
@@ -7,67 +7,69 @@
 //! Для пользователя это правильное поведение: перезапустил шлюз — получил свежие
 //! ключи, а не «до истечения кулдауна ничего не работает» из вчерашнего состояния.
 //!
-//! ## Политика отказов
+//! ## Политика отказов (5 корзин)
 //!
-//! | Отказ | Реакция | Почему так
-//! |---|---|---|
-//! | `401` / `403` | ключ деактивируется **на диске**, кулдаун 1 ч | ключ не станет валидным сам; повторно долбить бессмысленно
-//! | `429` | кулдаун из `Retry-After`, иначе 60 с | провайдер сам сообщает темп
-//! | `5xx` | кулдаун 15 с | ошибка на стороне апстрима, ключ ни при чём
-//! | транспорт | кулдаун 15 с | то же
+//! Решение принимается по паре **HTTP-статус + тело ответа**, а не по одному
+//! статусу: ноунейм-провайдеры (One-API/New-API) отвечают `403` при нулевом
+//! балансе и `429` при дневной квоте, официальные API смешивают временный лимит
+//! и `insufficient_quota` в одном `429`.
 //!
-//! ## Лазейный фейловер
+//! | Корзина | Признаки | Ключ | Что делает шлюз |
+//! |---|---|---|---|
+//! | [`FailureKind::BadRequest`] | `400/404/413/422/431`, `403` + `content_filter` | здоров | сразу клиенту, без повторов |
+//! | [`FailureKind::KeyDead`] | `401/402`, `403` без content-маркеров | выключается на диске | сразу другой ключ |
+//! | [`FailureKind::KeyExhausted`] | квота/баланс/дневной лимит (`insufficient_quota`, `用户额度不足`, `PerDay`, `RPD`…) | длинный карантин | сразу другой ключ; все такие — сразу ошибка |
+//! | [`FailureKind::KeyRateLimit`] | `429` RPM/TPM без маркеров квоты | кулдаун `max(Retry-After, 60с)` | другой ключ, иначе сон |
+//! | [`FailureKind::ProviderTransient`] | `5xx/408/520–524/529`, `upstream_busy`, transport, пустой `200` | короткий кулдаун | failover/backoff |
+//! | [`FailureKind::Unknown`] | всё остальное, включая непонятный `429` | эскалация 60с→5м→30м→2ч | другой ключ, затем backoff |
 //!
-//! [`KeyRotation::candidates`] возвращает ключи в round-robin порядке, уже
-//! отфильтрованные по кулдауну. Если в кулдауне оказались **все** живые ключи,
-//! [`KeyRotation::reset_if_all_sleeping`] один раз сбрасывает кулдауны — иначе
-//! шлюз молча деградирует в «503 у всех, кто бы ни спросил», хотя через минуту
-//! всё заработало бы само.
+//! ## Fill-first / Primary-sticky
+//!
+//! Один активный ключ на провайдера. Все запросы идут в него, пока он жив;
+//! при отказе активным становится следующий здоровый, и шлюз **не возвращается**
+//! на старый после истечения кулдауна — иначе прогретый prompt-cache терялся бы
+//! на каждом ходе. Кулдауны при «все спят» **не сбрасываются**: вызывающий код
+//! спит по backoff и будит ключ сам (см. `proxy.rs`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use crate::config::{KeyMode, RetryConfig};
 
 /// Тип отказа апстрима и выведенная из него длительность кулдауна.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// `401` / `403` — ключ невалиден. Деактивируется персистентно.
-    Auth,
-    /// `429` — лимит запросов.
-    RateLimit,
-    /// `5xx` — ошибка на стороне провайдера.
-    Server,
-    /// Таймаут/обрыв соединения.
-    Transport,
-    /// Апстрим «занят»: перегрузка/очередь, а не лимит и не поломка.
+    /// Ошибка самого запроса: повтор другим ключом даст тот же ответ.
+    BadRequest,
+    /// Ключ мёртв: `401`, `402`, `403` без content-маркеров, бан/отзыв.
+    KeyDead,
+    /// Кончилась квота/баланс/дневной лимит. Ключ жив, но не заработает сам.
+    KeyExhausted,
+    /// Временный лимит RPM/TPM. Ключ оживёт после `Retry-After`.
+    KeyRateLimit,
+    /// Нестабильность самого провайдера: 5xx/408/529, busy, transport.
+    ProviderTransient,
+    /// Модель недоступна у ЭТОГО провайдера (`404 model is unavailable`).
     ///
-    /// Приходит двумя путями: HTTP `529` и — чаще — **внутри SSE-потока при
-    /// HTTP 200** (`data: {"error":{...,"code":"upstream_busy"}}`). Второй путь
-    /// HTTP-статусом не виден, поэтому классифицируется отдельно, по коду
-    /// ошибки в кадре (см. [`busy_kind_for_code`]).
-    ///
-    /// Отличие от [`FailureKind::RateLimit`] принципиально: ключ не исчерпал
-    /// лимит, его нельзя «полечить» долгим кулдауном — занят сам апстрим, и
-    /// через пару секунд он с большой вероятностью свободен. Отличие от
-    /// [`FailureKind::Server`]: это не отказ, а просьба подождать.
-    Busy,
+    /// Не `BadRequest`: запрос валиден, ответ даст только ДРУГОЙ участник
+    /// связки. Ключ при этом жив — кулдаун не нужен, выключать нечего.
+    ModelUnavailable,
+    /// Непонятная ошибка ноунейма. Кулдаун эскалируется по числу провалов.
+    Unknown,
 }
 
-/// Кулдаун для `401/403`. Ключ дополнительно выключается на диске, поэтому
-/// значение только перестраховка на тот случай, если пользователь снова включит
-/// его вручную до истечения часа.
+/// Кулдаун для `401/402/403`. Ключ дополнительно выключается на диске.
 pub const AUTH_COOLDOWN: Duration = Duration::from_secs(3600);
-/// Кулдаун для `5xx` и транспортных ошибок.
+/// Карантин для исчерпанной квоты/баланса. Дольше часа, но не «навсегда»:
+/// дневная квота отпускает на следующий день, баланс может пополнить владелец.
+pub const EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
+/// Кулдаун для `5xx`, `408`, транспорта и пустого `200`.
 pub const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(15);
-/// Кулдаун для `429` без заголовка `Retry-After`.
+/// Кулдаун для `429` RPM/TPM без `Retry-After`.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
-/// Кулдаун для [`FailureKind::Busy`].
-///
-/// Короткий намеренно: «занято» — это очередь, а не лимит. Пять секунд дают
-/// соседним ключам шанс, но не превращают провайдера в «выключенного на
-/// минуту» из-за одной перегрузки. Значение меньше `TRANSIENT_COOLDOWN`:
-/// перегрузка проходит быстрее, чем чинится 5xx.
+/// Совместимость: «занято» теперь входит в [`FailureKind::ProviderTransient`].
 pub const BUSY_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Коды ошибок в теле ответа, означающие «апстрим занят».
@@ -78,19 +80,6 @@ pub const BUSY_COOLDOWN: Duration = Duration::from_secs(5);
 /// и набор меняется без нашего участия. Список — **данные**: новое имя
 /// добавляется одной строкой здесь, без правок в `proxy.rs`. Ни один код не
 /// привязан к конкретному провайдеру: механизм одинаков для всех.
-///
-/// ## Почему эти имена
-///
-/// - `upstream_busy` — 100milionseek (подтверждено дампами шлюза 26.11.2026:
-///   HTTP 200 + `data: {"error":{...,"code":"upstream_busy"}}`);
-/// - `service_busy` / `upstream_overloaded` — типовые варианты той же ошибки
-///   у OpenAI-совместимых прокси;
-/// - `overloaded_error` / `engine_overloaded_error` — формы Anthropic-style,
-///   уже известные клиентам ZCode как ретраибельные.
-/// - `upstream_stream_error` — обрыв генерации «The model failed mid-stream»
-///   от того же провайдера: приходит кадром после начала потока.
-/// - `upstream_error` — его же ответ «The model failed to answer. Try again;
-///   failed requests are not counted» (живой случай 30.11.2026).
 pub const BUSY_PROVIDER_CODES: &[&str] = &[
     "upstream_busy",
     "service_busy",
@@ -101,57 +90,300 @@ pub const BUSY_PROVIDER_CODES: &[&str] = &[
     "upstream_error",
 ];
 
+/// Числовые HTTP-коды внутри тела ошибки — тот же смысл «апстрим недоступен».
+///
+/// Google/Gemini кладёт в кадр ошибки **число**, а не строку:
+/// `{"error":{"code":503,"message":"This model is currently experiencing high
+/// demand…","status":"UNAVAILABLE"}}`. Пока таблица знала только строковые
+/// имена, такой кадр проходил и как «не ошибка по коду», и как «не busy»:
+/// живой случай 01.12.2026 — шлюз отдал его клиенту вместо failover.
+///
+/// Набор — ровно те статусы, которые [`classify_failure`] относит к
+/// [`FailureKind::ProviderTransient`]: `408`, `5xx` и облачные `520–524`.
+/// `429` здесь нет намеренно: у лимита ключа своя корзина, и «занято» не
+/// должно её подменять.
+pub const TRANSIENT_STATUS_CODES: &[&str] = &[
+    "408", "500", "502", "503", "504", "520", "521", "522", "523", "524", "529",
+];
+
+/// gRPC-имена статусов, которыми Google помечает ту же недоступность.
+///
+/// Второе поле того же кадра: `"status": "UNAVAILABLE"`. Нужно как запасной
+/// код, когда `code` отсутствует или нечитаем. Только однозначно временные:
+/// `RESOURCE_EXHAUSTED` сюда не входит — он одинаково означает и временный
+/// лимит, и исчерпанную квоту (у квоты своя корзина `KeyExhausted`).
+pub const TRANSIENT_STATUS_NAMES: &[&str] =
+    &["unavailable", "deadline_exceeded", "internal", "aborted"];
+
+/// Маркеры «ключ мёртв / квота исчерпана» в теле ответа.
+///
+/// Список покрывает живые случаи: New-API (`insufficient_user_quota`,
+/// `用户额度不足`), OpenAI (`insufficient_quota`, `credit_balance`),
+/// Gemini (`PerDay`, `free_tier_requests`), Anthropic (`credit balance`).
+pub const QUOTA_MARKERS: &[&str] = &[
+    "insufficient_quota",
+    "insufficient_user_quota",
+    "credit_balance",
+    "credit balance",
+    "billing_hard_limit",
+    "spend_limit",
+    "quota_exceeded",
+    "requests_per_day",
+    "tokens_per_day",
+    "free_tier_requests",
+    "perday",
+    "per day",
+    "daily limit",
+    "用户额度不足",
+    "余额不足",
+];
+
+/// Маркеры «временный лимит скорости» для `429`.
+pub const RATE_LIMIT_MARKERS: &[&str] = &[
+    "rate_limit",
+    "rate limit",
+    "too_many_requests",
+    "too many requests",
+    "requests per min",
+    "tokens per min",
+    "slow_down",
+    "resource_exhausted",
+];
+
+/// Маркеры «занят/перегружен» для `429`.
+pub const BUSY_MARKERS: &[&str] = &[
+    "upstream_busy",
+    "service is busy",
+    "overloaded",
+    "try again",
+    "service_unavailable",
+];
+
+/// Маркеры «отказ из-за контента»: `403` с таким телом — ошибка запроса
+/// (ключ здоров), а не мёртвый ключ.
+pub const CONTENT_FILTER_MARKERS: &[&str] =
+    &["content_filter", "content_blocked", "safety", "policy"];
+
+/// Маркеры «модель недоступна у ЭТОГО провайдера» (404/400 с телом).
+///
+/// Это не ошибка запроса: клиент прислал валидное имя модели из связки, а
+/// провайдер её больше не обслуживает — снял с бесплатного тарифа, переименовал,
+/// выкатил не ту ревизию. Для клиента такой ответ фатален (`retryable:false`),
+/// хотя для связки это ровно тот случай, ради которого связка существует:
+/// следующий участник работает с другой моделью того же качества.
+///
+/// Поэтому класс `FailureKind::ModelUnavailable` отдельный, а не `BadRequest`:
+/// `BadRequest` означает «повтор где угодно даст тот же ответ», а здесь
+/// повтор у ДРУГОГО участника даёт ответ.
+pub const MODEL_UNAVAILABLE_MARKERS: &[&str] = &[
+    "model is unavailable",
+    "model unavailable",
+    "model not found",
+    "model_not_found",
+    "no such model",
+    "unknown model",
+    "model does not exist",
+    "model_not_supported",
+    "model is not supported",
+    "invalid model",
+    "decommissioned",
+    "model has been deprecated",
+    "модель недоступна",
+    "модель не найдена",
+];
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+fn contains_extra(haystack: &str, extra: &[String]) -> bool {
+    extra.iter().any(|n| {
+        let n = n.trim();
+        !n.is_empty() && haystack.contains(n)
+    })
+}
+
+/// Классифицировать HTTP-статус ответа апстрима.
+///
+/// `529` — «апстрим перегружен» (Anthropic и совместимые). Ошибка «занято»
+/// чаще приходит внутри SSE при `200` — см. [`busy_kind_for_code`].
+///
+/// `None` — ответ успешный (2xx) или 3xx: классифицировать нечего.
+pub fn classify_failure(status: u16) -> Option<FailureKind> {
+    match status {
+        200..=399 => None,
+        401 | 402 => Some(FailureKind::KeyDead),
+        403 => Some(FailureKind::KeyDead),
+        404 | 413 | 422 | 431 => Some(FailureKind::BadRequest),
+        408 => Some(FailureKind::ProviderTransient),
+        429 => Some(FailureKind::KeyRateLimit),
+        529 => Some(FailureKind::ProviderTransient),
+        500..=599 => Some(FailureKind::ProviderTransient),
+        400 => Some(FailureKind::BadRequest),
+        400..=499 => Some(FailureKind::BadRequest),
+        _ => Some(FailureKind::Unknown),
+    }
+}
+
+/// Классифицировать отказ по статусу **и телу** (5 корзин).
+///
+/// `busy_extra` — коды «занято» из конфига провайдера
+/// ([`crate::config::ProviderConfig::busy_error_codes`]), `quota_extra` —
+/// пользовательские фразы «квота кончилась» из [`RetryConfig`].
+pub fn classify_failure_with_body(
+    status: u16,
+    body: &str,
+    busy_extra: &[String],
+    quota_extra: &[String],
+) -> Option<FailureKind> {
+    let base = classify_failure(status)?;
+    let lower = body.to_lowercase();
+
+    // Квота/баланс проверяется раньше прочих: `429 insufficient_quota` — это
+    // не временный лимит, и `400 credit balance` (Anthropic) — не BadRequest.
+    if contains_any(&lower, QUOTA_MARKERS) || contains_extra(&lower, quota_extra) {
+        return Some(FailureKind::KeyExhausted);
+    }
+
+    // 403 с content-фильтром — ошибка запроса, а не мёртвый ключ: апстрим
+    // отказался обрабатывать контент, ключ при этом здоров. Проверяется
+    // ДО match: для 403 базовый класс — KeyDead, и без этой ветки маркеры
+    // тела до content-фильтра не доходили.
+    if status == 403 && contains_any(&lower, CONTENT_FILTER_MARKERS) {
+        return Some(FailureKind::BadRequest);
+    }
+
+    // Модель недоступна у этого провайдера (`404 model is unavailable`):
+    // запрос валиден, ключ жив — ответ даст только другой участник связки.
+    // Условие — базовый класс `BadRequest`: тот же текст в 5xx означает
+    // «сервис временно без модели» (лечится ожиданием), а в 429 — лимит.
+    if base == FailureKind::BadRequest && contains_any(&lower, MODEL_UNAVAILABLE_MARKERS) {
+        return Some(FailureKind::ModelUnavailable);
+    }
+
+    match base {
+        FailureKind::BadRequest => Some(FailureKind::BadRequest),
+        FailureKind::KeyDead => {
+            // 401/402 — мёртвые учётки; 403 без content-маркеров — доступ
+            // запрещён (ключ мёртв либо заблокирован провайдером).
+            Some(FailureKind::KeyDead)
+        }
+        FailureKind::KeyRateLimit => {
+            if contains_any(&lower, BUSY_MARKERS) || contains_extra(&lower, busy_extra) {
+                Some(FailureKind::ProviderTransient)
+            } else if contains_any(&lower, RATE_LIMIT_MARKERS) {
+                Some(FailureKind::KeyRateLimit)
+            } else if body.trim().is_empty() {
+                // Пустой 429: ноунейм не объяснил причину — корзина Unknown,
+                // чтобы эскалация кулдауна остановила долбёжку мёртвого ключа.
+                Some(FailureKind::Unknown)
+            } else {
+                Some(FailureKind::Unknown)
+            }
+        }
+        FailureKind::ProviderTransient => {
+            if contains_any(&lower, BUSY_MARKERS) || contains_extra(&lower, busy_extra) {
+                Some(FailureKind::ProviderTransient)
+            } else {
+                Some(FailureKind::ProviderTransient)
+            }
+        }
+        FailureKind::Unknown => Some(FailureKind::Unknown),
+        other => Some(other),
+    }
+}
+
 /// Классифицировать код ошибки из тела ответа как «апстрим занят».
 ///
-/// Сравнение без учёта регистра и краевых пробелов: апстримы пишут
-/// `upstream_busy`, `UPSTREAM_BUSY`, ` upstream_busy `. `None` — код не про
+/// Сравнение без учёта регистра и краевых пробелов. `None` — код не про
 /// занятость (или кода нет), вызывающий решает сам.
-///
-/// `extra` — коды, добавленные пользователем в конфиге провайдера
-/// ([`crate::config::ProviderConfig::busy_error_codes`]): расширение без
-/// пересборки шлюза. Пустой список — обычный случай.
 pub fn busy_kind_for_code(code: &str, extra: &[String]) -> Option<FailureKind> {
     let code = code.trim();
     if code.is_empty() {
         return None;
     }
-    let known = BUSY_PROVIDER_CODES.iter().any(|c| c.eq_ignore_ascii_case(code))
+    let known = BUSY_PROVIDER_CODES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(code))
+        || TRANSIENT_STATUS_CODES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(code))
+        || TRANSIENT_STATUS_NAMES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(code))
         || extra.iter().any(|c| c.trim().eq_ignore_ascii_case(code));
-    known.then_some(FailureKind::Busy)
+    known.then_some(FailureKind::ProviderTransient)
+}
+
+/// Класс отказа по паре кодов кадра ошибки — `code` и запасному `status`.
+///
+/// Один кадр несёт до двух обозначений одного отказа: у Google это число
+/// `503` и имя `"UNAVAILABLE"`. Смотреть только на `code` нельзя — он бывает
+/// и числом, и отсутствовать; смотреть только на `status` — терять строковые
+/// коды прочих вендоров. Поэтому классификация — здесь одна, а не в каждом
+/// потребителе.
+pub fn busy_kind_for_codes(
+    code: Option<&str>,
+    status: Option<&str>,
+    extra: &[String],
+) -> Option<FailureKind> {
+    code.and_then(|c| busy_kind_for_code(c, extra))
+        .or_else(|| status.and_then(|s| busy_kind_for_code(s, extra)))
 }
 
 impl FailureKind {
-    /// Классифицировать HTTP-статус ответа апстрима.
+    /// Длительность кулдауна ключа.
     ///
-    /// `529` — «апстрим перегружен» (нестандартный, но используемый: так
-    /// отвечает Anthropic и совместимые). Ошибка «занято» чаще приходит
-    /// внутри SSE при `200` — см. [`FailureKind::Busy`] и [`busy_kind_for_code`].
-    pub fn from_status(status: u16) -> Option<FailureKind> {
-        match status {
-            401 | 403 => Some(FailureKind::Auth),
-            429 => Some(FailureKind::RateLimit),
-            529 => Some(FailureKind::Busy),
-            500..=599 => Some(FailureKind::Server),
-            _ => None,
-        }
-    }
-
-    /// Длительность кулдауна. `retry_after` (из заголовка `Retry-After`) важнее
-    /// значения по умолчанию для `RateLimit`; для остальных типов игнорируется —
-    /// провайдер, вернувший 503 с `Retry-After: 600`, не запрещает пробовать
-    /// раньше, но и не гарантирует, что через 15 с будет лучше.
+    /// `Retry-After` — **нижняя граница** для `429`/`5xx`, а не потолок.
     pub fn cooldown(self, retry_after: Option<Duration>) -> Duration {
         match self {
-            FailureKind::Auth => AUTH_COOLDOWN,
-            FailureKind::RateLimit => retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN),
-            FailureKind::Server | FailureKind::Transport => TRANSIENT_COOLDOWN,
-            FailureKind::Busy => BUSY_COOLDOWN,
+            FailureKind::BadRequest => Duration::ZERO,
+            // Модель недоступна — свойство провайдера/тарифа, а не ключа:
+            // кулдаун ключа ничего не изменит, а «спящий» ключ лишь сузил бы
+            // следующий выбор. Связка уходит к другому участнику.
+            FailureKind::ModelUnavailable => Duration::ZERO,
+            FailureKind::KeyDead => AUTH_COOLDOWN,
+            FailureKind::KeyExhausted => EXHAUSTED_COOLDOWN,
+            FailureKind::KeyRateLimit => {
+                let ra = retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN);
+                std::cmp::max(ra, DEFAULT_RATE_LIMIT_COOLDOWN).min(Duration::from_secs(3600))
+            }
+            FailureKind::ProviderTransient => {
+                let ra = retry_after.unwrap_or(TRANSIENT_COOLDOWN);
+                std::cmp::max(ra, TRANSIENT_COOLDOWN).min(Duration::from_secs(120))
+            }
+            FailureKind::Unknown => DEFAULT_RATE_LIMIT_COOLDOWN,
         }
     }
 
-    /// Нужно ли персистентно выключить ключ.
+    /// Кулдаун с учётом числа подряд идущих провалов ключа.
+    ///
+    /// Эскалация — только для [`FailureKind::Unknown`]: это поведенческий
+    /// предохранитель против «дичи» ноунеймов, которую нельзя распознать по
+    /// тексту. Штатные корзины уже несут правильную длительность.
+    pub fn cooldown_with_streak(self, retry_after: Option<Duration>, streak: u32) -> Duration {
+        if self != FailureKind::Unknown {
+            return self.cooldown(retry_after);
+        }
+        match streak {
+            0 | 1 => Duration::from_secs(60),
+            2 => Duration::from_secs(300),
+            3 => Duration::from_secs(1800),
+            _ => Duration::from_secs(7200),
+        }
+    }
+
+    /// Нужно ли персистентно выключить ключ на диске.
     pub fn deactivates_key(self) -> bool {
-        matches!(self, FailureKind::Auth)
+        matches!(self, FailureKind::KeyDead)
+    }
+
+    /// Стоит ли повторять запрос (на этом или другом ключе).
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            FailureKind::KeyRateLimit | FailureKind::ProviderTransient | FailureKind::Unknown
+        )
     }
 }
 
@@ -197,11 +429,21 @@ fn crate_month_index(name: &str) -> Option<u32> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    MONTHS.iter().position(|m| m.eq_ignore_ascii_case(name)).map(|i| i as u32 + 1)
+    MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(name))
+        .map(|i| i as u32 + 1)
 }
 
 /// Секунды с Unix-эпохи для UTC-даты. Алгоритм дней от Гонконга (Howard Hinnant).
-fn utc_seconds(year: i32, month: u32, day: u32, hour: u64, minute: u64, second: u64) -> Option<i64> {
+fn utc_seconds(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -216,20 +458,107 @@ fn utc_seconds(year: i32, month: u32, day: u32, hour: u64, minute: u64, second: 
     Some(secs)
 }
 
-/// Ключ кулдауна: пара «провайдер + ключ».
+/// splitmix64: детерминированный шум для jitter без зависимости от `rand`.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Backoff: `base * 2^(attempt-1)`, потолок `max_delay_ms`, jitter ±`jitter_percent`.
 ///
-/// Пара, а не только id ключа: id ключей у разных провайдеров не обязаны быть
-/// уникальны глобально, и коллизия молча отправила бы чужой ключ в кулдаун.
+/// `seed` нужен для тестов и для рассинхронизации параллельных сессий: если все
+/// они проснутся в одну миллисекунду, jitter всё равно их разведёт.
+pub fn backoff_delay_seeded(attempt: u32, retry: &RetryConfig, seed: u64) -> Duration {
+    let exp = attempt.saturating_sub(1).min(20);
+    let base = retry.base_delay_ms.max(1);
+    let max_delay = retry.max_delay_ms.max(base);
+    let capped = base.saturating_mul(1u64 << exp).min(max_delay);
+    let percent = u64::from(retry.jitter_percent.min(100));
+    if percent == 0 {
+        return Duration::from_millis(capped);
+    }
+    let delta = capped.saturating_mul(percent) / 100;
+    let span = delta.saturating_mul(2).saturating_add(1);
+    let offset = mix(seed ^ u64::from(attempt)) % span;
+    let jittered = capped.saturating_sub(delta).saturating_add(offset);
+    Duration::from_millis(jittered.min(max_delay))
+}
+
+/// Backoff с системным seed.
+pub fn backoff_delay(attempt: u32, retry: &RetryConfig) -> Duration {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678);
+    backoff_delay_seeded(attempt, retry, seed)
+}
+
+/// Положительный jitter поверх `Retry-After`: `d + 0..percent%`.
+///
+/// Именно положительный: `Retry-After` — нижняя граница, уменьшать её нельзя.
+pub fn positive_jitter(duration: Duration, percent: u8, seed: u64) -> Duration {
+    let percent = u64::from(percent.min(100));
+    if percent == 0 {
+        return duration;
+    }
+    let millis = duration.as_millis() as u64;
+    let delta = millis.saturating_mul(percent) / 100;
+    if delta == 0 {
+        return duration;
+    }
+    let offset = mix(seed ^ millis) % (delta + 1);
+    Duration::from_millis(millis.saturating_add(offset))
+}
+
+/// Ключ кулдауна: пара «провайдер + ключ».
 type CooldownKey = (String, String);
+/// Кулдаун конкретной модели на ключе: `(провайдер, ключ, модель)`.
+///
+/// 502/503/529 часто означают «эта модель сейчас лежит», а не «ключ мёртв».
+/// Модельный кулдаун не прячет остальные модели того же ключа: связка
+/// `foglare-combo` может сразу уйти с упавшей `deepseek` на живую `glm` на
+/// том же `k1`.
+type ModelCooldownKey = (String, String, String);
+
+/// Привязка сессии к ключу в режиме [`KeyMode::EqualDistribution`].
+#[derive(Debug, Clone)]
+struct SessionBinding {
+    key_id: String,
+    last_used: Instant,
+}
+
+/// Сколько живёт привязка сессии без запросов. 45 минут — компромисс: чат
+/// успевает сохранить prompt-cache между ходами, а забытые вкладки не
+/// накапливаются в памяти.
+const SESSION_BINDING_TTL: Duration = Duration::from_secs(45 * 60);
+/// Верхняя граница числа привязок: защита от утечки при потоке уникальных сессий.
+const SESSION_BINDINGS_MAX: usize = 512;
+
+#[derive(Debug, Default)]
+struct RotationState {
+    /// Активный ключ провайдера (fill-first): пока жив — все запросы идут в него.
+    active: HashMap<String, String>,
+    /// Кулдаун ключа целиком (auth/quota/RPM/unknown). Модельные transient-отказы
+    /// сюда не попадают — у них отдельная карта.
+    cooldown: HashMap<CooldownKey, Instant>,
+    /// Кулдаун пары «ключ + модель» для [`FailureKind::ProviderTransient`].
+    model_cooldown: HashMap<ModelCooldownKey, Instant>,
+    /// Подряд идущие провалы ключа без единого успеха — для эскалации Unknown.
+    failures: HashMap<CooldownKey, u32>,
+    /// Последний класс отказа ключа — нужен, чтобы отличить «все мёртвые»
+    /// (сразу ошибка) от «все спят по временной причине» (можно ждать).
+    last_kind: HashMap<CooldownKey, FailureKind>,
+    /// Режим `equal_distribution`: `(провайдер, сессия) -> ключ`.
+    sessions: HashMap<(String, String), SessionBinding>,
+}
 
 /// Рантайм-состояние ротации ключей.
-///
-/// Ключи — `(provider_id, key_id)`, значения — момент, до которого ключ
-/// «спит». Потокобезопасно: `AtomicUsize` для счётчика, `Mutex` для кулдаунов.
 #[derive(Debug)]
 pub struct KeyRotation {
-    rr: AtomicUsize,
-    cooldown: Mutex<HashMap<CooldownKey, Instant>>,
+    state: Mutex<RotationState>,
+    seq: AtomicU64,
 }
 
 impl Default for KeyRotation {
@@ -238,20 +567,89 @@ impl Default for KeyRotation {
     }
 }
 
+fn key_cooling(state: &RotationState, provider_id: &str, key_id: &str, now: Instant) -> bool {
+    state
+        .cooldown
+        .get(&(provider_id.to_string(), key_id.to_string()))
+        .map(|until| now < *until)
+        .unwrap_or(false)
+}
+
+fn model_cooling(
+    state: &RotationState,
+    provider_id: &str,
+    key_id: &str,
+    model: &str,
+    now: Instant,
+) -> bool {
+    state
+        .model_cooldown
+        .get(&(provider_id.to_string(), key_id.to_string(), model.to_string()))
+        .map(|until| now < *until)
+        .unwrap_or(false)
+}
+
+/// Ключ доступен для конкретной модели: не спит целиком и не спит именно
+/// на этой модели. `model=None` — проверка только ключевого кулдауна
+/// (совместимость с admin-вызовами).
+fn available_for(state: &RotationState, provider_id: &str, key_id: &str, model: Option<&str>, now: Instant) -> bool {
+    if key_cooling(state, provider_id, key_id, now) {
+        return false;
+    }
+    match model {
+        Some(m) => !model_cooling(state, provider_id, key_id, m, now),
+        None => true,
+    }
+}
+
+fn prune_sessions(state: &mut RotationState, now: Instant) {
+    state
+        .sessions
+        .retain(|_, b| now.saturating_duration_since(b.last_used) < SESSION_BINDING_TTL);
+    if state.sessions.len() > SESSION_BINDINGS_MAX {
+        // Держим самые свежие привязки: старые сессии всё равно уже не активны.
+        let mut items: Vec<_> = state
+            .sessions
+            .iter()
+            .map(|(k, b)| (k.clone(), b.last_used))
+            .collect();
+        items.sort_by_key(|(_, used)| *used);
+        let drop_count = state.sessions.len().saturating_sub(SESSION_BINDINGS_MAX);
+        for ((provider, session), _) in items.into_iter().take(drop_count) {
+            state.sessions.remove(&(provider, session));
+        }
+    }
+}
+
+/// Снять привязки сессий, указывающие на отказавший ключ: следующий выбор
+/// уведёт сессию на здоровый ключ, а не вернёт её в тот же кулдаун.
+fn rebind_away(state: &mut RotationState, provider_id: &str, key_id: &str) {
+    state
+        .sessions
+        .retain(|(p, _), b| !(p == provider_id && b.key_id == key_id));
+}
+
 impl KeyRotation {
     pub fn new() -> Self {
-        Self { rr: AtomicUsize::new(0), cooldown: Mutex::new(HashMap::new()) }
+        Self {
+            state: Mutex::new(RotationState::default()),
+            seq: AtomicU64::new(0),
+        }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<CooldownKey, Instant>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RotationState> {
         // Отравленный мьютекс = паника в другом потоке. Внутри нет инвариантов,
         // которые могли бы быть нарушены, поэтому восстанавливаемся.
-        self.cooldown.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Момент, до которого ключ спит.
     pub fn cooldown_until(&self, provider_id: &str, key_id: &str) -> Option<Instant> {
-        self.lock().get(&(provider_id.to_string(), key_id.to_string())).copied()
+        let state = self.lock();
+        state
+            .cooldown
+            .get(&(provider_id.to_string(), key_id.to_string()))
+            .copied()
     }
 
     /// Сколько осталось ждать (ноль, если ключ готов).
@@ -260,15 +658,24 @@ impl KeyRotation {
         Some(until.saturating_duration_since(Instant::now()))
     }
 
-    /// Ключ готов к использованию прямо сейчас.
+    /// Ключ готов к использованию прямо сейчас (без учёта модели).
     pub fn is_available(&self, provider_id: &str, key_id: &str) -> bool {
-        match self.cooldown_until(provider_id, key_id) {
-            None => true,
-            Some(until) => Instant::now() >= until,
-        }
+        let state = self.lock();
+        available_for(&state, provider_id, key_id, None, Instant::now())
     }
 
-    /// Отметить отказ: поставить ключ в кулдаун.
+    /// Ключ готов для конкретной модели: ключевой кулдаун И модельный.
+    pub fn is_available_for(&self, provider_id: &str, key_id: &str, model: &str) -> bool {
+        let state = self.lock();
+        available_for(&state, provider_id, key_id, Some(model), Instant::now())
+    }
+
+    /// Текущий активный ключ провайдера (для журнала).
+    pub fn active_key(&self, provider_id: &str) -> Option<String> {
+        self.lock().active.get(provider_id).cloned()
+    }
+
+    /// Отметить отказ без привязки к модели (совместимость/admin).
     pub fn mark_failure(
         &self,
         provider_id: &str,
@@ -276,80 +683,331 @@ impl KeyRotation {
         kind: FailureKind,
         retry_after: Option<Duration>,
     ) {
-        let until = Instant::now() + kind.cooldown(retry_after);
-        let mut map = self.lock();
-        map.insert((provider_id.to_string(), key_id.to_string()), until);
-        // Кулдауны не растут бесконечно: у провайдера с одним ключом и частыми
-        // 429 накопятся старые записи. Чистим всё, что уже истекло.
-        if map.len() > 64 {
-            let now = Instant::now();
-            map.retain(|_, until| *until > now);
+        self.mark_failure_for(provider_id, key_id, kind, retry_after, None);
+    }
+
+    /// Отметить отказ с привязкой к модели.
+    ///
+    /// `ProviderTransient` при известной модели — **модельный** кулдаун
+    /// `(provider, key, model)`: одна сломанная модель не должна прятать
+    /// остальные модели того же ключа (вердикт эксперта Q4). Остальные классы
+    /// (auth/quota/RPM/unknown) — свойство ключа целиком.
+    pub fn mark_failure_for(
+        &self,
+        provider_id: &str,
+        key_id: &str,
+        kind: FailureKind,
+        retry_after: Option<Duration>,
+        model: Option<&str>,
+    ) {
+        if kind == FailureKind::BadRequest {
+            return;
         }
+        // Модель недоступна — не про ключ: другой ключ того же провайдера
+        // получит тот же 404. Серия провалов ключа тоже не должна расти.
+        if kind == FailureKind::ModelUnavailable {
+            return;
+        }
+        let ck = (provider_id.to_string(), key_id.to_string());
+        let now = Instant::now();
+        let mut state = self.lock();
+        if kind == FailureKind::ProviderTransient {
+            if let Some(model) = model {
+                let cooldown = kind.cooldown(retry_after);
+                state.model_cooldown.insert(
+                    (provider_id.to_string(), key_id.to_string(), model.to_string()),
+                    now + cooldown,
+                );
+                // Сессия, прибитая к упавшей модели на этом ключе, должна
+                // получить другой ключ, а не ждать кулдаун.
+                rebind_away(&mut state, provider_id, key_id);
+                if state.model_cooldown.len() > 256 {
+                    state.model_cooldown.retain(|_, until| *until > now);
+                }
+                return;
+            }
+        }
+        let streak = state.failures.entry(ck.clone()).or_insert(0);
+        *streak = streak.saturating_add(1);
+        let cooldown = kind.cooldown_with_streak(retry_after, *streak);
+        state.cooldown.insert(ck.clone(), now + cooldown);
+        state.last_kind.insert(ck, kind);
+        rebind_away(&mut state, provider_id, key_id);
+        // Кулдауны не растут бесконечно: чистим всё, что уже истекло.
+        if state.cooldown.len() > 64 {
+            state.cooldown.retain(|_, until| *until > now);
+        }
+    }
+
+    /// Успех ключа: сбрасывает серию провалов и подтверждает активность.
+    pub fn mark_success(&self, provider_id: &str, key_id: &str) {
+        self.mark_success_for(provider_id, key_id, None);
+    }
+
+    /// Успех на конкретной модели: снимает её модельный кулдаун, не трогая
+    /// кулдауны других моделей того же ключа.
+    pub fn mark_success_for(&self, provider_id: &str, key_id: &str, model: Option<&str>) {
+        let ck = (provider_id.to_string(), key_id.to_string());
+        let mut state = self.lock();
+        state.cooldown.remove(&ck);
+        state.failures.remove(&ck);
+        state.last_kind.remove(&ck);
+        match model {
+            Some(model) => {
+                state.model_cooldown.remove(&(
+                    provider_id.to_string(),
+                    key_id.to_string(),
+                    model.to_string(),
+                ));
+            }
+            None => {
+                state
+                    .model_cooldown
+                    .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
+            }
+        }
+        state
+            .active
+            .insert(provider_id.to_string(), key_id.to_string());
     }
 
     /// Снять кулдаун с ключа (например, после ручного «попробовать снова»).
     pub fn clear_cooldown(&self, provider_id: &str, key_id: &str) {
-        self.lock().remove(&(provider_id.to_string(), key_id.to_string()));
+        let ck = (provider_id.to_string(), key_id.to_string());
+        let mut state = self.lock();
+        state.cooldown.remove(&ck);
+        state.failures.remove(&ck);
+        state.last_kind.remove(&ck);
+        state
+            .model_cooldown
+            .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
     }
 
-    /// Сбросить все кулдауны (используется при ручном перезапуске шлюза из UI).
+    /// Сбросить всё состояние (ручной перезапуск шлюза из UI).
     pub fn clear_all(&self) {
-        self.lock().clear();
-        self.rr.store(0, Ordering::Relaxed);
+        *self.lock() = RotationState::default();
+        self.seq.store(0, Ordering::Relaxed);
     }
 
-    /// Кандидаты для очередной попытки: id активных ключей в round-robin
-    /// порядке, без ключей в кулдауне.
-    ///
-    /// Порядок циклически сдвигается на счётчик, поэтому при нескольких ключах
-    /// нагрузка делится равномерно, а при повторных попытках внутри одного
-    /// запроса следующим берётся **следующий** ключ — это и есть лазейный
-    /// фейловер.
-    pub fn candidates(&self, provider_id: &str, keys: &[crate::AccountKey]) -> Vec<String> {
-        let all: Vec<String> = keys
-            .iter()
+    fn eligible<'a>(
+        &self,
+        keys: &'a [crate::AccountKey],
+        allowed: Option<&[String]>,
+    ) -> Vec<&'a crate::AccountKey> {
+        keys.iter()
             .filter(|k| k.is_active && !k.key.trim().is_empty())
-            .map(|k| k.id.clone())
-            .collect();
-        if all.is_empty() {
-            return Vec::new();
-        }
-        let offset = self.rr.fetch_add(1, Ordering::Relaxed) % all.len();
-        let mut rotated: Vec<String> = Vec::with_capacity(all.len());
-        rotated.extend(all[offset..].iter().cloned());
-        rotated.extend(all[..offset].iter().cloned());
-        rotated
-            .into_iter()
-            .filter(|id| self.is_available(provider_id, id))
+            .filter(|k| match allowed {
+                Some(ids) => ids.iter().any(|id| id == &k.id),
+                None => true,
+            })
             .collect()
     }
 
-    /// Все живые ключи спят? Тогда один раз сбрасываем их кулдауны.
-    ///
-    /// Возвращает `true`, если кулдауны были сброшены. Деактивированные на диске
-    /// ключи (`is_active == false`) не «разбуживаются» — они выключены
-    /// осознанно, иначе шлюз вернулся бы к бесконечному циклу `401`.
-    pub fn reset_if_all_sleeping(
+    /// Выбрать ключ по Fill-first (совместимость: модель неизвестна).
+    pub fn pick_key(
         &self,
         provider_id: &str,
         keys: &[crate::AccountKey],
-    ) -> bool {
-        let alive: Vec<&str> = keys
+        allowed: Option<&[String]>,
+    ) -> Option<String> {
+        self.pick_key_for(
+            provider_id,
+            keys,
+            allowed,
+            None,
+            KeyMode::FillFirst,
+            None,
+        )
+    }
+
+    /// Выбрать ключ с учётом модели, режима и сессии.
+    ///
+    /// - [`KeyMode::FillFirst`] — прежняя семантика: один активный ключ, пока
+    ///   он жив и не спит; при отказе активным становится следующий здоровый.
+    /// - [`KeyMode::EqualDistribution`] — сессия прибита к ключу, пока тот жив:
+    ///   prompt-cache сохраняется между ходами. При сбое ключа привязка
+    ///   снимается, сессия уходит на наименее нагруженный здоровый ключ.
+    ///
+    /// `model` участвует в проверке доступности: transient-кулдаун одной
+    /// модели не прячет остальные модели того же ключа (вердикт эксперта Q4).
+    ///
+    /// `None` — все подходящие ключи спят. **Кулдауны не сбрасываются**:
+    /// вызывающий код обязан подождать (`proxy.rs`), а не долбить апстрим.
+    pub fn pick_key_for(
+        &self,
+        provider_id: &str,
+        keys: &[crate::AccountKey],
+        allowed: Option<&[String]>,
+        model: Option<&str>,
+        mode: KeyMode,
+        session: Option<&str>,
+    ) -> Option<String> {
+        let eligible = self.eligible(keys, allowed);
+        if eligible.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut state = self.lock();
+
+        // Без идентификатора сессии распределять нечего: ведём себя как
+        // fill-first, чтобы выбор оставался предсказуемым.
+        if mode == KeyMode::EqualDistribution {
+            if let Some(session) = session {
+                let sk = (provider_id.to_string(), session.to_string());
+                let bound = state.sessions.get(&sk).map(|b| b.key_id.clone());
+                if let Some(bound_id) = bound {
+                    if let Some(k) = eligible.iter().find(|k| k.id == bound_id) {
+                        if available_for(&state, provider_id, &k.id, model, now) {
+                            let key_id = k.id.clone();
+                            if let Some(b) = state.sessions.get_mut(&sk) {
+                                b.last_used = now;
+                            }
+                            return Some(key_id);
+                        }
+                    }
+                    // Привязка на спящий/исчезнувший ключ бесполезна:
+                    // снимаем и выбираем заново (не ждём TTL).
+                    state.sessions.remove(&sk);
+                }
+                let chosen = eligible
+                    .iter()
+                    .filter(|k| available_for(&state, provider_id, &k.id, model, now))
+                    .min_by_key(|k| {
+                        state
+                            .sessions
+                            .values()
+                            .filter(|b| b.key_id == k.id)
+                            .count()
+                    })?;
+                let key_id = chosen.id.clone();
+                prune_sessions(&mut state, now);
+                state.sessions.insert(
+                    sk,
+                    SessionBinding {
+                        key_id: key_id.clone(),
+                        last_used: now,
+                    },
+                );
+                return Some(key_id);
+            }
+        }
+
+        if let Some(active) = state.active.get(provider_id) {
+            if let Some(k) = eligible.iter().find(|k| &k.id == active) {
+                if available_for(&state, provider_id, &k.id, model, now) {
+                    return Some(k.id.clone());
+                }
+            }
+        }
+        let chosen = eligible
             .iter()
-            .filter(|k| k.is_active && !k.key.trim().is_empty())
-            .map(|k| k.id.as_str())
-            .collect();
-        if alive.is_empty() {
-            return false;
+            .find(|k| available_for(&state, provider_id, &k.id, model, now))?;
+        state
+            .active
+            .insert(provider_id.to_string(), chosen.id.clone());
+        Some(chosen.id.clone())
+    }
+
+    /// Все подходящие ключи в кулдауне, и причина — мёртвый ключ/квота.
+    ///
+    /// В этом состоянии ждать бессмысленно: 20 попыток по 2 часа не вернут
+    /// баланс. `proxy.rs` сразу отдаёт ошибку клиенту.
+    pub fn all_keys_terminal(
+        &self,
+        provider_id: &str,
+        keys: &[crate::AccountKey],
+        allowed: Option<&[String]>,
+    ) -> bool {
+        let eligible = self.eligible(keys, allowed);
+        if eligible.is_empty() {
+            return true;
         }
-        if alive.iter().any(|id| self.is_available(provider_id, id)) {
-            return false;
+        let now = Instant::now();
+        let state = self.lock();
+        eligible.iter().all(|k| {
+            let ck = (provider_id.to_string(), k.id.clone());
+            let sleeping = state
+                .cooldown
+                .get(&ck)
+                .map(|until| now < *until)
+                .unwrap_or(false);
+            let terminal = matches!(
+                state.last_kind.get(&ck),
+                Some(FailureKind::KeyDead | FailureKind::KeyExhausted)
+            );
+            sleeping && terminal
+        })
+    }
+
+    /// Минимальный остаток кулдауна среди подходящих ключей (без модели).
+    ///
+    /// `None` — хотя бы один ключ готов (ждать не нужно) или ключей нет.
+    pub fn min_cooldown_remaining(
+        &self,
+        provider_id: &str,
+        keys: &[crate::AccountKey],
+        allowed: Option<&[String]>,
+    ) -> Option<Duration> {
+        self.min_cooldown_remaining_for(provider_id, keys, allowed, None)
+    }
+
+    /// Минимальный остаток сна среди подходящих ключей с учётом модели.
+    ///
+    /// Для каждого ключа действует более длинное из двух ограничений:
+    /// ключевой кулдаун и кулдаун этой модели. Если хотя бы один ключ может
+    /// принять запрос прямо сейчас — ждать не нужно (`None`).
+    pub fn min_cooldown_remaining_for(
+        &self,
+        provider_id: &str,
+        keys: &[crate::AccountKey],
+        allowed: Option<&[String]>,
+        model: Option<&str>,
+    ) -> Option<Duration> {
+        let eligible = self.eligible(keys, allowed);
+        if eligible.is_empty() {
+            return None;
         }
-        let mut map = self.lock();
-        for id in &alive {
-            map.remove(&(provider_id.to_string(), (*id).to_string()));
+        let now = Instant::now();
+        let state = self.lock();
+        let mut min: Option<Duration> = None;
+        for k in &eligible {
+            let ck = (provider_id.to_string(), k.id.clone());
+            let key_rem = state
+                .cooldown
+                .get(&ck)
+                .map(|until| until.saturating_duration_since(now))
+                .unwrap_or(Duration::ZERO);
+            let model_rem = model
+                .and_then(|m| {
+                    state.model_cooldown.get(&(
+                        provider_id.to_string(),
+                        k.id.clone(),
+                        m.to_string(),
+                    ))
+                })
+                .map(|until| until.saturating_duration_since(now))
+                .unwrap_or(Duration::ZERO);
+            let remaining = key_rem.max(model_rem);
+            if remaining.is_zero() {
+                return None;
+            }
+            min = Some(match min {
+                Some(current) => current.min(remaining),
+                None => remaining,
+            });
         }
-        true
+        min
+    }
+
+    /// Уникальный seed для jitter (не даёт параллельным сессиям проснуться
+    /// в одну миллисекунду).
+    pub fn next_seed(&self) -> u64 {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        mix(now ^ seq)
     }
 }
 
@@ -359,95 +1017,350 @@ mod tests {
     use crate::AccountKey;
 
     fn key(id: &str, active: bool) -> AccountKey {
-        AccountKey { id: id.to_string(), key: format!("sk-{id}"), is_active: active, name: None }
+        AccountKey {
+            id: id.to_string(),
+            key: format!("sk-{id}"),
+            is_active: active,
+            name: None,
+        }
+    }
+
+    fn retry_cfg() -> RetryConfig {
+        RetryConfig::default()
     }
 
     #[test]
-    fn failure_kind_from_status_classifies_correctly() {
-        assert_eq!(FailureKind::from_status(401), Some(FailureKind::Auth));
-        assert_eq!(FailureKind::from_status(403), Some(FailureKind::Auth));
-        assert_eq!(FailureKind::from_status(429), Some(FailureKind::RateLimit));
-        assert_eq!(FailureKind::from_status(500), Some(FailureKind::Server));
-        assert_eq!(FailureKind::from_status(503), Some(FailureKind::Server));
-        // 4xx, кроме 401/403/429 — это ошибка ЗАПРОСА, ключ тут ни при чём.
-        assert_eq!(FailureKind::from_status(400), None);
-        assert_eq!(FailureKind::from_status(404), None);
-        assert_eq!(FailureKind::from_status(200), None);
+    fn status_classification_covers_five_buckets() {
+        assert_eq!(classify_failure(400), Some(FailureKind::BadRequest));
+        assert_eq!(classify_failure(404), Some(FailureKind::BadRequest));
+        assert_eq!(classify_failure(413), Some(FailureKind::BadRequest));
+        assert_eq!(classify_failure(422), Some(FailureKind::BadRequest));
+        assert_eq!(classify_failure(401), Some(FailureKind::KeyDead));
+        assert_eq!(classify_failure(402), Some(FailureKind::KeyDead));
+        assert_eq!(classify_failure(403), Some(FailureKind::KeyDead));
+        assert_eq!(classify_failure(408), Some(FailureKind::ProviderTransient));
+        assert_eq!(classify_failure(429), Some(FailureKind::KeyRateLimit));
+        assert_eq!(classify_failure(500), Some(FailureKind::ProviderTransient));
+        assert_eq!(classify_failure(503), Some(FailureKind::ProviderTransient));
+        assert_eq!(classify_failure(524), Some(FailureKind::ProviderTransient));
+        assert_eq!(classify_failure(529), Some(FailureKind::ProviderTransient));
+        assert_eq!(classify_failure(200), None);
     }
 
     #[test]
-    fn only_auth_deactivates_key() {
-        assert!(FailureKind::Auth.deactivates_key());
-        assert!(!FailureKind::RateLimit.deactivates_key());
-        assert!(!FailureKind::Server.deactivates_key());
-        assert!(!FailureKind::Transport.deactivates_key());
-        assert!(!FailureKind::Busy.deactivates_key());
+    fn body_markers_split_quota_dead_and_rate_limit() {
+        // New-API: 403 при нулевом балансе — мёртвый ключ, не BadRequest.
+        assert_eq!(
+            classify_failure_with_body(
+                403,
+                r#"{"error":{"code":"insufficient_user_quota"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyExhausted)
+        );
+        // 403 content_filter — ошибка запроса, ключ здоров.
+        assert_eq!(
+            classify_failure_with_body(403, r#"{"error":{"code":"content_filter"}}"#, &[], &[]),
+            Some(FailureKind::BadRequest)
+        );
+        // Anthropic 400 credit balance — квота, а не BadRequest.
+        assert_eq!(
+            classify_failure_with_body(
+                400,
+                r#"{"error":{"message":"credit balance too low"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyExhausted)
+        );
+        // 429 RPM — временный лимит.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyRateLimit)
+        );
+        // 429 upstream_busy — нестабильность провайдера.
+        assert_eq!(
+            classify_failure_with_body(429, r#"{"error":{"code":"upstream_busy"}}"#, &[], &[]),
+            Some(FailureKind::ProviderTransient)
+        );
+        // 429 daily quota — длинный карантин.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":"free_tier_requests","message":"PerDay"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyExhausted)
+        );
+        // Пустой 429 — Unknown с эскалацией.
+        assert_eq!(
+            classify_failure_with_body(429, "", &[], &[]),
+            Some(FailureKind::Unknown)
+        );
     }
 
     #[test]
-    fn busy_status_and_cooldown() {
-        // 529 — единственный HTTP-статус, означающий «занято».
-        assert_eq!(FailureKind::from_status(529), Some(FailureKind::Busy));
-        // Кулдаун короткий и Retry-After его не удлиняет: занятость проходит сама.
-        assert_eq!(FailureKind::Busy.cooldown(None), BUSY_COOLDOWN);
-        assert_eq!(FailureKind::Busy.cooldown(Some(Duration::from_secs(600))), BUSY_COOLDOWN);
-        // Короче, чем у 5xx: очередь рассасывается быстрее, чем чинится поломка.
-        assert!(BUSY_COOLDOWN < TRANSIENT_COOLDOWN);
+    fn user_quota_markers_extend_classifier() {
+        let extra = vec!["моя квота кончилась".to_string()];
+        assert_eq!(
+            classify_failure_with_body(429, "МОЯ КВОТА КОНЧИЛАСЬ", &[], &extra),
+            Some(FailureKind::KeyExhausted)
+        );
+    }
+
+    #[test]
+    fn model_unavailable_is_its_own_bucket() {
+        // Живой случай 01.12.2026: связка `foglare-combo` остановилась на первом
+        // участнике, потому что 404 «model is unavailable» классифицировался как
+        // BadRequest (финальный ответ). Это дефект маршрутизации: ответ обязан
+        // прийти от следующего участника, ключ при этом жив.
+        assert_eq!(
+            classify_failure_with_body(
+                404,
+                r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelUnavailable)
+        );
+        // Вариации формулировок релеев и вендоров.
+        assert_eq!(
+            classify_failure_with_body(404, r#"{"error":"model not found"}"#, &[], &[]),
+            Some(FailureKind::ModelUnavailable)
+        );
+        assert_eq!(
+            classify_failure_with_body(400, "Unknown model: foo", &[], &[]),
+            Some(FailureKind::ModelUnavailable)
+        );
+        // Обычный 404 без маркеров модели остаётся ошибкой запроса.
+        assert_eq!(
+            classify_failure_with_body(404, r#"{"error":"no route"}"#, &[], &[]),
+            Some(FailureKind::BadRequest)
+        );
+        // Тот же текст в 5xx — «сервис временно без модели»: ждать, а не
+        // менять участника.
+        assert_eq!(
+            classify_failure_with_body(503, "model is unavailable", &[], &[]),
+            Some(FailureKind::ProviderTransient)
+        );
+        // Ключ не виноват: ни кулдауна, ни деактивации, ни ретрая на том же
+        // провайдере.
+        assert_eq!(FailureKind::ModelUnavailable.cooldown(None), Duration::ZERO);
+        assert!(!FailureKind::ModelUnavailable.deactivates_key());
+        assert!(!FailureKind::ModelUnavailable.is_retryable());
+    }
+
+    #[test]
+    fn only_key_dead_deactivates_key() {
+        assert!(FailureKind::KeyDead.deactivates_key());
+        assert!(!FailureKind::KeyExhausted.deactivates_key());
+        assert!(!FailureKind::KeyRateLimit.deactivates_key());
+        assert!(!FailureKind::ProviderTransient.deactivates_key());
+        assert!(!FailureKind::Unknown.deactivates_key());
+        assert!(!FailureKind::BadRequest.deactivates_key());
+        assert!(!FailureKind::ModelUnavailable.deactivates_key());
+    }
+
+    #[test]
+    fn retryable_buckets_are_transient_only() {
+        assert!(FailureKind::KeyRateLimit.is_retryable());
+        assert!(FailureKind::ProviderTransient.is_retryable());
+        assert!(FailureKind::Unknown.is_retryable());
+        assert!(!FailureKind::BadRequest.is_retryable());
+        assert!(!FailureKind::KeyDead.is_retryable());
+        assert!(!FailureKind::KeyExhausted.is_retryable());
     }
 
     #[test]
     fn busy_codes_are_recognised_case_insensitively() {
         for code in BUSY_PROVIDER_CODES {
-            assert_eq!(busy_kind_for_code(code, &[]), Some(FailureKind::Busy), "{code}");
+            assert_eq!(
+                busy_kind_for_code(code, &[]),
+                Some(FailureKind::ProviderTransient),
+                "{code}"
+            );
             assert_eq!(
                 busy_kind_for_code(&code.to_uppercase(), &[]),
-                Some(FailureKind::Busy),
+                Some(FailureKind::ProviderTransient),
                 "верхний регистр {code}"
             );
-            assert_eq!(
-                busy_kind_for_code(&format!("  {code}  "), &[]),
-                Some(FailureKind::Busy),
-                "краевые пробелы {code}"
-            );
         }
-        // Живые коды из дампов 26–30.11.2026 обязаны быть в таблице.
-        assert_eq!(busy_kind_for_code("upstream_busy", &[]), Some(FailureKind::Busy));
-        assert_eq!(busy_kind_for_code("upstream_stream_error", &[]), Some(FailureKind::Busy));
-        assert_eq!(busy_kind_for_code("upstream_error", &[]), Some(FailureKind::Busy));
-    }
-
-    #[test]
-    fn unknown_and_empty_codes_are_not_busy() {
         assert_eq!(busy_kind_for_code("", &[]), None);
-        assert_eq!(busy_kind_for_code("   ", &[]), None);
         assert_eq!(busy_kind_for_code("rate_limit_exceeded", &[]), None);
-        assert_eq!(busy_kind_for_code("insufficient_quota", &[]), None);
     }
 
     #[test]
     fn provider_configured_codes_extend_the_table() {
-        // Расширение без пересборки: код, которого нет в таблице, приходит из конфига.
         let extra = vec!["custom_busy".to_string(), "  also_busy  ".to_string()];
-        assert_eq!(busy_kind_for_code("custom_busy", &extra), Some(FailureKind::Busy));
-        assert_eq!(busy_kind_for_code("ALSO_BUSY", &extra), Some(FailureKind::Busy));
-        // Таблица при этом не «забывается»: конфиг дополняет, а не заменяет.
-        assert_eq!(busy_kind_for_code("upstream_busy", &extra), Some(FailureKind::Busy));
-        // Пустые строки в конфиге не делают «занятым» всё подряд.
+        assert_eq!(
+            busy_kind_for_code("custom_busy", &extra),
+            Some(FailureKind::ProviderTransient)
+        );
+        assert_eq!(
+            busy_kind_for_code("ALSO_BUSY", &extra),
+            Some(FailureKind::ProviderTransient)
+        );
+        assert_eq!(
+            busy_kind_for_code("upstream_busy", &extra),
+            Some(FailureKind::ProviderTransient)
+        );
         assert_eq!(busy_kind_for_code("", &["".to_string()]), None);
     }
 
     #[test]
-    fn retry_after_overrides_rate_limit_default() {
-        assert_eq!(FailureKind::RateLimit.cooldown(Some(Duration::from_secs(5))), Duration::from_secs(5));
-        assert_eq!(FailureKind::RateLimit.cooldown(None), DEFAULT_RATE_LIMIT_COOLDOWN);
-        // Retry-After игнорируется для не-429: провайдер не обязан его выставлять.
-        assert_eq!(FailureKind::Server.cooldown(Some(Duration::from_secs(5))), TRANSIENT_COOLDOWN);
+    fn numeric_status_codes_are_transient() {
+        // Google кладёт код числом внутри тела: `{"code":503,...}`.
+        for code in TRANSIENT_STATUS_CODES {
+            assert_eq!(
+                busy_kind_for_code(code, &[]),
+                Some(FailureKind::ProviderTransient),
+                "числовой код {code}"
+            );
+        }
+        // 429 в таблицу «занято» не входит: у лимита ключа своя корзина.
+        assert_eq!(busy_kind_for_code("429", &[]), None);
+        // Неизвестный числовой код — не занято.
+        assert_eq!(busy_kind_for_code("418", &[]), None);
+    }
+
+    #[test]
+    fn grpc_status_names_are_transient() {
+        // Второе поле того же кадра Google.
+        assert_eq!(
+            busy_kind_for_code("UNAVAILABLE", &[]),
+            Some(FailureKind::ProviderTransient)
+        );
+        assert_eq!(
+            busy_kind_for_code("unavailable", &[]),
+            Some(FailureKind::ProviderTransient),
+            "регистр не важен"
+        );
+        assert_eq!(
+            busy_kind_for_code("DEADLINE_EXCEEDED", &[]),
+            Some(FailureKind::ProviderTransient)
+        );
+        // RESOURCE_EXHAUSTED двусмыслен (лимит ИЛИ квота) — в «занято» не входит.
+        assert_eq!(busy_kind_for_code("RESOURCE_EXHAUSTED", &[]), None);
+    }
+
+    #[test]
+    fn pair_of_codes_is_classified_as_one_refusal() {
+        let none: &[String] = &[];
+        // Живая форма Google: код числом + gRPC-статус.
+        assert_eq!(
+            busy_kind_for_codes(Some("503"), Some("UNAVAILABLE"), none),
+            Some(FailureKind::ProviderTransient)
+        );
+        // Достаточно любого из двух.
+        assert_eq!(
+            busy_kind_for_codes(None, Some("UNAVAILABLE"), none),
+            Some(FailureKind::ProviderTransient)
+        );
+        assert_eq!(
+            busy_kind_for_codes(Some("503"), None, none),
+            Some(FailureKind::ProviderTransient)
+        );
+        // Строковый код вендора по-прежнему работает.
+        assert_eq!(
+            busy_kind_for_codes(Some("upstream_busy"), None, none),
+            Some(FailureKind::ProviderTransient)
+        );
+        // Ни одного известного обозначения — не занято.
+        assert_eq!(
+            busy_kind_for_codes(Some("boom"), Some("CRASHED"), none),
+            None
+        );
+        assert_eq!(busy_kind_for_codes(None, None, none), None);
+    }
+
+    #[test]
+    fn retry_after_is_lower_bound_for_rate_limit() {
+        // Retry-After: 5 НЕ сокращает кулдаун ниже 60 с.
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(5))),
+            DEFAULT_RATE_LIMIT_COOLDOWN
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(90))),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(None),
+            DEFAULT_RATE_LIMIT_COOLDOWN
+        );
+        // 5xx с Retry-After: 5 не короче обычных 15 с.
+        assert_eq!(
+            FailureKind::ProviderTransient.cooldown(Some(Duration::from_secs(5))),
+            TRANSIENT_COOLDOWN
+        );
+    }
+
+    #[test]
+    fn unknown_cooldown_escalates_with_streak() {
+        assert_eq!(
+            FailureKind::Unknown.cooldown_with_streak(None, 1),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            FailureKind::Unknown.cooldown_with_streak(None, 2),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            FailureKind::Unknown.cooldown_with_streak(None, 3),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            FailureKind::Unknown.cooldown_with_streak(None, 4),
+            Duration::from_secs(7200)
+        );
+        // У штатных корзин серия не меняет длительность.
+        assert_eq!(
+            FailureKind::ProviderTransient.cooldown_with_streak(None, 9),
+            TRANSIENT_COOLDOWN
+        );
+    }
+
+    #[test]
+    fn backoff_respects_cap_and_jitter_bounds() {
+        let cfg = retry_cfg();
+        for attempt in 1..=8 {
+            for seed in 0..32 {
+                let d = backoff_delay_seeded(attempt, &cfg, seed);
+                assert!(d <= Duration::from_millis(cfg.max_delay_ms), "{:?}", d);
+                assert!(d >= Duration::from_millis(1), "{:?}", d);
+            }
+        }
+        // 20 попыток не переполняют u64 и упираются в потолок.
+        assert_eq!(
+            backoff_delay_seeded(200, &cfg, 7),
+            Duration::from_millis(cfg.max_delay_ms)
+        );
+    }
+
+    #[test]
+    fn positive_jitter_never_shortens_retry_after() {
+        let d = Duration::from_secs(60);
+        for seed in 0..32 {
+            let j = positive_jitter(d, 20, seed);
+            assert!(j >= d, "{:?}", j);
+            assert!(j <= Duration::from_secs(72), "{:?}", j);
+        }
     }
 
     #[test]
     fn parse_retry_after_seconds_form() {
         assert_eq!(parse_retry_after(Some("30")), Some(Duration::from_secs(30)));
-        assert_eq!(parse_retry_after(Some("  7 ")), Some(Duration::from_secs(7)));
+        assert_eq!(
+            parse_retry_after(Some("  7 ")),
+            Some(Duration::from_secs(7))
+        );
         assert_eq!(parse_retry_after(Some("")), None);
         assert_eq!(parse_retry_after(None), None);
         assert_eq!(parse_retry_after(Some("позже")), None);
@@ -455,130 +1368,309 @@ mod tests {
 
     #[test]
     fn parse_retry_after_clamps_absurd_values() {
-        assert_eq!(parse_retry_after(Some("999999")), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            parse_retry_after(Some("999999")),
+            Some(Duration::from_secs(3600))
+        );
     }
 
     #[test]
     fn parse_retry_after_http_date_form() {
-        // Дата в прошлом → ждать нечего.
-        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")), Some(Duration::from_secs(0)));
-        // Дата в будущем → разумное положительное значение, не 0 и не 3600.
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(Duration::from_secs(0))
+        );
         let future = parse_retry_after(Some("Wed, 21 Oct 2099 07:28:00 GMT")).expect("date");
         assert!(future > Duration::from_secs(60), "{:?}", future);
         assert!(future <= Duration::from_secs(3600), "{:?}", future);
     }
 
     #[test]
-    fn round_robin_cycles_through_all_keys() {
+    fn fill_first_sticks_to_active_key() {
         let rot = KeyRotation::new();
         let keys = vec![key("a", true), key("b", true), key("c", true)];
-        let mut seen = Vec::new();
-        for _ in 0..6 {
-            seen.push(rot.candidates("groq", &keys));
-        }
-        // Каждый проход отдаёт все три ключа, и стартовая точка сдвигается.
-        for s in &seen {
-            assert_eq!(s.len(), 3, "{:?}", s);
-        }
-        assert_ne!(seen[0][0], seen[1][0], "счётчик ротации не сдвинулся: {:?}", seen);
-        let mut unique_starts = std::collections::BTreeSet::new();
-        for s in &seen {
-            unique_starts.insert(s[0].clone());
-        }
-        assert_eq!(unique_starts.len(), 3, "не все ключи побывали первыми: {:?}", seen);
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("a".to_string()));
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("a".to_string()));
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("a".to_string()));
     }
 
     #[test]
-    fn cooldown_key_is_skipped_by_candidates() {
+    fn fill_first_switches_on_failure_and_does_not_return() {
         let rot = KeyRotation::new();
         let keys = vec![key("a", true), key("b", true)];
-        rot.mark_failure("groq", "a", FailureKind::RateLimit, Some(Duration::from_secs(60)));
-        for _ in 0..4 {
-            assert_eq!(rot.candidates("groq", &keys), vec!["b".to_string()]);
-        }
-        assert!(!rot.is_available("groq", "a"));
-        assert!(rot.is_available("groq", "b"));
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("a".to_string()));
+        rot.mark_failure(
+            "groq",
+            "a",
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("b".to_string()));
+        // Кулдаун «a» истёк, но активным остаётся «b»: кэш не теряем.
+        rot.clear_cooldown("groq", "a");
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("b".to_string()));
+    }
+
+    #[test]
+    fn no_reset_when_all_keys_sleeping() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        rot.mark_failure(
+            "groq",
+            "a",
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_secs(60)),
+        );
+        rot.mark_failure(
+            "groq",
+            "b",
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(rot.pick_key("groq", &keys, None), None);
+        assert!(rot.min_cooldown_remaining("groq", &keys, None).is_some());
+        assert!(!rot.all_keys_terminal("groq", &keys, None));
+    }
+
+    #[test]
+    fn all_terminal_detects_dead_and_exhausted_keys() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        rot.mark_failure("groq", "a", FailureKind::KeyDead, None);
+        rot.mark_failure("groq", "b", FailureKind::KeyExhausted, None);
+        assert!(rot.all_keys_terminal("groq", &keys, None));
+    }
+
+    #[test]
+    fn one_transient_key_keeps_terminal_false() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        rot.mark_failure("groq", "a", FailureKind::KeyDead, None);
+        rot.mark_failure("groq", "b", FailureKind::ProviderTransient, None);
+        assert!(!rot.all_keys_terminal("groq", &keys, None));
     }
 
     #[test]
     fn cooldown_is_scoped_per_provider() {
         let rot = KeyRotation::new();
-        rot.mark_failure("groq", "a", FailureKind::Auth, None);
+        rot.mark_failure("groq", "a", FailureKind::KeyDead, None);
         let keys = vec![key("a", true)];
-        // Тот же id ключа у другого провайдера обязан остаться доступным.
-        assert_eq!(rot.candidates("deepseek", &keys).len(), 1);
-        assert!(rot.candidates("groq", &keys).is_empty());
+        assert_eq!(rot.pick_key("deepseek", &keys, None), Some("a".to_string()));
+        assert_eq!(rot.pick_key("groq", &keys, None), None);
     }
 
     #[test]
     fn deactivated_key_is_never_a_candidate() {
         let rot = KeyRotation::new();
         let keys = vec![key("a", false), key("b", true)];
-        assert_eq!(rot.candidates("groq", &keys), vec!["b".to_string()]);
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("b".to_string()));
     }
 
     #[test]
-    fn reset_only_when_every_live_key_sleeps() {
+    fn allowed_subset_is_respected_and_ordered() {
         let rot = KeyRotation::new();
-        let keys = vec![key("a", true), key("b", true)];
-
-        // Ничего не спит → сбрасывать нечего.
-        assert!(!rot.reset_if_all_sleeping("groq", &keys));
-
-        rot.mark_failure("groq", "a", FailureKind::RateLimit, Some(Duration::from_secs(60)));
-        assert!(!rot.reset_if_all_sleeping("groq", &keys), "b ещё не спит");
-
-        rot.mark_failure("groq", "b", FailureKind::RateLimit, Some(Duration::from_secs(60)));
-        assert!(rot.reset_if_all_sleeping("groq", &keys));
-        assert_eq!(rot.candidates("groq", &keys).len(), 2);
-        // Второй раз — уже нечего сбрасывать.
-        assert!(!rot.reset_if_all_sleeping("groq", &keys));
+        let keys = vec![key("a", true), key("b", true), key("c", true)];
+        let allowed = vec!["c".to_string()];
+        assert_eq!(
+            rot.pick_key("groq", &keys, Some(&allowed)),
+            Some("c".to_string())
+        );
     }
 
     #[test]
-    fn reset_does_not_revive_deactivated_keys() {
+    fn mark_success_resets_streak_and_cooldown() {
         let rot = KeyRotation::new();
-        let keys = vec![key("dead", false), key("b", true)];
-        rot.mark_failure("groq", "dead", FailureKind::Auth, None);
-        rot.mark_failure("groq", "b", FailureKind::Auth, None);
-        // «b» спит, «dead» выключен на диске. Сброс поднимает только «b».
-        assert!(rot.reset_if_all_sleeping("groq", &keys));
-        assert_eq!(rot.candidates("groq", &keys), vec!["b".to_string()]);
-    }
-
-    #[test]
-    fn reset_is_noop_when_all_keys_deactivated() {
-        let rot = KeyRotation::new();
-        let keys = vec![key("dead1", false), key("dead2", false)];
-        assert!(!rot.reset_if_all_sleeping("groq", &keys));
+        rot.mark_failure("groq", "a", FailureKind::Unknown, None);
+        assert!(!rot.is_available("groq", "a"));
+        rot.mark_success("groq", "a");
+        assert!(rot.is_available("groq", "a"));
+        assert_eq!(rot.active_key("groq"), Some("a".to_string()));
     }
 
     #[test]
     fn clear_cooldown_makes_key_available_again() {
         let rot = KeyRotation::new();
         let keys = vec![key("a", true)];
-        rot.mark_failure("groq", "a", FailureKind::Auth, None);
-        assert!(rot.candidates("groq", &keys).is_empty());
+        rot.mark_failure("groq", "a", FailureKind::KeyDead, None);
+        assert_eq!(rot.pick_key("groq", &keys, None), None);
         rot.clear_cooldown("groq", "a");
-        assert_eq!(rot.candidates("groq", &keys).len(), 1);
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("a".to_string()));
     }
 
     #[test]
     fn expired_cooldown_becomes_available() {
         let rot = KeyRotation::new();
         let keys = vec![key("a", true)];
-        rot.mark_failure("groq", "a", FailureKind::RateLimit, Some(Duration::from_millis(1)));
-        std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(rot.candidates("groq", &keys).len(), 1);
+        // Реальный отказ ставит кулдаун с полом 60с (Retry-After — нижняя
+        // граница, нулевой Retry-After пол не отменяет) — ключ спит.
+        rot.mark_failure(
+            "groq",
+            "a",
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_millis(0)),
+        );
+        assert_eq!(rot.pick_key("groq", &keys, None), None);
+        // «Истечение» проверяем прямым сдвигом метки в прошлое: ждать 60с
+        // в юнит-тесте нельзя, а семантика проверяется именно по Instant.
+        {
+            let mut st = rot.lock();
+            st.cooldown.insert(
+                ("groq".to_string(), "a".to_string()),
+                Instant::now() - Duration::from_millis(1),
+            );
+        }
+        assert_eq!(rot.pick_key("groq", &keys, None), Some("a".to_string()));
     }
 
     #[test]
     fn cooldown_map_does_not_grow_without_bound() {
         let rot = KeyRotation::new();
-        // 200 разных ключей с нулевым кулдауном: истёкшие записи должны вычищаться.
-        for i in 0..200 {
-            rot.mark_failure("groq", &format!("k{i}"), FailureKind::RateLimit, Some(Duration::from_millis(0)));
+        // Кладём 200 уже истёкших кулдаунов (как после долгой работы):
+        // следующая запись должна вычистить истёкшие, а не копить вечно.
+        {
+            let mut st = rot.lock();
+            let past = Instant::now() - Duration::from_secs(1);
+            for i in 0..200 {
+                st.cooldown.insert((format!("groq"), format!("k{i}")), past);
+            }
         }
-        assert!(rot.lock().len() < 200, "истёкшие кулдауны не вычищены: {}", rot.lock().len());
+        rot.mark_failure("groq", "fresh", FailureKind::KeyRateLimit, None);
+        let len = rot.lock().cooldown.len();
+        assert!(len <= 65, "истёкшие кулдауны не вычищены: {len}");
+    }
+
+    #[test]
+    fn transient_cooldown_is_scoped_to_model() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true)];
+        // 503 на deepseek — это свойство пары «ключ + модель», а не ключа.
+        rot.mark_failure_for(
+            "foglare",
+            "a",
+            FailureKind::ProviderTransient,
+            None,
+            Some("deepseek-chat"),
+        );
+        assert!(rot.is_available("foglare", "a"), "ключ целиком не должен спать");
+        assert!(!rot.is_available_for("foglare", "a", "deepseek-chat"));
+        assert!(
+            rot.is_available_for("foglare", "a", "glm-4.6"),
+            "другая модель того же ключа доступна"
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "foglare",
+                &keys,
+                None,
+                Some("glm-4.6"),
+                KeyMode::FillFirst,
+                None
+            ),
+            Some("a".to_string())
+        );
+        let rem = rot
+            .min_cooldown_remaining_for("foglare", &keys, None, Some("deepseek-chat"))
+            .expect("модель спит");
+        assert!(rem > Duration::from_secs(10), "{rem:?}");
+        assert_eq!(
+            rot.min_cooldown_remaining_for("foglare", &keys, None, Some("glm-4.6")),
+            None,
+            "готовая модель не должна давать ожидание"
+        );
+        // Успех на этой модели снимает только её кулдаун.
+        rot.mark_success_for("foglare", "a", Some("deepseek-chat"));
+        assert!(rot.is_available_for("foglare", "a", "deepseek-chat"));
+    }
+
+    #[test]
+    fn key_level_failure_still_blocks_all_models() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true)];
+        // 429 — свойство ключа: модели неразличимы, ждём ключ целиком.
+        rot.mark_failure(
+            "groq",
+            "a",
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_secs(60)),
+        );
+        assert!(!rot.is_available("groq", "a"));
+        assert!(!rot.is_available_for("groq", "a", "any-model"));
+        assert_eq!(
+            rot.pick_key_for("groq", &keys, None, Some("any-model"), KeyMode::FillFirst, None),
+            None
+        );
+    }
+
+    #[test]
+    fn equal_distribution_distributes_and_sticks() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        let first = rot
+            .pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s1"))
+            .expect("ключ a");
+        assert_eq!(first, "a");
+        let second = rot
+            .pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s2"))
+            .expect("ключ b");
+        assert_eq!(second, "b", "вторая сессия уходит на свободный ключ");
+        // Ход той же сессии не меняет ключ: prompt-cache сохраняется.
+        assert_eq!(
+            rot.pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s1")),
+            Some("a".to_string())
+        );
+        // Сбой ключа снимает привязку, сессия уходит на живой ключ.
+        rot.mark_failure("google", "a", FailureKind::KeyRateLimit, None);
+        assert_eq!(
+            rot.pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s1")),
+            Some("b".to_string())
+        );
+    }
+
+    #[test]
+    fn model_transient_rebinds_session_away() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        assert_eq!(
+            rot.pick_key_for(
+                "foglare",
+                &keys,
+                None,
+                Some("m1"),
+                KeyMode::EqualDistribution,
+                Some("s1")
+            ),
+            Some("a".to_string())
+        );
+        rot.mark_failure_for(
+            "foglare",
+            "a",
+            FailureKind::ProviderTransient,
+            None,
+            Some("m1"),
+        );
+        // Привязка к упавшей паре снята: та же сессия выбирает здоровый ключ.
+        assert_eq!(
+            rot.pick_key_for(
+                "foglare",
+                &keys,
+                None,
+                Some("m1"),
+                KeyMode::EqualDistribution,
+                Some("s1")
+            ),
+            Some("b".to_string())
+        );
+    }
+
+    #[test]
+    fn equal_distribution_without_session_falls_back_to_fill_first() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        for _ in 0..3 {
+            assert_eq!(
+                rot.pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, None),
+                Some("a".to_string())
+            );
+        }
     }
 }

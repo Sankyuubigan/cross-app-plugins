@@ -24,6 +24,7 @@
 //! второй точкой правды.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,13 @@ struct Inner {
     /// Сериализует read-modify-write конфигурации.
     write_lock: Mutex<()>,
     rotation: KeyRotation,
+    /// Семафоры «не больше N одновременных запросов на один ключ».
+    ///
+    /// Анти-бан мера: бесплатные ключи провайдеров банятся за очередь
+    /// параллельных запросов. Ключ карты — `provider\u{1f}key`; пропуск
+    /// выдаётся на одну попытку и держится до конца ответа (включая поток),
+    /// см. `proxy::attach_permit`.
+    inflight: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
     http: reqwest::Client,
     /// Кеш выделенных прокси-клиентов (слоты вида proxy). Ключ — полная спека
     /// «тип|хост|порт|логин|пароль»: пул соединений живёт между запросами.
@@ -79,10 +87,48 @@ struct Inner {
     oauth: crate::kiro_oauth::OAuthState,
     /// Файловый дамп сырых тел запрос/ответ (`logs/dump_YYYY-MM-DD.jsonl`).
     dump: std::sync::Arc<crate::bodydump::Dumper>,
+    /// Скорость/стабильность провайдеров для дашборда.
+    ///
+    /// RAM-only, как [`EventLog`]: окно честно подписано «с запуска шлюза».
+    /// Метрики read-only — на выбор ключа и ретраи они не влияют.
+    ///
+    /// `Arc`, потому что наблюдатель уезжает в тело ответа и переживает
+    /// хендлер (та же причина, что у [`Self::dump`]).
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
+    /// Сколько прокси-запросов сейчас активно (включая чтение тела ответа).
+    ///
+    /// Нужен graceful-обновлению: шлюз обязан дождаться текущих вызовов, а не
+    /// обрывать их при остановке процесса. Счётчик держится за тело ответа
+    /// (`proxy::attach_inflight`), поэтому стрим считается активным до
+    /// последнего байта, а не до отдачи заголовков.
+    ///
+    /// **Draining и счётчик живут в одном атомике**: старшие биты — drain-флаг,
+    /// младшие — число активных. Раздельные `AtomicBool` + `AtomicUsize` давали
+    /// гонку «проверил draining → начал запрос уже после drain»; `fetch_update`
+    /// ниже разрешает это одной атомарной операцией (вердикт эксперта Q7).
+    proxy_inflight: AtomicUsize,
     started_at: Instant,
 }
 
-/// Состояние приложения, разделяемое всеми обработчиками.
+/// Бит «идёт обновление» в [`Inner::proxy_inflight`]. Младшие биты — счётчик.
+const DRAIN_BIT: usize = 1 << (usize::BITS - 1);
+/// Маска счётчика активных запросов.
+const INFLIGHT_MASK: usize = DRAIN_BIT - 1;
+
+/// RAII-счётчик активного прокси-запроса.
+///
+/// Уезжает в тело ответа: пока клиент не дочитал поток, запрос считается
+/// активным, и graceful-остановка его ждёт. Обрыв клиента тоже снимает
+/// счётчик — тело дропается.
+pub struct ProxyInflightGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for ProxyInflightGuard {
+    fn drop(&mut self) {
+        self.inner.proxy_inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}/// Состояние приложения, разделяемое всеми обработчиками.
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
@@ -96,8 +142,13 @@ impl AppState {
 
     /// Создать состояние с явным режимом (G2, PRP Android-gateway).
     pub fn with_mode(data_dir: &Path, mode: ProcessMode) -> Result<Self, String> {
-        std::fs::create_dir_all(data_dir)
-            .map_err(|e| format!("Не удалось создать каталог данных {}: {}", data_dir.display(), e))?;
+        std::fs::create_dir_all(data_dir).map_err(|e| {
+            format!(
+                "Не удалось создать каталог данных {}: {}",
+                data_dir.display(),
+                e
+            )
+        })?;
         let config = core_store::load(data_dir);
         let problems = config.validate();
         if !problems.is_empty() {
@@ -117,11 +168,14 @@ impl AppState {
                 config: RwLock::new(config),
                 write_lock: Mutex::new(()),
                 rotation: KeyRotation::new(),
+                inflight: Mutex::new(std::collections::HashMap::new()),
                 http,
                 proxy_clients: Mutex::new(std::collections::BTreeMap::new()),
                 events: EventLog::new(),
                 oauth: crate::kiro_oauth::OAuthState::new(),
                 dump: std::sync::Arc::new(crate::bodydump::Dumper::new(data_dir)),
+                metrics: std::sync::Arc::new(crate::metrics::Metrics::new()),
+                proxy_inflight: AtomicUsize::new(0),
                 started_at: Instant::now(),
             }),
         })
@@ -138,6 +192,100 @@ impl AppState {
 
     pub fn uptime(&self) -> Duration {
         self.inner.started_at.elapsed()
+    }
+
+    /// Попробовать начать прокси-запрос: `None` — идёт drain, запрос отклонён.
+    ///
+    /// Проверка флага и инкремент счётчика — одна атомарная операция. Раньше
+    /// `is_draining()` и `fetch_add` были раздельными: между ними drain успевал
+    /// стартовать, и запрос, которому уже отдали 503, продолжал считаться
+    /// активным, а новый — проскакивал в обход гейта.
+    pub fn try_begin_proxy_request(&self) -> Option<ProxyInflightGuard> {
+        self.inner
+            .proxy_inflight
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                if state & DRAIN_BIT != 0 {
+                    None
+                } else {
+                    Some(state + 1)
+                }
+            })
+            .ok()?;
+        Some(ProxyInflightGuard {
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// Начать прокси-запрос без проверки drain-флага.
+    ///
+    /// Только для тестов и мест, где запрос уже прошёл гейт; боевой путь обязан
+    /// использовать [`Self::try_begin_proxy_request`].
+    pub fn begin_proxy_request(&self) -> ProxyInflightGuard {
+        self.inner.proxy_inflight.fetch_add(1, Ordering::SeqCst);
+        ProxyInflightGuard {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Сколько прокси-запросов сейчас активно.
+    pub fn proxy_inflight(&self) -> usize {
+        self.inner.proxy_inflight.load(Ordering::SeqCst) & INFLIGHT_MASK
+    }
+
+    /// Идёт ли graceful-обновление (новые прокси-запросы получают 503).
+    pub fn is_draining(&self) -> bool {
+        self.inner.proxy_inflight.load(Ordering::SeqCst) & DRAIN_BIT != 0
+    }
+
+    /// Начать drain одной атомарной операцией с учётом уже начатых запросов:
+    /// новые получают `503 gateway_updating`, начатые дорабатывают.
+    /// Возвращает число активных на момент включения.
+    pub fn start_drain(&self) -> usize {
+        let previous = self
+            .inner
+            .proxy_inflight
+            .fetch_or(DRAIN_BIT, Ordering::SeqCst);
+        previous & INFLIGHT_MASK
+    }
+
+    /// Отменить drain (обновление не удалось/отложено): шлюз снова принимает
+    /// все запросы. Идемпотентно.
+    pub fn cancel_drain(&self) {
+        self.inner
+            .proxy_inflight
+            .fetch_and(!DRAIN_BIT, Ordering::SeqCst);
+    }
+
+    /// Пропуск на одновременный запрос к ключу (`RetryConfig::max_inflight_per_key`).
+    ///
+    /// `0` — без ограничения: пропуска нет, запрос не ждёт. Пропуск держится до
+    /// конца тела ответа (см. `proxy::attach_permit`), поэтому значение `1`
+    /// сериализует параллельные чаты на всё время генерации — это скрытая
+    /// задержка, а не антибан. Ёмкость фиксируется при первом обращении к ключу;
+    /// смена настройки на лету применяется к новым ключам (перезапуск шлюза
+    /// применяет всем — менять ёмкость живого семафора без потери прогретых
+    /// запросов нельзя).
+    pub async fn key_permit(
+        &self,
+        provider_id: &str,
+        key_id: &str,
+        max: u32,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if max == 0 {
+            return None;
+        }
+        let capacity = max as usize;
+        let sem = {
+            let mut map = self
+                .inner
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(format!("{provider_id}\u{1f}{key_id}"))
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(capacity)))
+                .clone()
+        };
+        sem.acquire_owned().await.ok()
     }
 
     pub fn rotation(&self) -> &KeyRotation {
@@ -183,6 +331,21 @@ impl AppState {
 
     pub fn events(&self) -> &EventLog {
         &self.inner.events
+    }
+
+    /// Метрики скорости/стабильности (RAM-only, читаются дашбордом).
+    ///
+    /// `Arc`, потому что наблюдатель живёт в теле ответа дольше хендлера.
+    pub fn metrics(&self) -> std::sync::Arc<crate::metrics::Metrics> {
+        std::sync::Arc::clone(&self.inner.metrics)
+    }
+
+    /// Unix-время старта шлюза: подпись «с запуска ЧЧ:ММ» в дашборде.
+    ///
+    /// Считается от `uptime`, а не хранится отдельным полем: два источника
+    /// времени разошлись бы при любом изменении момента `started_at`.
+    pub fn started_unix(&self) -> u64 {
+        crate::metrics::unix_now_minus(self.uptime())
     }
 
     pub fn oauth_state(&self) -> &crate::kiro_oauth::OAuthState {
@@ -270,9 +433,17 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .read_timeout(READ_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
-        .user_agent(format!("cloud-routers-gateway/{}", cloud_routers_core::VERSION))
+        .user_agent(format!(
+            "cloud-routers-gateway/{}",
+            cloud_routers_core::VERSION
+        ))
         .build()
-        .map_err(|e| format!("Не удалось создать HTTP-клиент: {}", crate::neterr::chain_text(&e)))
+        .map_err(|e| {
+            format!(
+                "Не удалось создать HTTP-клиент: {}",
+                crate::neterr::chain_text(&e)
+            )
+        })
 }
 
 /// Клиент, весь трафик которого идёт через указанный сетевой прокси.
@@ -282,13 +453,17 @@ fn build_http_client() -> Result<reqwest::Client, String> {
 /// прокси» конструктивно невозможен. SOCKS5 передаёт имена хостов прокси-
 /// серверу (`socks5h`): цель фичи — обход локальных блокировок, на которых
 /// локальный DNS может резолвить целевой домен в заглушку.
-pub(crate) fn build_proxy_client(spec: &crate::upstream::ProxySpec) -> Result<reqwest::Client, String> {
+pub(crate) fn build_proxy_client(
+    spec: &crate::upstream::ProxySpec,
+) -> Result<reqwest::Client, String> {
     use cloud_routers_core::config::{PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5};
     let scheme = match spec.kind.as_str() {
         PROXY_TYPE_SOCKS5 => "socks5h",
         PROXY_TYPE_HTTP => "http",
         other => {
-            return Err(format!("Неизвестный тип прокси «{other}» (ожидали socks5 или http)"));
+            return Err(format!(
+                "Неизвестный тип прокси «{other}» (ожидали socks5 или http)"
+            ));
         }
     };
     let mut proxy = reqwest::Proxy::all(format!("{}://{}:{}", scheme, spec.host, spec.port))
@@ -308,7 +483,10 @@ pub(crate) fn build_proxy_client(spec: &crate::upstream::ProxySpec) -> Result<re
         .read_timeout(READ_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
-        .user_agent(format!("cloud-routers-gateway/{}", cloud_routers_core::VERSION))
+        .user_agent(format!(
+            "cloud-routers-gateway/{}",
+            cloud_routers_core::VERSION
+        ))
         .build()
         .map_err(|e| {
             format!(
@@ -337,14 +515,85 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
-            models: vec![DiscoveredModel { id: "m1".into(), ..Default::default() }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: vec![DiscoveredModel {
+                id: "m1".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         });
         std::fs::create_dir_all(&d).expect("mkdir");
         core_store::save(&d, &cfg).expect("save");
         let st = AppState::new(&d).expect("state");
         (st, d)
+    }
+
+    #[tokio::test]
+    async fn key_permit_zero_means_no_queueing() {
+        // Документированный контракт `max_inflight_per_key`: 0 — без ограничения.
+        // До фикса выражение `max.max(1)` превращало 0 в 1, и параллельные чаты
+        // сериализовались на всё время генерации — скрытая медленность.
+        let (st, d) = state_with_provider("permit0");
+        assert!(
+            st.key_permit("groq", "k1", 0).await.is_none(),
+            "0 — пропуска нет, ждать нечего"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn key_permit_one_serializes_until_permit_dropped() {
+        // Антибан-режим остаётся доступен явным выбором: 1 держит пропуск до
+        // конца тела (генерации), и второй параллельный запрос честно ждёт.
+        let (st, d) = state_with_provider("permit1");
+        let held = st.key_permit("groq", "k1", 1).await;
+        assert!(held.is_some(), "первый запрос получает пропуск");
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(100), st.key_permit("groq", "k1", 1)).await;
+        assert!(
+            blocked.is_err(),
+            "при лимите 1 второй запрос обязан ждать освобождения"
+        );
+        drop(held);
+        let got = tokio::time::timeout(Duration::from_millis(500), st.key_permit("groq", "k1", 1))
+            .await;
+        assert!(got.is_ok(), "после освобождения пропуск выдаётся");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn drain_bit_and_inflight_are_one_atomic() {
+        // Вердикт эксперта Q7: флаг drain и счётчик — один атомик. Проверяем
+        // контракт: начатый запрос учитывается, после drain новые отклоняются,
+        // завершение запроса не снимает drain, отмена снова пускает.
+        let (st, d) = state_with_provider("drain_atomic");
+        assert!(!st.is_draining());
+        let first = st.try_begin_proxy_request().expect("до drain принимаем");
+        assert_eq!(st.proxy_inflight(), 1);
+        assert_eq!(st.start_drain(), 1, "drain видит уже начатый запрос");
+        assert!(st.is_draining());
+        assert!(
+            st.try_begin_proxy_request().is_none(),
+            "во время drain новые запросы получают 503"
+        );
+        drop(first);
+        assert_eq!(st.proxy_inflight(), 0, "счётчик вернулся к нулю");
+        assert!(
+            st.is_draining(),
+            "завершение запросов не снимает drain-флаг"
+        );
+        st.cancel_drain();
+        assert!(!st.is_draining());
+        assert!(
+            st.try_begin_proxy_request().is_some(),
+            "после отмены drain приём возобновляется"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// «builder error» невозможен: клиент собирается **без системного/env-
@@ -380,9 +629,15 @@ mod tests {
             password: None,
         };
         build_proxy_client(&ok).expect("socks5 клиент собирается без сети");
-        let ok_http = crate::upstream::ProxySpec { kind: "http".into(), ..ok.clone() };
+        let ok_http = crate::upstream::ProxySpec {
+            kind: "http".into(),
+            ..ok.clone()
+        };
         build_proxy_client(&ok_http).expect("http клиент собирается без сети");
-        let bad = crate::upstream::ProxySpec { kind: "gre".into(), ..ok };
+        let bad = crate::upstream::ProxySpec {
+            kind: "gre".into(),
+            ..ok
+        };
         let err = build_proxy_client(&bad).expect_err("неизвестный тип обязан падать");
         assert!(err.contains("Неизвестный тип прокси"), "{err}");
     }
@@ -402,10 +657,17 @@ mod tests {
         };
         st.http_for(Some(&spec_a)).expect("первый вызов");
         st.http_for(Some(&spec_a)).expect("второй вызов");
-        let spec_b = crate::upstream::ProxySpec { port: 1081, ..spec_a.clone() };
+        let spec_b = crate::upstream::ProxySpec {
+            port: 1081,
+            ..spec_a.clone()
+        };
         st.http_for(Some(&spec_b)).expect("другая спека");
         let cache = st.inner.proxy_clients.lock().unwrap();
-        assert_eq!(cache.len(), 2, "спеки A и B — две записи; дубликат A не добавляет");
+        assert_eq!(
+            cache.len(),
+            2,
+            "спеки A и B — две записи; дубликат A не добавляет"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -427,12 +689,17 @@ mod tests {
         let cloned = st.clone();
         assert_eq!(cloned.config().port, st.config().port);
         // Клоны разделяют состояние: запись через один видна через другой.
-        cloned.update_config(|c| {
-            c.port = 20999;
-            Ok(())
-        })
-        .expect("update");
-        assert_eq!(st.config().port, 20999, "клоны обязаны делить одну конфигурацию");
+        cloned
+            .update_config(|c| {
+                c.port = 20999;
+                Ok(())
+            })
+            .expect("update");
+        assert_eq!(
+            st.config().port,
+            20999,
+            "клоны обязаны делить одну конфигурацию"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -463,7 +730,11 @@ mod tests {
         })
         .expect("update");
         assert_eq!(st.config().port, 20999);
-        assert_eq!(core_store::load(&d).port, 20999, "изменение должно попасть на диск");
+        assert_eq!(
+            core_store::load(&d).port,
+            20999,
+            "изменение должно попасть на диск"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -483,7 +754,11 @@ mod tests {
             .expect_err("must reject");
         assert!(err.contains("разделитель"), "{err}");
         assert_eq!(st.config(), before, "память не должна меняться при ошибке");
-        assert_eq!(core_store::load(&d), before, "диск не должен меняться при ошибке");
+        assert_eq!(
+            core_store::load(&d),
+            before,
+            "диск не должен меняться при ошибке"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -518,12 +793,15 @@ mod tests {
         st.rotation().mark_failure(
             "groq",
             "k1",
-            cloud_routers_core::keys::FailureKind::RateLimit,
+            cloud_routers_core::keys::FailureKind::KeyRateLimit,
             Some(Duration::from_secs(120)),
         );
         assert!(!st.rotation().is_available("groq", "k1"));
         st.reload().expect("reload");
-        assert!(!st.rotation().is_available("groq", "k1"), "reload не должен оживлять ключи");
+        assert!(
+            !st.rotation().is_available("groq", "k1"),
+            "reload не должен оживлять ключи"
+        );
     }
 
     #[test]

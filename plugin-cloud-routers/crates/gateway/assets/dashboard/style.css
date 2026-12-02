@@ -192,6 +192,32 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-kv span { color: var(--muted); min-width: 120px; }
 .gw-kv b { font-weight: 500; word-break: break-all; }
 
+/* ── Капсулы метрик (скорость/отказы провайдера) ──────────────────────
+ * Данные — RAM-кольцо шлюза (`GET /api/metrics`, окно 50 попыток).
+ * Серая капсула — «мало данных» (`~`) или «скорость неизвестна» (`—`),
+ * красная — мёртвый канал (`0/min`) или большинство попыток отказали;
+ * жёлтая — отказы ниже половины и отказы ключей. Тултип несёт подробности
+ * (попытки, отказы ключей, TTFT, кэш) — на узком экране он же заменяет
+ * раскрывающуюся строку. */
+.gw-row .gw-spacer { flex: 1; }
+.gw-metrics { display: flex; gap: 6px; flex-wrap: wrap; padding: 2px 0 6px; }
+.gw-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+  cursor: default;
+}
+.gw-capsule--gray { color: var(--muted); border-color: var(--border); }
+.gw-capsule--warn { color: var(--warning); border-color: var(--warning); }
+.gw-capsule--err { color: var(--danger); border-color: var(--danger); }
+
 .gw-mono { font-family: var(--mono); }
 .gw-break { word-break: break-all; }
 
@@ -298,6 +324,21 @@ textarea { font-family: var(--mono); resize: vertical; }
 }
 .gw-model-item.gw-filter-hidden { display: none; }
 
+/* Пометки «Проверить выбранные модели»: ✓ — модель приняла chat-запрос,
+   ✕ — не ответила/ошибка, ⛔ — не чат-модель (embedding/tts/whisper/image/
+   rerank, проба не отправлялась). Цвет — только подсказка, причина живёт в
+   title значка: одним цветом вердикт не передать. */
+.gw-model-mark {
+  flex: 0 0 auto;
+  cursor: help;
+}
+.gw-model-item.gw-model-ok > span[data-model-copy] { color: var(--success); }
+.gw-model-item.gw-model-fail > span[data-model-copy] { color: var(--danger); }
+.gw-model-item.gw-model-na { opacity: 0.6; }
+.gw-model-ok .gw-model-mark { color: var(--success); }
+.gw-model-fail .gw-model-mark { color: var(--danger); }
+.gw-model-na .gw-model-mark { color: var(--warning); }
+
 /* ── Комбо-связки (gw-combo) ─────────────────────────────────────────── */
 
 /* Цепочка участников в карточке: шаги вертикально, стрелка перед каждым,
@@ -326,6 +367,12 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-combo-member .gw-row { margin: 0; }
 .gw-combo-member label.gw-inline { align-items: flex-start; }
 .gw-combo-member select { width: auto; min-width: 180px; margin-top: 2px; }
+/* Поиск моделей участника: узкий, рядом с select, не растягивает карточку. */
+.gw-combo-model-search {
+  width: 150px;
+  margin-top: 2px;
+  align-self: flex-end;
+}
 .gw-combo-keys {
   margin-top: 8px;
   display: flex;

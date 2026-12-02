@@ -143,6 +143,9 @@ struct ProviderDto {
     /// Секретов здесь нет — только факт привязки и метаданные.
     auth: ProviderAuthDto,
     is_enabled: bool,
+    /// Режим распределения ключей: `fill_first` (по очереди до лимита) или
+    /// `equal_distribution` (сессия закрепляется за ключом, нагрузка по RPM).
+    key_mode: cloud_routers_core::KeyMode,
     /// Слот релея провайдера: `None` — напрямую, `Some(id)` — id слота
     /// из `relays` (без секретов). Заменил булев `use_relay` (27.10.2026):
     /// релей назначается каждому провайдеру отдельно.
@@ -247,6 +250,7 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
         protocol: p.protocol,
         auth,
         is_enabled: p.is_enabled,
+        key_mode: p.key_mode,
         relay_id: p.relay_id.clone(),
         keys: p
             .keys
@@ -489,13 +493,7 @@ fn keyspecs_into_account_keys(
 /// Список ключей для события: `<имя> (<маска>)`. Секреты никогда не попадают
 /// в журнал целиком — только через `mask_secret`.
 fn key_brief_list(keys: &[AccountKey]) -> String {
-    keys.iter()
-        .map(|k| match k.name.as_deref() {
-            Some(n) => format!("{n} ({})", mask_secret(&k.key)),
-            None => mask_secret(&k.key),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    keys.iter().map(key_brief).collect::<Vec<_>>().join(", ")
 }
 
 /// Тело добавления провайдера.
@@ -585,6 +583,7 @@ async fn add_provider(State(state): State<AppState>, Json(body): Json<NewProvide
         use_relay: false,
         relay_id: config.active_relay.clone(),
         keys,
+        key_mode: cloud_routers_core::KeyMode::FillFirst,
         models: Vec::new(),
         visible_models: Vec::new(),
         hidden_models: Vec::new(),
@@ -631,6 +630,9 @@ struct ProviderPatch {
     name: Option<String>,
     base_url: Option<String>,
     is_enabled: Option<bool>,
+    /// Режим распределения ключей. `None` — не трогать. В UI показывается при
+    /// ≥2 ключах: при одном ключе различие режимов не наблюдаемо.
+    key_mode: Option<cloud_routers_core::KeyMode>,
     /// Привязка релея (serde-тройка через [`double_option`]): поле отсутствует —
     /// не трогать, `null` — снять привязку (напрямую), значение — id слота из `relays`.
     #[serde(default, deserialize_with = "double_option::deserialize")]
@@ -713,6 +715,9 @@ async fn patch_provider(
             }
             if let Some(v) = patch.is_enabled {
                 p.is_enabled = v;
+            }
+            if let Some(mode) = patch.key_mode {
+                p.key_mode = mode;
             }
             if let Some(v) = patch.relay_id {
                 p.relay_id = v;
@@ -814,7 +819,21 @@ async fn add_keys(
         .map_err(internal)?;
 
     if added == 0 {
-        return Err(bad_request(format!("Все переданные ключи уже добавлены к провайдеру «{}»", id)));
+        // Пользователь должен понять, ЧТО именно не добавилось: при повторе
+        // после сбоя UI он видит «уже добавлены» и не знает, дошли ли ключи.
+        let masks = body
+            .keys
+            .iter()
+            .map(|spec| match spec {
+                KeySpec::Named { name, secret } => format!("{name} ({})", mask_secret(secret.trim())),
+                KeySpec::Plain(secret) => mask_secret(secret.trim()),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(bad_request(format!(
+            "Все переданные ключи уже добавлены к провайдеру «{}»: {}. Список ключей — в карточке провайдера.",
+            id, masks
+        )));
     }
     state.events().info(format!(
         "к провайдеру «{}» добавлено {} ключ(ей): {}",
@@ -823,7 +842,23 @@ async fn add_keys(
         key_brief_list(&added_keys)
     ));
     notify_host(&state, "keys-changed");
-    Ok(Json(serde_json::json!({ "added": added })))
+    // `added_keys` — контракт дашборда: он показывает пользователю, ЧТО именно
+    // добавлено. Поле было объявлено на фронте раньше, чем появилось в ответе,
+    // и добавление падало `TypeError: ... reading 'length'` уже ПОСЛЕ записи на
+    // диск: ключ добавлен, а UI сказал «не удалось» (живой кейс 01.12.2026,
+    // повторная попытка упиралась в дедуп «уже добавлены»).
+    Ok(Json(serde_json::json!({
+        "added": added,
+        "added_keys": added_keys.iter().map(key_brief).collect::<Vec<_>>(),
+    })))
+}
+
+/// Один ключ для списка добавленных: `<имя> (<маска>)` или маска.
+fn key_brief(key: &AccountKey) -> String {
+    match key.name.as_deref() {
+        Some(n) => format!("{n} ({})", mask_secret(&key.key)),
+        None => mask_secret(&key.key),
+    }
 }
 
 async fn delete_key(
@@ -2022,6 +2057,71 @@ async fn get_events(State(state): State<AppState>, axum::extract::Query(q): axum
     Json(serde_json::json!({ "events": events, "last_seq": last_seq })).into_response()
 }
 
+/// Скорость/стабильность провайдеров для дашборда (`GET /api/metrics`).
+///
+/// Только чтение: ни одна цифра отсюда не влияет на выбор ключа или ретраи.
+/// Окно — RAM-кольцо с запуска шлюза; подпись «с запуска ЧЧ:ММ» строится
+/// дашбордом из `started_unix`, чтобы не выдавать кольцо за историю.
+///
+/// Провайдеры, по которым ещё не было попыток, в ответе отсутствуют — это
+/// честнее нулей: «нет данных» и «ноль токенов» разные вещи (последнее —
+/// [`crate::metrics::SeriesSnapshot::is_dead`]).
+async fn get_metrics(State(state): State<AppState>) -> Response {
+    let metrics = state.metrics();
+    let mut providers = serde_json::Map::new();
+    for provider_id in metrics.providers() {
+        let (snap, models) = metrics.provider(&provider_id);
+        let models_json: Vec<serde_json::Value> = models
+            .into_iter()
+            .map(|(model, s)| {
+                serde_json::json!({
+                    "model": model,
+                    "attempts": s.attempts,
+                    "fails": s.fails,
+                    "key_fails": s.key_fails,
+                    "no_usage": s.no_usage,
+                    "fail_rate": s.fail_rate(),
+                    "speed_eff_tok_min": s.speed_eff_tok_min,
+                    "speed_gen_tok_min": s.speed_gen_tok_min,
+                    "ttft_ms_med": s.ttft_ms_med,
+                    "cache_hit_ratio": s.cache_hit_ratio,
+                    "is_dead": s.is_dead(),
+                    "is_usage_unknown": s.is_usage_unknown(),
+                    "last_age_ms": s.last_age_ms,
+                })
+            })
+            .collect();
+        providers.insert(
+            provider_id,
+            serde_json::json!({
+                "attempts": snap.attempts,
+                "fails": snap.fails,
+                "key_fails": snap.key_fails,
+                "cancelled": snap.cancelled,
+                "no_usage": snap.no_usage,
+                "model_unavailable": snap.model_unavailable,
+                "fail_rate": snap.fail_rate(),
+                "speed_eff_tok_min": snap.speed_eff_tok_min,
+                "speed_gen_tok_min": snap.speed_gen_tok_min,
+                "ttft_ms_med": snap.ttft_ms_med,
+                "cache_hit_ratio": snap.cache_hit_ratio,
+                "is_dead": snap.is_dead(),
+                "is_usage_unknown": snap.is_usage_unknown(),
+                "span_ms": snap.span_ms,
+                "last_age_ms": snap.last_age_ms,
+                "models": models_json,
+            }),
+        );
+    }
+    Json(serde_json::json!({
+        "started_unix": state.started_unix(),
+        "uptime_sec": state.uptime().as_secs(),
+        "window": crate::metrics::WINDOW,
+        "providers": providers,
+    }))
+    .into_response()
+}
+
 /// Тело `POST /api/ui-error`: отчёт дашборда об ошибке JS/сети.
 #[derive(Debug, Deserialize)]
 struct UiErrorBody {
@@ -2093,6 +2193,39 @@ pub(crate) fn notify_host(state: &AppState, kind: &str) {
 }
 
 // ────────────────────────────── Перезапуск ──────────────────────────────
+
+/// Начать graceful-обновление (drain).
+///
+/// Смысл: обновление бинаря требует остановки процесса, но начатые ответы
+/// обрывать нельзя. После этого запроса шлюз перестаёт принимать новые
+/// прокси-запросы (`503 gateway_updating` + `Retry-After`), а уже начатые
+/// дорабатывают; хост ждёт `inflight == 0` и только потом останавливает
+/// процесс. Это не «мягкая остановка» самого процесса — выход выполняет
+/// хост/`/api/shutdown` после дренажа.
+async fn drain_start(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let inflight = state.start_drain();
+    state.events().warn(format!(
+        "запрошен graceful-drain: новые запросы на паузе, активных сейчас {}",
+        inflight
+    ));
+    Ok(Json(serde_json::json!({ "status": "draining", "inflight": inflight })))
+}
+
+/// Состояние drain: сколько запросов ещё активно.
+async fn drain_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "draining": state.is_draining(),
+        "inflight": state.proxy_inflight(),
+    }))
+}
+
+/// Отменить drain (обновление отложено/не удалось): приём запросов возвращается
+/// без перезапуска. Идемпотентно.
+async fn drain_cancel(State(state): State<AppState>) -> Json<serde_json::Value> {
+    state.cancel_drain();
+    state.events().warn("graceful-drain отменён: шлюз снова принимает запросы");
+    Json(serde_json::json!({ "status": "ok", "draining": false }))
+}
 
 /// Перезапуск процесса шлюза.
 ///
@@ -2226,6 +2359,61 @@ async fn check_provider_keys(
         .map_err(bad_request)?;
     Ok(Json(serde_json::to_value(&summary).expect("сводка проверки сериализуется")))
 }
+
+/// Тело проверки доступности моделей: id, отмеченные пользователем.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CheckModelsBody {
+    models: Vec<String>,
+}
+
+/// «Проверить выбранные модели» (P3.2): минимальный настоящий chat-запрос на
+/// каждую модель, последовательно, с вердиктом и латентностью.
+///
+/// Это диагностика, а не боевой путь: ротация ключей, кулдауны и метрики не
+/// затрагиваются, используется первый активный ключ. Тело обязательно: пустой
+/// список превращал бы кнопку в «проверить всё», чего пользователь не просил.
+async fn check_provider_models(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    if body.is_empty() {
+        return Err(bad_request(
+            "тело запроса — ожидается JSON {\"models\": [\"…\"]}",
+        ));
+    }
+    let parsed: CheckModelsBody = serde_json::from_slice(&body).map_err(|e| {
+        bad_request(format!(
+            "тело запроса — ожидается JSON {{\"models\": [\"…\"]}}: {e}"
+        ))
+    })?;
+    // trim + дедуп: `<select>` в UI может прислать id с краевыми пробелами, а
+    // проверять одну модель дважды — двойной расход лимита.
+    let mut models: Vec<String> = Vec::new();
+    for raw in parsed.models {
+        let model = raw.trim().to_string();
+        if !model.is_empty() && !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    if models.is_empty() {
+        return Err(bad_request("выберите хотя бы одну модель"));
+    }
+    let config = state.config();
+    let provider = config
+        .provider(&id)
+        .cloned()
+        .ok_or_else(|| not_found(format!("Провайдер «{}» не найден", id)))?;
+    let results = crate::model_check::check_models(&state, &provider, &config, &models)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(serde_json::json!({
+        "provider": provider.id,
+        "count": results.len(),
+        "results": results,
+    })))
+}
 /// Собрать все маршруты управления (используется в [`crate::server`]).
 ///
 /// Единый механизм «админ-отказ в журнале» (23.10.2026): middleware ниже ловит
@@ -2260,6 +2448,7 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
             axum::routing::post(check_provider_keys),
         )
         .route("/api/providers/:id/models/refresh", axum::routing::post(refresh_models))
+        .route("/api/providers/:id/models/check", axum::routing::post(check_provider_models))
         .route("/api/providers/:id/test", axum::routing::post(test_provider))
         .route("/api/providers/:id/oauth/start", axum::routing::post(oauth_start))
         .route("/api/providers/:id/oauth/poll", axum::routing::post(oauth_poll))
@@ -2277,9 +2466,15 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         .route("/api/relay/slots/activate", axum::routing::post(relay_slot_activate))
         .route("/api/relay/slots/delete", axum::routing::post(relay_slot_delete))
         .route("/api/events", axum::routing::get(get_events))
+        .route("/api/metrics", axum::routing::get(get_metrics))
         .route("/api/ui-error", axum::routing::post(report_ui_error))
         .route("/api/restart", axum::routing::post(restart))
         .route("/api/shutdown", axum::routing::post(shutdown))
+        .route(
+            "/api/drain",
+            axum::routing::post(drain_start).get(drain_status),
+        )
+        .route("/api/drain/cancel", axum::routing::post(drain_cancel))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             log_admin_errors,

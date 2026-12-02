@@ -32,7 +32,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use cloud_routers_core::keys::busy_kind_for_code;
+use cloud_routers_core::keys::busy_kind_for_codes;
 use futures_util::Stream;
 use std::task::{Context, Poll};
 
@@ -68,8 +68,18 @@ impl<S> StreamFrameRewriter<S> {
     /// `{retryable:true, reason:rate_limited}`. Исходный код уходит в текст
     /// сообщения — диагностика в логах клиента не теряется.
     fn rewrite(&self, error: &StreamError) -> Option<Vec<u8>> {
-        let code = error.code.as_deref()?;
-        busy_kind_for_code(code, &self.busy_extra)?;
+        // Класс «занято» определяется парой обозначений: строковый код
+        // (`upstream_busy`) или числовой/gRPC (`503`/`UNAVAILABLE`, Google).
+        let kind = busy_kind_for_codes(
+            error.code.as_deref(),
+            error.status.as_deref(),
+            &self.busy_extra,
+        )?;
+        let code = error
+            .code
+            .as_deref()
+            .or(error.status.as_deref())
+            .unwrap_or("busy");
         let body = serde_json::json!({
             "error": {
                 "message": format!("[исходный код {code}] {}", error.message),
@@ -77,6 +87,10 @@ impl<S> StreamFrameRewriter<S> {
                 "code": "rate_limit_error",
             }
         });
+        debug_assert_eq!(
+            kind,
+            cloud_routers_core::keys::FailureKind::ProviderTransient
+        );
         Some(format!("data: {body}\n\n").into_bytes())
     }
 
@@ -112,7 +126,10 @@ where
 {
     type Item = Result<Bytes, E>;
 
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
             if let Some(out) = this.drain_frames() {
@@ -176,13 +193,19 @@ mod tests {
 
         let out = collect(input).await;
         let text = String::from_utf8(out).expect("utf8");
-        assert!(text.contains("\"content\":\"ok\""), "контент сохранён: {text}");
+        assert!(
+            text.contains("\"content\":\"ok\""),
+            "контент сохранён: {text}"
+        );
         assert!(text.contains("rate_limit_error"), "код переписан: {text}");
         assert!(
             !text.contains("\"code\":\"upstream_stream_error\""),
             "старый код больше не в поле code: {text}"
         );
-        assert!(text.contains("исходный код upstream_stream_error"), "диагностика сохранена: {text}");
+        assert!(
+            text.contains("исходный код upstream_stream_error"),
+            "диагностика сохранена: {text}"
+        );
     }
 
     #[tokio::test]
@@ -193,7 +216,10 @@ mod tests {
         let out = collect(input).await;
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("rate_limit_error"), "код переписан: {text}");
-        assert!(!text.contains("\"code\":\"upstream_error\""), "старый код ушёл: {text}");
+        assert!(
+            !text.contains("\"code\":\"upstream_error\""),
+            "старый код ушёл: {text}"
+        );
     }
 
     #[tokio::test]
@@ -222,5 +248,35 @@ mod tests {
 
         let out = collect(input).await;
         assert_eq!(out.as_slice(), body, "чужой код не трогаем");
+    }
+
+    #[tokio::test]
+    async fn google_numeric_503_is_rewritten_to_retryable() {
+        // Живая форма Google (01.12.2026): код числом, статус gRPC-именем.
+        // Раньше кадр уходил клиенту как неизвестная ошибка — теперь это
+        // ретраибельный rate_limit_error, как и строковый busy.
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"error\":{\"code\":503,\"message\":\"This model is currently experiencing high demand.\",",
+            "\"status\":\"UNAVAILABLE\"}}\n\n"
+        )
+        .as_bytes();
+        let input = stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from_static(body))]);
+
+        let out = collect(input).await;
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("\"content\":\"ok\""),
+            "контент сохранён: {text}"
+        );
+        assert!(text.contains("rate_limit_error"), "код переписан: {text}");
+        assert!(
+            !text.contains("\"code\":503"),
+            "числовой код больше не уходит клиенту: {text}"
+        );
+        assert!(
+            text.contains("исходный код 503"),
+            "диагностика сохранена: {text}"
+        );
     }
 }

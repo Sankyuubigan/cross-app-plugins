@@ -42,13 +42,15 @@ pub mod protocol;
 pub mod relay_token;
 pub mod store;
 
-pub use config::{AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, ProviderConfig};
+pub use config::{
+    AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,
+};
 pub use keys::{FailureKind, KeyRotation};
 pub use models::{combo_id, list_all_combos, resolve_combo, resolve_user_combo};
 pub use presets::{ProviderPreset, ProviderPresetsCatalog};
 pub use protocol::{OAuthMethod, OAuthSession, OAuthSessionDto, ProviderAuth, VendorProtocol};
 pub use relay_token::{generate_relay_token, is_usable_token, TokenError};
-pub use store::{ServerRecord, load as load_config, save as save_config};
+pub use store::{load as load_config, save as save_config, ServerRecord};
 
 /// Версия шлюза (SSOT для `--version`, `/api/status`, `/api/health` и проверки
 /// обновления). Формат `<host-base YY.M.P>+<hash8 исходников gateway+core>`;

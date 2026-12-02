@@ -40,6 +40,138 @@ const START_TIMEOUT: Duration = Duration::from_secs(25);
 /// Сколько ждём самозавершения шлюза после HTTP-остановки (`try_http_shutdown`).
 const HTTP_STOP_WAIT: Duration = Duration::from_secs(3);
 
+/// Сколько максимум ждём завершения текущих запросов при обновлении на ходу.
+///
+/// Число — не таймаут качества, а потолок ожидания: генерация в IDE идёт
+/// минутами, и 10 минут покрывают типичный ответ. Обновление, которое не
+/// уложилось, НЕ обрывает запросы: оно возвращает ошибку, снимает drain и
+/// оставляет шлюз работать — пользователь повторит обновление позже.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Период опроса счётчика активных запросов при drain.
+const DRAIN_POLL: Duration = Duration::from_millis(250);
+
+/// Исход запроса на graceful-drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// Приём новых запросов закрыт, активных не осталось — можно останавливать.
+    Drained,
+    /// Старая версия шлюза не знает `/api/drain` (404). Ждать нечего; остановка
+    /// оборвёт текущие запросы. Это происходит ровно один раз — при обновлении
+    /// с версии, где drain ещё не было.
+    Unsupported,
+}
+
+/// Начать drain и дождаться, пока не останется активных прокси-запросов.
+///
+/// Контракт обновления «на ходу»: уже начатые ответы дорабатывают, новым
+/// клиентам шлюз отвечает `503 gateway_updating` + `Retry-After`. Хост обязан
+/// дождаться нуля, а не останавливать процесс сразу: иначе текущая генерация
+/// оборвётся, ради чего обновление и переделывалось.
+///
+/// `Err` — НЕ сигнал «продолжай остановку»: вызывающий обязан отменить drain
+/// (`cancel_drain`) и не перезапускать шлюз.
+pub fn drain_gateway(
+    port: u16,
+    timeout: Duration,
+    progress: &mut dyn FnMut(usize),
+) -> Result<DrainOutcome, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(2000))
+        .build()
+        .map_err(|e| format!("шлюз: HTTP-клиент drain не собрался: {}", e))?;
+    let base = format!("http://127.0.0.1:{}", port);
+
+    match client.post(format!("{}/api/drain", base)).send() {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            log::warn!(
+                "🔄 шлюз: версия не поддерживает обновление на ходу (нет /api/drain) — \
+                 обновляемся старым способом, текущие запросы будут прерваны"
+            );
+            return Ok(DrainOutcome::Unsupported);
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!(
+                "шлюз отказал в graceful-drain: HTTP {} {}",
+                status,
+                body.chars().take(200).collect::<String>().trim()
+            ));
+        }
+        Err(e) => return Err(format!("шлюз не принял graceful-drain: {}", e)),
+    }
+
+    let started = std::time::Instant::now();
+    loop {
+        let inflight = match client.get(format!("{}/api/drain", base)).send() {
+            Ok(resp) => {
+                let text = resp
+                    .text()
+                    .map_err(|e| format!("шлюз: статус drain не прочитан: {}", e))?;
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("шлюз: статус drain не разобран ({}): {}", e, text))?;
+                value
+                    .get("inflight")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize
+            }
+            Err(e) => {
+                return Err(format!(
+                    "шлюз перестал отвечать во время обновления: {}. Обновление отменено, \
+                     шлюз не останавливался.",
+                    e
+                ))
+            }
+        };
+        progress(inflight);
+        if inflight == 0 {
+            log::info!("🔄 шлюз: drain завершён — активных запросов нет");
+            return Ok(DrainOutcome::Drained);
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "за {} сек не завершились текущие запросы ({} в работе). Обновление отменено: \
+                 запросы не оборваны, шлюз работает. Повторите, когда ответы завершатся.",
+                timeout.as_secs(),
+                inflight
+            ));
+        }
+        std::thread::sleep(DRAIN_POLL);
+    }
+}
+
+/// Отменить drain (обновление не состоялось): шлюз снова принимает запросы.
+///
+/// Best-effort: если процесс уже остановлен, отменять нечего. Ошибка только
+/// логируется — она не должна перекрывать исходную причину отказа обновления.
+pub fn cancel_drain(port: u16) {
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("шлюз: HTTP-клиент отмены drain не собрался: {}", e);
+            return;
+        }
+    };
+    match client
+        .post(format!("http://127.0.0.1:{}/api/drain/cancel", port))
+        .send()
+    {
+        Ok(resp) if resp.status().is_success() => {
+            log::info!("🔄 шлюз: drain отменён, приём запросов возобновлён")
+        }
+        Ok(resp) => log::warn!(
+            "шлюз: отмена drain вернула HTTP {} (возможно, процесс уже остановлен)",
+            resp.status()
+        ),
+        Err(e) => log::warn!("шлюз: отмена drain не доставлена: {}", e),
+    }
+}
+
 /// HTTP-самозавершение: просим шлюз завершить **сам себя**.
 ///
 /// Задача «убить чужой процесс» на Windows упирается в политику

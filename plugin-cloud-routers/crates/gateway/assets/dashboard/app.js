@@ -18,7 +18,7 @@ import {
 } from './utils.js';
 // Циклический импорт безопасен: это function-декларации в providers.js,
 // к моменту любого вызова модуль с ними уже вычислен.
-import { renderProviders, bindProviderExtras } from './providers.js';
+import { renderProviders, bindProviderExtras, refreshMetrics } from './providers.js';
 import { renderCombos, bindComboExtras } from './combos.js';
 import { renderModels, bindModelExtras } from './models.js';
 
@@ -541,6 +541,18 @@ function startLogPolling() {
   }, 3000);
 }
 
+/** Метрики провайдеров: раз в 5 с и только пока вкладка «Провайдеры» видима.
+ *
+ * Источник — RAM-кольцо шлюза (`/api/metrics`): обновляется на каждой
+ * попытке, поэтому 5 с — это «свежо», а не «раз в сутки». Скрытая вкладка
+ * не опрашивается вовсе — фоновая страница не должна грузить шлюз. */
+function startMetricsPolling() {
+  if (state.metricsTimer) clearInterval(state.metricsTimer);
+  state.metricsTimer = setInterval(() => {
+    if (!$('#page-providers').hidden) void refreshMetrics();
+  }, 5000);
+}
+
 /** Панель журнала: пользовательский скролл главнее автоскролла.
  *
  * Корень бага «ебашит вниз»: renderLog перерисовывался каждые 3 с и всегда
@@ -606,6 +618,8 @@ function initTabs() {
     $$('#tabs button').forEach(b => b.classList.toggle('gw-active', b === btn));
     $$('.gw-page').forEach(p => { p.hidden = p.id !== `page-${btn.dataset.tab}`; });
     if (btn.dataset.tab === 'log') void loadEvents(false);
+    // Возврат на «Провайдеры» — сразу свежие метрики, без ожидания тика.
+    if (btn.dataset.tab === 'providers') void refreshMetrics();
   }));
 }
 
@@ -645,8 +659,10 @@ function init() {
   });
 
   void refreshAll();
+  void refreshMetrics();
   void refreshPresets().catch(() => { /* каталог не критичен для старта */ });
   startLogPolling();
+  startMetricsPolling();
 }
 
 document.addEventListener('DOMContentLoaded', init);

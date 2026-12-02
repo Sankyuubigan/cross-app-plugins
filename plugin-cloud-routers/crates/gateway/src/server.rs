@@ -27,6 +27,7 @@
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -132,6 +133,23 @@ async fn combos(State(state): State<AppState>) -> Response {
     axum::Json(serde_json::json!({ "combos": list_all_combos(&config) })).into_response()
 }
 
+/// Гейт graceful-обновления на всём прокси-контуре `/v1/*`.
+///
+/// Вердикт эксперта Q7: один атомарный `try_begin_proxy_request` вместо пары
+/// «проверил флаг → прибавил счётчик». Счётчик держится до конца тела ответа
+/// (включая SSE-поток), поэтому drain ждёт реальные генерации, а не заголовки.
+async fn drain_gate(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let Some(guard) = state.try_begin_proxy_request() else {
+        return proxy::draining_response();
+    };
+    let response = next.run(req).await;
+    proxy::attach_inflight(response, guard)
+}
+
 /// Собрать полный роутер.
 pub fn build(state: AppState) -> Router {
     // Лимит тела: 64 МБ (см. proxy::MAX_BODY_BYTES) — запросы с картинками
@@ -141,13 +159,21 @@ pub fn build(state: AppState) -> Router {
     // (`/v1/chat/completions` и legacy `/chat/completions`).
     let chat = post(proxy::chat_completions).layer(limit.clone());
 
-    Router::new()
-        .route("/health", get(health))
+    // Прокси-контур целиком под drain-гейтом: не только чат, но и `/v1/models`.
+    let proxy_routes = Router::new()
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", chat.clone())
         // Традиционный путь без /v1 — часть клиентов (Aider, часть плагинов
         // IDE) ходит именно так.
         .route("/chat/completions", chat)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            drain_gate,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(proxy_routes)
         .route("/api/combos", get(combos))
         .route("/dashboard", get(dashboard_html))
         .route("/dashboard/", get(dashboard_html))

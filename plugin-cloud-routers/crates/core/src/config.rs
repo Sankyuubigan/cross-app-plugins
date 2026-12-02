@@ -98,10 +98,81 @@ impl RelaySlot {
     }
 }
 
+/// Политика временных повторов (`retry` в `gateway.json`).
+///
+/// Значения — намеренно «терпеливые»: бесплатные/ноунейм-провайдеры часто
+/// отдают `429 upstream_busy`/`503` на минуты. Владелец готов ждать, пока
+/// запрос сам не пройдёт, вместо ручного нажатия «повторить».
+///
+/// `max_total_secs = 0` — общего бюджета времени НЕТ. Потолок задаётся
+/// `max_attempts` и `max_delay_ms`; в худшем случае (зависший апстрим + все
+/// ключи спят) серия может идти часами — это осознанно.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetryConfig {
+    /// Сколько ВСЕГО обращений к апстриму разрешено на один запрос клиента.
+    /// Попытки по разным ключам и повторные после сна считаются вместе.
+    pub max_attempts: u32,
+    /// База экспоненциального backoff, мс.
+    pub base_delay_ms: u64,
+    /// Потолок одной паузы, мс.
+    pub max_delay_ms: u64,
+    /// Общий бюджет фазы маршрутизации одного запроса клиента, секунды.
+    ///
+    /// Считается от входа в запрос и покрывает **все** попытки и паузы, в том
+    /// числе нескольких участников связки. Генерацию токенов не ограничивает:
+    /// уже начатый стрим не обрывается. `0` — без лимита (не рекомендуется:
+    /// 20 попыток с капом 120 с дают до получаса ожидания).
+    pub max_total_secs: u64,
+    /// Jitter ±процент к backoff и +процент к `Retry-After`.
+    pub jitter_percent: u8,
+    /// Максимум одновременных запросов на один ключ; `0` — без ограничения.
+    ///
+    /// Пропуск держится до конца тела ответа, то есть всё время стрима. При
+    /// значении `1` параллельные чаты к провайдеру с одним ключом выстраиваются
+    /// в очередь за целой генерацией — это не антибан, а скрытая задержка.
+    /// `1–2` имеет смысл только для ключа, про который известно, что
+    /// параллельные запросы приводят к блокировке аккаунта.
+    pub max_inflight_per_key: u32,
+    /// Потолок ожидания первого содержательного кадра SSE, секунды.
+    /// Не-thinking моделям не нужно висеть 180 с перед failover.
+    pub probe_hard_cap_secs: u64,
+    /// Переопределения `probe_hard_cap_secs` по провайдеру или паре
+    /// `provider/model` (ключ — id провайдера либо `id/модель`).
+    /// Вердикт эксперта (г): думающей модели нужен больший потолок, обычной —
+    /// меньший, и это свойство модели/провайдера, а не всего шлюза.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probe_hard_cap_by_provider: BTreeMap<String, u64>,
+    /// Пользовательские фразы «квота/баланс кончились» (без пересборки).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_error_markers: Vec<String>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 20,
+            // 16 с несовместимы с бюджетом 120 с: три паузы (16+32+42) уже
+            // съедают окно, и быстрый глюк апстрима превращается в полминуты
+            // ожидания. 3.5 с даёт цепочку 3.5 → 7 → 14 → 28 → 56 и оставляет
+            // в 120 с пять-шесть реальных попыток (вердикт эксперта Q1).
+            base_delay_ms: 3_500,
+            max_delay_ms: 120_000,
+            max_total_secs: 120,
+            jitter_percent: 20,
+            max_inflight_per_key: 0,
+            probe_hard_cap_secs: 180,
+            probe_hard_cap_by_provider: BTreeMap::new(),
+            quota_error_markers: Vec::new(),
+        }
+    }
+}
+
 /// Конфигурация шлюза целиком (`<data_dir>/gateway.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct GatewayConfig {    /// Порт HTTP-сервера.
+pub struct GatewayConfig {
+    /// Порт HTTP-сервера.
     pub port: u16,
     /// Интерфейс bind. По умолчанию только loopback.
     pub host: String,
@@ -141,6 +212,11 @@ pub struct GatewayConfig {    /// Порт HTTP-сервера.
     /// Пусто у всех старых конфигов — поле читается как пустой список.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub combos: Vec<ComboConfig>,
+    /// Политика повторов при transient-ошибках апстрима.
+    ///
+    /// Один цикл на весь шлюз (SSOT): клиенты (King Orch, кодинг-харнесс,
+    /// сторонние тулы) не должны настраивать ретраи у себя. См. `proxy.rs`.
+    pub retry: RetryConfig,
     /// Поля, которых эта версия крейта не знает.
     ///
     /// Сохраняются и переписываются при следующем сохранении. Это не
@@ -165,9 +241,33 @@ impl Default for GatewayConfig {
             relays: Vec::new(),
             active_relay: None,
             combos: Vec::new(),
+            retry: RetryConfig::default(),
             extra: BTreeMap::new(),
         }
     }
+}
+
+/// Как провайдер распределяет запросы между несколькими ключами.
+///
+/// `FillFirst` — старый режим: все запросы идут в один активный ключ, пока он
+/// не откажет. Хорош для лимита токенов/квоты, где важен один прогретый
+/// prompt-cache.
+///
+/// `EqualDistribution` — для провайдеров с лимитом **запросов** (RPM): сессия
+/// (стабильный hash `X-Session-Id` или первых сообщений) прибивается к самому
+/// свободному здоровому ключу и держит его, поэтому параллельные чаты не
+/// толпятся на одном ключе, а каждый чат сохраняет свой prompt-cache.
+///
+/// В конфиге значение называется `equal_distribution`; старое имя
+/// `session_balance` принимается как алиас — файлы, сохранённые до
+/// переименования (02.12.2026), продолжают читаться.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMode {
+    #[default]
+    FillFirst,
+    #[serde(alias = "session_balance")]
+    EqualDistribution,
 }
 
 /// Один облачный провайдер с набором ключей и списком обнаруженных моделей.
@@ -207,6 +307,10 @@ pub struct ProviderConfig {
     pub relay_id: Option<String>,
     /// API-ключи с ротацией.
     pub keys: Vec<AccountKey>,
+    /// Режим распределения запросов по ключам (см. [`KeyMode`]).
+    /// Дефолт `fill_first` — старые конфиги продолжают работать как раньше.
+    #[serde(default)]
+    pub key_mode: KeyMode,
     /// Модели, обнаруженные реальным `GET /models` (не захардкожены).
     pub models: Vec<DiscoveredModel>,
     /// SSOT видимости моделей в чате — allowlist «что показывать» в списках
@@ -263,6 +367,7 @@ impl Default for ProviderConfig {
             use_relay: false,
             relay_id: None,
             keys: Vec::new(),
+            key_mode: KeyMode::FillFirst,
             models: Vec::new(),
             visible_models: Vec::new(),
             hidden_models: Vec::new(),
@@ -288,7 +393,9 @@ impl ProviderConfig {
     ///
     /// Возвращает true, если конфиг изменился.
     pub fn migrate_hidden_to_visible(&mut self) -> bool {
-        if !self.visible_models.is_empty() || self.models.is_empty() || self.hidden_models.is_empty()
+        if !self.visible_models.is_empty()
+            || self.models.is_empty()
+            || self.hidden_models.is_empty()
         {
             return false;
         }
@@ -296,12 +403,7 @@ impl ProviderConfig {
             .models
             .iter()
             .map(|m| m.id.trim().to_string())
-            .filter(|id| {
-                !self
-                    .hidden_models
-                    .iter()
-                    .any(|h| h.trim() == *id)
-            })
+            .filter(|id| !self.hidden_models.iter().any(|h| h.trim() == *id))
             .collect();
         self.hidden_models.clear();
         true
@@ -349,7 +451,9 @@ impl ProviderConfig {
     /// Ключи, готовые к использованию (включённые). Кулдаун учитывается
     /// вызывающим кодом через [`crate::keys::KeyRotation`].
     pub fn active_keys(&self) -> impl Iterator<Item = &AccountKey> {
-        self.keys.iter().filter(|k| k.is_active && !k.key.trim().is_empty())
+        self.keys
+            .iter()
+            .filter(|k| k.is_active && !k.key.trim().is_empty())
     }
 
     /// `true`, если провайдер можно использовать прямо сейчас: включён, есть
@@ -391,7 +495,12 @@ pub struct AccountKey {
 
 impl Default for AccountKey {
     fn default() -> Self {
-        Self { id: String::new(), key: String::new(), is_active: true, name: None }
+        Self {
+            id: String::new(),
+            key: String::new(),
+            is_active: true,
+            name: None,
+        }
     }
 }
 
@@ -425,7 +534,11 @@ pub struct DiscoveredModel {
 
 impl Default for DiscoveredModel {
     fn default() -> Self {
-        Self { id: String::new(), object: None, created: None }
+        Self {
+            id: String::new(),
+            object: None,
+            created: None,
+        }
     }
 }
 
@@ -447,7 +560,10 @@ pub struct ComboConfig {
 
 impl Default for ComboConfig {
     fn default() -> Self {
-        Self { name: String::new(), members: Vec::new() }
+        Self {
+            name: String::new(),
+            members: Vec::new(),
+        }
     }
 }
 
@@ -471,7 +587,11 @@ pub struct ComboMember {
 
 impl Default for ComboMember {
     fn default() -> Self {
-        Self { provider_id: String::new(), model_id: String::new(), key_ids: None }
+        Self {
+            provider_id: String::new(),
+            model_id: String::new(),
+            key_ids: None,
+        }
     }
 }
 
@@ -581,7 +701,10 @@ impl GatewayConfig {
     /// невозможно).
     pub fn effective_presets_sources(&self) -> Vec<String> {
         if self.presets_sources.is_empty() {
-            crate::presets::sources::DEFAULT_SOURCES.iter().map(|s| s.to_string()).collect()
+            crate::presets::sources::DEFAULT_SOURCES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
         } else {
             self.presets_sources.clone()
         }
@@ -627,7 +750,9 @@ impl GatewayConfig {
 
     /// Секрет релея дляHeaders `x-relay-token`: активный слот, затем legacy.
     pub fn relay_token(&self) -> Option<String> {
-        self.active_slot().and_then(|s| s.usable_secret()).or_else(|| self.vercel_relay_token.clone())
+        self.active_slot()
+            .and_then(|s| s.usable_secret())
+            .or_else(|| self.vercel_relay_token.clone())
     }
 
     /// Миграция legacy-полей релея в слоты. Идемпотентно, в памяти (файл
@@ -719,7 +844,11 @@ impl GatewayConfig {
             seen.push(&p.id);
             problems.extend(p.validate());
         }
-        if let Some(raw) = self.vercel_relay_url.as_deref().filter(|s| !trim_base_url(s).is_empty()) {
+        if let Some(raw) = self
+            .vercel_relay_url
+            .as_deref()
+            .filter(|s| !trim_base_url(s).is_empty())
+        {
             if relay_base_url(raw).is_none() {
                 problems.push(format!(
                     "vercel_relay_url «{raw}» не начинается с http:// или https:// — релей обязан быть абсолютным URL"
@@ -763,7 +892,11 @@ impl GatewayConfig {
                     problems.push(format!(
                         "релей «{}»: тип прокси должен быть socks5 или http (сейчас {})",
                         slot.id,
-                        if ptype.is_empty() { "не задан".to_string() } else { format!("«{ptype}»") }
+                        if ptype.is_empty() {
+                            "не задан".to_string()
+                        } else {
+                            format!("«{ptype}»")
+                        }
                     ));
                 }
             }
@@ -807,8 +940,17 @@ mod tests {
             is_enabled: true,
             use_relay: false,
             relay_id: None,
-            keys: vec![AccountKey { id: "k1".into(), key: "sk-1".into(), is_active: true, name: None }],
-            models: vec![DiscoveredModel { id: "m".into(), object: None, created: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "sk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: vec![DiscoveredModel {
+                id: "m".into(),
+                object: None,
+                created: None,
+            }],
             ..Default::default()
         }
     }
@@ -830,12 +972,18 @@ mod tests {
         let cfg: GatewayConfig = serde_json::from_str(raw).expect("parse");
         assert_eq!(cfg.port, 9999);
         let back = serde_json::to_value(&cfg).expect("serialize");
-        assert_eq!(back.get("something_new").and_then(|v| v.get("a")), Some(&serde_json::json!(1)));
+        assert_eq!(
+            back.get("something_new").and_then(|v| v.get("a")),
+            Some(&serde_json::json!(1))
+        );
     }
 
     #[test]
     fn trim_base_url_removes_trailing_slashes() {
-        assert_eq!(trim_base_url("https://api.groq.com/openai/v1/"), "https://api.groq.com/openai/v1");
+        assert_eq!(
+            trim_base_url("https://api.groq.com/openai/v1/"),
+            "https://api.groq.com/openai/v1"
+        );
         assert_eq!(trim_base_url("  https://x.dev///  "), "https://x.dev");
     }
 
@@ -848,7 +996,10 @@ mod tests {
             relay_base_url("https://my-relay.vercel.app"),
             Some("https://my-relay.vercel.app".to_string())
         );
-        assert_eq!(relay_base_url("http://127.0.0.1:8787///"), Some("http://127.0.0.1:8787".to_string()));
+        assert_eq!(
+            relay_base_url("http://127.0.0.1:8787///"),
+            Some("http://127.0.0.1:8787".to_string())
+        );
         assert_eq!(relay_base_url("my-relay.vercel.app"), None);
         assert_eq!(relay_base_url("   "), None);
         assert_eq!(relay_base_url(""), None);
@@ -860,7 +1011,8 @@ mod tests {
         c.vercel_relay_url = Some("my-relay.vercel.app".into());
         let p = c.validate();
         assert!(
-            p.iter().any(|m| m.contains("vercel_relay_url") && m.contains("https://")),
+            p.iter()
+                .any(|m| m.contains("vercel_relay_url") && m.contains("https://")),
             "{:?}",
             p
         );
@@ -916,7 +1068,11 @@ mod tests {
         let mut p = provider("openrouter", "https://openrouter.ai/api/v1");
         p.models = ["m1", "m2", "m3", "m4"]
             .iter()
-            .map(|id| DiscoveredModel { id: id.to_string(), object: None, created: None })
+            .map(|id| DiscoveredModel {
+                id: id.to_string(),
+                object: None,
+                created: None,
+            })
             .collect();
         p.hidden_models = vec!["m2".into(), " m4 ".into()];
         assert!(p.migrate_hidden_to_visible(), "миграция должна сработать");
@@ -930,10 +1086,17 @@ mod tests {
     #[test]
     fn migrate_hidden_to_visible_is_noop_when_already_migrated() {
         let mut p = provider("openrouter", "https://openrouter.ai/api/v1");
-        p.models = vec![DiscoveredModel { id: "m1".into(), object: None, created: None }];
+        p.models = vec![DiscoveredModel {
+            id: "m1".into(),
+            object: None,
+            created: None,
+        }];
         p.visible_models = vec!["m1".into()];
         p.hidden_models = vec!["m2".into()];
-        assert!(!p.migrate_hidden_to_visible(), "visible не пуст — уже мигрировано/новый провайдер");
+        assert!(
+            !p.migrate_hidden_to_visible(),
+            "visible не пуст — уже мигрировано/новый провайдер"
+        );
         assert_eq!(p.hidden_models, vec!["m2"], "источник не трогается");
     }
 
@@ -947,7 +1110,11 @@ mod tests {
         p.models.clear();
         p.hidden_models = vec!["m1".into(), "m2".into()];
         assert!(!p.migrate_hidden_to_visible(), "каталог пуст — отложить");
-        assert_eq!(p.hidden_models, vec!["m1", "m2"], "hidden сохраняется до refresh");
+        assert_eq!(
+            p.hidden_models,
+            vec!["m1", "m2"],
+            "hidden сохраняется до refresh"
+        );
         assert!(p.visible_models.is_empty());
     }
 
@@ -955,7 +1122,10 @@ mod tests {
     fn migrate_hidden_to_visible_is_noop_without_legacy() {
         let mut p = provider("openrouter", "https://openrouter.ai/api/v1");
         p.visible_models.clear();
-        assert!(!p.migrate_hidden_to_visible(), "нет legacy-скрытий — ничего не делать");
+        assert!(
+            !p.migrate_hidden_to_visible(),
+            "нет legacy-скрытий — ничего не делать"
+        );
     }
 
     /// 27.10.2026 — регресс: слот ищется по `kind`, а не по пустоте списка.
@@ -977,14 +1147,25 @@ mod tests {
         c.vercel_relay_url = Some("https://new-relay.vercel.app".into());
         c.vercel_relay_token = Some("tok".into());
 
-        assert!(c.migrate_relay_slots(), "миграция обязана восстановить слот");
+        assert!(
+            c.migrate_relay_slots(),
+            "миграция обязана восстановить слот"
+        );
         assert_eq!(c.relays.len(), 2);
-        let slot = c.relays.iter().find(|s| s.kind == RELAY_KIND_VERCEL).expect("vercel-слот");
+        let slot = c
+            .relays
+            .iter()
+            .find(|s| s.kind == RELAY_KIND_VERCEL)
+            .expect("vercel-слот");
         assert_eq!(slot.id, "vercel");
         assert_eq!(slot.url.as_deref(), Some("https://new-relay.vercel.app"));
         assert_eq!(slot.relay_secret.as_deref(), Some("tok"));
         // Соседний слот другого вида не тронут.
-        let cf = c.relays.iter().find(|s| s.id == "cloudflare").expect("cf-слот");
+        let cf = c
+            .relays
+            .iter()
+            .find(|s| s.id == "cloudflare")
+            .expect("cf-слот");
         assert_eq!(cf.url.as_deref(), Some("https://cf.workers.dev"));
         assert_eq!(c.active_relay.as_deref(), Some("vercel"));
         assert_eq!(c.vercel_relay_url, None);
@@ -1108,7 +1289,10 @@ mod tests {
             ..Default::default()
         });
         c.active_relay = Some("cf-main".into());
-        assert_eq!(c.relay_url().as_deref(), Some("https://cf-relay.workers.dev"));
+        assert_eq!(
+            c.relay_url().as_deref(),
+            Some("https://cf-relay.workers.dev")
+        );
         assert_eq!(c.relay_token().as_deref(), Some("cf-tok"));
         // После миграции legacy-поле стёрто (SSOT): без активного слота URL нет.
         c.active_relay = None;
@@ -1137,7 +1321,11 @@ mod tests {
             ..Default::default()
         });
         c.active_relay = Some("cf-main".into());
-        assert!(c.validate().iter().all(|m| !m.contains("релей")), "{:?}", c.validate());
+        assert!(
+            c.validate().iter().all(|m| !m.contains("релей")),
+            "{:?}",
+            c.validate()
+        );
     }
 
     #[test]
@@ -1170,7 +1358,11 @@ mod tests {
             port: Some(1080),
             ..Default::default()
         });
-        assert!(c.validate().iter().all(|m| !m.contains("релей")), "{:?}", c.validate());
+        assert!(
+            c.validate().iter().all(|m| !m.contains("релей")),
+            "{:?}",
+            c.validate()
+        );
     }
 
     #[test]
@@ -1207,14 +1399,25 @@ mod tests {
     #[test]
     fn validate_rejects_provider_with_empty_base_url() {
         let mut c = GatewayConfig::default();
-        c.providers.push(ProviderConfig { id: "groq".into(), ..Default::default() });
-        assert!(c.validate().iter().any(|m| m.contains("base_url")), "{:?}", c.validate());
+        c.providers.push(ProviderConfig {
+            id: "groq".into(),
+            ..Default::default()
+        });
+        assert!(
+            c.validate().iter().any(|m| m.contains("base_url")),
+            "{:?}",
+            c.validate()
+        );
     }
 
     // ---- Комбо-связки -------------------------------------------------------
 
     fn member(provider_id: &str, model_id: &str) -> ComboMember {
-        ComboMember { provider_id: provider_id.into(), model_id: model_id.into(), key_ids: None }
+        ComboMember {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            key_ids: None,
+        }
     }
 
     fn config_with_provider() -> GatewayConfig {
@@ -1239,14 +1442,31 @@ mod tests {
     #[test]
     fn validate_rejects_empty_and_duplicate_combo_names() {
         let mut c = config_with_provider();
-        c.combos.push(ComboConfig { name: "  ".into(), members: vec![member("groq", "m")] });
-        assert!(c.validate().iter().any(|m| m.contains("пустым именем")), "{:?}", c.validate());
+        c.combos.push(ComboConfig {
+            name: "  ".into(),
+            members: vec![member("groq", "m")],
+        });
+        assert!(
+            c.validate().iter().any(|m| m.contains("пустым именем")),
+            "{:?}",
+            c.validate()
+        );
 
         c.combos.clear();
-        c.combos.push(ComboConfig { name: "fast".into(), members: vec![member("groq", "m")] });
-        c.combos.push(ComboConfig { name: "fast".into(), members: vec![member("groq", "m")] });
+        c.combos.push(ComboConfig {
+            name: "fast".into(),
+            members: vec![member("groq", "m")],
+        });
+        c.combos.push(ComboConfig {
+            name: "fast".into(),
+            members: vec![member("groq", "m")],
+        });
         let p = c.validate();
-        assert!(p.iter().any(|m| m.contains("дубликат имени комбо")), "{:?}", p);
+        assert!(
+            p.iter().any(|m| m.contains("дубликат имени комбо")),
+            "{:?}",
+            p
+        );
     }
 
     #[test]
@@ -1254,7 +1474,10 @@ mod tests {
         // Отказ «связка пуста» структурно невозможен: конфиг без участников
         // отвергается валидацией ещё на сохранении, а не в прокси.
         let mut c = config_with_provider();
-        c.combos.push(ComboConfig { name: "fast".into(), members: Vec::new() });
+        c.combos.push(ComboConfig {
+            name: "fast".into(),
+            members: Vec::new(),
+        });
         let p = c.validate();
         assert!(p.iter().any(|m| m.contains("без участников")), "{:?}", p);
     }
@@ -1267,9 +1490,15 @@ mod tests {
             members: vec![member("ghost", "m"), member("groq", "m2")],
         });
         let p = c.validate();
-        assert!(p.iter().any(|m| m.contains("ghost") && m.contains("нет в конфиге")), "{:?}", p);
         assert!(
-            p.iter().any(|m| m.contains("m2") && m.contains("не обнаружена")),
+            p.iter()
+                .any(|m| m.contains("ghost") && m.contains("нет в конфиге")),
+            "{:?}",
+            p
+        );
+        assert!(
+            p.iter()
+                .any(|m| m.contains("m2") && m.contains("не обнаружена")),
             "{:?}",
             p
         );
@@ -1299,8 +1528,18 @@ mod tests {
         });
         let p = c.validate();
         assert!(p.iter().any(|m| m.contains("дубликат ключа")), "{:?}", p);
-        assert!(p.iter().any(|m| m.contains("ghost") && m.contains("не существует")), "{:?}", p);
-        assert!(p.iter().any(|m| m.contains("empty_keys") && m.contains("пустой список key_ids")), "{:?}", p);
+        assert!(
+            p.iter()
+                .any(|m| m.contains("ghost") && m.contains("не существует")),
+            "{:?}",
+            p
+        );
+        assert!(
+            p.iter()
+                .any(|m| m.contains("empty_keys") && m.contains("пустой список key_ids")),
+            "{:?}",
+            p
+        );
     }
 
     #[test]
@@ -1323,7 +1562,8 @@ mod tests {
     #[test]
     fn combos_field_roundtrips_and_old_configs_parse_without_it() {
         // Старый конфиг без поля combos читается с пустым списком — нулевая миграция.
-        let raw = r#"{"port":20131,"providers":[{"id":"groq","name":"G","base_url":"https://a.dev"}]}"#;
+        let raw =
+            r#"{"port":20131,"providers":[{"id":"groq","name":"G","base_url":"https://a.dev"}]}"#;
         let cfg: GatewayConfig = serde_json::from_str(raw).expect("parse");
         assert!(cfg.combos.is_empty());
 
@@ -1339,15 +1579,26 @@ mod tests {
             }],
         });
         let back: GatewayConfig =
-            serde_json::from_value(serde_json::to_value(&cfg2).expect("serialize")).expect("parse back");
+            serde_json::from_value(serde_json::to_value(&cfg2).expect("serialize"))
+                .expect("parse back");
         assert_eq!(back.combos, cfg2.combos, "комбо обязано пережить roundtrip");
     }
 
     #[test]
     fn active_keys_skips_deactivated_and_blank() {
         let mut p = provider("groq", "https://a.dev");
-        p.keys.push(AccountKey { id: "k2".into(), key: "sk-2".into(), is_active: false, name: None });
-        p.keys.push(AccountKey { id: "k3".into(), key: "   ".into(), is_active: true, name: None });
+        p.keys.push(AccountKey {
+            id: "k2".into(),
+            key: "sk-2".into(),
+            is_active: false,
+            name: None,
+        });
+        p.keys.push(AccountKey {
+            id: "k3".into(),
+            key: "   ".into(),
+            is_active: true,
+            name: None,
+        });
         let ids: Vec<&str> = p.active_keys().map(|k| k.id.as_str()).collect();
         assert_eq!(ids, vec!["k1"]);
     }
@@ -1361,7 +1612,10 @@ mod tests {
         p.is_enabled = true;
         p.models.clear();
         assert!(!p.is_routable());
-        p.models.push(DiscoveredModel { id: "m".into(), ..Default::default() });
+        p.models.push(DiscoveredModel {
+            id: "m".into(),
+            ..Default::default()
+        });
         p.keys[0].is_active = false;
         assert!(!p.is_routable());
     }
@@ -1370,10 +1624,18 @@ mod tests {
     fn oauth_provider_is_routable_without_keys_but_models_required() {
         let mut p = provider("kiro", "https://q.us-east-1.amazonaws.com");
         p.keys.clear();
-        p.auth = crate::protocol::ProviderAuth::OAuth { session_id: "s1".into() };
-        assert!(p.is_routable(), "настроенный OAuth не должен выглядеть мёртвым");
+        p.auth = crate::protocol::ProviderAuth::OAuth {
+            session_id: "s1".into(),
+        };
+        assert!(
+            p.is_routable(),
+            "настроенный OAuth не должен выглядеть мёртвым"
+        );
         p.models.clear();
-        assert!(!p.is_routable(), "без моделей маршрутизировать нечего даже по OAuth");
+        assert!(
+            !p.is_routable(),
+            "без моделей маршрутизировать нечего даже по OAuth"
+        );
     }
 
     #[test]
@@ -1381,7 +1643,9 @@ mod tests {
         let mut p = provider("kiro", "");
         p.protocol = crate::protocol::VendorProtocol::Kiro;
         p.keys.clear();
-        p.auth = crate::protocol::ProviderAuth::OAuth { session_id: "s1".into() };
+        p.auth = crate::protocol::ProviderAuth::OAuth {
+            session_id: "s1".into(),
+        };
         assert!(p.validate().is_empty(), "{:?}", p.validate());
     }
 
@@ -1389,8 +1653,14 @@ mod tests {
     fn validate_rejects_oauth_without_session_id() {
         let mut p = provider("kiro", "");
         p.protocol = crate::protocol::VendorProtocol::Kiro;
-        p.auth = crate::protocol::ProviderAuth::OAuth { session_id: "  ".into() };
-        assert!(p.validate().iter().any(|m| m.contains("session_id")), "{:?}", p.validate());
+        p.auth = crate::protocol::ProviderAuth::OAuth {
+            session_id: "  ".into(),
+        };
+        assert!(
+            p.validate().iter().any(|m| m.contains("session_id")),
+            "{:?}",
+            p.validate()
+        );
     }
 
     #[test]
@@ -1398,8 +1668,14 @@ mod tests {
         // Нулевая миграция: старые gateway.json без protocol/auth читаются как OpenAI+ApiKeys.
         let raw = r#"{"port":20131,"providers":[{"id":"groq","name":"Groq","base_url":"https://a.dev"}]}"#;
         let cfg: GatewayConfig = serde_json::from_str(raw).expect("parse");
-        assert_eq!(cfg.providers[0].protocol, crate::protocol::VendorProtocol::Openai);
-        assert_eq!(cfg.providers[0].auth, crate::protocol::ProviderAuth::ApiKeys);
+        assert_eq!(
+            cfg.providers[0].protocol,
+            crate::protocol::VendorProtocol::Openai
+        );
+        assert_eq!(
+            cfg.providers[0].auth,
+            crate::protocol::ProviderAuth::ApiKeys
+        );
     }
 
     // 23.10.26 — поле name у ключа: имена задаются при добавлении, но ждать их
@@ -1411,14 +1687,20 @@ mod tests {
         // Старый JSON: у ключа нет name — читается как None.
         let raw = r#"{"port":20131,"providers":[{"id":"g","name":"G","base_url":"https://a.dev","keys":[{"id":"k1","key":"sk-1","is_active":true}]}]}"#;
         let cfg: GatewayConfig = serde_json::from_str(raw).expect("parse");
-        assert_eq!(cfg.providers[0].keys[0].name, None, "у старых ключей имени нет");
+        assert_eq!(
+            cfg.providers[0].keys[0].name, None,
+            "у старых ключей имени нет"
+        );
 
         // Конструктор обрезает края: пробелы вокруг секрета и имени не живут.
         let named = account_key("k1".into(), "  sk-2  ".into(), Some(" mihael2 ".into()));
         assert_eq!(named.key, "sk-2");
         assert_eq!(named.name.as_deref(), Some("mihael2"));
         let blank = account_key("k2".into(), "sk-3".into(), Some("   ".into()));
-        assert_eq!(blank.name, None, "имя из одних пробелов не сохраняется как Some(\"   \")");
+        assert_eq!(
+            blank.name, None,
+            "имя из одних пробелов не сохраняется как Some(\"   \")"
+        );
 
         // Имя и секрет переживают serialize→deserialize без искажений.
         let mut p = provider("g", "https://a.dev");
@@ -1432,5 +1714,19 @@ mod tests {
             "имя ключа обязано пережить roundtrip"
         );
         assert_eq!(back.keys[0].key, "sk-2");
+    }
+
+    #[test]
+    fn key_mode_uses_equal_distribution_and_accepts_legacy_alias() {
+        assert_eq!(
+            serde_json::to_string(&KeyMode::EqualDistribution).expect("serialize"),
+            "\"equal_distribution\""
+        );
+        let fresh: KeyMode =
+            serde_json::from_str("\"equal_distribution\"").expect("новое имя читается");
+        assert_eq!(fresh, KeyMode::EqualDistribution);
+        let legacy: KeyMode =
+            serde_json::from_str("\"session_balance\"").expect("старый алиас читается");
+        assert_eq!(legacy, KeyMode::EqualDistribution);
     }
 }

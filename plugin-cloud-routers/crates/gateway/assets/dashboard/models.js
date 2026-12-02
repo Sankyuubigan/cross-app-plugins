@@ -39,6 +39,13 @@ import { refreshAll } from './app.js';
 const SAVE_DEBOUNCE_MS = 500;
 const saveTimers = new Map();
 
+// Вердикты «Проверить выбранные модели» — ТОЛЬКО в памяти страницы.
+// Вердикт — снимок состояния на момент проверки: после перезапуска шлюза или
+// смены ключа он не обязан быть правдой, поэтому на диск не пишется и при
+// перезагрузке дашборда честно исчезает.
+// providerId -> Map(model -> result из POST /api/providers/:id/models/check).
+const modelChecks = new Map();
+
 // ───────────────────────────── рендер вкладки ─────────────────────────────
 
 /** Перерисовать вкладку «Модели». Вызывается из refreshAll (app.js). */
@@ -56,6 +63,8 @@ function renderModelsList() {
     return;
   }
   list.innerHTML = ready.map(providerCard).join('');
+  // Пометки проверки переживают перерисовку: кэш в памяти, DOM — производный.
+  for (const providerId of modelChecks.keys()) applyModelMarks(providerId);
   applyModelsFilter();
 }
 
@@ -96,6 +105,7 @@ function providerCard(p) {
     `<span class="gw-id">${esc(p.id)}</span>` +
     `<span class="gw-badge${warn}" data-models-badge>${badge}</span>` +
     `<span class="gw-spacer"></span>` +
+    `<button class="gw-ghost" data-models-check="${esc(p.id)}">Проверить выбранные</button>` +
     `<button class="gw-ghost" data-models-showall="${esc(p.id)}">Показать все</button>` +
     `<button class="gw-ghost" data-models-hideall="${esc(p.id)}">Скрыть все</button>` +
     `</div>` +
@@ -218,6 +228,100 @@ async function bulkVisibility(providerId, hideAll, btn) {
   } finally { busy(btn, false); }
 }
 
+// ───────────────────── проверка доступности моделей ─────────────────────
+
+/** CSS-класс пометки по вердикту сервера. */
+function verdictClass(verdict) {
+  if (verdict === 'ok') return 'gw-model-ok';
+  if (verdict === 'failed') return 'gw-model-fail';
+  return 'gw-model-na';
+}
+
+function verdictIcon(verdict) {
+  if (verdict === 'ok') return '✓';
+  if (verdict === 'failed') return '✕';
+  return '⛔';
+}
+
+/** Тултип пометки: вердикт + статус/латентность + деталь ошибки. */
+function verdictHint(res) {
+  const parts = [];
+  if (res.verdict === 'ok') parts.push('модель отвечает на chat-запрос');
+  else if (res.verdict === 'not_chat_model') parts.push('не чат-модель (embedding/tts/whisper/image/rerank)');
+  else parts.push('модель не ответила');
+  if (res.status) parts.push(`HTTP ${res.status}`);
+  if (res.latency_ms) parts.push(`${res.latency_ms} мс`);
+  if (res.detail) parts.push(res.detail);
+  return parts.join(' · ');
+}
+
+function cachedCheck(providerId, model) {
+  const byModel = modelChecks.get(providerId);
+  return byModel ? byModel.get(model) : undefined;
+}
+
+/** Нанести пометки проверки на строки карточки (DOM — производный от кэша). */
+function applyModelMarks(providerId) {
+  const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
+  if (!card) return;
+  card.querySelectorAll('.gw-model-item').forEach((item) => {
+    item.classList.remove('gw-model-ok', 'gw-model-fail', 'gw-model-na');
+    const old = item.querySelector('.gw-model-mark');
+    if (old) old.remove();
+    const res = cachedCheck(providerId, item.dataset.model);
+    if (!res) return;
+    item.classList.add(verdictClass(res.verdict));
+    const mark = document.createElement('span');
+    mark.className = 'gw-model-mark';
+    mark.textContent = verdictIcon(res.verdict);
+    mark.title = verdictHint(res);
+    item.appendChild(mark);
+  });
+}
+
+/**
+ * «Проверить выбранные модели»: шлёт отмеченные галочками id на шлюз, который
+ * делает по одному минимальному chat-запросу на модель (последовательно).
+ *
+ * Порог подтверждения — больше 10 моделей: каждая — отдельный сетевой вызов
+ * до 20 секунд, и молчаливый запуск такого прогона выглядел бы зависанием.
+ */
+async function checkSelectedModels(providerId, btn) {
+  const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
+  if (!card) return;
+  const models = [...card.querySelectorAll('.gw-model-item input[data-model-toggle]')]
+    .filter(x => x.checked)
+    .map(x => x.dataset.model);
+  if (!models.length) {
+    toast('Отметьте модели галочками — проверяются отмеченные', 'err');
+    return;
+  }
+  if (models.length > 10 && !window.confirm(
+    `Проверить ${models.length} моделей? Каждая — отдельный chat-запрос до 20 секунд; прогон может занять несколько минут.`
+  )) return;
+  busy(btn, true);
+  try {
+    const resp = await api(
+      `/api/providers/${encodeURIComponent(providerId)}/models/check`,
+      { method: 'POST', body: JSON.stringify({ models }) },
+    );
+    const results = resp.results || [];
+    const byModel = modelChecks.get(providerId) || new Map();
+    results.forEach(r => byModel.set(r.model, r));
+    modelChecks.set(providerId, byModel);
+    applyModelMarks(providerId);
+    const ok = results.filter(r => r.verdict === 'ok').length;
+    const failed = results.filter(r => r.verdict === 'failed').length;
+    const na = results.filter(r => r.verdict === 'not_chat_model').length;
+    toast(
+      `Проверено ${results.length}: ок ${ok}, не ответили ${failed}, не для чата ${na}`,
+      failed ? 'err' : 'ok',
+    );
+  } catch (e) {
+    fail('Не удалось проверить модели', e);
+  } finally { busy(btn, false); }
+}
+
 // ─────────────────────────────── сохранение ───────────────────────────────
 
 function scheduleSave(providerId) {
@@ -308,7 +412,9 @@ export function bindModelExtras() {
     }
     const show = e.target.closest('[data-models-showall]');
     const hide = e.target.closest('[data-models-hideall]');
-    if (show) void bulkVisibility(show.dataset.modelsShowall, false, show);
+    const check = e.target.closest('[data-models-check]');
+    if (check) void checkSelectedModels(check.dataset.modelsCheck, check);
+    else if (show) void bulkVisibility(show.dataset.modelsShowall, false, show);
     else if (hide) void bulkVisibility(hide.dataset.modelsHideall, true, hide);
   });
 }

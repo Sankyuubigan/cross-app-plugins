@@ -82,7 +82,8 @@ function comboCard(c) {
 
 // ───────────────────────────── редактор связки ─────────────────────────────
 
-/** Черновик участников модалки: [{provider_id, model_id, key_ids}]. */
+/** Черновик участников модалки: [{provider_id, model_id, key_ids, filter}].
+ *  `filter` — поиск по моделям участника (в конфиг не сохраняется). */
 let draftMembers = [];
 /** Имя редактируемой связки (null — создание новой). */
 let editingName = null;
@@ -99,6 +100,7 @@ function openComboModal(name = null) {
         provider_id: m.provider_id,
         model_id: m.model_id,
         key_ids: m.key_ids ? [...m.key_ids] : null,
+        filter: '',
       }))
     : [];
   if (!draftMembers.length) draftMembers.push(blankMember());
@@ -107,13 +109,38 @@ function openComboModal(name = null) {
 }
 
 function blankMember() {
-  return { provider_id: '', model_id: '', key_ids: null };
+  return { provider_id: '', model_id: '', key_ids: null, filter: '' };
 }
 
 function closeComboModal() {
   $('#combo-modal').hidden = true;
   draftMembers = [];
   editingName = null;
+}
+
+/** Токены поиска модели: AND, как в фильтре вкладки «Модели». */
+function modelFilterTokens(filter) {
+  return String(filter || '').toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+/**
+ * `<option>` для модели участника с учётом поиска.
+ *
+ * Текущая выбранная модель остаётся в списке ВСЕГДА, даже если не совпала с
+ * фильтром: иначе `<select>` потерял бы выбор, а черновик разошёлся бы с UI.
+ */
+function modelOptionsHtml(sel, m) {
+  if (!sel) return '';
+  const tokens = modelFilterTokens(m.filter);
+  return sel.models
+    .filter(mid => {
+      if (mid === m.model_id) return true;
+      if (!tokens.length) return true;
+      const low = String(mid).toLowerCase();
+      return tokens.every(t => low.includes(t));
+    })
+    .map(mid => `<option value="${esc(mid)}"${mid === m.model_id ? ' selected' : ''}>${esc(mid)}</option>`)
+    .join('');
 }
 
 /** Перерисовать участников в модалке из черновика. */
@@ -125,10 +152,7 @@ function renderDraft() {
         `${esc(p.name)} (${esc(p.id)})</option>`)
       .join('');
     const sel = state.config.providers.find(p => p.id === m.provider_id);
-    const models = sel
-      ? sel.models.map(mid =>
-          `<option value="${esc(mid)}"${mid === m.model_id ? ' selected' : ''}>${esc(mid)}</option>`).join('')
-      : '';
+    const models = modelOptionsHtml(sel, m);
     const keys = sel
       ? sel.keys.map(k => {
           const checked = m.key_ids ? m.key_ids.includes(k.id) : false;
@@ -153,6 +177,8 @@ function renderDraft() {
       `<label class="gw-inline">модель ` +
       `<select class="gw-combo-model" data-idx="${i}"${sel ? '' : ' disabled'}>` +
       `<option value=""${m.model_id ? '' : ' selected'}>— выберите —</option>${models}</select></label>` +
+      `<input type="text" class="gw-combo-model-search" data-idx="${i}" placeholder="поиск модели"` +
+      ` value="${esc(m.filter || '')}"${sel ? '' : ' disabled'}>` +
       `<span class="gw-spacer"></span>` +
       `<button class="gw-ghost" data-move-up="${i}"${i === 0 ? ' disabled' : ''}>↑</button>` +
       `<button class="gw-ghost" data-move-down="${i}"${i === draftMembers.length - 1 ? ' disabled' : ''}>↓</button>` +
@@ -166,16 +192,41 @@ function renderDraft() {
   bindDraft();
 }
 
+/**
+ * Перестроить options ОДНОГО select модели по фильтру участника.
+ *
+ * Не вызываем `renderDraft()`: полная перерисовка уничтожила бы `<input>`
+ * поиска и сбросила фокус на каждый символ.
+ */
+function rebuildModelOptions(idx) {
+  const el = $(`#combo-members .gw-combo-model[data-idx="${idx}"]`);
+  if (!el) return;
+  const m = draftMembers[idx];
+  const sel = state.config.providers.find(p => p.id === m.provider_id);
+  el.innerHTML = `<option value=""${m.model_id ? '' : ' selected'}>— выберите —</option>` +
+    modelOptionsHtml(sel, m);
+  // Выбор сохраняем: modelOptionsHtml всегда держит текущую модель в списке.
+  el.value = m.model_id || '';
+}
+
 function bindDraft() {
   $$('#combo-members .gw-combo-prov').forEach(el => el.addEventListener('change', () => {
     const m = draftMembers[Number(el.dataset.idx)];
     m.provider_id = el.value;
     m.model_id = '';
     m.key_ids = null;
+    m.filter = '';
     renderDraft();
   }));
   $$('#combo-members .gw-combo-model').forEach(el => el.addEventListener('change', () => {
     draftMembers[Number(el.dataset.idx)].model_id = el.value;
+  }));
+  // Поиск по моделям участника: перестраиваем options на каждый ввод, фокус
+  // остаётся в поле (renderDraft не вызывается).
+  $$('#combo-members .gw-combo-model-search').forEach(el => el.addEventListener('input', () => {
+    const i = Number(el.dataset.idx);
+    draftMembers[i].filter = el.value;
+    rebuildModelOptions(i);
   }));
   $$('#combo-members .gw-combo-key').forEach(el => el.addEventListener('change', () => {
     const i = Number(el.dataset.idx);

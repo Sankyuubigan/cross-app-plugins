@@ -43,6 +43,7 @@ pub mod commands;
 pub mod mobile;
 pub mod router;
 pub mod spec;
+pub mod update_gate;
 
 pub use commands::RouterId;
 pub use router::config::{set_app_data_dir_name, set_default_install_root, set_sandbox_root};
@@ -77,7 +78,9 @@ impl<'de> Deserialize<'de> for Config {
         D: serde::Deserializer<'de>,
     {
         Ok(Option::<ConfigInner>::deserialize(deserializer)?
-            .map(|c| Config { data_dir_name: c.data_dir_name })
+            .map(|c| Config {
+                data_dir_name: c.data_dir_name,
+            })
             .unwrap_or_default())
     }
 }

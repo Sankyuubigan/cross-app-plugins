@@ -31,6 +31,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::AppHandle;
@@ -285,6 +286,33 @@ fn bundled_gateway_path(file_name: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Сколько ждём, пока Windows отпустит `.exe` после остановки процесса.
+///
+/// `stop_server` подтверждает закрытие порта, но файловый лок снимается только
+/// при полном выходе процесса: переименование сразу после возврата может упасть
+/// с sharing violation (os error 32). Ждём не «на глаз», а до 2 с с повтором.
+const BINARY_FREE_WAIT: Duration = Duration::from_secs(2);
+const RENAME_RETRY_STEP: Duration = Duration::from_millis(100);
+
+/// Sharing violation / access denied — файл ещё держит процесс.
+fn file_is_busy(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32))
+}
+
+/// Переименование с повтором: Windows держит `.exe` до полного выхода процесса.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if file_is_busy(&e) && started.elapsed() < BINARY_FREE_WAIT => {
+                std::thread::sleep(RENAME_RETRY_STEP);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Атомарная подмена бинаря — единственный путь записи файла шлюза для
 /// установки и отката.
 ///
@@ -317,7 +345,7 @@ pub(crate) fn swap_binary(
     let had_dest = dest.exists();
     if had_dest {
         let _ = fs::remove_file(&backup);
-        fs::rename(dest, &backup).map_err(|e| {
+        rename_with_retry(dest, &backup).map_err(|e| {
             format!(
                 "Не удалось освободить место под новый бинарь ({} -> {}): {}. \
                  Прежний бинарь не тронут.",
@@ -327,9 +355,9 @@ pub(crate) fn swap_binary(
             )
         })?;
     }
-    if let Err(e) = fs::rename(&staged, dest) {
+    if let Err(e) = rename_with_retry(&staged, dest) {
         let restore = if !dest.exists() && had_dest && backup.exists() {
-            fs::rename(&backup, dest).err()
+            rename_with_retry(&backup, dest).err()
         } else {
             None
         };
@@ -351,6 +379,33 @@ pub(crate) fn swap_binary(
         });
     }
     Ok(had_dest.then_some(backup))
+}
+
+/// Вернуть последний рабочий бинарь из `<файл>.bak` после неудачного старта.
+///
+/// `.bak` — копия бинаря, который работал ДО обновления. Она обновляется на
+/// каждой установке и НЕ участвует в архиве версий: цель — не история, а
+/// гарантия, что юзер не останется с мёртвым шлюзом, если новый бинарь не
+/// стартует (битый комплект, несовместимый билд).
+fn restore_last_good(
+    app: &AppHandle,
+    router_id: RouterId,
+    dir: &Path,
+    dest: &Path,
+    file_name: &str,
+    bak: &Path,
+) -> Result<String, String> {
+    log::warn!(
+        "{}: новый бинарь не запустился — возвращаем последний рабочий {}",
+        router_id,
+        bak.display()
+    );
+    swap_binary(dir, bak, dest, file_name)?;
+    let version = probe_version(dest)?;
+    let mut cfg = config::load_config(app, router_id);
+    cfg.installed_version = Some(version.clone());
+    config::save_config(app, router_id, &cfg)?;
+    Ok(version)
 }
 
 /// Сохранить уходящий бинарь в архив версий.
@@ -429,6 +484,97 @@ fn backup_data_before_rollback(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Закрыть приём и остановить шлюз, не обрывая начатые ответы.
+///
+/// Возвращает `true`, если шлюз работал до вызова: тогда его нужно поднять
+/// обратно после подмены бинаря. `Unsupported` (старая версия без `/api/drain`)
+/// не ошибка: ждать нечего, но текущие ответы при остановке оборвутся — это
+/// разовая миграция, пользователь видит текст в прогрессе.
+///
+/// Любой отказ отменяет drain: иначе шлюз навсегда отвечал бы новым клиентам
+/// `503`, хотя обновление не состоялось.
+fn drain_and_stop(
+    dir: &Path,
+    data_dir: &Path,
+    port: u16,
+    progress: &ProgressFn,
+) -> Result<bool, String> {
+    use crate::router::gateway_process::{
+        cancel_drain, drain_gateway, DrainOutcome, DRAIN_TIMEOUT,
+    };
+
+    let was_running = matches!(
+        crate::router::gateway_process::gateway_state(port, dir, data_dir),
+        crate::router::process::GatewayState::OursRunning
+    );
+    // pid запоминаем ДО остановки: `stop_server` снимает server.json, а нам
+    // нужно дождаться полного выхода процесса, иначе Windows продолжит держать
+    // файл `.exe` (файловый лок живёт до завершения процесса, а не порта).
+    let stopping_pid = config::read_server_record(data_dir)
+        .map(|r| r.pid)
+        .unwrap_or(0);
+    if was_running {
+        progress(
+            "drain",
+            0,
+            0,
+            "Обновление: закрываем приём новых запросов, ждём текущие...",
+        );
+        match drain_gateway(port, DRAIN_TIMEOUT, &mut |inflight| {
+            progress(
+                "drain",
+                0,
+                0,
+                &format!(
+                    "Обновление: ждём завершения текущих запросов ({} в работе)...",
+                    inflight
+                ),
+            );
+        }) {
+            Ok(DrainOutcome::Drained) => {}
+            Ok(DrainOutcome::Unsupported) => progress(
+                "drain",
+                0,
+                0,
+                "Шлюз старой версии не умеет ждать текущие запросы — обновление может прервать ответы",
+            ),
+            Err(e) => {
+                cancel_drain(port);
+                return Err(e);
+            }
+        }
+    }
+    if let Err(e) = crate::router::gateway_process::stop_server(dir, port, data_dir) {
+        if was_running {
+            cancel_drain(port);
+        }
+        return Err(e);
+    }
+    wait_process_exit(stopping_pid);
+    Ok(was_running)
+}
+
+/// Дождаться полного выхода процесса, чтобы Windows отпустил `.exe`.
+///
+/// Порт закрывается раньше, чем процесс исчезает; подмена файла в этот момент
+/// падает с sharing violation. Ждём до [`BINARY_FREE_WAIT`].
+fn wait_process_exit(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let started = Instant::now();
+    while crate::router::process::pid_alive(pid) && started.elapsed() < BINARY_FREE_WAIT {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if crate::router::process::pid_alive(pid) {
+        log::warn!(
+            "шлюз: pid {} жив спустя {} мс после остановки — пробуем подмену с повтором",
+            pid,
+            BINARY_FREE_WAIT.as_millis()
+        );
+    }
+}
+
 /// Установить / обновить бинарь шлюза (блокирующая; вызывать из spawn_blocking).
 pub fn install(
     app: &AppHandle,
@@ -486,47 +632,137 @@ pub fn install(
     }
 
     // Работающий процесс держит свой файл: перезапись на Windows кончилась бы
-    // sharing violation. Останавливаем ДО копирования, а не после неудачи.
-    // Неудача — честная ошибка установки: дальше был бы sharing violation,
-    // который выглядел бы чужой ошибкой копирования.
+    // sharing violation. Останавливаем ДО копирования, но «на ходу»: сначала
+    // закрыть приём и дождаться начатых ответов (drain), потом стоп.
     let cfg_now = config::load_config(app, router_id);
     let data_dir = config::router_data_dir(app, router_id);
     let file_name = gateway_binary_name(exe_file);
+    // Последний рабочий бинарь: обновляется на каждой установке. Живёт вне
+    // архива версий — он нужен не для истории, а для автоотката, если новый
+    // бинарь не стартует (юзер не должен остаться с мёртвым шлюзом).
+    let bak = dir.join(format!("{}.bak", file_name));
+    let port = cfg_now.port_or_default(router_id);
     // Версию уходящего снимаем ДО остановки: файл ещё на месте и отвечает.
     let outgoing_version = if dest.exists() {
         probe_version(&dest).ok()
     } else {
         None
     };
-    crate::router::gateway_process::stop_server(&dir, cfg_now.port_or_default(router_id), &data_dir)?;
 
-    progress("binary", 0, 0, &format!("Ищем собранный бинарь {}...", exe_file));
-    let source = find_source(exe_file)?;
-    log::info!("{}: копируем {} -> {}", router_id, source.display(), dest.display());
+    // Гейт хоста: его облачные вызовы ждут конца обновления. RAII снимает
+    // ожидание на ЛЮБОМ выходе (ошибка `?`, паника), иначе хост навсегда
+    // перестал бы отправлять запросы.
+    let _update_gate = crate::update_gate::UpdatingGuard::new();
+    let was_running = drain_and_stop(&dir, &data_dir, port, &progress)?;
 
-    let backup = swap_binary(&dir, &source, &dest, &file_name)?;
-    if let Some(backup) = backup {
-        // Прежний бинарь больше не удаляется молча: он становится первой
-        // записью архива версий (иначе откатываться было бы некуда).
-        archive_outgoing(
-            router_id,
-            &backup,
-            &file_name,
-            outgoing_version.as_deref(),
-            &data_dir,
-            "install",
+    let installed = (|| -> Result<InstalledInfo, String> {
+        progress("binary", 0, 0, &format!("Ищем собранный бинарь {}...", exe_file));
+        let source = find_source(exe_file)?;
+        log::info!("{}: копируем {} -> {}", router_id, source.display(), dest.display());
+
+        let backup = swap_binary(&dir, &source, &dest, &file_name)?;
+        if let Some(backup) = backup.as_ref() {
+            // Сначала — стабильная копия `.bak` для автоотката, потом архив:
+            // `archive_outgoing` забирает `.old` из папки установки.
+            if let Err(e) = fs::copy(backup, &bak) {
+                log::warn!(
+                    "{}: копия последнего рабочего бинаря не создана ({}): автооткат будет недоступен",
+                    router_id,
+                    e
+                );
+            }
+        }
+        if let Some(backup) = backup {
+            // Прежний бинарь больше не удаляется молча: он становится первой
+            // записью архива версий (иначе откатываться было бы некуда).
+            archive_outgoing(
+                router_id,
+                &backup,
+                &file_name,
+                outgoing_version.as_deref(),
+                &data_dir,
+                "install",
+            );
+        }
+
+        let version = probe_version(&dest)?;
+        progress("done", 0, 0, &format!("✅ {} v{} установлен", router_id, version));
+        log::info!("✅ {} v{} установлен ({})", router_id, version, dest.display());
+
+        let mut cfg = cfg_now;
+        cfg.installed_version = Some(version.clone());
+        config::save_config(app, router_id, &cfg)?;
+
+        Ok(InstalledInfo::of(version, &dir))
+    })();
+
+    let info = installed?;
+
+    if was_running {
+        // Шлюз работал до обновления — обязан продолжить: пользователь просил
+        // «обновить», а не «остановить». Старт сразу, в этом же прогоне: иначе
+        // гейт хоста ждал бы, пока кто-то не поднимет шлюз вручную.
+        let cfg_after = config::load_config(app, router_id);
+        if let Err(e) = crate::router::gateway_process::start_server(app, router_id, &cfg_after) {
+            // Новый бинарь не стартует (битый комплект, несовместимый билд):
+            // возвращаем последний рабочий из `.bak`, иначе юзер остался бы с
+            // мёртвым шлюзом и без доступа к моделям.
+            if bak.is_file() {
+                progress(
+                    "rollback",
+                    0,
+                    0,
+                    "Новая версия не запустилась — автоматически возвращаем прежнюю...",
+                );
+                return match restore_last_good(app, router_id, &dir, &dest, &file_name, &bak) {
+                    Ok(old_version) => {
+                        let cfg_rb = config::load_config(app, router_id);
+                        match crate::router::gateway_process::start_server(
+                            app, router_id, &cfg_rb,
+                        ) {
+                            Ok(_) => {
+                                progress(
+                                    "done",
+                                    0,
+                                    0,
+                                    &format!(
+                                        "⚠️ v{} не запустилась — откат на v{} выполнен, шлюз работает",
+                                        info.version, old_version
+                                    ),
+                                );
+                                Err(format!(
+                                    "Новая версия v{} не запустилась: {}. Автоматически возвращена v{} — шлюз работает.",
+                                    info.version, e, old_version
+                                ))
+                            }
+                            Err(e2) => Err(format!(
+                                "Новая версия v{} не запустилась: {}. Откат на v{} выполнен, \
+                                 но и прежняя не стартовала: {}. Запустите шлюз в панели.",
+                                info.version, e, old_version, e2
+                            )),
+                        }
+                    }
+                    Err(restore_err) => Err(format!(
+                        "Новая версия v{} не запустилась: {}. Автооткат не удался: {}. \
+                         Запустите шлюз в панели.",
+                        info.version, e, restore_err
+                    )),
+                };
+            }
+            return Err(format!(
+                "{} v{} установлен, но не запустился: {}. Запустите шлюз в панели.",
+                router_id, info.version, e
+            ));
+        }
+        progress(
+            "done",
+            0,
+            0,
+            &format!("✅ {} v{} установлен и перезапущен", router_id, info.version),
         );
     }
 
-    let version = probe_version(&dest)?;
-    progress("done", 0, 0, &format!("✅ {} v{} установлен", router_id, version));
-    log::info!("✅ {} v{} установлен ({})", router_id, version, dest.display());
-
-    let mut cfg = cfg_now;
-    cfg.installed_version = Some(version.clone());
-    config::save_config(app, router_id, &cfg)?;
-
-    Ok(InstalledInfo::of(version, &dir))
+    Ok(info)
 }
 
 /// Список версий, доступных для отката: архив + бинарь комплекта хоста.
@@ -623,6 +859,9 @@ pub fn rollback(
     let dir = config::router_dir(app, router_id);
     let dest = dir.join(&file_name);
     let data_dir = config::router_data_dir(app, router_id);
+    // Та же страховка, что у установки: если откатываемая версия не стартует,
+    // возвращаем бинарь, который работал до отката.
+    let bak = dir.join(format!("{}.bak", file_name));
     let requested = requested_content.trim();
     if requested.is_empty() {
         return Err("Не указан идентификатор версии для отката".to_string());
@@ -662,62 +901,142 @@ pub fn rollback(
     }
 
     let cfg_now = config::load_config(app, router_id);
-    crate::router::gateway_process::stop_server(&dir, cfg_now.port_or_default(router_id), &data_dir)?;
+    let port = cfg_now.port_or_default(router_id);
 
-    progress(
-        "binary",
-        0,
-        0,
-        &format!("Возвращаем версию {}...", candidate_version),
-    );
-    log::info!(
-        "{}: откат v{} -> v{}",
-        router_id,
-        outgoing_version.as_deref().unwrap_or("?"),
-        candidate_version
-    );
-    let backup = swap_binary(&dir, &candidate, &dest, &file_name)?;
-    if let Some(backup) = backup {
-        archive_outgoing(
+    // Откат — тоже подмена бинаря: гейт хоста и drain те же, что у установки.
+    // Иначе откат «на ходу» обрывал бы ответы и ронял турны хоста.
+    let _update_gate = crate::update_gate::UpdatingGuard::new();
+    let was_running = drain_and_stop(&dir, &data_dir, port, &progress)?;
+
+    let rolled_back = (|| -> Result<InstalledInfo, String> {
+        progress(
+            "binary",
+            0,
+            0,
+            &format!("Возвращаем версию {}...", candidate_version),
+        );
+        log::info!(
+            "{}: откат v{} -> v{}",
             router_id,
-            &backup,
-            &file_name,
-            outgoing_version.as_deref(),
-            &data_dir,
-            "rollback",
+            outgoing_version.as_deref().unwrap_or("?"),
+            candidate_version
+        );
+        let backup = swap_binary(&dir, &candidate, &dest, &file_name)?;
+        if let Some(backup) = backup.as_ref() {
+            if let Err(e) = fs::copy(backup, &bak) {
+                log::warn!(
+                    "{}: копия последнего рабочего бинаря не создана ({}): автооткат будет недоступен",
+                    router_id,
+                    e
+                );
+            }
+        }
+        if let Some(backup) = backup {
+            archive_outgoing(
+                router_id,
+                &backup,
+                &file_name,
+                outgoing_version.as_deref(),
+                &data_dir,
+                "rollback",
+            );
+        }
+
+        let version = probe_version(&dest)?;
+        if content_id(&version) != requested {
+            return Err(format!(
+                "После отката бинарь отвечает версией {} (содержимое {}), ожидалось {}. \
+                 Проверьте папку {}.",
+                version,
+                content_id(&version),
+                requested,
+                dir.display()
+            ));
+        }
+
+        progress(
+            "done",
+            0,
+            0,
+            &format!("✅ {} откатан на v{}", router_id, version),
+        );
+        log::info!(
+            "✅ {} откатан на v{} ({})",
+            router_id,
+            version,
+            dest.display()
+        );
+
+        let mut cfg = cfg_now;
+        cfg.installed_version = Some(version.clone());
+        config::save_config(app, router_id, &cfg)?;
+
+        Ok(InstalledInfo::of(version, &dir))
+    })();
+
+    let info = rolled_back?;
+
+    if was_running {
+        // Шлюз работал до отката — возвращаем его в работу немедленно, иначе
+        // гейт хоста ждал бы ручного запуска.
+        let cfg_after = config::load_config(app, router_id);
+        if let Err(e) = crate::router::gateway_process::start_server(app, router_id, &cfg_after) {
+            if bak.is_file() {
+                progress(
+                    "rollback",
+                    0,
+                    0,
+                    "Откатываемая версия не запустилась — возвращаем прежнюю...",
+                );
+                return match restore_last_good(app, router_id, &dir, &dest, &file_name, &bak) {
+                    Ok(restored) => {
+                        let cfg_rb = config::load_config(app, router_id);
+                        match crate::router::gateway_process::start_server(
+                            app, router_id, &cfg_rb,
+                        ) {
+                            Ok(_) => {
+                                progress(
+                                    "done",
+                                    0,
+                                    0,
+                                    &format!(
+                                        "⚠️ v{} не запустилась — возвращена v{}, шлюз работает",
+                                        info.version, restored
+                                    ),
+                                );
+                                Err(format!(
+                                    "Версия v{} не запустилась: {}. Возвращена прежняя v{} — шлюз работает.",
+                                    info.version, e, restored
+                                ))
+                            }
+                            Err(e2) => Err(format!(
+                                "Версия v{} не запустилась: {}. Возврат прежней v{} выполнен, \
+                                 но и она не стартовала: {}. Запустите шлюз в панели.",
+                                info.version, e, restored, e2
+                            )),
+                        }
+                    }
+                    Err(restore_err) => Err(format!(
+                        "Версия v{} не запустилась: {}. Возврат прежней не удался: {}. \
+                         Запустите шлюз в панели.",
+                        info.version, e, restore_err
+                    )),
+                };
+            }
+            return Err(format!(
+                "{} откатан на v{}, но не запустился: {}. Запустите шлюз в панели.",
+                router_id, info.version, e
+            ));
+        }
+        progress(
+            "done",
+            0,
+            0,
+            &format!("✅ {} откатан на v{} и перезапущен", router_id, info.version),
         );
     }
 
-    let version = probe_version(&dest)?;
-    if content_id(&version) != requested {
-        return Err(format!(
-            "После отката бинарь отвечает версией {} (содержимое {}), ожидалось {}. \
-             Проверьте папку {}.",
-            version,
-            content_id(&version),
-            requested,
-            dir.display()
-        ));
-    }
-
-    progress(
-        "done",
-        0,
-        0,
-        &format!("✅ {} откатан на v{}", router_id, version),
-    );
-    log::info!(
-        "✅ {} откатан на v{} ({})",
-        router_id,
-        version,
-        dest.display()
-    );
-
-    let mut cfg = cfg_now;
-    cfg.installed_version = Some(version.clone());
-    config::save_config(app, router_id, &cfg)?;
-
-    Ok(InstalledInfo::of(version, &dir))
+    Ok(info)
 }
 
 /// Источник для отката: архив (ключ — `content_id`) либо бинарь комплекта.
