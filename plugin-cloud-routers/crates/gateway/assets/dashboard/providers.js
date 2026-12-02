@@ -215,7 +215,7 @@ export async function refreshMetrics() {
   applyMetrics();
 }
 
-function providerCard(p) {
+function providerCard(p, isFirst, isLast) {
   const status = p.routable
     ? '<span class="gw-badge gw-ok">используется</span>'
     : (!p.is_enabled
@@ -231,10 +231,9 @@ function providerCard(p) {
 
   const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.id))).join('');
 
-  const models = p.models.length
-    ? `<div class="gw-models-list">${p.models.slice(0, 40).map(m => `<span>${esc(m)}</span>`).join('')}` +
-      (p.models.length > 40 ? `<span>…и ещё ${p.models.length - 40}</span>` : '') + `</div>`
-    : '';
+  // Полный список моделей здесь НЕ рисуется (запрос владельца 02.12.2026):
+  // он уже есть на вкладке «Модели», а в карточке провайдера достаточно
+  // счётчика «Моделей: N» ниже. Дублирование съедало высоту плашки без пользы.
 
   // Релей — селект привязки (27.10.2026): «напрямую» или конкретный слот.
   // Воркер-слоты без URL показаны заблокированными: привязывать к ним нечего,
@@ -284,6 +283,12 @@ function providerCard(p) {
     `<span class="gw-id">${esc(p.id)}</span>` +
     protocolBadge(p) +
     status +
+    `<span class="gw-move">` +
+    `<button class="gw-ghost gw-btn-move" data-provider="${esc(p.id)}" data-direction="up"` +
+    ` title="Переставить выше"${isFirst ? ' disabled' : ''}>↑</button>` +
+    `<button class="gw-ghost gw-btn-move" data-provider="${esc(p.id)}" data-direction="down"` +
+    ` title="Переставить ниже"${isLast ? ' disabled' : ''}>↓</button>` +
+    `</span>` +
     `<span class="gw-spacer"></span>` +
     `<label class="gw-inline"><input type="checkbox" class="gw-prov-toggle" data-provider="${esc(p.id)}"` +
     `${p.is_enabled ? ' checked' : ''}> включён</label>` +
@@ -295,7 +300,6 @@ function providerCard(p) {
     `<div class="gw-kv"><span>Моделей</span><b>${p.models_count}</b></div>` +
     `<div class="gw-kv"><span>Ключей</span><b>${p.keys.length} (активных ${p.keys.filter(k => k.is_active).length})</b></div>` +
     keyModeSelect +
-    models +
     `<div class="gw-row">` +
     `<button class="gw-primary gw-btn-models" data-provider="${esc(p.id)}">Обновить модели</button>` +
     `<button class="gw-ghost gw-btn-test" data-provider="${esc(p.id)}">Проверить связь</button>` +
@@ -316,7 +320,9 @@ export function renderProviders() {
       state.config.problems.map(p => `<div class="gw-hint">• ${esc(p)}</div>`).join('') + `</div>`
     : '';
   const body = state.config.providers.length
-    ? state.config.providers.map(providerCard).join('')
+    ? state.config.providers
+        .map((p, i, arr) => providerCard(p, i === 0, i === arr.length - 1))
+        .join('')
     : `<div class="gw-empty">Провайдеров пока нет.<br>` +
       `Нажмите «Добавить провайдера», выберите сервис из каталога, вставьте API-ключ ` +
       `и нажмите «Обновить модели».</div>`;
@@ -339,6 +345,7 @@ function bindProviderButtons() {
     patchProvider(el.dataset.provider, { key_mode: el.value })));
 
   $$('.gw-btn-models').forEach(el => el.addEventListener('click', () => refreshModels(el)));
+  $$('.gw-btn-move').forEach(el => el.addEventListener('click', () => void moveProvider(el)));
   $$('.gw-btn-test').forEach(el => el.addEventListener('click', () => testProvider(el)));
   $$('.gw-btn-keys-check').forEach(el => el.addEventListener('click', () => {
     // OpenRouter проверяется сразу без модалки: эндпоинт ключевой, моделей
@@ -352,6 +359,22 @@ function bindProviderButtons() {
   $$('.gw-btn-oauth-start').forEach(el => el.addEventListener('click', () => startOAuth(el)));
   $$('.gw-btn-oauth-drop').forEach(el => el.addEventListener('click', () => dropOAuth(el)));
   $$('.gw-btn-keys-add').forEach(el => el.addEventListener('click', () => openKeysModal(el.dataset.provider)));
+}
+
+/** Переставить провайдера выше/ниже. Порядок хранится в конфиге (Vec), поэтому
+ *  после ответа перечитываем конфиг целиком — локальная перестановка была бы
+ *  вторым источником правды. */
+async function moveProvider(btn) {
+  const id = btn.dataset.provider;
+  busy(btn, true);
+  try {
+    await api(`/api/providers/${encodeURIComponent(id)}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ direction: btn.dataset.direction }),
+    });
+    await refreshAll();
+  } catch (e) { fail('Не удалось переставить провайдера', e); }
+  finally { busy(btn, false); }
 }
 
 async function patchProvider(id, patch) {

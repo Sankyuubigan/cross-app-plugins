@@ -167,20 +167,53 @@ pub async fn check_models(
             continue;
         }
         if let Some(reason) = non_chat_reason(model) {
-            out.push(ModelCheckResult {
+            let result = ModelCheckResult {
                 model: model.to_string(),
                 verdict: ModelVerdict::NotChatModel,
                 status: None,
                 latency_ms: 0,
                 detail: Some(format!("{reason} — пробный чат не отправлялся")),
-            });
+            };
+            log_verdict(state, provider, &result);
+            out.push(result);
             continue;
         }
-        out.push(
-            probe_model(state, adapter.as_ref(), provider, config, &credential, model).await,
-        );
+        let result =
+            probe_model(state, adapter.as_ref(), provider, config, &credential, model).await;
+        log_verdict(state, provider, &result);
+        out.push(result);
     }
     Ok(out)
+}
+
+/// Записать вердикт проверки в журнал шлюза.
+///
+/// Успех — `info` (виден на вкладке событий, в файл не идёт), отказ — `warn`
+/// (попадает в `gateway.log` через [`crate::logbuf::EventLog`]). Без этого
+/// проверка моделей отвечала `HTTP 200` с `verdict: failed`, и причину
+/// (`invalid_request_error`, `error code: 502`) нельзя было найти в логах
+/// вообще: middleware журналирует только HTTP-ошибки admin-API, а вердикт
+/// «модель не ответила» — штатный результат проверки, не ошибка запроса.
+fn log_verdict(state: &AppState, provider: &ProviderConfig, result: &ModelCheckResult) {
+    let status = result
+        .status
+        .map(|s| format!(", HTTP {s}"))
+        .unwrap_or_default();
+    let detail = result.detail.as_deref().unwrap_or("без подробностей");
+    match result.verdict {
+        ModelVerdict::Ok => state.events().info(format!(
+            "проверка модели «{}» у провайдера «{}»: отвечает ({} мс)",
+            result.model, provider.id, result.latency_ms
+        )),
+        ModelVerdict::NotChatModel => state.events().info(format!(
+            "проверка модели «{}» у провайдера «{}»: не чат-модель — {}",
+            result.model, provider.id, detail
+        )),
+        ModelVerdict::Failed => state.events().warn(format!(
+            "проверка модели «{}» у провайдера «{}»: ОТКАЗ{}, {} мс — {}",
+            result.model, provider.id, status, result.latency_ms, detail
+        )),
+    };
 }
 
 /// Один пробный chat-запрос.
@@ -344,5 +377,36 @@ mod tests {
             r#"{"error":{"message":"unsupported request: invalid temperature"}}"#
         ));
         assert!(!body_says_not_chat("upstream overloaded"));
+    }
+
+    /// Отказ проверки обязан попадать в журнал как `warn` с моделью,
+    /// провайдером и текстом апстрима: именно этого не хватало, когда
+    /// «invalid request error» видел только пользователь в тосте.
+    #[test]
+    fn failed_verdict_is_logged_as_warn_with_detail() {
+        let dir = std::env::temp_dir().join("cr_gw_model_check_log");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        cloud_routers_core::store::save(&dir, &GatewayConfig::default()).expect("save");
+        let state = crate::app::AppState::new(&dir).expect("state");
+        let provider = ProviderConfig {
+            id: "foglare".into(),
+            ..Default::default()
+        };
+        let result = ModelCheckResult {
+            model: "some-model".into(),
+            verdict: ModelVerdict::Failed,
+            status: Some(400),
+            latency_ms: 12,
+            detail: Some("invalid_request_error: model request failed".into()),
+        };
+        log_verdict(&state, &provider, &result);
+        let events = state.events().tail(1);
+        let ev = events.first().expect("событие обязано появиться");
+        assert_eq!(ev.level, "warn", "отказ — warn (только warn/error идут в gateway.log)");
+        for needle in ["some-model", "foglare", "HTTP 400", "invalid_request_error"] {
+            assert!(ev.message.contains(needle), "в «{}» нет «{needle}»", ev.message);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -196,10 +196,13 @@ async fn chat_completions_route(
         0,
         None,
         None,
-        RouteBudget {
-            deadline: retry_deadline(&config.retry),
-            has_alternatives: false,
-        },
+        // У единственного пути нет failover: `max_total_secs` — бюджет
+        // перехода МЕЖДУ участниками связки, а не срок жизни запроса.
+        // Обрывать единственный путь по времени нельзя: клиент ждёт дольше
+        // 120 с (живой замер: 289 с), а поздний кадр `upstream_busy` должен
+        // быть пойман пробой, иначе поток уйдёт клиенту как 200 и повтор
+        // станет невозможен. Границы пути — `max_attempts` и отмена клиентом.
+        RouteBudget::sole(),
     )
     .await
     {
@@ -234,18 +237,24 @@ enum AttemptOutcome {
     MemberUnavailable(Response),
 }
 
-/// Бюджет маршрутизации **одного запроса клиента**, общий для всех участников
+/// Бюджет маршрутизации **одного запроса клиента**, общий для участников
 /// связки.
 ///
-/// Дедлайн считается от входа в запрос, а не от входа в цикл провайдера:
-/// иначе каждый участник получал бы свой полный бюджет, и связка из трёх
-/// участников растягивалась бы на три раза дольше. `max_total_secs=0`
-/// оставляет поведение без лимита только для последнего участника/одиночного
-/// провайдера — это явный выбор владельца конфига, а не дефолт.
+/// Дедлайн — это бюджет **фазы failover**, а не срок жизни запроса: он
+/// ограничивает время, которое запрос может потратить на перебор участников,
+/// пока у него есть куда перейти. У **единственного/последнего** участника
+/// переходить некуда, поэтому дедлайна у него нет вовсе: обрыв последнего
+/// пути по времени гарантировал бы отказ, хотя апстрим мог ответить чуть
+/// позже (живой случай 02.12.2026: поздний `upstream_busy` в 200-SSE и
+/// «Model request failed» у клиента). Границы единственного пути —
+/// `max_attempts` и отмена клиентом.
+///
+/// `max_total_secs=0` по-прежнему означает «без лимита» для всей связки.
 #[derive(Clone, Copy, Debug)]
 struct RouteBudget {
-    /// Абсолютный дедлайн фазы маршрутизации. Генерацию не ограничивает:
-    /// уже начатый стрим не обрывается.
+    /// Абсолютный дедлайн фазы failover. `None` — дедлайна нет (единственный
+    /// путь либо `max_total_secs=0`). Генерацию не ограничивает: уже начатый
+    /// стрим не обрывается.
     deadline: Option<Instant>,
     /// У запроса есть ещё неиспробованные участники связки. Тогда спать на
     /// текущем нельзя: исчерпание отдаётся наверх, и связка переходит дальше.
@@ -253,6 +262,14 @@ struct RouteBudget {
 }
 
 impl RouteBudget {
+    /// Бюджет единственного/последнего пути: переходить некуда, дедлайна нет.
+    fn sole() -> Self {
+        Self {
+            deadline: None,
+            has_alternatives: false,
+        }
+    }
+
     /// Сколько осталось до конца бюджета; `None` — бюджет без лимита.
     fn remaining(&self) -> Option<Duration> {
         self.deadline
@@ -270,6 +287,10 @@ impl RouteBudget {
     }
 }
 
+/// Дедлайн фазы failover связки (общий на всех её участников).
+///
+/// Считается от входа в запрос: иначе каждый участник получал бы свой полный
+/// бюджет, и связка из трёх участников растягивалась бы на три раза дольше.
 fn retry_deadline(retry: &RetryConfig) -> Option<Instant> {
     (retry.max_total_secs > 0).then(|| Instant::now() + Duration::from_secs(retry.max_total_secs))
 }
@@ -300,9 +321,11 @@ async fn route_user_combo(
             .join(" → ")
     ));
     let total = combo.members.len();
-    // Один бюджет на всю цепочку. Второй участник не должен получать новые
-    // 120 секунд после того, как первый уже потратил свои (иначе N участников =
-    // N бюджетов, и «связка» превращается в многосерийное ожидание).
+    // Один бюджет фазы failover на всю цепочку. Второй участник не должен
+    // получать новые 120 секунд после того, как первый уже потратил свои (иначе
+    // N участников = N бюджетов, и «связка» превращается в многосерийное
+    // ожидание). Последнему участнику дедлайн НЕ назначается: переходить ему
+    // некуда, и обрыв последнего пути по времени — гарантированный отказ.
     let deadline = retry_deadline(&config.retry);
     let mut last: Option<Response> = None;
     for (idx, member) in combo.members.iter().enumerate() {
@@ -355,11 +378,14 @@ async fn route_user_combo(
             0,
             None,
             None,
-            RouteBudget {
-                deadline,
+            {
                 // Пока есть неиспробованные участники, текущий не спит и не
                 // отдаёт 200 keep-alive: исход возвращается связке сразу.
-                has_alternatives: idx + 1 < total,
+                let has_alternatives = idx + 1 < total;
+                RouteBudget {
+                    deadline: if has_alternatives { deadline } else { None },
+                    has_alternatives,
+                }
             },
         )
         .await;
@@ -414,8 +440,9 @@ async fn route_user_combo(
 /// `pre_wait` — пауза, уже назначенная внешним контуром (SSE keep-alive
 /// вернул клиенту 200 и передал ожидание сюда): спим ДО первой попытки,
 /// иначе клиент получил бы поток и тишину вместо работающего backoff.
-/// `budget` — общий бюджет всего запроса клиента (дедлайн + наличие
-/// неиспробованных участников связки). Он же решает, можно ли спать.
+/// `budget` — бюджет фазы failover запроса клиента (дедлайн перехода между
+/// участниками связки + наличие неиспробованных участников). У
+/// единственного/последнего участника дедлайна нет — см. [`RouteBudget`].
 #[allow(clippy::too_many_arguments)]
 fn route_provider<'a>(
     state: &'a AppState,
@@ -561,18 +588,18 @@ async fn route_provider_inner(
     // 200 и комментарии, здесь надо реально выспаться перед первой попыткой.
     if let Some(wait) = pre_wait {
         if !wait.is_zero() {
-            // Пауза не может выйти за общий бюджет запроса: клиент уже получил
+            // Пауза не может выйти за бюджет failover: клиент уже получил
             // 200 keep-alive, и «ещё 120 секунд» сверх бюджета — это тот же
             // четырнадцатиминутный вызов, только другим путём.
             let Some(wait) = budget.clamp_wait(wait) else {
                 state.events().warn(format!(
-                    "запрос {}: бюджет {} с исчерпан до возобновления ретраев — отдаём ошибку",
+                    "запрос {}: бюджет failover {} с исчерпан до возобновления ретраев — отдаём ошибку",
                     requested_model, config.retry.max_total_secs
                 ));
                 return AttemptOutcome::Exhausted(openai_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!(
-                        "Запрос «{}» не уложился в общий бюджет {} с",
+                        "Запрос «{}» не уложился в бюджет failover {} с",
                         requested_model, config.retry.max_total_secs
                     ),
                     "request_timeout",
@@ -602,13 +629,15 @@ async fn route_provider_inner(
             ));
             break;
         }
-        // Дедлайн общий для всего запроса клиента (включая всех участников
-        // связки) и проверяется ДО выбора ключа: после исчерпания бюджета
-        // новая попытка не начинается, даже если ключ только что освободился.
+        // Дедлайн — бюджет фазы failover связки; проверяется ДО выбора ключа:
+        // после его исчерпания новая попытка участника не начинается, связка
+        // переходит к следующему. У единственного/последнего участника
+        // дедлайна нет (`deadline: None`) — его границы: `max_attempts` и
+        // отмена клиентом, а не таймер.
         if let Some(remaining) = budget.remaining() {
             if remaining.is_zero() {
                 state.events().warn(format!(
-                    "запрос {}: достигнут общий бюджет {} с — отдаём последнюю ошибку",
+                    "запрос {}: бюджет failover {} с исчерпан — отдаём последнюю ошибку",
                     requested_model, config.retry.max_total_secs
                 ));
                 break;
@@ -655,7 +684,7 @@ async fn route_provider_inner(
                 } else {
                     let Some(wait) = budget.clamp_wait(wait) else {
                         state.events().warn(format!(
-                            "запрос {}: бюджет {} с исчерпан на backoff провайдера «{}»",
+                            "запрос {}: бюджет failover {} с исчерпан на backoff провайдера «{}»",
                             requested_model, config.retry.max_total_secs, provider_id
                         ));
                         break;
@@ -833,12 +862,12 @@ async fn route_provider_inner(
                             )
                         }));
                     }
-                    // Пауза не может выйти за общий бюджет запроса: иначе
-                    // дедлайн проверялся бы только ДО сна, а сон был бы длиннее
+                    // Пауза не может выйти за бюджет failover: иначе дедлайн
+                    // проверялся бы только ДО сна, а сон был бы длиннее
                     // остатка (120 с при остатке 3 с — тот же перерасход).
                     let Some(wait) = budget.clamp_wait(wait) else {
                         state.events().warn(format!(
-                            "запрос {}: бюджет {} с исчерпан на кулдауне ключей провайдера «{}»",
+                            "запрос {}: бюджет failover {} с исчерпан на кулдауне ключей провайдера «{}»",
                             requested_model, config.retry.max_total_secs, provider_id
                         ));
                         break;
@@ -1381,6 +1410,61 @@ async fn route_provider_inner(
                                         provider_id
                                     ),
                                     "upstream_empty_response",
+                                ));
+                                continue;
+                            }
+                            // Потолок пробы, а в префиксе — только SSE-комментарии
+                            // (`: waiting for the model`, `: ping`): это ОЧЕРЕДЬ
+                            // апстрима, а не размышление модели. Thinking-модель
+                            // присылает `data:` role-чанк или молчит (пустой
+                            // префикс сюда не попадает). Поток клиенту не отдан
+                            // ни байтом — очередь считается занятостью, попытка
+                            // повторяется (эксперт 02.12.2026; живой случай
+                            // 100milionseek: busy-кадр приходит до ~160 с).
+                            if matches!(reason, crate::streamprobe::PassReason::HardCap)
+                                && prefix_is_comments_only(&prefix)
+                            {
+                                let waited = attempt_started.elapsed();
+                                state.rotation().mark_failure_for(
+                                    &provider_id,
+                                    &key_id,
+                                    FailureKind::ProviderTransient,
+                                    None,
+                                    Some(&upstream_model),
+                                );
+                                state.dump().response(
+                                    requested_model,
+                                    &provider_id,
+                                    &key_id,
+                                    final_status.as_u16(),
+                                    waited.as_millis() as u64,
+                                    false,
+                                    &prefix,
+                                    prefix.len() as u64,
+                                    true,
+                                );
+                                state.events().warn(format!(
+                                    "ключ {} провайдера «{}» ({}): апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных — считаем занятостью, пробуем следующий",
+                                    key_id,
+                                    provider_id,
+                                    route_note,
+                                    waited.as_secs(),
+                                ));
+                                observed_attempt.record_failure(
+                                    AttemptOutcomeKind::Fail,
+                                    waited.as_millis() as u64,
+                                );
+                                last = Some(upstream_busy_response(
+                                    &provider_id,
+                                    &key_id,
+                                    &crate::protocol::StreamError {
+                                        code: Some("upstream_busy".to_string()),
+                                        status: None,
+                                        message: format!(
+                                            "апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных",
+                                            waited.as_secs()
+                                        ),
+                                    },
                                 ));
                                 continue;
                             }
@@ -2180,14 +2264,20 @@ fn probe_hard_cap(retry: &RetryConfig, provider_id: &str, upstream_model: &str) 
     Duration::from_secs(secs)
 }
 
-/// Потолок пробы, ограниченный остатком бюджета запроса.
+/// Потолок пробы, ограниченный остатком бюджета **фазы failover**.
 ///
-/// `probe_hard_cap_secs=180` при `max_total_secs=120` — противоречие: проба
-/// могла ждать дольше, чем весь запрос имеет права. Вердикт эксперта Q2:
+/// `probe_hard_cap_secs=180` при `max_total_secs=120` — противоречие, но только
+/// для связки: там проба не имеет права занять всё окно, иначе следующий
+/// участник получит объедки. Вердикт эксперта Q2 (уточнён 02.12.2026):
 ///
-/// - без альтернатив — `min(cap, budget.remaining())`;
+/// - **единственный/последний участник — полный `probe_hard_cap`, без урезания
+///   остатком бюджета.** У него нет альтернативы, и поздний кадр
+///   `upstream_busy` (100milionseek держит модель в очереди до ~160 с)
+///   физически обязан быть пойман: после `HardCap` поток уходит клиенту как
+///   есть, и повтор уже невозможен — именно так родился «Model request failed»
+///   при живом механизме ретраев (живой лог 02.12.2026: проба сдалась за 37 с);
 /// - в связке — не тратим больше половины остатка и не больше 60 с, чтобы
-///   следующий участник получил реальное окно (а не объедки).
+///   следующий участник получил реальное окно.
 fn probe_cap_for_budget(
     retry: &RetryConfig,
     provider_id: &str,
@@ -2195,16 +2285,39 @@ fn probe_cap_for_budget(
     budget: RouteBudget,
 ) -> Duration {
     let base = probe_hard_cap(retry, provider_id, upstream_model);
+    if !budget.has_alternatives {
+        return base;
+    }
     let Some(left) = budget.remaining() else {
         return base;
     };
-    let cap = if budget.has_alternatives {
-        base.min(left / 2).min(Duration::from_secs(60))
-    } else {
-        base.min(left)
-    };
+    let cap = base.min(left / 2).min(Duration::from_secs(60));
     // Нулевая проба не имеет смысла; единица — минимальное реальное окно.
     cap.max(Duration::from_secs(1))
+}
+
+/// Префикс потока состоит только из SSE-комментариев (`: waiting…`, `: ping`)
+/// и не содержит ни одного `data:`-кадра.
+///
+/// Так выглядит **очередь апстрима**: 100milionseek держит модель в очереди
+/// десятки секунд, присылая только комментарии, и лишь затем — кадр ошибки
+/// или контент. Thinking-модель отличается: она присылает `data:` role-чанк
+/// либо молчит вовсе (пустой префикс сюда не попадает). Поэтому «только
+/// комментарии» — надёжный признак занятости, а не генерации.
+fn prefix_is_comments_only(prefix: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(prefix);
+    let mut saw_line = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        if line.starts_with("data:") {
+            return false;
+        }
+    }
+    saw_line
 }
 
 /// Выспаться, не забывая о клиенте: в SSE-режиме шлёт keep-alive-комментарии
@@ -2697,6 +2810,81 @@ mod tests {
             probe_hard_cap(&retry, "other", "m"),
             Duration::from_secs(180)
         );
+    }
+
+    #[test]
+    fn probe_cap_is_not_clamped_for_a_sole_participant() {
+        // Фикс 02.12.2026: у единственного/последнего участника переходить
+        // некуда — урезать пробу остатком «бюджета failover» нельзя. Живой
+        // случай: проба сдалась за 37 с при потолке 180 с, поздний busy-кадр
+        // (100milionseek приходит до ~160 с) ушёл клиенту в 200-SSE, и повтор
+        // стал невозможен («Model request failed»).
+        let retry = RetryConfig {
+            probe_hard_cap_secs: 180,
+            ..Default::default()
+        };
+        let sole_with_short_budget = RouteBudget {
+            deadline: Some(Instant::now() + Duration::from_secs(37)),
+            has_alternatives: false,
+        };
+        assert_eq!(
+            probe_cap_for_budget(&retry, "100milionseek", "m", sole_with_short_budget),
+            Duration::from_secs(180),
+            "проба единственного пути обязана использовать полный потолок"
+        );
+        let sole_expired = RouteBudget {
+            deadline: Some(Instant::now() - Duration::from_millis(1)),
+            has_alternatives: false,
+        };
+        assert_eq!(
+            probe_cap_for_budget(&retry, "p", "m", sole_expired),
+            Duration::from_secs(180),
+            "исчерпанный бюджет failover не режет пробу последнего пути"
+        );
+    }
+
+    #[test]
+    fn probe_cap_in_combo_is_bounded_by_half_the_budget() {
+        // В связке потолок пробы не должен съедать окно следующего участника:
+        // min(cap, remaining/2, 60).
+        let retry = RetryConfig {
+            probe_hard_cap_secs: 180,
+            ..Default::default()
+        };
+        let combo = RouteBudget {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            has_alternatives: true,
+        };
+        let cap = probe_cap_for_budget(&retry, "p", "m", combo);
+        assert!(
+            cap >= Duration::from_secs(28) && cap <= Duration::from_secs(31),
+            "min(180, 60/2, 60) ≈ 30 с: {cap:?}"
+        );
+        let generous = RouteBudget {
+            deadline: Some(Instant::now() + Duration::from_secs(3600)),
+            has_alternatives: true,
+        };
+        assert_eq!(
+            probe_cap_for_budget(&retry, "p", "m", generous),
+            Duration::from_secs(60),
+            "потолок пробы в связке — 60 с"
+        );
+    }
+
+    #[test]
+    fn comments_only_prefix_is_queue_not_generation() {
+        // Очередь 100milionseek: десятки секунд только комментарии.
+        assert!(prefix_is_comments_only(
+            b": waiting for the model\n\n: ping\n\n"
+        ));
+        // Первый содержательный кадр — уже генерация, даже если после него
+        // поток «задумался».
+        assert!(!prefix_is_comments_only(
+            b": waiting for the model\n\ndata: {\"choices\":[]}\n\n"
+        ));
+        // Пустой префикс — молчащая thinking-модель; очередь тут не доказана.
+        assert!(!prefix_is_comments_only(b""));
+        assert!(!prefix_is_comments_only(b"\n\n   \n"));
     }
 
     #[tokio::test]

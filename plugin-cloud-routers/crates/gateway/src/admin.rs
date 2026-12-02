@@ -751,6 +751,66 @@ async fn patch_provider(
     Ok(Json(provider_dto(&state, &updated)))
 }
 
+/// Направление перестановки провайдера в списке дашборда.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MoveDirection {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Deserialize)]
+struct MoveProvider {
+    direction: MoveDirection,
+}
+
+/// Переставить провайдера выше/ниже в порядке карточек.
+///
+/// Порядок `Vec<ProviderConfig>` — **единственный** источник правды: отдельного
+/// поля `order` нет, иначе два порядка разъезжались бы (дашборд рисует по Vec,
+/// а маршрутизация/`/v1/models` — по нему же). Крайние позиции — осознанный
+/// no-op: кнопка в UI заблокирована, но API остаётся идемпотентным (двойной
+/// клик/ретрай не ломает порядок и не пишет ложную ошибку).
+async fn move_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<MoveProvider>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_provider(&state, &id)?;
+    let mut moved = false;
+    let ids = state
+        .update_config(|c| {
+            if let Some(idx) = c.providers.iter().position(|p| p.id == id) {
+                let target = match req.direction {
+                    MoveDirection::Up => idx.checked_sub(1),
+                    MoveDirection::Down => (idx + 1 < c.providers.len()).then_some(idx + 1),
+                };
+                if let Some(target) = target {
+                    c.providers.swap(idx, target);
+                    moved = true;
+                }
+            }
+            Ok(c.providers.iter().map(|p| p.id.clone()).collect::<Vec<_>>())
+        })
+        .map_err(internal)?;
+    // Провайдер исчез между проверкой и записью (параллельное удаление):
+    // честный 404, а не «переставили» с неизменённым конфигом.
+    if !ids.iter().any(|x| x == &id) {
+        return Err(not_found(format!("Провайдер «{}» не найден", id)));
+    }
+    if moved {
+        let dir = match req.direction {
+            MoveDirection::Up => "выше",
+            MoveDirection::Down => "ниже",
+        };
+        state
+            .events()
+            .info(format!("провайдер «{}» перемещён {}", id, dir));
+        notify_host(&state, "providers-reordered");
+    }
+    Ok(Json(serde_json::json!({ "ids": ids })))
+}
+
 async fn delete_provider(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     require_provider(&state, &id)?;
     // Связки, ссылающиеся на удаляемого провайдера, остаются в конфиге — но
@@ -2434,6 +2494,7 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         .route("/api/config/reload", axum::routing::post(reload_config))
         .route("/api/providers", axum::routing::post(add_provider))
         .route("/api/providers/:id", axum::routing::patch(patch_provider).delete(delete_provider))
+        .route("/api/providers/:id/move", axum::routing::post(move_provider))
         .route("/api/providers/:id/keys", axum::routing::post(add_keys))
         .route(
             "/api/providers/:id/keys/:key_id",
@@ -4227,6 +4288,88 @@ mod tests {
 
         let probe = crate::relay::probe_relay(&state).await.expect("probe");
         assert!(!probe.reachable, "HTML без отпечатков — не наш воркер: {probe:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Перестановка провайдеров: порядок карточек = порядок `Vec` в конфиге.
+    /// Полный маршрут (не только хендлер): up/down меняет порядок и файл на
+    /// диске, крайние позиции — no-op, неизвестный id — 404.
+    #[tokio::test]
+    async fn move_provider_reorders_and_persists() {
+        let dir = tmp("move_provider");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        for id in ["a", "b", "c"] {
+            cfg.providers.push(ProviderConfig {
+                id: id.into(),
+                name: id.to_uppercase(),
+                base_url: "https://upstream.example/v1".into(),
+                ..Default::default()
+            });
+        }
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        let app = crate::server::build(state);
+
+        let call = |id: &str, body: &'static str| {
+            let app = app.clone();
+            let id = id.to_string();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri(format!("/api/providers/{id}/move"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .expect("req"),
+                )
+                .await
+                .expect("response")
+            }
+        };
+
+        // b вверх: b, a, c — и в ответе, и в файле.
+        let r = call("b", r#"{"direction":"up"}"#).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["ids"], serde_json::json!(["b", "a", "c"]));
+        let saved: Vec<String> = core_store::load(&dir)
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(saved, ["b", "a", "c"], "порядок обязан сохраниться на диск");
+
+        // b уже первый: up — no-op без ошибки.
+        let r2 = call("b", r#"{"direction":"up"}"#).await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            core_store::load(&dir)
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+
+        // c уже последний: down — no-op.
+        let r3 = call("c", r#"{"direction":"down"}"#).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        // Неизвестный провайдер — честный 404, конфиг не меняется.
+        let r4 = call("zzz", r#"{"direction":"up"}"#).await;
+        assert_eq!(r4.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            core_store::load(&dir)
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -74,6 +74,12 @@ function visibleSet(p) {
   return new Set(p.visible_models || []);
 }
 
+/** Свёрнутые карточки вкладки «Модели»: id провайдеров, у которых скрыт список.
+ *  Состояние живёт в памяти страницы (как и вердикты проверки): переживает
+ *  перерисовку innerHTML, но не перезагрузку дашборда — это выбор вида, а не
+ *  настройка конфигурации. */
+const collapsedCards = new Set();
+
 /** Карточка провайдера: шапка с бейджем «N из M в чате» + сетка чекбоксов. */
 function providerCard(p) {
   const chosen = visibleSet(p);
@@ -86,6 +92,7 @@ function providerCard(p) {
   // namespace (server.rs) токенизирует класс-литералы по пробелам, голое слово
   // `total` внутри атрибута — ложный «нарушитель gw-».
   const warn = shown === total ? '' : ' gw-warn';
+  const collapsed = collapsedCards.has(p.id);
   const items = p.models.map((m) => {
     // Комбо-id — то, чем модель зовётся снаружи: `{provider_id}/{model_id}`.
     // Та же строка уже показана в шапке карточки («В чате как»), поэтому в
@@ -104,15 +111,39 @@ function providerCard(p) {
     `<span class="gw-name">${esc(p.name)}</span>` +
     `<span class="gw-id">${esc(p.id)}</span>` +
     `<span class="gw-badge${warn}" data-models-badge>${badge}</span>` +
+    `<button class="gw-ghost" data-models-fold="${esc(p.id)}"` +
+    ` title="Свернуть или развернуть список моделей">${collapsed ? '▸ Развернуть' : '▾ Свернуть'}</button>` +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost" data-models-check="${esc(p.id)}">Проверить выбранные</button>` +
     `<button class="gw-ghost" data-models-showall="${esc(p.id)}">Показать все</button>` +
     `<button class="gw-ghost" data-models-hideall="${esc(p.id)}">Скрыть все</button>` +
     `</div>` +
+    `<div class="gw-model-body"${collapsed ? ' hidden' : ''}>` +
     `<div class="gw-kv"><span>В чате как</span><b class="gw-mono">${esc(p.id)}/&lt;модель&gt;</b></div>` +
     `<div class="gw-model-items">${items}</div>` +
+    `<div class="gw-model-check-report" data-model-check-report hidden></div>` +
+    `</div>` +
     `</div>`
   );
+}
+
+/** Показать/скрыть список моделей карточки. `collapsed=false` временно
+ *  разворачивает без изменения выбора пользователя (режим поиска). */
+function renderFold(card, collapsed) {
+  const body = card.querySelector('.gw-model-body');
+  if (body) body.hidden = collapsed;
+  const btn = card.querySelector('[data-models-fold]');
+  if (btn) {
+    btn.textContent = collapsed ? '▸ Развернуть' : '▾ Свернуть';
+  }
+}
+
+/** Клик по «Свернуть/Развернуть»: переключает состояние и перерисовывает. */
+function toggleModelsFold(providerId) {
+  if (collapsedCards.has(providerId)) collapsedCards.delete(providerId);
+  else collapsedCards.add(providerId);
+  const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
+  if (card) renderFold(card, collapsedCards.has(providerId));
 }
 
 // ─────────────────────────────── поиск ───────────────────────────────
@@ -147,6 +178,10 @@ function applyModelsFilter() {
       if (hit) { inCard += 1; }
     });
     card.hidden = tokens.length ? inCard === 0 : false;
+    // Поиск обязан показывать совпадения даже в свёрнутой карточке: временно
+    // разворачиваем, не меняя выбор пользователя; пустой запрос возвращает
+    // сохранённое состояние.
+    renderFold(card, tokens.length ? false : collapsedCards.has(card.dataset.modelsProvider));
     shown += inCard;
   });
   hint.textContent = tokens.length
@@ -277,6 +312,23 @@ function applyModelMarks(providerId) {
     mark.title = verdictHint(res);
     item.appendChild(mark);
   });
+  renderCheckReport(card, providerId);
+}
+
+/** Причины отказов проверки — видимым текстом под списком, не только в
+ *  тултипе каждой пометки. Строится из кэша вердиктов, поэтому переживает
+ *  перерисовку карточки. */
+function renderCheckReport(card, providerId) {
+  const box = card.querySelector('[data-model-check-report]');
+  if (!box) return;
+  const bad = [...card.querySelectorAll('.gw-model-item')]
+    .map(item => cachedCheck(providerId, item.dataset.model))
+    .filter(r => r && r.verdict !== 'ok');
+  box.hidden = !bad.length;
+  box.innerHTML = bad.map(r =>
+    `<div class="gw-hint">${r.verdict === 'failed' ? '✕' : '⛔'} ` +
+    `<b>${esc(r.model)}</b>: ${esc(verdictHint(r))}</div>`
+  ).join('');
 }
 
 /**
@@ -413,7 +465,9 @@ export function bindModelExtras() {
     const show = e.target.closest('[data-models-showall]');
     const hide = e.target.closest('[data-models-hideall]');
     const check = e.target.closest('[data-models-check]');
-    if (check) void checkSelectedModels(check.dataset.modelsCheck, check);
+    const fold = e.target.closest('[data-models-fold]');
+    if (fold) toggleModelsFold(fold.dataset.modelsFold);
+    else if (check) void checkSelectedModels(check.dataset.modelsCheck, check);
     else if (show) void bulkVisibility(show.dataset.modelsShowall, false, show);
     else if (hide) void bulkVisibility(hide.dataset.modelsHideall, true, hide);
   });

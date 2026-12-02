@@ -993,25 +993,88 @@ async fn user_combo_stream_fails_over_instead_of_keepalive_on_cooling_member() {
 }
 
 #[tokio::test]
-async fn single_provider_stops_retrying_at_total_budget_deadline() {
-    // `max_total_secs` — бюджет всего запроса, а не подсказка: пауза не может
-    // выйти за остаток. Раньше дедлайн проверялся только ДО сна, поэтому при
-    // остатке 1 с шлюз спокойно спал 15–120 с.
-    let (base, mock) = start_mock(MockBehavior::error(
-        500,
-        r#"{"error":{"message":"boom","type":"api_error"}}"#,
-    ))
-    .await;
+async fn combo_failover_phase_is_bounded_by_deadline() {
+    // `max_total_secs` остаётся бюджетом ФАЗЫ FAILOVER: пока у запроса есть
+    // неиспробованный участник, перебор ключей текущего обязан уложиться в
+    // дедлайн, иначе несколько медленных участников дали бы N бюджетов.
+    // Последний участник дедлайна не имеет (фикс 02.12.2026) — он получает
+    // запрос уже после исчерпания окна первого.
+    let mut fail = MockBehavior::error(
+        429,
+        r#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#,
+    );
+    fail.chat_delay_ms = 400;
+    let (base_a, mock_a) = start_mock(fail).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![
+            key("ka1", "sk-a1", true),
+            key("ka2", "sk-a2", true),
+            key("ka3", "sk-a3", true),
+            key("ka4", "sk-a4", true),
+            key("ka5", "sk-a5", true),
+        ],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    // Одна попытка из `state_combo` — для этого теста мало: нужен перебор
+    // ключей первого участника до дедлайна.
+    state
+        .update_config(|cfg| {
+            cfg.retry.max_attempts = 20;
+            cfg.retry.max_total_secs = 1;
+            Ok(())
+        })
+        .expect("retry config");
+
+    let r = post_chat(state, serde_json::json!({"model":"fast","messages":[]})).await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock_b.chat_count(), 1, "второй участник получил запрос");
+    // 3–4 вызова по 400 мс: дедлайн 1 с обрывает перебор ключей первого
+    // участника; без дедлайна было бы 5.
+    let a_calls = mock_a.chat_count();
+    assert!(
+        (3..=4).contains(&a_calls),
+        "дедлайн обязан ограничить фазу failover первого участника: {a_calls} вызовов"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_provider_retries_past_failover_deadline_until_attempt_limit() {
+    // Фикс 02.12.2026: `max_total_secs` — бюджет ФАЗЫ FAILOVER связки, а не
+    // срок жизни единственного пути. Живой случай: бюджет обрывал ретраи на
+    // попытке 6/20, хотя клиент (ZCode) ждёт ≥289 с; обрыв единственного пути
+    // по таймеру — гарантированный отказ при живом механизме повторов.
+    //
+    // 429 (лимит ключа) выбран вместо 500: у 5xx после двух отказов включается
+    // provider-backoff, и тест спал бы 15-секундный кулдаун. Мок задерживает
+    // каждый ответ на 450 мс: 4 попытки ≈ 1.8 с — заведомо больше бюджета 1 с.
+    // Старая семантика обрывалась на 3-м вызове, новая исчерпывает
+    // `max_attempts`.
+    let mut fail = MockBehavior::error(
+        429,
+        r#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#,
+    );
+    fail.chat_delay_ms = 450;
+    let (base, mock) = start_mock(fail).await;
     let (state, dir) = state_for_retry(
         &base,
-        vec![key("k1", "sk-1", true)],
+        vec![
+            key("k1", "sk-1", true),
+            key("k2", "sk-2", true),
+            key("k3", "sk-3", true),
+            key("k4", "sk-4", true),
+        ],
         RetryConfig {
-            max_attempts: 20,
-            base_delay_ms: 400,
-            max_delay_ms: 400,
+            max_attempts: 4,
+            base_delay_ms: 10,
+            max_delay_ms: 10,
             jitter_percent: 0,
-            // Секунда бюджета против 15-секундного кулдауна ключа: без
-            // ограничения сна тест длился бы дольше всех остальных вместе.
             max_total_secs: 1,
             probe_hard_cap_secs: 5,
             ..Default::default()
@@ -1022,19 +1085,15 @@ async fn single_provider_stops_retrying_at_total_budget_deadline() {
     let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
     let elapsed = started.elapsed();
 
-    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        elapsed >= std::time::Duration::from_millis(900),
-        "бюджет должен быть израсходован, а не оборван сразу: {elapsed:?}"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(4),
-        "сон обязан ограничиваться остатком бюджета (кулдаун 15 с): {elapsed:?}"
-    );
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         mock.chat_count(),
-        1,
-        "после первого отказа ключ в кулдауне — новых HTTP-вызовов быть не должно"
+        4,
+        "единственный путь ограничен max_attempts, а не таймером: {elapsed:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1500),
+        "4 попытки по 450 мс обязаны занять больше секунды бюджета: {elapsed:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1589,6 +1648,149 @@ async fn busy_inside_stream_fails_over_to_next_key() {
         2,
         "должны были попробоваться оба ключа: {auths:?}"
     );
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// «Занято», но кадр busy приходит ПОЗДНО: как очередь 100milionseek —
+/// сначала десятки секунд `: waiting for the model`, и только потом ошибка.
+///
+/// Мок режет тело по 48 байт с задержкой 100 мс на чанк: 20 комментариев
+/// (560 байт ≈ 12 чанков) дают ~1.2 с до кадра-ошибки.
+fn late_busy_sse_behavior() -> MockBehavior {
+    let mut body = String::new();
+    for _ in 0..20 {
+        body.push_str(": waiting for the model\n\n");
+    }
+    body.push_str(
+        "data: {\"error\":{\"message\":\"The service is busy right now.\",\"type\":\"server_error\",\"code\":\"upstream_busy\"}}\n\n",
+    );
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_chunk_delay_ms: 100,
+        chat_body: body.into_bytes(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+/// Чистая очередь: только SSE-комментарии, ни одного `data:`-кадра.
+/// Так апстрим держит модель в очереди, пока не освободится слот.
+fn queue_only_sse_behavior() -> MockBehavior {
+    let mut body = String::new();
+    for _ in 0..20 {
+        body.push_str(": waiting for the model\n\n");
+    }
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_chunk_delay_ms: 100,
+        chat_body: body.into_bytes(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn queue_only_prefix_at_hard_cap_is_retried_as_busy() {
+    // Вердикт эксперта 02.12.2026: если к потолку пробы в префиксе ТОЛЬКО
+    // SSE-комментарии (`: waiting for the model`) и ни одного `data:`-кадра,
+    // это очередь апстрима, а не размышление модели. Поток клиенту ещё не
+    // отдан — очередь считается занятостью, и попытка повторяется.
+    // Thinking-модель присылает `data:` role-чанк или молчит (пустой префикс
+    // под правило не попадает).
+    let (base, mock) = start_mock_with(ok_sse_behavior(), queue_only_sse_behavior(), 1).await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        RetryConfig {
+            max_attempts: 3,
+            base_delay_ms: 10,
+            max_delay_ms: 10,
+            jitter_percent: 0,
+            max_total_secs: 1,
+            probe_hard_cap_secs: 1,
+            ..Default::default()
+        },
+    );
+
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\""),
+        "клиент должен получить поток второго ключа: {text}"
+    );
+    assert!(
+        !text.contains("waiting for the model"),
+        "комментарии очереди не должны уйти клиенту: {text}"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        2,
+        "первый ключ — очередь без данных, второй — успех"
+    );
+    let auths = mock.auths();
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn late_busy_frame_is_retried_instead_of_forwarded_for_sole_provider() {
+    // Регресс живой жалобы 02.12.2026 (ZCode «Model request failed»,
+    // TraceID hydrate-trace). Очередь 100milionseek присылает busy-кадр
+    // позже «разумного» потолка, и пока потолок пробы урезался остатком
+    // бюджета (живой лог: сдалась за 37 с), поток уходил клиенту как 200 —
+    // повтор становился невозможен. Теперь единственный путь пробует до
+    // полного `probe_hard_cap` и повторяет другим ключом.
+    //
+    // `max_total_secs=1` намеренно меньше времени до busy-кадра (~1.2 с):
+    // старая семантика сдалась бы по бюджету и отдала поток как есть.
+    let (base, mock) = start_mock_with(ok_sse_behavior(), late_busy_sse_behavior(), 1).await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        RetryConfig {
+            max_attempts: 3,
+            base_delay_ms: 10,
+            max_delay_ms: 10,
+            jitter_percent: 0,
+            max_total_secs: 1,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\""),
+        "клиент должен получить поток второго ключа: {text}"
+    );
+    assert!(
+        !text.contains("upstream_busy"),
+        "поздний busy-кадр не должен уйти клиенту: {text}"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        2,
+        "первый ключ — поздний busy, второй — успех"
+    );
+    let auths = mock.auths();
     assert_eq!(auths[0], "Bearer sk-1");
     assert_eq!(auths[1], "Bearer sk-2");
     let _ = std::fs::remove_dir_all(&dir);

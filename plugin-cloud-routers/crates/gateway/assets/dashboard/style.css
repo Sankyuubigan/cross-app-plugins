@@ -174,6 +174,13 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-card-head .gw-name { font-weight: 600; font-size: 14px; }
 .gw-card-head .gw-id { color: var(--muted); font-family: var(--mono); font-size: 12px; }
 .gw-card-head .gw-spacer { flex: 1; }
+/* Перестановка провайдеров: компактная пара ↑/↓ в шапке. */
+.gw-move { display: inline-flex; gap: 2px; }
+.gw-move button { padding: 2px 7px; line-height: 1.2; }
+/* Свёрнутая карточка вкладки «Модели»: скрыт только список моделей. */
+.gw-model-body[hidden] { display: none; }
+/* Причины отказов проверки моделей — видимым текстом, не только в тултипе. */
+.gw-model-check-report { display: grid; gap: 4px; margin-top: 8px; }
 
 .gw-badge {
   display: inline-block;
@@ -249,15 +256,6 @@ textarea { font-family: var(--mono); resize: vertical; }
   font-family: var(--mono);
   font-size: 11px;
   word-break: break-word;
-}
-
-.gw-models-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-.gw-models-list span {
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: var(--bg-hover);
-  font-family: var(--mono);
-  font-size: 11px;
 }
 
 /* ── Выбор моделей проверки ключей (gw-check-models) ────────────────── */
