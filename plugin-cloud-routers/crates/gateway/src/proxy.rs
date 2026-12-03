@@ -52,6 +52,21 @@ use crate::metrics::AttemptOutcomeKind;
 /// запрос молча нельзя — клиент получил бы внятную ошибку вместо работы.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Сколько раз повторить ту же модель после `404 model_unavailable`, когда
+/// другого участника у запроса нет.
+///
+/// Для обычного провайдера 404 — «модели нет», повтор бесполезен. Но
+/// мета-роутеры (foglare) отвечают 404, когда их внутренний выбор бэкенда не
+/// нашёл живой апстрим: это транзиентное состояние. Живой замер 04.12.2026,
+/// 8 одинаковых запросов подряд: 4×200, 2×404, 1×502, 1×400 — то есть повтор
+/// поднимает шанс с ~50% до ~88% при двух повторах. Ключ при этом не
+/// наказывается: 404 — не его вина.
+const MODEL_UNAVAILABLE_RETRIES: u32 = 2;
+
+/// Пауза перед повтором после `model_unavailable`: даёт мета-роутеру выбрать
+/// другой бэкенд, не превращая отказ в busy-loop.
+const MODEL_UNAVAILABLE_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
 /// Тело ошибки в формате OpenAI API.
 ///
 /// Формат обязателен: IDE (Cursor, Cline, Roo) парсят тело ошибки и показывают
@@ -120,11 +135,7 @@ pub async fn chat_completions(
 }
 
 /// Маршрутизация запроса без учёта drain-состояния (см. [`chat_completions`]).
-async fn chat_completions_route(
-    state: AppState,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes) -> Response {
     let payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -579,6 +590,10 @@ async fn route_provider_inner(
     // `provider_until` больше нет — ошибка одного запроса не блокирует другие).
     let mut provider_transient_streak: u32 = 0;
     let mut provider_backoff: Option<std::time::Instant> = None;
+    // Повторы одной и той же модели после `model_unavailable` (см.
+    // `MODEL_UNAVAILABLE_RETRIES`). Счётчик локальный: следующий запрос клиента
+    // начинает с нуля и не наследует чужие отказы.
+    let mut model_unavailable_retries: u32 = 0;
     // Ожидание, отсчитанное ПЕРЕД текущей попыткой. Попадает в запись метрики:
     // без него провайдер, пять раз поспавший по 60 с, выглядел бы быстрым —
     // ретраи сделали бы его скорость бесплатной.
@@ -1091,9 +1106,15 @@ async fn route_provider_inner(
                         !c.is_empty() && detail.to_lowercase().contains(&c.to_lowercase())
                     });
                 // Модель недоступна у этого провайдера: запрос валиден, ключ
-                // жив, другие ключи получат тот же 404. Ждать и перебирать
-                // нечего — участник связки исчерпан сразу, без кулдаунов и
-                // без растущей серии провалов ключа.
+                // жив, другие ключи получат тот же 404 — их не перебираем.
+                //
+                // Но 404 не всегда постоянен: у мета-роутеров (foglare) это
+                // «сейчас не нашёл живой бэкенд». Живой замер 04.12.2026:
+                // 8 одинаковых запросов подряд — 4×200, 2×404, 1×502, 1×400.
+                // Поэтому у одиночного/последнего участника (альтернативы
+                // нет) повторяем ту же модель пару раз с короткой паузой.
+                // В связке с альтернативами повтор не нужен: следующий
+                // участник ответит быстрее, чем три таймаута foglare.
                 if kind == FailureKind::ModelUnavailable {
                     observed_attempt.record_failure(
                         AttemptOutcomeKind::ModelUnavailable,
@@ -1110,21 +1131,50 @@ async fn route_provider_inner(
                         detail.len() as u64,
                         true,
                     );
+                    let response =
+                        upstream_error_response(status, &provider_id, &key_id, &detail, kind);
+                    if !budget.has_alternatives
+                        && model_unavailable_retries < MODEL_UNAVAILABLE_RETRIES
+                        && attempts_used < max_attempts
+                    {
+                        model_unavailable_retries += 1;
+                        state.events().warn(format!(
+                            "ключ {} провайдера «{}» ({}): модель «{}» недоступна (HTTP {}) — временный отказ роутера, повтор {}/{}",
+                            key_id,
+                            provider_id,
+                            route_note,
+                            upstream_model,
+                            status.as_u16(),
+                            model_unavailable_retries,
+                            MODEL_UNAVAILABLE_RETRIES
+                        ));
+                        if !sleep_with_notify(
+                            MODEL_UNAVAILABLE_RETRY_PAUSE,
+                            wait_notify.as_ref(),
+                            attempts_used,
+                            max_attempts,
+                        )
+                        .await
+                        {
+                            return AttemptOutcome::Exhausted(cancelled_response(requested_model));
+                        }
+                        last = Some(response);
+                        continue;
+                    }
                     state.events().warn(format!(
-                        "ключ {} провайдера «{}» ({}): модель «{}» недоступна (HTTP {}) — участник исчерпан, ключ не виноват",
+                        "ключ {} провайдера «{}» ({}): модель «{}» недоступна (HTTP {}) — участник исчерпан{}, ключ не виноват",
                         key_id,
                         provider_id,
                         route_note,
                         upstream_model,
-                        status.as_u16()
+                        status.as_u16(),
+                        if model_unavailable_retries > 0 {
+                            format!(" после {} повторов", model_unavailable_retries)
+                        } else {
+                            String::new()
+                        }
                     ));
-                    return AttemptOutcome::MemberUnavailable(upstream_error_response(
-                        status,
-                        &provider_id,
-                        &key_id,
-                        &detail,
-                        kind,
-                    ));
+                    return AttemptOutcome::MemberUnavailable(response);
                 }
                 // Ошибка запроса: другой ключ даст тот же ответ — сразу клиенту.
                 if kind == FailureKind::BadRequest {
@@ -1287,10 +1337,8 @@ async fn route_provider_inner(
                     FailureKind::KeyDead | FailureKind::KeyExhausted => AttemptOutcomeKind::KeyFail,
                     _ => AttemptOutcomeKind::Fail,
                 };
-                observed_attempt.record_failure(
-                    outcome,
-                    attempt_started.elapsed().as_millis() as u64,
-                );
+                observed_attempt
+                    .record_failure(outcome, attempt_started.elapsed().as_millis() as u64);
 
                 // Наружу: для «занято» — 429 независимо от того, пришёл отказ
                 // статусом или кадром в потоке (клиент должен видеть один и тот
@@ -1488,10 +1536,10 @@ async fn route_provider_inner(
                             let observed_stream = observed_attempt
                                 .clone()
                                 .with_inspectable(true)
-                                .with_initial_ttft(matches!(
-                                    reason,
-                                    crate::streamprobe::PassReason::Content
-                                ).then(|| attempt_started.elapsed().as_millis() as u64));
+                                .with_initial_ttft(
+                                    matches!(reason, crate::streamprobe::PassReason::Content)
+                                        .then(|| attempt_started.elapsed().as_millis() as u64),
+                                );
                             build_stream_passthrough(
                                 final_status,
                                 content_type,
@@ -1715,11 +1763,9 @@ async fn build_passthrough_response(
             None => Box::pin(stream),
         };
         let body = match dump {
-            Some(ctx) => Body::from_stream(crate::bodydump::TeeBody::new(
-                stream,
-                status.as_u16(),
-                ctx,
-            )),
+            Some(ctx) => {
+                Body::from_stream(crate::bodydump::TeeBody::new(stream, status.as_u16(), ctx))
+            }
             None => Body::from_stream(stream),
         };
         let response = Response::builder()
@@ -1942,6 +1988,7 @@ where
         Some(ctx) => Box::pin(ctx.observer(stream)),
         None => Box::pin(stream),
     };
+    let inspectable = matches!(rewriter, Some(_));
     let stream: std::pin::Pin<
         Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>,
     > = match rewriter {
@@ -1949,6 +1996,17 @@ where
             stream, protocol, busy_extra,
         )),
         None => stream,
+    };
+    // Reasoning-only guard — ПОСЛЕ рерайтера: он должен видеть поток в том
+    // виде, в каком он уйдёт клиенту (подменённые кадры ошибок уже содержат
+    // `error`, и вторую ошибку guard не добавит). Только SSE-потоки: путь
+    // неинспектируемых протоколов (Kiro) сюда не попадает.
+    let stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>,
+    > = if inspectable {
+        Box::pin(crate::streamguard::ReasoningOnlyGuard::new(stream))
+    } else {
+        stream
     };
     let body = match dump {
         Some(ctx) => Body::from_stream(crate::bodydump::TeeBody::new(stream, status.as_u16(), ctx)),
@@ -2541,14 +2599,34 @@ pub async fn fetch_provider_models(
 /// `pub(crate)`: диагностическая проверка моделей (`crate::model_check`)
 /// использует тот же резолв секрета — OAuth-рефреш и выбор ключа не должны
 /// существовать во второй копии.
-pub(crate) async fn credential_for(state: &AppState, provider: &ProviderConfig) -> Result<String, String> {
+pub(crate) async fn credential_for(
+    state: &AppState,
+    provider: &ProviderConfig,
+) -> Result<String, String> {
+    Ok(credential_with_label(state, provider).await?.0)
+}
+
+/// Секрет и его человекочитаемая метка (id/имя ключа или id OAuth-сессии).
+///
+/// Метка нужна диагностике стабильности (`crate::provider_stability`): в отчёт
+/// можно показать, каким ключом шёл замер, не печатая сам секрет.
+pub(crate) async fn credential_with_label(
+    state: &AppState,
+    provider: &ProviderConfig,
+) -> Result<(String, String), String> {
     use cloud_routers_core::protocol::ProviderAuth;
     match &provider.auth {
-        ProviderAuth::ApiKeys => provider
-            .active_keys()
-            .map(|k| k.key.clone())
-            .next()
-            .ok_or_else(|| format!("У провайдера «{}» нет включённых ключей", provider.id)),
+        ProviderAuth::ApiKeys => {
+            let key = provider
+                .active_keys()
+                .next()
+                .ok_or_else(|| format!("У провайдера «{}» нет включённых ключей", provider.id))?;
+            let label = match &key.name {
+                Some(name) => format!("ключ «{}» ({name})", key.id),
+                None => format!("ключ «{}»", key.id),
+            };
+            Ok((key.key.clone(), label))
+        }
         ProviderAuth::OAuth { session_id } => {
             // Проактивный рефреш до истечения: токен, умирающий во время
             // запроса, — та же ложь, что и протухший заранее.
@@ -2568,7 +2646,10 @@ pub(crate) async fn credential_for(state: &AppState, provider: &ProviderConfig) 
                     provider.id
                 ));
             }
-            Ok(s.access_token.clone())
+            Ok((
+                s.access_token.clone(),
+                format!("OAuth-сессия «{session_id}»"),
+            ))
         }
     }
 }
@@ -2785,7 +2866,10 @@ mod tests {
             unlimited.clamp_wait(Duration::from_secs(5)),
             Some(Duration::from_secs(5))
         );
-        assert!(retry_deadline(&RetryConfig::default()).is_some(), "дефолт теперь ограничен");
+        assert!(
+            retry_deadline(&RetryConfig::default()).is_some(),
+            "дефолт теперь ограничен"
+        );
     }
 
     #[test]

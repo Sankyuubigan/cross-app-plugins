@@ -588,6 +588,7 @@ async fn add_provider(State(state): State<AppState>, Json(body): Json<NewProvide
         visible_models: Vec::new(),
         hidden_models: Vec::new(),
         busy_error_codes: Vec::new(),
+        health_url: None,
     };
 
     let key_count = provider.keys.len();
@@ -2465,15 +2466,124 @@ async fn check_provider_models(
         .provider(&id)
         .cloned()
         .ok_or_else(|| not_found(format!("Провайдер «{}» не найден", id)))?;
+    // Наличие каталога — для UI (кнопка «Проверить все»): один бесплатный
+    // запрос, кэш на 10 минут, поэтому проверять можно на каждом рендере.
+    let catalog_available = crate::provider_health::catalog(&state, &provider)
+        .await
+        .is_some();
     let results = crate::model_check::check_models(&state, &provider, &config, &models)
         .await
         .map_err(bad_request)?;
     Ok(Json(serde_json::json!({
         "provider": provider.id,
         "count": results.len(),
+        "catalog_available": catalog_available,
         "results": results,
     })))
 }
+
+/// «Проверить все модели (каталог)»: статусы всех известных моделей провайдера
+/// по его health-каталогу, без единой синтетической пробы.
+///
+/// `400` — у провайдера нет каталога: тогда честный путь — «Проверить
+/// выбранные» (проба). Ответ не кэшируется на клиенте: каталог обновляется.
+async fn check_all_provider_models(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let provider = state
+        .config()
+        .provider(&id)
+        .cloned()
+        .ok_or_else(|| not_found(format!("Провайдер «{}» не найден", id)))?;
+    let results = crate::model_check::check_all_catalog(&state, &provider)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(serde_json::json!({
+        "provider": provider.id,
+        "count": results.len(),
+        "catalog_available": true,
+        "results": results,
+    })))
+}
+/// Тело «Стабильность»: модель и необязательные параметры серии.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StabilityBody {
+    model: String,
+    requests: Option<u32>,
+    pause_ms: Option<u64>,
+    timeout_secs: Option<u64>,
+    max_tokens: Option<u32>,
+}
+
+/// «Стабильность»: серия одинаковых запросов к одной модели.
+///
+/// Отличие от `models/check`: там ОДИН запрос и вердикт «жива сейчас», здесь —
+/// N запросов **в обход внутренних ретраев шлюза** и ответ на вопрос «лечится
+/// ли ошибка следующей попыткой». Синхронно: UI показывает «проверяем…», ответ
+/// приходит по завершении серии (обычные модели — секунды; общий бюджет 120 с
+/// защищает от зависшего апстрима).
+///
+/// Секреты не покидают шлюз: в отчёте только id/имя ключа или id OAuth-сессии.
+async fn stability_provider_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<crate::provider_stability::StabilityReport>> {
+    if body.is_empty() {
+        return Err(bad_request(
+            "тело запроса — ожидается JSON {\"model\": \"…\"}",
+        ));
+    }
+    let parsed: StabilityBody = serde_json::from_slice(&body).map_err(|e| {
+        bad_request(format!(
+            "тело запроса — ожидается JSON {{\"model\": \"…\"}}: {e}"
+        ))
+    })?;
+    let model = parsed.model.trim().to_string();
+    if model.is_empty() {
+        return Err(bad_request("не задана модель"));
+    }
+    if state.config().provider(&id).is_none() {
+        return Err(not_found(format!("Провайдер «{id}» не найден")));
+    }
+
+    let mut params = crate::provider_stability::StabilityParams::default();
+    if let Some(v) = parsed.requests {
+        params.requests = v;
+    }
+    if let Some(v) = parsed.pause_ms {
+        params.pause_ms = v;
+    }
+    if let Some(v) = parsed.timeout_secs {
+        params.timeout_secs = v;
+    }
+    if let Some(v) = parsed.max_tokens {
+        params.max_tokens = v;
+    }
+    // Границы API жёстче консольных: синхронный HTTP-запрос не должен висеть
+    // минутами из-за опечатки в теле.
+    if !(2..=20).contains(&params.requests) {
+        return Err(bad_request("requests: от 2 до 20"));
+    }
+    if !(5..=120).contains(&params.timeout_secs) {
+        return Err(bad_request("timeout_secs: от 5 до 120"));
+    }
+    if params.pause_ms > 10_000 {
+        return Err(bad_request("pause_ms: не больше 10000"));
+    }
+    if !(1..=4096).contains(&params.max_tokens) {
+        return Err(bad_request("max_tokens: от 1 до 4096"));
+    }
+    params.total_budget_secs = Some(120);
+
+    let report = crate::provider_stability::run_series(&state, &id, &model, &params, None)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(report))
+}
+
 /// Собрать все маршруты управления (используется в [`crate::server`]).
 ///
 /// Единый механизм «админ-отказ в журнале» (23.10.2026): middleware ниже ловит
@@ -2510,6 +2620,14 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         )
         .route("/api/providers/:id/models/refresh", axum::routing::post(refresh_models))
         .route("/api/providers/:id/models/check", axum::routing::post(check_provider_models))
+        .route(
+            "/api/providers/:id/models/check-all",
+            axum::routing::post(check_all_provider_models),
+        )
+        .route(
+            "/api/providers/:id/models/stability",
+            axum::routing::post(stability_provider_model),
+        )
         .route("/api/providers/:id/test", axum::routing::post(test_provider))
         .route("/api/providers/:id/oauth/start", axum::routing::post(oauth_start))
         .route("/api/providers/:id/oauth/poll", axum::routing::post(oauth_poll))

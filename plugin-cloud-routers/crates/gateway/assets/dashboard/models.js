@@ -46,6 +46,14 @@ const saveTimers = new Map();
 // providerId -> Map(model -> result из POST /api/providers/:id/models/check).
 const modelChecks = new Map();
 
+// Параметры кнопки ⚡ «Стабильность»: короткая серия одинаковых запросов.
+// Лимиты API (admin.rs): requests 2..=20, timeout 5..=120, общий бюджет 120 с.
+const STABILITY_UI_PARAMS = { requests: 8, pause_ms: 1000, timeout_secs: 30, max_tokens: 8 };
+
+// Номер прогона на провайдера: повторный клик по другой модели перебивает
+// панель, и опоздавший ответ первого прогона не должен её затирать.
+const stabilitySeq = new Map();
+
 // ───────────────────────────── рендер вкладки ─────────────────────────────
 
 /** Перерисовать вкладку «Модели». Вызывается из refreshAll (app.js). */
@@ -102,6 +110,8 @@ function providerCard(p) {
       `<label class="gw-inline gw-model-item" data-model="${esc(m)}">` +
       `<input type="checkbox" data-model-toggle data-provider="${esc(p.id)}" data-model="${esc(m)}"${chosen.has(m) ? ' checked' : ''}>` +
       `<span data-model-copy="${esc(combo)}" title="${esc(combo)} — клик, чтобы скопировать">${esc(m)}</span>` +
+      `<button type="button" class="gw-ghost gw-model-stab" data-stability-provider="${esc(p.id)}" data-stability-model="${esc(m)}"` +
+      ` title="Стабильность: серия из 8 запросов — покажет, лечится ли ошибка повтором. Ключ не раскрывается">⚡</button>` +
       `</label>`
     );
   }).join('');
@@ -115,10 +125,13 @@ function providerCard(p) {
     ` title="Свернуть или развернуть список моделей">${collapsed ? '▸ Развернуть' : '▾ Свернуть'}</button>` +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost" data-models-check="${esc(p.id)}">Проверить выбранные</button>` +
+    `<button class="gw-ghost" data-models-checkall="${esc(p.id)}"` +
+    ` title="Статусы ВСЕХ моделей провайдера из его health-каталога (uptime, p50) — без синтетических запросов">Проверить все (каталог)</button>` +
     `<button class="gw-ghost" data-models-showall="${esc(p.id)}">Показать все</button>` +
     `<button class="gw-ghost" data-models-hideall="${esc(p.id)}">Скрыть все</button>` +
     `</div>` +
     `<div class="gw-model-body"${collapsed ? ' hidden' : ''}>` +
+    `<div class="gw-stability" data-model-stability-report hidden></div>` +
     `<div class="gw-kv"><span>В чате как</span><b class="gw-mono">${esc(p.id)}/&lt;модель&gt;</b></div>` +
     `<div class="gw-model-items">${items}</div>` +
     `<div class="gw-model-check-report" data-model-check-report hidden></div>` +
@@ -154,7 +167,12 @@ function toggleModelsFold(providerId) {
  *  подстрока не встречается в «gemini-2.5-flash» — ни одна модель не
  *  находилась (репорт юзера 08.11.26). Карточка провайдера скрывается целиком,
  *  если ни одна модель не совпала; без запроса — счётчик «N моделей у M
- *  провайдеров». */
+ *  провайдеров».
+ *
+ *  Фильтр живости (25.11.2026): третье измерение поверх поиска — «Все / Живые /
+ *  Мёртвые» по вердиктам проверки. Смысл — после «Проверить все» на провайдере
+ *  с 199 моделями увидеть список для комбо, а не листать всё. Модели без
+ *  вердикта при «Живых»/«Мёртвых» скрываются: о них ничего не известно. */
 function applyModelsFilter() {
   const input = $('#models-search');
   const hint = $('#models-hint');
@@ -162,6 +180,8 @@ function applyModelsFilter() {
   // Слова запроса — независимые требования: «gemini flash» = есть «gemini» И
   // есть «flash». Пустой запрос → tokens = [] → every = истина (все видны).
   const tokens = (input.value || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const health = $('#models-health-filter');
+  const healthMode = health ? health.value : 'all';
   const cards = $$('#models-list .gw-card[data-models-provider]');
   if (!cards.length) { hint.textContent = ''; return; }
   let shown = 0;
@@ -173,18 +193,24 @@ function applyModelsFilter() {
     card.querySelectorAll('.gw-model-item').forEach((item) => {
       total += 1;
       const hay = `${item.dataset.model} ${provHay}`.toLowerCase();
-      const hit = tokens.every(t => hay.includes(t));
+      let hit = tokens.every(t => hay.includes(t));
+      if (hit && healthMode !== 'all') {
+        const res = cachedCheck(card.dataset.modelsProvider, item.dataset.model);
+        if (!res) hit = false;
+        else if (healthMode === 'alive') hit = isAliveVerdict(res.verdict);
+        else if (healthMode === 'dead') hit = isDeadVerdict(res.verdict);
+      }
       item.classList.toggle('gw-filter-hidden', !hit);
       if (hit) { inCard += 1; }
     });
-    card.hidden = tokens.length ? inCard === 0 : false;
+    card.hidden = (tokens.length || healthMode !== 'all') ? inCard === 0 : false;
     // Поиск обязан показывать совпадения даже в свёрнутой карточке: временно
     // разворачиваем, не меняя выбор пользователя; пустой запрос возвращает
     // сохранённое состояние.
-    renderFold(card, tokens.length ? false : collapsedCards.has(card.dataset.modelsProvider));
+    renderFold(card, (tokens.length || healthMode !== 'all') ? false : collapsedCards.has(card.dataset.modelsProvider));
     shown += inCard;
   });
-  hint.textContent = tokens.length
+  hint.textContent = (tokens.length || healthMode !== 'all')
     ? `показано ${shown} из ${total}`
     : `${total} ${plural(total, 'модель', 'модели', 'моделей')} у ${cards.length} провайдеров`;
 }
@@ -268,26 +294,64 @@ async function bulkVisibility(providerId, hideAll, btn) {
 /** CSS-класс пометки по вердикту сервера. */
 function verdictClass(verdict) {
   if (verdict === 'ok') return 'gw-model-ok';
-  if (verdict === 'failed') return 'gw-model-fail';
-  return 'gw-model-na';
+  if (verdict === 'degraded' || verdict === 'rate_limited') return 'gw-model-warn';
+  if (verdict === 'not_chat_model' || verdict === 'unknown') return 'gw-model-na';
+  return 'gw-model-dead';
 }
 
+/** Значок вердикта. Мёртвые модели — череп (крестик пользователю не нравится). */
 function verdictIcon(verdict) {
   if (verdict === 'ok') return '✓';
-  if (verdict === 'failed') return '✕';
-  return '⛔';
+  if (verdict === 'degraded') return '⚠';
+  if (verdict === 'rate_limited') return '⏳';
+  if (verdict === 'timeout') return '⏱';
+  if (verdict === 'not_chat_model') return '⚙';
+  if (verdict === 'unknown') return '?';
+  if (verdict === 'auth_error') return '⛔';
+  // unavailable / upstream_error / bad_request — модель не работает.
+  return '💀';
+}
+
+/** Человеческий вердикт — тот же, что в журнале шлюза. */
+function verdictLabel(verdict) {
+  switch (verdict) {
+    case 'ok': return 'работает';
+    case 'degraded': return 'нестабильна — ретраи помогают';
+    case 'unavailable': return 'мертва';
+    case 'upstream_error': return 'бэкенд упал';
+    case 'timeout': return 'таймаут — очередь';
+    case 'auth_error': return 'нет доступа (ключ)';
+    case 'rate_limited': return 'лимит — ретраи помогают';
+    case 'bad_request': return 'провайдер отклонил запрос';
+    case 'not_chat_model': return 'не чат-модель';
+    default: return 'статус неизвестен';
+  }
 }
 
 /** Тултип пометки: вердикт + статус/латентность + деталь ошибки. */
 function verdictHint(res) {
-  const parts = [];
-  if (res.verdict === 'ok') parts.push('модель отвечает на chat-запрос');
-  else if (res.verdict === 'not_chat_model') parts.push('не чат-модель (embedding/tts/whisper/image/rerank)');
-  else parts.push('модель не ответила');
+  const parts = [verdictLabel(res.verdict)];
+  if (res.source === 'catalog') parts.push('из health-каталога провайдера');
+  else if (res.source === 'probe') parts.push('живая проба');
+  if (res.uptime_24h !== undefined && res.uptime_24h !== null) {
+    parts.push(`uptime 24ч ${Math.round(res.uptime_24h * 100)}%`);
+  }
+  if (res.latency_p50_ms) parts.push(`p50 ${(res.latency_p50_ms / 1000).toFixed(1)} с`);
+  if (res.best_provider) parts.push(`лучший бэкенд: ${res.best_provider}`);
   if (res.status) parts.push(`HTTP ${res.status}`);
   if (res.latency_ms) parts.push(`${res.latency_ms} мс`);
   if (res.detail) parts.push(res.detail);
   return parts.join(' · ');
+}
+
+/** Модель «жива» для фильтра: работает или лечится ретраями. */
+function isAliveVerdict(verdict) {
+  return verdict === 'ok' || verdict === 'degraded' || verdict === 'rate_limited';
+}
+
+/** Модель «мертва» для фильтра: провайдер не отдаёт её вовсе / бэкенд упал. */
+function isDeadVerdict(verdict) {
+  return verdict === 'unavailable' || verdict === 'upstream_error' || verdict === 'bad_request';
 }
 
 function cachedCheck(providerId, model) {
@@ -300,7 +364,7 @@ function applyModelMarks(providerId) {
   const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
   if (!card) return;
   card.querySelectorAll('.gw-model-item').forEach((item) => {
-    item.classList.remove('gw-model-ok', 'gw-model-fail', 'gw-model-na');
+    item.classList.remove('gw-model-ok', 'gw-model-warn', 'gw-model-na', 'gw-model-dead');
     const old = item.querySelector('.gw-model-mark');
     if (old) old.remove();
     const res = cachedCheck(providerId, item.dataset.model);
@@ -315,6 +379,63 @@ function applyModelMarks(providerId) {
   renderCheckReport(card, providerId);
 }
 
+/** Сводка проверки НАД списком: сколько живых, нестабильных, мёртвых.
+ *  Именно она отвечает на вопрос «что вообще брать в комбо».
+ *
+ *  Место — до сетки чекбоксов, а не после: у foglare 199 моделей, и сводка под
+ *  списком оставалась за пределами экрана — после клика «Проверить все»
+ *  пользователь не видел результата.
+ *
+ *  Два числа: по моделям «в чате» (`visible_models` — то, что реально доступно
+ *  чату/IDE) и по всему каталогу провайдера. Без первого разделения сводка
+ *  «Проверено 199: живы 51» не отвечала на главный вопрос — «а из моих шести
+ *  сколько живых». */
+function renderCheckSummary(providerId) {
+  const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
+  if (!card) return;
+  let box = card.querySelector('[data-model-check-summary]');
+  const byModel = modelChecks.get(providerId);
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'gw-model-check-summary gw-hint';
+    box.dataset.modelCheckSummary = '';
+    const body = card.querySelector('.gw-model-body');
+    if (!body) return;
+    const items = body.querySelector('.gw-model-items');
+    body.insertBefore(box, items || body.firstChild);
+  }
+  if (!byModel || !byModel.size) {
+    box.hidden = true;
+    return;
+  }
+  const all = [...byModel.values()];
+  const alive = all.filter(r => isAliveVerdict(r.verdict)).length;
+  const dead = all.filter(r => isDeadVerdict(r.verdict)).length;
+  const rest = all.length - alive - dead;
+  const p = state.config.providers.find(x => x.id === providerId);
+  const chosen = new Set((p && p.visible_models) || []);
+  const inChat = all.filter(r => chosen.has(r.model));
+  const names = (rows) => rows.map(r => r.model).join(', ') || 'нет';
+  let text = '';
+  if (inChat.length) {
+    const chatAlive = inChat.filter(r => isAliveVerdict(r.verdict));
+    const chatShaky = chatAlive.filter(
+      r => r.verdict === 'degraded' || r.verdict === 'rate_limited',
+    );
+    const chatDead = inChat.filter(r => isDeadVerdict(r.verdict));
+    text =
+      `В чате ${inChat.length}: живы ${chatAlive.length}` +
+      (chatShaky.length ? ` (нестабильны ${chatShaky.length})` : '') +
+      ` · мертвы ${chatDead.length}`;
+    text += chatDead.length ? ` — мёртвые: ${names(chatDead)}` : ` — ${names(chatAlive)}`;
+    text += ' · ';
+  }
+  text += `каталог ${all.length}: живы ${alive}, мертвы ${dead}` +
+    (rest ? `, без вердикта ${rest}` : '');
+  box.hidden = false;
+  box.textContent = text;
+}
+
 /** Причины отказов проверки — видимым текстом под списком, не только в
  *  тултипе каждой пометки. Строится из кэша вердиктов, поэтому переживает
  *  перерисовку карточки. */
@@ -326,17 +447,19 @@ function renderCheckReport(card, providerId) {
     .filter(r => r && r.verdict !== 'ok');
   box.hidden = !bad.length;
   box.innerHTML = bad.map(r =>
-    `<div class="gw-hint">${r.verdict === 'failed' ? '✕' : '⛔'} ` +
+    `<div class="gw-hint">${verdictIcon(r.verdict)} ` +
     `<b>${esc(r.model)}</b>: ${esc(verdictHint(r))}</div>`
   ).join('');
+  renderCheckSummary(providerId);
 }
 
 /**
  * «Проверить выбранные модели»: шлёт отмеченные галочками id на шлюз, который
- * делает по одному минимальному chat-запросу на модель (последовательно).
+ * берёт вердикт из health-каталога провайдера (если он есть), иначе делает
+ * минимальный streaming chat-запрос на каждую модель.
  *
- * Порог подтверждения — больше 10 моделей: каждая — отдельный сетевой вызов
- * до 20 секунд, и молчаливый запуск такого прогона выглядел бы зависанием.
+ * Порог подтверждения — больше 10 моделей: проба идёт последовательно, и
+ * молчаливый запуск такого прогона выглядел бы зависанием.
  */
 async function checkSelectedModels(providerId, btn) {
   const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
@@ -349,7 +472,7 @@ async function checkSelectedModels(providerId, btn) {
     return;
   }
   if (models.length > 10 && !window.confirm(
-    `Проверить ${models.length} моделей? Каждая — отдельный chat-запрос до 20 секунд; прогон может занять несколько минут.`
+    `Проверить ${models.length} моделей? Каждая — отдельный chat-запрос до 60 секунд; прогон может занять несколько минут.`
   )) return;
   busy(btn, true);
   try {
@@ -357,21 +480,172 @@ async function checkSelectedModels(providerId, btn) {
       `/api/providers/${encodeURIComponent(providerId)}/models/check`,
       { method: 'POST', body: JSON.stringify({ models }) },
     );
-    const results = resp.results || [];
-    const byModel = modelChecks.get(providerId) || new Map();
-    results.forEach(r => byModel.set(r.model, r));
-    modelChecks.set(providerId, byModel);
-    applyModelMarks(providerId);
-    const ok = results.filter(r => r.verdict === 'ok').length;
-    const failed = results.filter(r => r.verdict === 'failed').length;
-    const na = results.filter(r => r.verdict === 'not_chat_model').length;
-    toast(
-      `Проверено ${results.length}: ок ${ok}, не ответили ${failed}, не для чата ${na}`,
-      failed ? 'err' : 'ok',
-    );
+    applyCheckResults(providerId, resp.results || []);
+    toastCheckSummary(providerId);
   } catch (e) {
     fail('Не удалось проверить модели', e);
   } finally { busy(btn, false); }
+}
+
+/**
+ * «Проверить все (каталог)»: один запрос — статусы всех моделей провайдера из
+ * его health-каталога. У провайдера без каталога шлюз отвечает 400 с
+ * объяснением — показываем его текстом, а не «ошибкой сети».
+ */
+async function checkAllModels(providerId, btn) {
+  busy(btn, true);
+  try {
+    const resp = await api(
+      `/api/providers/${encodeURIComponent(providerId)}/models/check-all`,
+      { method: 'POST' },
+    );
+    applyCheckResults(providerId, resp.results || []);
+    toastCheckSummary(providerId);
+  } catch (e) {
+    fail('Не удалось проверить все модели', e);
+  } finally { busy(btn, false); }
+}
+
+/** Положить результаты в кэш и обновить пометки/сводку. */
+function applyCheckResults(providerId, results) {
+  const byModel = modelChecks.get(providerId) || new Map();
+  results.forEach(r => byModel.set(r.model, r));
+  modelChecks.set(providerId, byModel);
+  applyModelMarks(providerId);
+  applyModelsFilter();
+}
+
+/** Тост по сводке: «сколько живых/мёртвых» — сначала про модели «в чате»
+ *  (это то, что реально доступно IDE), затем про весь каталог. */
+function toastCheckSummary(providerId) {
+  const all = [...((modelChecks.get(providerId) || new Map()).values())];
+  const p = state.config.providers.find(x => x.id === providerId);
+  const chosen = new Set((p && p.visible_models) || []);
+  const inChat = all.filter(r => chosen.has(r.model));
+  const chatAlive = inChat.filter(r => isAliveVerdict(r.verdict)).length;
+  const chatDead = inChat.filter(r => isDeadVerdict(r.verdict)).length;
+  const alive = all.filter(r => isAliveVerdict(r.verdict)).length;
+  const dead = all.filter(r => isDeadVerdict(r.verdict)).length;
+  const chatPart = inChat.length
+    ? `В чате ${inChat.length}: живы ${chatAlive}, мертвы ${chatDead}`
+    : `Живы ${alive}, мертвы ${dead}`;
+  toast(`${chatPart} · каталог ${all.length}: живы ${alive}, мертвы ${dead}`, chatDead ? 'err' : 'ok');
+}
+
+// ───────────────────────── стабильность модели (⚡) ─────────────────────────
+
+/** Серия одинаковых запросов к одной модели (POST /models/stability).
+ *
+ *  Отвечает на вопрос, который не виден по одной пробе: лечится ли отказ
+ *  СЛЕДУЮЩЕЙ попыткой — то есть стоит ли добавлять этот код ошибки в ретраи
+ *  шлюза. Секрет ключа не покидает шлюз: в отчёте только id/имя ключа. */
+async function checkStability(providerId, model, btn) {
+  const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
+  if (!card) return;
+  const panel = card.querySelector('[data-model-stability-report]');
+  if (!panel) return;
+  const seq = (stabilitySeq.get(providerId) || 0) + 1;
+  stabilitySeq.set(providerId, seq);
+  const current = () => stabilitySeq.get(providerId) === seq;
+  // Панель — наверху карточки, а не под строкой: у foglare 199 моделей, и
+  // отчёт под кликом остался бы за пределами экрана (та же причина, что у
+  // сводки «Проверить все»).
+  panel.hidden = false;
+  panel.innerHTML =
+    `<div class="gw-hint">⚡ Проверяем стабильность <b>${esc(model)}</b> — ` +
+    `до ${STABILITY_UI_PARAMS.requests} запросов подряд, не дольше 120 секунд…</div>`;
+  busy(btn, true);
+  try {
+    const report = await api(
+      `/api/providers/${encodeURIComponent(providerId)}/models/stability`,
+      { method: 'POST', body: JSON.stringify({ model, ...STABILITY_UI_PARAMS }) },
+    );
+    if (current()) renderStabilityReport(panel, report);
+  } catch (e) {
+    if (current()) {
+      panel.innerHTML =
+        `<div class="gw-stability-verdict gw-stability-verdict--err">` +
+        `${esc(e.message || 'Не удалось проверить стабильность')}</div>` +
+        `<button type="button" class="gw-ghost" data-stability-close>Закрыть</button>`;
+    }
+    fail('Не удалось проверить стабильность', e);
+  } finally { busy(btn, false); }
+}
+
+/** Тон вердикта → цвет полосы (успех/предупреждение/опасность/нет данных). */
+function stabilityTone(code) {
+  if (code === 'stable') return 'ok';
+  if (code === 'dead' || code === 'no_cure') return 'err';
+  if (code === 'transient' || code === 'partial') return 'warn';
+  return 'muted';
+}
+
+/** Итог одной попытки теми же словами, что печатает консольный инструмент. */
+function stabilityAttemptVerdict(a) {
+  if (a.ok) return 'ok';
+  if (a.kind === 'empty') return 'пусто';
+  if (a.kind === 'transport') return 'сеть';
+  if (a.kind === 'timeout') return 'таймаут';
+  return 'ошибка';
+}
+
+/** «Лечится ли отказ следующей попыткой» — главный вывод серии. */
+function stabilityRetryText(err) {
+  if (!err.failures_with_next) return 'следующей попытки не было — данных мало';
+  if (err.cured_by_next === err.failures_with_next) {
+    return `✅ лечится повтором ${err.cured_by_next}/${err.failures_with_next}`;
+  }
+  if (err.cured_by_next > 0) {
+    return `⚠ лечится частично ${err.cured_by_next}/${err.failures_with_next}`;
+  }
+  return `✗ повтором не лечится 0/${err.failures_with_next}`;
+}
+
+/** Отчёт серии: таблица попыток, разбор ошибок, оценка и вердикт. */
+function renderStabilityReport(panel, r) {
+  const rows = (r.attempts || []).map((a) => {
+    const detail = a.detail || '';
+    return (
+      `<tr class="${a.ok ? 'gw-stability-ok' : 'gw-stability-bad'}">` +
+      `<td>${a.index}</td>` +
+      `<td>${(a.at_ms / 1000).toFixed(1)} с</td>` +
+      `<td>${a.status == null ? '—' : a.status}</td>` +
+      `<td>${esc(a.code || '—')}</td>` +
+      `<td>${a.latency_ms}</td>` +
+      `<td>${esc(stabilityAttemptVerdict(a))}</td>` +
+      `<td class="gw-stability-detail" title="${esc(detail)}">${esc(detail)}</td>` +
+      `</tr>`
+    );
+  }).join('');
+  const errors = (r.errors || []).map((err) =>
+    `<div class="gw-stability-error">` +
+    `<b>${esc(err.signature)}</b> ×${err.count} — ${esc(err.advice)}` +
+    `<span class="gw-hint">${stabilityRetryText(err)}</span>` +
+    `</div>`
+  ).join('');
+  const estimate = r.estimate
+    ? `<div class="gw-hint">Оценка (если отказы независимы): одна попытка ≈ ` +
+      `${r.estimate.one_pct.toFixed(0)}%, после 1 повтора ≈ ${r.estimate.after_one_pct.toFixed(0)}%, ` +
+      `после 2 ≈ ${r.estimate.after_two_pct.toFixed(0)}%</div>`
+    : '';
+  const truncated = r.truncated ? ' · <b>серия прервана общим бюджетом</b>' : '';
+  panel.innerHTML =
+    `<div class="gw-stability-head">` +
+    `<b>⚡ Стабильность: ${esc(r.model)}</b>` +
+    `<span class="gw-hint">${esc(r.provider)} (${esc(r.protocol)}) · ${esc(r.key_label)} · маршрут: ${esc(r.route)}</span>` +
+    `<span class="gw-spacer"></span>` +
+    `<button type="button" class="gw-ghost" data-stability-close>Закрыть</button>` +
+    `</div>` +
+    `<div class="gw-hint">Успешно ${r.ok_count}/${r.total} (${r.success_pct.toFixed(0)}%) · ` +
+    `${(r.duration_ms / 1000).toFixed(1)} с · пауза ${r.pause_ms} мс · таймаут ${r.timeout_secs} с${truncated}</div>` +
+    `<table class="gw-stability-table">` +
+    `<thead><tr><th>#</th><th>Время</th><th>HTTP</th><th>Код</th><th>мс</th><th>Итог</th><th>Деталь</th></tr></thead>` +
+    `<tbody>${rows}</tbody></table>` +
+    (errors
+      ? `<div class="gw-stability-errors">${errors}</div>${estimate}`
+      : '<div class="gw-hint">Ошибок нет.</div>') +
+    `<div class="gw-stability-verdict gw-stability-verdict--${stabilityTone(r.verdict_code)}">` +
+    `Вывод: ${esc(r.verdict)}</div>`;
 }
 
 // ─────────────────────────────── сохранение ───────────────────────────────
@@ -442,6 +716,8 @@ function updateModelsBadge(providerId) {
  *  прямые слушатели на чекбоксах погибли бы при первом же рендере. */
 export function bindModelExtras() {
   $('#models-search').addEventListener('input', applyModelsFilter);
+  const health = $('#models-health-filter');
+  if (health) health.addEventListener('change', applyModelsFilter);
   const list = $('#models-list');
   // change ВСПЛЫВАЕТ (в отличие от focus/blur), поэтому делегированный change
   // честен; для булк-кнопок — click.
@@ -452,6 +728,23 @@ export function bindModelExtras() {
     }
   });
   list.addEventListener('click', (e) => {
+    // Стабильность — первой: кнопка ⚡ живёт внутри <label>, и её клик не
+    // должен активировать чекбокс видимости.
+    const stab = e.target.closest('[data-stability-model]');
+    if (stab) {
+      e.preventDefault();
+      void checkStability(stab.dataset.stabilityProvider, stab.dataset.stabilityModel, stab);
+      return;
+    }
+    const stabClose = e.target.closest('[data-stability-close]');
+    if (stabClose) {
+      const panel = stabClose.closest('[data-model-stability-report]');
+      if (panel) {
+        panel.hidden = true;
+        panel.innerHTML = '';
+      }
+      return;
+    }
     // Копирование стоит ПЕРВЫМ: название модели живёт внутри <label>, и
     // отменить активацию чекбокса нужно до разбора остальных кликов.
     const nameEl = e.target.closest('[data-model-copy]');
@@ -465,8 +758,10 @@ export function bindModelExtras() {
     const show = e.target.closest('[data-models-showall]');
     const hide = e.target.closest('[data-models-hideall]');
     const check = e.target.closest('[data-models-check]');
+    const checkAll = e.target.closest('[data-models-checkall]');
     const fold = e.target.closest('[data-models-fold]');
     if (fold) toggleModelsFold(fold.dataset.modelsFold);
+    else if (checkAll) void checkAllModels(checkAll.dataset.modelsCheckall, checkAll);
     else if (check) void checkSelectedModels(check.dataset.modelsCheck, check);
     else if (show) void bulkVisibility(show.dataset.modelsShowall, false, show);
     else if (hide) void bulkVisibility(hide.dataset.modelsHideall, true, hide);

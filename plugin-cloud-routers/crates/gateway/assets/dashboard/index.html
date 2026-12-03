@@ -64,6 +64,11 @@
   </div>
   <div class="gw-row">
     <input id="models-search" type="search" placeholder="Поиск: имя модели или провайдера…" autocomplete="off">
+    <select id="models-health-filter" title="Фильтр по вердикту последней проверки">
+      <option value="all">Все модели</option>
+      <option value="alive">Живые (ретраи помогают)</option>
+      <option value="dead">Мёртвые</option>
+    </select>
     <span class="gw-hint" id="models-hint"></span>
   </div>
   <div id="models-list" class="gw-cards"></div>

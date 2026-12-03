@@ -357,6 +357,15 @@ pub struct ProviderConfig {
     /// список. См. [`crate::keys::busy_kind_for_code`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub busy_error_codes: Vec<String>,
+    /// Адрес health-каталога провайдера (статусы моделей, uptime, latency).
+    ///
+    /// `None` — конвенция `<origin base_url>/api/models`: шлюз пробует её у
+    /// любого OpenAI-совместимого провайдера и сам решает по форме ответа,
+    /// есть ли там health (см. `gateway::provider_health`). Поле нужно только
+    /// для нестандартного адреса. Диагностика, не маршрутизация: на выбор
+    /// ключа и ретраи не влияет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_url: Option<String>,
 }
 
 impl Default for ProviderConfig {
@@ -376,6 +385,7 @@ impl Default for ProviderConfig {
             visible_models: Vec::new(),
             hidden_models: Vec::new(),
             busy_error_codes: Vec::new(),
+            health_url: None,
         }
     }
 }

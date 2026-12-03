@@ -180,7 +180,15 @@ textarea { font-family: var(--mono); resize: vertical; }
 /* Свёрнутая карточка вкладки «Модели»: скрыт только список моделей. */
 .gw-model-body[hidden] { display: none; }
 /* Причины отказов проверки моделей — видимым текстом, не только в тултипе. */
-.gw-model-check-report { display: grid; gap: 4px; margin-top: 8px; }
+.gw-model-check-report {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  /* Отчёт по всем моделям каталога (199 у foglare) не должен растягивать
+     карточку: видны первые строки, остальное — внутренним скроллом. */
+  max-height: 220px;
+  overflow-y: auto;
+}
 
 .gw-badge {
   display: inline-block;
@@ -322,20 +330,95 @@ textarea { font-family: var(--mono); resize: vertical; }
 }
 .gw-model-item.gw-filter-hidden { display: none; }
 
-/* Пометки «Проверить выбранные модели»: ✓ — модель приняла chat-запрос,
-   ✕ — не ответила/ошибка, ⛔ — не чат-модель (embedding/tts/whisper/image/
-   rerank, проба не отправлялась). Цвет — только подсказка, причина живёт в
-   title значка: одним цветом вердикт не передать. */
+/* Пометки «Проверить модели»: вердикт — значком, причина — в title.
+   ✓ работает · ⚠ нестабильна (ретраи помогают) · 💀 мертва (модели нет /
+   бэкенд упал) · ⏱ таймаут-очередь · ⏳ лимит · ⛔ ключ · ⚙ не чат-модель.
+   Череп, а не крестик: пользователь просил визуально отличать «мертва» от
+   «ошибка» без чтения тултипа. */
 .gw-model-mark {
   flex: 0 0 auto;
   cursor: help;
 }
 .gw-model-item.gw-model-ok > span[data-model-copy] { color: var(--success); }
-.gw-model-item.gw-model-fail > span[data-model-copy] { color: var(--danger); }
+.gw-model-item.gw-model-warn > span[data-model-copy] { color: var(--warning); }
+.gw-model-item.gw-model-dead > span[data-model-copy] { color: var(--danger); opacity: 0.75; }
 .gw-model-item.gw-model-na { opacity: 0.6; }
 .gw-model-ok .gw-model-mark { color: var(--success); }
-.gw-model-fail .gw-model-mark { color: var(--danger); }
+.gw-model-warn .gw-model-mark { color: var(--warning); }
+.gw-model-dead .gw-model-mark { color: var(--danger); }
 .gw-model-na .gw-model-mark { color: var(--warning); }
+.gw-model-check-summary { margin-top: 8px; }
+
+/* ── Стабильность одной модели (⚡ в строке модели) ──────────────────────
+ * Короткая серия одинаковых запросов: показывает, лечится ли отказ повтором.
+ * Кнопка живёт внутри <label> строки модели, поэтому обработчик клика обязан
+ * гасить активацию чекбокса (models.js). Панель — наверху карточки: у foglare
+ * 199 моделей, отчёт под строкой остался бы за экраном. */
+.gw-model-stab {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  line-height: 1.4;
+  font-size: 12px;
+  opacity: .55;
+}
+.gw-model-item:hover .gw-model-stab,
+.gw-model-stab:hover { opacity: 1; }
+.gw-model-stab:disabled { opacity: .3; }
+
+.gw-stability {
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.gw-stability[hidden] { display: none; }
+.gw-stability-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gw-stability-head .gw-spacer { flex: 1; }
+.gw-stability-table {
+  width: 100%;
+  margin-top: 6px;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.gw-stability-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  padding: 2px 6px 3px 0;
+  white-space: nowrap;
+}
+.gw-stability-table td {
+  padding: 2px 6px 2px 0;
+  border-bottom: 1px solid var(--bg-hover);
+  white-space: nowrap;
+}
+.gw-stability-table tr:last-child td { border-bottom: 0; }
+.gw-stability-table tr.gw-stability-ok td { color: var(--success); }
+.gw-stability-table tr.gw-stability-bad td { color: var(--danger); }
+.gw-stability-detail {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gw-stability-error { margin-top: 6px; }
+.gw-stability-error .gw-hint { display: block; margin-left: 14px; }
+.gw-stability-verdict {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border-left: 3px solid var(--border);
+  background: var(--bg-panel);
+  word-break: break-word;
+}
+.gw-stability-verdict--ok { border-left-color: var(--success); color: var(--success); }
+.gw-stability-verdict--warn { border-left-color: var(--warning); color: var(--warning); }
+.gw-stability-verdict--err { border-left-color: var(--danger); color: var(--danger); }
+.gw-stability-verdict--muted { border-left-color: var(--border); color: var(--muted); }
 
 /* ── Комбо-связки (gw-combo) ─────────────────────────────────────────── */
 

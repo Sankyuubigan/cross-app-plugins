@@ -9,6 +9,15 @@ license = "MIT"
 name = "cloud-routers-gateway"
 path = "src/main.rs"
 
+# Диагностический CLI: серия одинаковых запросов к одной модели. Та же логика
+# (`provider_stability::run_series`) вызывается кнопкой ⚡ в дашборде; бинарь —
+# тонкая обёртка для консоли. Явное объявление, потому что каталог `src/bin`
+# перекрыт глобальным правилом `.gitignore` `bin/` и автодискавери Cargo
+# недостаточно наглядно.
+[[bin]]
+name = "provider-stability"
+path = "src/bin/provider-stability.rs"
+
 # G2 (PRP Android-gateway): серверное ядро как библиотека. Тот же код
 # поднимается in-process на мобильных ОС (axum в tokio-таске внутри
 # приложения) — поэтому логика живёт в lib, а bin остаётся тонкой обёрткой
@@ -38,6 +47,11 @@ reqwest = { version = "0.12", default-features = false, features = [
     "multipart",
     # Сетевые прокси-релеи (слоты вида "proxy"): SOCKS5-прокси reqwest'ом.
     "socks",
+    # gzip: health-каталог foglare — 579 КБ JSON; без сжатия загрузка
+    # выходила за таймаут (живой замер 2.6–8.4 с против 24 КБ/1 с со сжатием).
+    # reqwest декомпрессирует потоково и сам снимает content-encoding,
+    # поэтому SSE-прокси не ломается.
+    "gzip",
     # rustls instead of the OS TLS stack: identical handshake for every host
     # regardless of Windows/MITM proxies in between.
     "rustls-tls-native-roots",
@@ -63,6 +77,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "http2",
     "multipart",
     "socks",
+    "gzip",
     "rustls-tls-native-roots",
     "rustls-tls-webpki-roots",
 ] }

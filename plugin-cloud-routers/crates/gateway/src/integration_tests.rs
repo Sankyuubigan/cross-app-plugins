@@ -799,12 +799,26 @@ fn state_combo(
     a_key_ids: Option<Vec<String>>,
     b_key_ids: Option<Vec<String>>,
 ) -> (AppState, std::path::PathBuf) {
+    state_combo_with_attempts(a_base, a_keys, b_base, b_keys, a_key_ids, b_key_ids, 1)
+}
+
+/// То же, но с явным `max_attempts` — для тестов повторов на одном участнике.
+#[allow(clippy::too_many_arguments)]
+fn state_combo_with_attempts(
+    a_base: &str,
+    a_keys: Vec<AccountKey>,
+    b_base: Option<&str>,
+    b_keys: Vec<AccountKey>,
+    a_key_ids: Option<Vec<String>>,
+    b_key_ids: Option<Vec<String>>,
+    max_attempts: u32,
+) -> (AppState, std::path::PathBuf) {
     let dir = tmp_dir("combo");
     let mut cfg = GatewayConfig::default();
     cfg.retry = cloud_routers_core::config::RetryConfig {
-        // Одна попытка на участника: тесты связки проверяют переход к
-        // следующему участнику, а не повторы на том же ключе.
-        max_attempts: 1,
+        // По умолчанию одна попытка на участника: тесты связки проверяют
+        // переход к следующему участнику, а не повторы на том же ключе.
+        max_attempts,
         base_delay_ms: 1,
         max_delay_ms: 5,
         jitter_percent: 0,
@@ -1120,7 +1134,11 @@ async fn drain_pauses_new_requests_and_waits_for_inflight() {
     // Запрос в полёте: обработчик ещё ждёт апстрим, ответ не отдан.
     let inflight_state = state.clone();
     let running = tokio::spawn(async move {
-        post_chat(inflight_state, serde_json::json!({"model":"mock/m1","messages":[]})).await
+        post_chat(
+            inflight_state,
+            serde_json::json!({"model":"mock/m1","messages":[]}),
+        )
+        .await
     });
     let mut waited = 0u64;
     while state.proxy_inflight() == 0 && waited < 2000 {
@@ -1242,7 +1260,11 @@ async fn user_combo_skips_member_whose_model_is_unavailable() {
         None,
     );
 
-    let r = post_chat(state.clone(), serde_json::json!({"model":"fast","messages":[]})).await;
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
     assert_eq!(
         r.status(),
         StatusCode::OK,
@@ -1253,7 +1275,11 @@ async fn user_combo_skips_member_whose_model_is_unavailable() {
         text.contains("\"ok\":true"),
         "ответ пришёл со второго участника: {text}"
     );
-    assert_eq!(mock_a.chat_count(), 1, "у первого участника ровно одна попытка");
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "у первого участника ровно одна попытка"
+    );
     assert_eq!(mock_b.chat_count(), 1, "второй участник принял запрос");
     // Ключ первого участника НЕ в кулдауне и НЕ выключен: свойство модели не
     // должно наказывать аккаунт.
@@ -1268,10 +1294,51 @@ async fn user_combo_skips_member_whose_model_is_unavailable() {
 async fn single_provider_model_unavailable_is_reported_honestly() {
     // Без связки переходить некуда: клиент получает честный 404 апстрима с
     // типом `model_unavailable`, а не выдуманный успех.
-    let (base_a, _mock_a) = start_mock(MockBehavior::error(
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
         404,
         r#"{"error":{"message":"The requested model is unavailable."}}"#,
     ))
+    .await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        None,
+        vec![],
+        None,
+        None,
+        // Бюджет намеренно большой: ограничивать должен счётчик
+        // `MODEL_UNAVAILABLE_RETRIES`, а не общий `max_attempts`.
+        20,
+    );
+    let r = post_chat(state, serde_json::json!({"model":"a/m1","messages":[]})).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let text = body_string(r).await;
+    assert!(
+        text.contains("model_unavailable"),
+        "тип ошибки честно называет причину: {text}"
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        3,
+        "постоянный 404 — первая попытка и ровно два повтора, а не 20"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stability_series_marks_model_unavailable_as_retry_curable() {
+    // Тот же живой сценарий foglare, но через общий модуль кнопки/консоли:
+    // 404 model_unavailable, затем успех. Серия обязана назвать ошибку
+    // транзиентной (единственный отказ вылечен следующей попыткой), а в JSON
+    // отчёта не должно быть секрета ключа.
+    let (base_a, _mock_a) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            404,
+            r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+        ),
+        1,
+    )
     .await;
     let (state, dir) = state_combo(
         &base_a,
@@ -1281,12 +1348,68 @@ async fn single_provider_model_unavailable_is_reported_honestly() {
         None,
         None,
     );
-    let r = post_chat(state, serde_json::json!({"model":"a/m1","messages":[]})).await;
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    let text = body_string(r).await;
+    let params = crate::provider_stability::StabilityParams {
+        requests: 3,
+        pause_ms: 1,
+        timeout_secs: 10,
+        max_tokens: 8,
+        total_budget_secs: Some(30),
+    };
+    let report =
+        crate::provider_stability::run_series(&state, "a", "m1", &params, None)
+            .await
+            .expect("серия должна отработать");
+    assert_eq!(report.total, 3, "все три попытки выполнены");
+    assert_eq!(report.ok_count, 2, "отказ только у первой попытки");
+    assert_eq!(
+        report.verdict_code, "transient",
+        "404, вылеченный следующей попыткой, — транзиентный: {}",
+        report.verdict
+    );
+    assert_eq!(report.cured_by_next, 1, "следующий запрос после 404 успешен");
+    let json = serde_json::to_string(&report).expect("отчёт сериализуется");
     assert!(
-        text.contains("model_unavailable"),
-        "тип ошибки честно называет причину: {text}"
+        !json.contains("sk-a1"),
+        "секрет ключа не должен попадать в отчёт: {json}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_provider_model_unavailable_is_retried_then_succeeds() {
+    // Живой замер foglare 04.12.2026: мета-роутер отвечает 404, когда в этот
+    // момент не нашёл живой бэкенд, но следующий запрос той же модели часто
+    // проходит (8 запросов подряд: 4×200, 2×404, 1×502, 1×400). Два первых
+    // 404 → третий ответ 200 обязан дойти до клиента, а не превратиться в
+    // фатальную ошибку.
+    let (base_a, mock_a) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            404,
+            r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+        ),
+        2,
+    )
+    .await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        None,
+        vec![],
+        None,
+        None,
+        3,
+    );
+    let r = post_chat(state, serde_json::json!({"model":"a/m1","messages":[]})).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "третий запрос после двух 404 должен вернуть успех"
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        3,
+        "две неудачные попытки и одна успешная"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2992,8 +3115,8 @@ async fn model_check_maps_explicit_not_chat_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Обычная ошибка апстрима — честный `failed` со статусом, без подмены
-/// вердикта на «не чат-модель».
+/// Обычная ошибка апстрима — честный `upstream_error` со статусом, без
+/// подмены вердикта на «не чат-модель».
 #[tokio::test]
 async fn model_check_reports_failure_with_status() {
     let (base, _mock) = start_mock(MockBehavior::error(
@@ -3007,7 +3130,7 @@ async fn model_check_reports_failure_with_status() {
     let results = check_models(&state, &provider, &config, &["m1".into()])
         .await
         .expect("проверка");
-    assert_eq!(results[0].verdict, ModelVerdict::Failed);
+    assert_eq!(results[0].verdict, ModelVerdict::UpstreamError);
     assert_eq!(results[0].status, Some(500));
     assert!(
         results[0]
@@ -3019,4 +3142,3 @@ async fn model_check_reports_failure_with_status() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
