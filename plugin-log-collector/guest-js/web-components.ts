@@ -1,9 +1,11 @@
 import {
   getLastLogsPath,
+  isLogsShareSupported,
   logFront,
   onLogMessage,
   readLogTail,
   saveLogsToFile,
+  shareLogsFile,
 } from './index'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 
@@ -11,8 +13,12 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
  * <logs-panel></logs-panel>
  *
  * Фреймворк-агностичная вкладка «Логи»: последние строки единого логгера
- * (событие `logs:message`) + кнопки Копировать / Сохранить / Очистить и
- * подсказка с путём dev-зеркала (core rules §2.5.1).
+ * (событие `logs:message`) + кнопки Копировать / Сохранить / Поделиться /
+ * Очистить и подсказка с путём dev-зеркала (core rules §2.5.1).
+ *
+ * «Поделиться» показывается только там, где есть системный share-sheet
+ * (Android) — на десктопе её роль играет «Сохранить» с диалогом; кнопка,
+ * которая всегда отвечает отказом, — обманка.
  *
  * Тематизируется CSS-переменными хоста:
  *   --text, --text-muted, --border, --font, --mono-font,
@@ -43,21 +49,34 @@ class LogsPanel extends HTMLElement {
     this.root.innerHTML = `
       <style>
         :host { display: flex; flex-direction: column; height: 100%; min-height: 0;
+               min-width: 0; width: 100%; box-sizing: border-box;
                font-family: var(--font, system-ui, sans-serif); }
-        .toolbar { display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+        /* Тулбар ПЕРЕНОСИТСЯ, а не выдавливает кнопки за край.
+           Причина дефекта (Android, 03.12.2026): строка была flex-nowrap, у
+           подсказки не было min-width, а spacer жадно забирал остаток — при
+           узком экране суммарная ширина кнопок превышала контейнер, и правый
+           край обрезался родительским overflow:hidden. Перенос делает обрезку
+           структурно невозможной при любой ширине, без медиа-запросов хоста. */
+        .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+                   padding: 6px 10px; box-sizing: border-box; min-width: 0;
                    background: var(--logs-toolbar-bg, #2a2d2e);
                    border-bottom: 1px solid var(--border, #3a3d3e);
                    border-top-left-radius: 8px; border-top-right-radius: 8px; }
-        .title { font-weight: 600; color: var(--text, #e0e0e0); font-size: 13px; white-space: nowrap; }
+        .title { font-weight: 600; color: var(--text, #e0e0e0); font-size: 13px;
+                 white-space: nowrap; flex: 0 0 auto; }
         .hint { color: var(--text-muted, #9a9a9a); font-size: 11px; overflow: hidden;
-                text-overflow: ellipsis; white-space: nowrap; }
-        .spacer { flex: 1; }
+                text-overflow: ellipsis; white-space: nowrap;
+                /* flex-grow заменяет прежний .spacer: подсказка забирает свободное
+                   место, но может сжаться до нуля (min-width:0), не выталкивая
+                   кнопки из строки. */
+                flex: 1 1 120px; min-width: 0; }
         button { font: inherit; font-size: 12px; padding: 4px 10px; cursor: pointer;
                  border: 1px solid var(--border, #3a3d3e); border-radius: 6px;
-                 background: var(--logs-btn-bg, #3a3d3e); color: var(--text, #e0e0e0); }
+                 background: var(--logs-btn-bg, #3a3d3e); color: var(--text, #e0e0e0);
+                 flex: 0 0 auto; white-space: nowrap; }
         button:hover { filter: brightness(1.15); }
-        textarea { flex: 1; resize: none; width: 100%; box-sizing: border-box; border: none;
-                   padding: 8px; background: var(--logs-area-bg, #1e1e1e);
+        textarea { flex: 1; resize: none; width: 100%; min-width: 0; box-sizing: border-box;
+                   border: none; padding: 8px; background: var(--logs-area-bg, #1e1e1e);
                    color: var(--logs-area-text, #d4d4d4);
                    font-family: var(--mono-font, Consolas, monospace); font-size: 12px;
                    line-height: 1.45; outline: none;
@@ -66,8 +85,8 @@ class LogsPanel extends HTMLElement {
       <div class="toolbar">
         <span class="title">Логи системы</span>
         <span class="hint" id="hint"></span>
-        <div class="spacer"></div>
         <button id="copy">Копировать</button>
+        <button id="share" style="display:none">Поделиться</button>
         <button id="save">Сохранить</button>
         <button id="clear">Очистить</button>
       </div>
@@ -81,12 +100,27 @@ class LogsPanel extends HTMLElement {
     this.root.getElementById('copy')!.addEventListener('click', () => {
       void this.onCopy()
     })
+    this.root.getElementById('share')!.addEventListener('click', () => {
+      void this.onShare()
+    })
     this.root.getElementById('save')!.addEventListener('click', () => {
       void this.onSave()
     })
     this.root.getElementById('clear')!.addEventListener('click', () => {
       this.onClear()
     })
+
+    // Кнопка шаринга — только там, где системный шит существует (Android).
+    // Проверка асинхронная: панель рендерится до готовности плагина.
+    void isLogsShareSupported()
+      .then((supported) => {
+        if (!supported) return
+        const btn = this.root.getElementById('share') as HTMLButtonElement | null
+        if (btn) btn.style.display = ''
+      })
+      .catch(() => {
+        /* нет команды (старый плагин) — кнопка остаётся скрытой */
+      })
 
     void getLastLogsPath()
       .then((p) => {
@@ -191,6 +225,26 @@ class LogsPanel extends HTMLElement {
     const content = this.lines.join('\n')
     const saved = await saveLogsToFile(content).catch(() => null)
     if (saved) logFront(`[logs-panel] логи сохранены в ${saved}`)
+  }
+
+  /**
+   * Поделиться логами (Android share-sheet: Telegram, почта и т.п.).
+   *
+   * Источник — тот же буфер, что видит пользователь. Пустой буфер не
+   * отправляем: отказ честно пишется и в UI-лог, и в системный лог —
+   * юзер не должен решить, что файл ушёл.
+   */
+  private async onShare() {
+    if (this.lines.length === 0) {
+      logFront('[logs-panel] «Поделиться» пропущено: буфер логов пуст')
+      return
+    }
+    try {
+      const name = await shareLogsFile(this.lines.join('\n'))
+      logFront(`[logs-panel] логи переданы в системный шит: ${name}`)
+    } catch (e) {
+      logFront(`[logs-panel] не удалось поделиться логами: ${String(e)}`)
+    }
   }
 }
 

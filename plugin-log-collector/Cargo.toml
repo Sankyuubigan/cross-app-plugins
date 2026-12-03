@@ -34,6 +34,16 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json", "stream", "multipart", "rustls-tls-native-roots",
 ] }
 
+# Системный share-sheet файла логов (Android: Телеграм/почта/мессенджеры) и
+# запись в SAF-документ, который вернул диалог «Сохранить как» (content://).
+# Feature `custom_file_provider` ОБЯЗАТЕЛЕН: без него плагин не объявляет
+# AFCustomFileProvider в AndroidManifest хоста (его build.rs вписывает провайдера
+# только под этой фичей), и content:// URI из
+# `register_simple_readonly_custom_file` недостижим для других приложений.
+# Крейт-дубля нет: та же версия уже в графе хоста — cargo объединяет фичи.
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-android-fs = { version = "31.0.1", features = ["custom_file_provider"] }
+
 [dev-dependencies]
 tempfile = "3"
 

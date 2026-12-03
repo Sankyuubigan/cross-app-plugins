@@ -96,7 +96,143 @@ pub(crate) fn set_reporting_enabled(enabled: bool) {
 }
 
 /// Запись текста лога в файл, который выбрал юзер в диалоге сохранения.
+///
+/// На Android диалог «Сохранить как» — это `ACTION_CREATE_DOCUMENT`, он
+/// возвращает НЕ путь, а SAF-документ `content://…` (доказано:
+/// `tauri-plugin-dialog/android/.../DialogPlugin.kt`, `callResult.put("file",
+/// uri.toString())`). `std::fs::write` по такой строке молча не пишет:
+/// DocumentsUI файл уже СОЗДАЛ (пустой) и он остаётся 0 байт — ровно этот
+/// дефект владелец видел в `Download/Nagram/king_orch_logs_*.txt`. Поэтому
+/// `content://` пишем через SAF-мост плагина android-fs; `std::fs` остаётся
+/// для обычных путей (десктоп и явные пути).
 #[command]
-pub(crate) fn save_logs_file(path: String, content: String) -> Result<(), String> {
+pub(crate) async fn save_logs_file(
+    app: tauri::AppHandle,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    if path.starts_with("content://") {
+        return write_saf_document(&app, &path, content.as_bytes()).await;
+    }
     std::fs::write(&path, content).map_err(|e| format!("не удалось сохранить логи: {e}"))
+}
+
+/// Запись байтов в SAF-документ (`content://`) через мост android-fs.
+/// На не-Android честный отказ: такой URI там неоткуда взять.
+///
+/// Асинхронно, потому что `AndroidFs::write` в крейте помечен `#[maybe_async]`:
+/// его sync-вариант блокирует вызвавший поток на `run_mobile_plugin`, дожидаясь
+/// Kotlin-корутины. Собственные команды плагина (`cmds/mod.rs`) по этой же
+/// причине объявлены `async` и берут `android_fs_async()` — идём тем же путём.
+#[cfg(target_os = "android")]
+async fn write_saf_document(app: &tauri::AppHandle, uri: &str, bytes: &[u8]) -> Result<(), String> {
+    use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
+    let fs_uri = FsUri::from_uri(uri);
+    app.android_fs_async()
+        .write(&fs_uri, bytes)
+        .await
+        .map_err(|e| format!("не удалось записать логи в выбранный документ: {e}"))
+}
+
+#[cfg(not(target_os = "android"))]
+async fn write_saf_document(
+    _app: &tauri::AppHandle,
+    uri: &str,
+    _bytes: &[u8],
+) -> Result<(), String> {
+    Err(format!(
+        "запись в документ {uri} через SAF поддерживается только на Android"
+    ))
+}
+
+/// Поделиться файлом логов системным шитом (Telegram, почта, мессенджеры).
+///
+/// Возвращает человекочитаемое имя переданного файла. Файл кладём в кэш
+/// приложения (не во внешнее хранилище): `share` не требует разрешений, а
+/// принимающее приложение читает его через наш content-provider.
+///
+/// Буфер панели — источник, а не сам `king_orch.log`: пользователь делится
+/// тем, что видит, и файл получает читаемое имя с датой.
+#[command]
+pub(crate) async fn share_logs_file(
+    app: tauri::AppHandle,
+    content: String,
+) -> Result<String, String> {
+    if content.trim().is_empty() {
+        // Пустой буфер — не «поделиться пустотой»: честный отказ, чтобы юзер
+        // не отправил собеседнику 0-байтный файл (дефект экспорта уже был).
+        return Err("логи пусты — делиться нечем".to_string());
+    }
+    share_impl(&app, &content).await
+}
+
+#[cfg(target_os = "android")]
+async fn share_impl(app: &tauri::AppHandle, content: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    use tauri::Manager;
+    use tauri_plugin_android_fs::{AndroidFsExt, CustomFile};
+
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("не удалось получить каталог кэша: {e}"))?
+        .join("logs_share");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("не удалось создать каталог для файла логов: {e}"))?;
+
+    let name = format!(
+        "king_orch_logs_{}.txt",
+        chrono::Local::now().format("%Y-%m-%d_%H%M%S")
+    );
+    let path = cache_dir.join(&name);
+    let mut file =
+        std::fs::File::create(&path).map_err(|e| format!("не удалось создать файл логов: {e}"))?;
+    file.write_all(content.as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("не удалось записать файл логов: {e}"))?;
+    let len = file
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("не удалось прочитать размер файла логов: {e}"))?;
+    drop(file);
+
+    let fs = app.android_fs_async();
+    // Провайдер читает файл по требованию принимающего приложения: сам файл
+    // уже на диске, дескриптор отдаём свежий на каждый open.
+    let open_path = path.clone();
+    let uri = fs
+        .register_simple_readonly_custom_file(
+            name.clone(),
+            Some("text/plain".to_string()),
+            Some(len),
+            None,
+            move || {
+                std::fs::File::open(&open_path).map(CustomFile::from_file)
+            },
+        )
+        .map_err(|e| format!("не удалось подготовить файл к отправке: {e}"))?;
+
+    fs.opener().share_file(&uri).await.map_err(|e| {
+        // URI живёт до конца процесса, но раз шаринг не открылся — освобождаем
+        // запись провайдера, чтобы повтор не копил висячие регистрации.
+        let _ = fs.unregister_simple_custom_file(&uri);
+        format!("не удалось открыть системный выбор приложения: {e}")
+    })?;
+
+    Ok(name)
+}
+
+#[cfg(not(target_os = "android"))]
+async fn share_impl(_app: &tauri::AppHandle, _content: &str) -> Result<String, String> {
+    // Десктоп: системного share-sheet нет, а второй путь сохранения уже
+    // существует — диалог «Сохранить» (save_logs_file). Второй механизм
+    // не строим (§0.7).
+    Err("системный шаринг файлов есть только на Android — используйте «Сохранить»".to_string())
+}
+
+/// Поддерживает ли платформа системный шаринг файлов (кнопка в панели).
+/// Компиляционная константа, а не рантайм-детект: на десктопе механики нет.
+#[command]
+pub(crate) fn logs_share_supported() -> bool {
+    cfg!(target_os = "android")
 }

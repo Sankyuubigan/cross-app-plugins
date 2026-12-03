@@ -13,6 +13,8 @@ Default permissions for the logs plugin.
 - `allow-dump-frontend-error`
 - `allow-set-reporting-enabled`
 - `allow-save-logs-file`
+- `allow-share-logs-file`
+- `allow-logs-share-supported`
 
 ## Permission Table
 
@@ -130,6 +132,32 @@ Denies the log_frontend_event command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-log-collector:allow-logs-share-supported`
+
+</td>
+<td>
+
+Enables the logs_share_supported command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:deny-logs-share-supported`
+
+</td>
+<td>
+
+Denies the logs_share_supported command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-log-collector:allow-read-log-tail`
 
 </td>
@@ -201,6 +229,32 @@ Enables the set_reporting_enabled command without any pre-configured scope.
 <td>
 
 Denies the set_reporting_enabled command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:allow-share-logs-file`
+
+</td>
+<td>
+
+Enables the share_logs_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:deny-share-logs-file`
+
+</td>
+<td>
+
+Denies the share_logs_file command without any pre-configured scope.
 
 </td>
 </tr>
@@ -369,7 +423,33 @@ Allow toggling cloud error/analytics reporting at runtime.
 </td>
 <td>
 
-Allow writing the log text to a user-selected file path.
+Allow writing the log text to a user-selected file path (std::fs or SAF content:// on Android).
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:allow-share-logs-file`
+
+</td>
+<td>
+
+Allow sharing the log text as a file via the Android system share sheet.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:allow-logs-share-supported`
+
+</td>
+<td>
+
+Allow asking whether the platform supports system file sharing (Android only).
 
 </td>
 </tr>

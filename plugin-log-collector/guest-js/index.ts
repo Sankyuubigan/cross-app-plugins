@@ -130,6 +130,31 @@ export async function saveLogsToFile(content: string): Promise<string | null> {
   }
 }
 
+/**
+ * Умеет ли платформа отдавать файл логов в системный share-sheet
+ * (Android: Telegram, почта, мессенджеры). На десктопе механики нет —
+ * там уже есть «Сохранить», второй путь не строим.
+ */
+export async function isLogsShareSupported(): Promise<boolean> {
+  try {
+    return await invoke<boolean>('plugin:logs|logs_share_supported')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Поделиться логами: буфер панели пишется в файл кэша приложения и уходит
+ * в системный выбор приложения. Возвращает имя переданного файла.
+ *
+ * Бросает при отказе (пустой буфер, не-Android, нет приложений для шаринга).
+ * Молчаливый catch здесь запрещён: пользователь обязан узнать, что файл
+ * никуда не ушёл.
+ */
+export async function shareLogsFile(content: string): Promise<string> {
+  return invoke<string>('plugin:logs|share_logs_file', { content })
+}
+
 let captureAttached = false
 
 // ── Flight-recorder фронта: кольцевой буфер хроники (breadcrumbs) ──

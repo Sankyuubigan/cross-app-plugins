@@ -34,6 +34,21 @@ export declare function trackEvent(name: string, props?: Record<string, unknown>
 export declare function trackError(report: ErrorReportInput): Promise<void>;
 /** Диалог «Сохранить как» + запись текста лога в выбранный файл. Возвращает путь. */
 export declare function saveLogsToFile(content: string): Promise<string | null>;
+/**
+ * Умеет ли платформа отдавать файл логов в системный share-sheet
+ * (Android: Telegram, почта, мессенджеры). На десктопе механики нет —
+ * там уже есть «Сохранить», второй путь не строим.
+ */
+export declare function isLogsShareSupported(): Promise<boolean>;
+/**
+ * Поделиться логами: буфер панели пишется в файл кэша приложения и уходит
+ * в системный выбор приложения. Возвращает имя переданного файла.
+ *
+ * Бросает при отказе (пустой буфер, не-Android, нет приложений для шаринга).
+ * Молчаливый catch здесь запрещён: пользователь обязан узнать, что файл
+ * никуда не ушёл.
+ */
+export declare function shareLogsFile(content: string): Promise<string>;
 /** Один раз на старте приложения: window.onerror + unhandledrejection → лог + облако + дамп. */
 export declare function initFrontendErrorCapture(): void;
 import './web-components';

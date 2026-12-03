@@ -42,8 +42,18 @@ commands.allow = ["set_reporting_enabled"]
 
 [[permission]]
 identifier = "allow-save-logs-file"
-description = "Allow writing the log text to a user-selected file path."
+description = "Allow writing the log text to a user-selected file path (std::fs or SAF content:// on Android)."
 commands.allow = ["save_logs_file"]
+
+[[permission]]
+identifier = "allow-share-logs-file"
+description = "Allow sharing the log text as a file via the Android system share sheet."
+commands.allow = ["share_logs_file"]
+
+[[permission]]
+identifier = "allow-logs-share-supported"
+description = "Allow asking whether the platform supports system file sharing (Android only)."
+commands.allow = ["logs_share_supported"]
 
 [default]
 description = "Default permissions for the logs plugin."
@@ -57,4 +67,6 @@ permissions = [
   "allow-dump-frontend-error",
   "allow-set-reporting-enabled",
   "allow-save-logs-file",
+  "allow-share-logs-file",
+  "allow-logs-share-supported",
 ]

@@ -137,7 +137,9 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::track_error,
             commands::dump_frontend_error,
             commands::set_reporting_enabled,
-            commands::save_logs_file
+            commands::save_logs_file,
+            commands::share_logs_file,
+            commands::logs_share_supported
         ])
         .build()
 }

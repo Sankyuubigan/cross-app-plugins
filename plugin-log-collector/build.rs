@@ -8,6 +8,8 @@ const COMMANDS: &[&str] = &[
     "dump_frontend_error",
     "set_reporting_enabled",
     "save_logs_file",
+    "share_logs_file",
+    "logs_share_supported",
 ];
 
 fn main() {
