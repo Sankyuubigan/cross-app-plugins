@@ -4676,6 +4676,7 @@ dependencies = [
  "log",
  "log-collector-core",
  "raw-window-handle",
+ "serde_json",
  "tokio",
  "window-icon-core",
  "windows 0.58.0",

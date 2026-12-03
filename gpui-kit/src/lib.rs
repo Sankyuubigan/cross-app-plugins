@@ -41,6 +41,10 @@ pub mod logs_panel;
 pub mod webview_host;
 #[cfg(feature = "window-icon")]
 pub mod window_icon;
+// Zero-Hijack тест-мост: HTTP state/action/screenshot без фокуса/мыши/клавиатуры.
+// Поднимается только при заданном GPUI_TEST_PORT — в обычном запуске no-op.
+#[cfg(feature = "test-bridge")]
+pub mod test_bridge;
 
 #[cfg(feature = "about-updates")]
 pub use about_updates_card::{

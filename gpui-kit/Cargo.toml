@@ -27,6 +27,9 @@ about-updates = ["dep:about-updates-core", "dep:tokio"]
 # Иконка окна/панели задач: тонкий фасад window-icon-core (WM_SETICON SMALL+BIG,
 # HICON для трея). Хост вызывает window_icon::install(&window) в open_window.
 window-icon = ["dep:window-icon-core"]
+# test-bridge: Zero-Hijack тест-мост (HTTP state/action/screenshot) для GUI-тестов
+# без фокуса, мыши и клавиатуры. Активен только при заданном env-порте.
+test-bridge = ["dep:serde_json"]
 
 
 [dependencies]
@@ -35,6 +38,8 @@ window-icon = ["dep:window-icon-core"]
 # транзитивно. Имя пакета НЕ gpui-kit: тёзка registry-крейта запрещена Cargo.
 gpui-kit = { version = "=0.9.1" }
 log = { version = "0.4", features = ["std"] }
+# test-bridge: JSON state/action контракт HTTP-моста (фича test-bridge).
+serde_json = { version = "1", optional = true }
 # Чистые ядра плагинов (без tauri) — под фичами, чтобы базовый кит не тянул тяжёлое.
 log-collector-core = { path = "../plugin-log-collector/core", optional = true }
 arboard = { version = "3", optional = true }
