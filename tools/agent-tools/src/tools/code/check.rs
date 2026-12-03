@@ -21,7 +21,7 @@ use clap::Args;
 
 use crate::exit::Exit;
 use crate::tools::codemap::lookup::LookupError;
-use crate::tools::codemap::syntax::{SyntaxStatus, inspect_file};
+use crate::tools::codemap::syntax::{inspect_file, SyntaxStatus};
 
 /// Аргументы `code check`.
 #[derive(Debug, Args)]
@@ -57,7 +57,9 @@ fn run_at(root: PathBuf, file: String) -> Exit {
             Exit::Internal
         }
         Ok(SyntaxStatus::Unsupported) => {
-            eprintln!("{file}: синтакс-проверка не поддерживается (нет парсера для этого расширения)");
+            eprintln!(
+                "{file}: синтакс-проверка не поддерживается (нет парсера для этого расширения)"
+            );
             Exit::Internal
         }
         Err(LookupError::Missing(reason)) | Err(LookupError::Input(reason)) => {
@@ -78,7 +80,8 @@ mod tests {
     use std::path::Path;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("agent_tools_check_{name}_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("agent_tools_check_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -104,7 +107,11 @@ mod tests {
         let dir = tmpdir("broken");
         write(&dir, "broken.rs", "fn main( {}\n");
         let exit = run_at(dir.clone(), "broken.rs".to_string());
-        assert_eq!(exit, Exit::Internal, "ошибка разбора — отказ исполнения (код 4)");
+        assert_eq!(
+            exit,
+            Exit::Internal,
+            "ошибка разбора — отказ исполнения (код 4)"
+        );
         // Координата строки протестируется на слое syntax.rs (означает, что
         // она приходит в Invalid); здесь проверяется только исход.
         fs::remove_dir_all(&dir).unwrap();
@@ -123,7 +130,11 @@ mod tests {
         let dir = tmpdir("unsupported");
         write(&dir, "note.md", "# тренировка\n");
         let exit = run_at(dir.clone(), "note.md".to_string());
-        assert_eq!(exit, Exit::Internal, "неподдерживаемый язык — отказ, не успех");
+        assert_eq!(
+            exit,
+            Exit::Internal,
+            "неподдерживаемый язык — отказ, не успех"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

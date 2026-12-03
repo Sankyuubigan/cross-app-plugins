@@ -138,7 +138,10 @@ pub async fn download_installer(download_url: &str) -> Result<(String, PathBuf),
         format!("Ошибка загрузки установщика: {}", e)
     })?;
 
-    log::info!("[about-updates] установщик скачан: {}", installer_path.display());
+    log::info!(
+        "[about-updates] установщик скачан: {}",
+        installer_path.display()
+    );
     Ok((file_name, installer_path))
 }
 
@@ -166,17 +169,14 @@ pub fn spawn_installer(plan: &LaunchPlan) -> Result<u32, String> {
         cmd.raw_arg(format!("/D={}", dir.display()));
     }
 
-    let child = cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| {
-            log::error!(
-                "[about-updates] не удалось запустить установщик {}: {}",
-                plan.program.display(),
-                e
-            );
-            format!("Не удалось запустить установщик: {}", e)
-        })?;
+    let child = cmd.creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| {
+        log::error!(
+            "[about-updates] не удалось запустить установщик {}: {}",
+            plan.program.display(),
+            e
+        );
+        format!("Не удалось запустить установщик: {}", e)
+    })?;
 
     let pid = child.id();
     log::info!("[about-updates] установщик запущен, PID {}", pid);
@@ -274,7 +274,11 @@ mod tests {
         assert_eq!(plan.program, Path::new(r"C:\Temp\App_1.0_x64-setup.exe"));
         assert_eq!(
             plan.args,
-            vec![OsString::from("/P"), OsString::from("/UPDATE"), OsString::from("/R")]
+            vec![
+                OsString::from("/P"),
+                OsString::from("/UPDATE"),
+                OsString::from("/R")
+            ]
         );
         assert_eq!(plan.raw_install_dir, None, "без каталога поведение прежнее");
 
@@ -284,8 +288,16 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         for arg in rendered {
-            assert!(!arg.contains('\\'), "аргумент не должен содержать экранирование: {}", arg);
-            assert!(!arg.contains('"'), "аргумент не должен содержать кавычки: {}", arg);
+            assert!(
+                !arg.contains('\\'),
+                "аргумент не должен содержать экранирование: {}",
+                arg
+            );
+            assert!(
+                !arg.contains('"'),
+                "аргумент не должен содержать кавычки: {}",
+                arg
+            );
         }
     }
 
@@ -298,7 +310,11 @@ mod tests {
         let plan = nsis_launch_plan(Path::new(r"C:\Temp\App_1.0_x64-setup.exe"), Some(dir));
         assert_eq!(
             plan.args,
-            vec![OsString::from("/P"), OsString::from("/UPDATE"), OsString::from("/R")]
+            vec![
+                OsString::from("/P"),
+                OsString::from("/UPDATE"),
+                OsString::from("/R")
+            ]
         );
         assert_eq!(plan.raw_install_dir.as_deref(), Some(dir));
     }

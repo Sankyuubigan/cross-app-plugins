@@ -172,7 +172,11 @@ pub fn load_image_config_early() -> ImageEngineConfig {
         Ok(Some(data)) => serde_json::from_str(&data).unwrap_or_default(),
         Ok(None) => ImageEngineConfig::default(),
         Err(e) => {
-            log::warn!("[image-engine] конфиг {} не прочитан ({}): беру значения по умолчанию", path.display(), e);
+            log::warn!(
+                "[image-engine] конфиг {} не прочитан ({}): беру значения по умолчанию",
+                path.display(),
+                e
+            );
             ImageEngineConfig::default()
         }
     };
@@ -357,10 +361,9 @@ mod tests {
     fn lora_dir_key_defaults_to_none() {
         let cfg: ImageEngineConfig = serde_json::from_str("{}").expect("пустой JSON");
         assert!(cfg.lora_dir.is_none());
-        let legacy: ImageEngineConfig = serde_json::from_str(
-            r#"{"image_lora_dir": "C:\\old", "video_lora_dir": "D:\\old2"}"#,
-        )
-        .expect("легаси-ключи не ломают чтение");
+        let legacy: ImageEngineConfig =
+            serde_json::from_str(r#"{"image_lora_dir": "C:\\old", "video_lora_dir": "D:\\old2"}"#)
+                .expect("легаси-ключи не ломают чтение");
         assert!(legacy.lora_dir.is_none());
     }
 
@@ -387,7 +390,11 @@ mod tests {
             );
         }
         // Не-легаси имена не трогаются.
-        for keep in [None, Some("minimax_h3_uni-q4k".to_string()), Some("что-то-чужое".to_string())] {
+        for keep in [
+            None,
+            Some("minimax_h3_uni-q4k".to_string()),
+            Some("что-то-чужое".to_string()),
+        ] {
             let mut cfg = ImageEngineConfig {
                 selected_video_bundle: keep.clone(),
                 ..ImageEngineConfig::default()
@@ -424,7 +431,10 @@ mod tests {
         super::unify_lora_folders(&root);
         assert!(root.join("loras/qwen/a.safetensors").exists());
         assert!(root.join("loras/minimax_h3/b.safetensors").exists());
-        assert!(root.join("loras/krea2/c.safetensors").exists(), "своё не тронуто");
+        assert!(
+            root.join("loras/krea2/c.safetensors").exists(),
+            "своё не тронуто"
+        );
         assert!(!img.exists(), "пустой легаси image_loras удалён");
         assert!(!vid.exists(), "пустой легаси video_loras удалён");
 
@@ -440,9 +450,18 @@ mod tests {
     /// должна одинаково.
     #[test]
     fn normalize_data_root_appends_suffix() {
-        assert_eq!(normalize_data_root("D:\\foo"), PathBuf::from("D:\\foo\\KingOrchData"));
-        assert_eq!(normalize_data_root("D:\\foo\\"), PathBuf::from("D:\\foo\\KingOrchData"));
-        assert_eq!(normalize_data_root("D:\\foo\\bar"), PathBuf::from("D:\\foo\\bar\\KingOrchData"));
+        assert_eq!(
+            normalize_data_root("D:\\foo"),
+            PathBuf::from("D:\\foo\\KingOrchData")
+        );
+        assert_eq!(
+            normalize_data_root("D:\\foo\\"),
+            PathBuf::from("D:\\foo\\KingOrchData")
+        );
+        assert_eq!(
+            normalize_data_root("D:\\foo\\bar"),
+            PathBuf::from("D:\\foo\\bar\\KingOrchData")
+        );
     }
 
     #[test]

@@ -6,12 +6,12 @@
 #![windows_subsystem = "windows"]
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, TitleBar};
 use gpui_kit::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, application, div, init, open_window, px,
+    application, div, init, open_window, px, AppContext as _, Context, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window,
 };
-use my_gpui_kit::{ThemeMode, setup_theme};
+use my_gpui_kit::{setup_theme, ThemeMode};
 
 struct ThemeDemo {
     dark: bool,

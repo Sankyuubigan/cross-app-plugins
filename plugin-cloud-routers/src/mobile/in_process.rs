@@ -106,9 +106,10 @@ pub fn ensure_started(data_dir: &Path) -> Result<(String, u16), String> {
 ///
 /// Возврат происходит только после того, как сервер занял порт: иначе первый
 /// же запрос чата ушёл бы в закрытый порт.
-fn start_thread(data_dir: &Path) -> Result<(String, u16, Sender<()>, std::thread::JoinHandle<()>), String> {
-    let (ready_tx, ready_rx) =
-        std::sync::mpsc::channel::<Result<(String, u16), String>>();
+fn start_thread(
+    data_dir: &Path,
+) -> Result<(String, u16, Sender<()>, std::thread::JoinHandle<()>), String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(String, u16), String>>();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let dir = data_dir.to_path_buf();
 
@@ -180,14 +181,20 @@ pub fn stop() {
             let _ = thread.join();
             let _ = done_tx.send(());
         });
-        if done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+        if done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err()
+        {
             log::warn!(
                 "gateway: поток встроенного шлюза не завершился за 5 с (порт {})",
                 live.port
             );
         }
     }
-    log::info!("🔌 gateway: встроенный шлюз остановлен (порт {})", live.port);
+    log::info!(
+        "🔌 gateway: встроенный шлюз остановлен (порт {})",
+        live.port
+    );
 }
 
 /// Адрес живого встроенного шлюза, если он поднят.
@@ -232,7 +239,10 @@ mod tests {
 
         // Повторный старт — тот же сервер, а не второй экземпляр.
         let (again_url, again_port) = ensure_started(&dir).expect("повторный старт");
-        assert_eq!(again_port, port, "повторный старт обязан переиспользовать сервер");
+        assert_eq!(
+            again_port, port,
+            "повторный старт обязан переиспользовать сервер"
+        );
         assert_eq!(again_url, base_url);
 
         stop();

@@ -76,7 +76,11 @@ fn append_file(file: &Path, line: &str) {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -370,7 +374,10 @@ impl Log for AppLogger {
 /// Захват стектрейса ошибки. Возвращает пустую строку, если символизация
 /// недоступна (например, RUST_BACKTRACE не дал адресов) — дамп всё равно пишется.
 fn capture_backtrace() -> String {
-    if std::env::var("RUST_BACKTRACE").map(|v| v == "0").unwrap_or(true) {
+    if std::env::var("RUST_BACKTRACE")
+        .map(|v| v == "0")
+        .unwrap_or(true)
+    {
         return String::new();
     }
     let bt = std::backtrace::Backtrace::capture();
@@ -510,11 +517,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timestamp_format_is_local_yyyymmdd_hhmmss() {        let ts = timestamp();
-        assert!(ts.len() >= 19, "формат YYYY-MM-DD HH:MM:SS, получено: {}", ts);
-        assert!(ts.chars().nth(4) == Some('-') && ts.chars().nth(7) == Some('-'), "дата YYYY-MM-DD");
-        assert!(ts.chars().nth(10) == Some(' '), "пробел между датой и временем");
-        assert!(ts.chars().nth(13) == Some(':') && ts.chars().nth(16) == Some(':'), "время HH:MM:SS");
+    fn timestamp_format_is_local_yyyymmdd_hhmmss() {
+        let ts = timestamp();
+        assert!(
+            ts.len() >= 19,
+            "формат YYYY-MM-DD HH:MM:SS, получено: {}",
+            ts
+        );
+        assert!(
+            ts.chars().nth(4) == Some('-') && ts.chars().nth(7) == Some('-'),
+            "дата YYYY-MM-DD"
+        );
+        assert!(
+            ts.chars().nth(10) == Some(' '),
+            "пробел между датой и временем"
+        );
+        assert!(
+            ts.chars().nth(13) == Some(':') && ts.chars().nth(16) == Some(':'),
+            "время HH:MM:SS"
+        );
         let secs = chrono::Local::now();
         assert_eq!(
             format!("{}", secs.format("%Y-%m-%d %H:%M:%S")),
@@ -544,7 +565,11 @@ mod tests {
 
         // новый запуск — файл обнуляется (create+truncate), дальше append
         fresh_file(&file);
-        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0, "старт сессии обязан обнулить файл");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().len(),
+            0,
+            "старт сессии обязан обнулить файл"
+        );
 
         append_file(&file, "current session\n");
         let content = std::fs::read_to_string(&file).unwrap();
@@ -571,7 +596,11 @@ mod tests {
             })
         });
         write_regular("INFO", "первая");
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "оба push-подписчика получили строку");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "оба push-подписчика получили строку"
+        );
 
         set_emit_hook(Some({
             let hits = Arc::clone(&hits);
@@ -580,11 +609,19 @@ mod tests {
             })
         }));
         write_regular("INFO", "вторая");
-        assert_eq!(hits.load(Ordering::SeqCst), 12, "set заменяет весь список одним подписчиком");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            12,
+            "set заменяет весь список одним подписчиком"
+        );
 
         set_emit_hook(None);
         write_regular("INFO", "третья");
-        assert_eq!(hits.load(Ordering::SeqCst), 12, "None отключает доставку live-событий");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            12,
+            "None отключает доставку live-событий"
+        );
     }
 
     #[test]
@@ -706,7 +743,9 @@ mod tests {
     fn gateway_mirror_target_is_detected_by_substring() {
         // Таргет log::error! в зеркале шлюза — module path, содержит
         // `gateway_events`; именно его фильтруем из crash-дампов.
-        assert!(is_gateway_mirror("plugin_cloud_routers::router::gateway_events"));
+        assert!(is_gateway_mirror(
+            "plugin_cloud_routers::router::gateway_events"
+        ));
         assert!(is_gateway_mirror("gateway_events"));
         // Свои таргеты приложения и чужие модули — не зеркало.
         assert!(!is_gateway_mirror("app_core::domain"));
@@ -726,7 +765,14 @@ mod tests {
 
         install_standalone_at(Some(&log), Some(&mirror));
 
-        assert!(log.exists(), "файл лога создан по явному пути (с каталогами)");
-        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "", "зеркало обнулено на старте");
+        assert!(
+            log.exists(),
+            "файл лога создан по явному пути (с каталогами)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mirror).unwrap(),
+            "",
+            "зеркало обнулено на старте"
+        );
     }
 }

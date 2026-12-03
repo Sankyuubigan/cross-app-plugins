@@ -82,7 +82,11 @@ fn write_report(data_dir: &Path, report: &InstallReport) -> Result<(), String> {
     let json = serde_json::to_string_pretty(report)
         .map_err(|e| format!("Не удалось сериализовать отчёт об установке: {}", e))?;
     json_store::write_atomic(&path, &json).map_err(|e| {
-        log::error!("[about-updates] не удалось записать отчёт {}: {}", path.display(), e);
+        log::error!(
+            "[about-updates] не удалось записать отчёт {}: {}",
+            path.display(),
+            e
+        );
         format!("Не удалось записать отчёт об установке: {}", e)
     })
 }
@@ -95,7 +99,10 @@ pub fn read(data_dir: &Path) -> Option<InstallReport> {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            log::warn!("[about-updates] не удалось прочитать отчёт об установке: {}", e);
+            log::warn!(
+                "[about-updates] не удалось прочитать отчёт об установке: {}",
+                e
+            );
             return None;
         }
     };
@@ -164,12 +171,17 @@ pub fn begin(
 
 /// Отметить, что установщик даже не запустился.
 pub fn fail(data_dir: &Path, detail: &str) {
-    let Some(mut report) = read(data_dir) else { return };
+    let Some(mut report) = read(data_dir) else {
+        return;
+    };
     report.state = InstallState::Failed;
     report.detail = Some(detail.to_string());
     report.finished_at = Some(now_iso());
     if let Err(e) = write_report(data_dir, &report) {
-        log::error!("[about-updates] не удалось сохранить отчёт о неудаче: {}", e);
+        log::error!(
+            "[about-updates] не удалось сохранить отчёт о неудаче: {}",
+            e
+        );
     }
 }
 
@@ -227,7 +239,10 @@ pub fn resolve_pending(data_dir: &Path, current_version: &str) -> Option<Install
     }
 
     if let Err(e) = write_report(data_dir, &report) {
-        log::error!("[about-updates] не удалось сохранить вердикт по установке: {}", e);
+        log::error!(
+            "[about-updates] не удалось сохранить вердикт по установке: {}",
+            e
+        );
     }
     Some(report)
 }
@@ -293,8 +308,16 @@ mod tests {
         // Инсталлер не отработал: версия не сменилась.
         let (state, detail) = decide("26.9.177", "26.9.224");
         assert_eq!(state, InstallState::Failed);
-        assert!(detail.contains("26.9.177"), "причина называет запрошенную версию: {}", detail);
-        assert!(detail.contains("26.9.224"), "причина называет текущую версию: {}", detail);
+        assert!(
+            detail.contains("26.9.177"),
+            "причина называет запрошенную версию: {}",
+            detail
+        );
+        assert!(
+            detail.contains("26.9.224"),
+            "причина называет текущую версию: {}",
+            detail
+        );
 
         // Установилась другая версия (гонка с параллельной установкой) — тоже провал.
         assert_eq!(decide("26.9.177", "26.9.230").0, InstallState::Failed);
@@ -311,8 +334,14 @@ mod tests {
 
     #[test]
     fn kind_serializes_in_expected_form() {
-        assert_eq!(serde_json::to_string(&InstallKind::Rollback).unwrap(), "\"rollback\"");
-        assert_eq!(serde_json::to_string(&InstallKind::Update).unwrap(), "\"update\"");
+        assert_eq!(
+            serde_json::to_string(&InstallKind::Rollback).unwrap(),
+            "\"rollback\""
+        );
+        assert_eq!(
+            serde_json::to_string(&InstallKind::Update).unwrap(),
+            "\"update\""
+        );
         assert_eq!(InstallKind::Rollback.as_str(), "откат");
     }
 
@@ -346,10 +375,8 @@ mod tests {
     /// Проверяет именно `data_dir`-механику (у фасада её заменяет AppHandle).
     #[test]
     fn report_lifecycle_over_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "about_updates_core_report_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("about_updates_core_report_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

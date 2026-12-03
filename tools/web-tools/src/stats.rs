@@ -19,8 +19,7 @@ use std::path::Path;
 
 use chrono::TimeZone;
 use regex::Regex;
-use serde_json::{Value, json};
-
+use serde_json::{json, Value};
 
 const STATS_FILE: &str = "search_stats.json";
 
@@ -39,8 +38,9 @@ pub fn categorize_reason(reason: &str) -> &'static str {
     if rate.is_match(r) {
         return "rate-limit";
     }
-    let captcha = Regex::new(r"(?i)капча|captcha|challenge|anomaly|unusual|аномал|verify you are human")
-        .expect("константная регулярка");
+    let captcha =
+        Regex::new(r"(?i)капча|captcha|challenge|anomaly|unusual|аномал|verify you are human")
+            .expect("константная регулярка");
     if captcha.is_match(r) {
         return "captcha";
     }
@@ -53,7 +53,8 @@ pub fn categorize_reason(reason: &str) -> &'static str {
     if geo.is_match(r) {
         return "geo";
     }
-    let forbidden = Regex::new(r"(?i)403|401|запрещено|доступ запрещён").expect("константная регулярка");
+    let forbidden =
+        Regex::new(r"(?i)403|401|запрещено|доступ запрещён").expect("константная регулярка");
     if forbidden.is_match(r) {
         return "forbidden";
     }
@@ -69,7 +70,8 @@ pub fn categorize_reason(reason: &str) -> &'static str {
     if network.is_match(r) {
         return "network";
     }
-    let http = Regex::new(r"(?i)HTTP \d|невалидный JSON|err_no|500|503|404").expect("константная регулярка");
+    let http = Regex::new(r"(?i)HTTP \d|невалидный JSON|err_no|500|503|404")
+        .expect("константная регулярка");
     if http.is_match(r) {
         return "http";
     }
@@ -158,7 +160,11 @@ fn record_into(dir: &Path, engine: &str, ok: bool, reason: Option<&str>) {
         entry.insert("lastFailTs".to_string(), json!(now_ms()));
         entry.insert("lastFailReason".to_string(), json!(reason_str));
         let category = categorize_reason(&reason_str);
-        let reasons = entry.get_mut("reasons").expect("reasons").as_object_mut().expect("reasons объект");
+        let reasons = entry
+            .get_mut("reasons")
+            .expect("reasons")
+            .as_object_mut()
+            .expect("reasons объект");
         let count = reasons.get(category).and_then(|v| v.as_u64()).unwrap_or(0);
         reasons.insert(category.to_string(), json!(count + 1));
     }
@@ -204,12 +210,20 @@ fn summary_from(dir: &Path) -> String {
             let calls = s.get("calls").and_then(|v| v.as_u64()).unwrap_or(0);
             let ok = s.get("ok").and_then(|v| v.as_u64()).unwrap_or(0);
             let fails = s.get("fails").and_then(|v| v.as_u64()).unwrap_or(0);
-            let fail_pct = if calls > 0 { (fails as f64 / calls as f64 * 100.0).round() as u64 } else { 0 };
+            let fail_pct = if calls > 0 {
+                (fails as f64 / calls as f64 * 100.0).round() as u64
+            } else {
+                0
+            };
             // Топ-2 причин по счётчику (при равном счётчике — алфавит, см. шапку).
             let mut reasons: Vec<(String, u64)> = s
                 .get("reasons")
                 .and_then(|v| v.as_object())
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect())
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
+                        .collect()
+                })
                 .unwrap_or_default();
             reasons.sort_by(|a, b| b.1.cmp(&a.1));
             let top = reasons
@@ -222,14 +236,24 @@ fn summary_from(dir: &Path) -> String {
             let last = match last_fail_ts {
                 Some(ts) => {
                     let reason_clip = clip_chars(
-                        s.get("lastFailReason").and_then(|v| v.as_str()).unwrap_or_default(),
+                        s.get("lastFailReason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
                         60,
                     );
-                    format!(", посл. сбой: {} ({local})", fmt_ru(ts), local = reason_clip)
+                    format!(
+                        ", посл. сбой: {} ({local})",
+                        fmt_ru(ts),
+                        local = reason_clip
+                    )
                 }
                 None => String::new(),
             };
-            let top_part = if top.is_empty() { String::new() } else { format!(", причины: {top}") };
+            let top_part = if top.is_empty() {
+                String::new()
+            } else {
+                format!(", причины: {top}")
+            };
             format!("{name}: вызовов {calls}, ок {ok}, сбоев {fails} ({fail_pct}%){top_part}{last}")
         })
         .collect();
@@ -252,11 +276,8 @@ mod tests {
     fn temp_dir() -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!(
-            "agent-tools-stats-{}-{}",
-            std::process::id(),
-            seq
-        ));
+        let d =
+            std::env::temp_dir().join(format!("agent-tools-stats-{}-{}", std::process::id(), seq));
         let _ = std::fs::create_dir_all(&d);
         d
     }
@@ -273,7 +294,10 @@ mod tests {
     fn reasons_are_categorized_in_ts_order() {
         // Регулярки 1-в-1 с TS (search_stats.ts:55-64): 'rate limit' — с пробелом;
         // слова 'антибот' в TS-списке нет → (521) уходит в other.
-        assert_eq!(categorize_reason("лимит запросов (rate limit)"), "rate-limit");
+        assert_eq!(
+            categorize_reason("лимит запросов (rate limit)"),
+            "rate-limit"
+        );
         assert_eq!(categorize_reason("429"), "rate-limit");
         assert_eq!(categorize_reason("лимит запросов (rate-limit)"), "other");
         assert_eq!(categorize_reason("Cloudflare: нужен браузер"), "antibot");
@@ -304,8 +328,8 @@ mod tests {
         record_into(dir, "exa", true, None);
         *TEST_NOW.lock().expect("крюк") = None;
 
-        let data: Value =
-            serde_json::from_str(&std::fs::read_to_string(&p).expect("файл записан")).expect("json");
+        let data: Value = serde_json::from_str(&std::fs::read_to_string(&p).expect("файл записан"))
+            .expect("json");
         let brave = &data["brave"];
         assert_eq!(brave["calls"], json!(3));
         assert_eq!(brave["ok"], json!(1));
@@ -320,8 +344,14 @@ mod tests {
         // exa единственный без сбоев → в сводке последним, brave первым.
         let summary = summary_from(dir);
         let mut lines = summary.lines();
-        assert!(lines.next().expect("строка brave").starts_with("brave: вызовов 3, ок 1"));
-        assert!(lines.next().expect("строка exa").starts_with("exa: вызовов 1, ок 1"));
+        assert!(lines
+            .next()
+            .expect("строка brave")
+            .starts_with("brave: вызовов 3, ок 1"));
+        assert!(lines
+            .next()
+            .expect("строка exa")
+            .starts_with("exa: вызовов 1, ок 1"));
     }
 
     #[test]

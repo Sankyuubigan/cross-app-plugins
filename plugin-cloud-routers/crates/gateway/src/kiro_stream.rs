@@ -70,7 +70,11 @@ impl KiroToSse {
             return Ok(Vec::new());
         }
         if f.message_type == "error" || f.message_type == "exception" {
-            let msg = f.payload.get("message").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let msg = f
+                .payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             return Err(format!("Kiro-апстрим вернул {}: {}", f.event_type, msg));
         }
         let mut out = Vec::new();
@@ -94,12 +98,27 @@ impl KiroToSse {
                 }
             }
             "toolUseEvent" => {
-                let id = f.payload.get("toolUseId").and_then(|v| v.as_str()).unwrap_or("");
+                let id = f
+                    .payload
+                    .get("toolUseId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let name = f.payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let input = f.payload.get("input").and_then(|v| v.as_str()).unwrap_or("");
-                let stop = f.payload.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+                let input = f
+                    .payload
+                    .get("input")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let stop = f
+                    .payload
+                    .get("stop")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if !id.is_empty() && self.tools.iter().all(|t| t.id != id) {
-                    self.tools.push(ToolCall { id: id.to_string(), ..Default::default() });
+                    self.tools.push(ToolCall {
+                        id: id.to_string(),
+                        ..Default::default()
+                    });
                 }
                 if let Some(t) = self.tools.iter_mut().find(|t| t.id == id) {
                     if !name.is_empty() && t.name.is_empty() {
@@ -186,14 +205,19 @@ impl KiroToSse {
     fn chunk(&self, mut delta_or_finish: serde_json::Value) -> String {
         let obj = delta_or_finish.as_object_mut().expect("всегда объект");
         let choice = if obj.contains_key("finish_reason") {
-            let reason = obj.remove("finish_reason").unwrap_or(serde_json::Value::Null);
+            let reason = obj
+                .remove("finish_reason")
+                .unwrap_or(serde_json::Value::Null);
             serde_json::json!({ "index": 0, "delta": {}, "finish_reason": reason })
         } else {
             let delta = obj.remove("delta").unwrap_or(serde_json::json!({}));
             serde_json::json!({ "index": 0, "delta": delta, "finish_reason": null })
         };
         let mut out = serde_json::Map::new();
-        out.insert("object".to_string(), serde_json::json!("chat.completion.chunk"));
+        out.insert(
+            "object".to_string(),
+            serde_json::json!("chat.completion.chunk"),
+        );
         out.insert("id".to_string(), serde_json::json!(self.id));
         out.insert("created".to_string(), serde_json::json!(self.created));
         out.insert("model".to_string(), serde_json::json!(self.model));
@@ -232,7 +256,10 @@ mod tests {
     fn text_event_becomes_delta_chunk() {
         let mut t = KiroToSse::new("kiro/m", "chatcmpl-1", 1);
         let sse = t
-            .feed(&frame("assistantResponseEvent", serde_json::json!({"content": "hi"})))
+            .feed(&frame(
+                "assistantResponseEvent",
+                serde_json::json!({"content": "hi"}),
+            ))
             .expect("feed");
         let p = payloads(&sse);
         assert_eq!(p.len(), 1);
@@ -247,22 +274,34 @@ mod tests {
             "toolUseEvent",
             serde_json::json!({"toolUseId": "t1", "name": "bash", "input": "{\"cmd\":"}),
         );
-        let f2 = frame("toolUseEvent", serde_json::json!({"toolUseId": "t1", "input": "\"ls\"}", "stop": true}));
+        let f2 = frame(
+            "toolUseEvent",
+            serde_json::json!({"toolUseId": "t1", "input": "\"ls\"}", "stop": true}),
+        );
         let mut all = t.feed(&f1).expect("f1");
         all.extend(t.feed(&f2).expect("f2"));
         let p = payloads(&all);
         assert_eq!(p.len(), 1, "отдача — одним чанком после stop: {p:?}");
-        assert_eq!(p[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "bash");
+        assert_eq!(
+            p[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "bash"
+        );
     }
 
     #[test]
     fn stop_event_finishes_stream_with_done() {
         let mut t = KiroToSse::new("kiro/m", "chatcmpl-1", 1);
         let _ = t
-            .feed(&frame("messageStopEvent", serde_json::json!({"stopReason": "end_turn"})))
+            .feed(&frame(
+                "messageStopEvent",
+                serde_json::json!({"stopReason": "end_turn"}),
+            ))
             .expect("stop");
         let end = t.finish();
-        assert!(end.iter().any(|s| s.contains("\"finish_reason\":\"stop\"")), "{end:?}");
+        assert!(
+            end.iter().any(|s| s.contains("\"finish_reason\":\"stop\"")),
+            "{end:?}"
+        );
         assert!(end.last().expect("non-empty").contains("[DONE]"));
         assert!(t.finish().is_empty(), "повторный finish молчит");
     }
@@ -273,7 +312,9 @@ mod tests {
         let raw = build_frame(
             "exception",
             "com.amazon.codewhisperer#ValidationException",
-            &serde_json::json!({"message": "bad"}).to_string().into_bytes(),
+            &serde_json::json!({"message": "bad"})
+                .to_string()
+                .into_bytes(),
         );
         let err = t.feed(&raw).expect_err("exception обязан ошибаться");
         assert!(err.contains("bad"), "{err}");

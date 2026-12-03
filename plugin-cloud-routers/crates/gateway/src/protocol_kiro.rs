@@ -106,7 +106,11 @@ impl KiroProtocol {
         // Порядок и набор — из `buildHeaders` 9Router.
         put(&mut h, "content-type", "application/json")?;
         put(&mut h, "accept", "application/vnd.amazon.eventstream")?;
-        put(&mut h, "authorization", &format!("Bearer {}", credential.trim()))?;
+        put(
+            &mut h,
+            "authorization",
+            &format!("Bearer {}", credential.trim()),
+        )?;
         if api_key_mode {
             put(&mut h, "tokentype", "API_KEY")?;
         } else {
@@ -118,7 +122,11 @@ impl KiroProtocol {
             put(&mut h, "x-amzn-codewhisperer-profile-arn", arn)?;
         }
         put(&mut h, "user-agent", "AWS-SDK-JS/3.0.0 kiro-ide/1.0.0")?;
-        put(&mut h, "x-amz-user-agent", "aws-sdk-js/3.0.0 kiro-ide/1.0.0")?;
+        put(
+            &mut h,
+            "x-amz-user-agent",
+            "aws-sdk-js/3.0.0 kiro-ide/1.0.0",
+        )?;
         Ok(h)
     }
 }
@@ -147,7 +155,12 @@ impl VendorProtocol for KiroProtocol {
             Route::Direct { url }
         };
         crate::upstream::apply_route_headers(&route, &mut headers);
-        Ok(UpstreamRequest { route, method: reqwest::Method::GET, headers, body: Vec::new() })
+        Ok(UpstreamRequest {
+            route,
+            method: reqwest::Method::GET,
+            headers,
+            body: Vec::new(),
+        })
     }
 
     fn parse_models(&self, body: &str) -> Result<Vec<DiscoveredModel>, String> {
@@ -179,12 +192,17 @@ impl VendorProtocol for KiroProtocol {
         } else {
             (Route::Direct { url: first.clone() }, first)
         };
-        let mut headers =
-            Self::headers(credential, is_api_key_mode(provider), kiro_profile_arn(provider).as_deref())?;
+        let mut headers = Self::headers(
+            credential,
+            is_api_key_mode(provider),
+            kiro_profile_arn(provider).as_deref(),
+        )?;
         if target.contains("://codewhisperer.") {
             headers.insert(
                 HeaderName::from_static("x-amz-target"),
-                HeaderValue::from_static("AmazonCodeWhispererStreamingService.GenerateAssistantResponse"),
+                HeaderValue::from_static(
+                    "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
+                ),
             );
         }
         crate::upstream::apply_route_headers(&route, &mut headers);
@@ -192,7 +210,12 @@ impl VendorProtocol for KiroProtocol {
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         );
-        Ok(UpstreamRequest { route, method: reqwest::Method::POST, headers, body: bytes })
+        Ok(UpstreamRequest {
+            route,
+            method: reqwest::Method::POST,
+            headers,
+            body: bytes,
+        })
     }
 
     fn is_stream_response(&self, content_type: &str) -> bool {
@@ -304,7 +327,8 @@ pub fn build_conversation(
         // Шаг 3: картинки запрещены явно, а не молча выкидываются.
         if content_has_images(content) {
             return Err(
-                "Kiro-адаптер шага 3 не поддерживает картинки: уберите images из запроса".to_string(),
+                "Kiro-адаптер шага 3 не поддерживает картинки: уберите images из запроса"
+                    .to_string(),
             );
         }
         let text = message_text(content);
@@ -338,11 +362,17 @@ pub fn build_conversation(
         }
     }
     // Последнее user-сообщение — currentMessage, остальное — history.
-    let current_idx = history.iter().rposition(|h| h.get("userInputMessage").is_some()).ok_or_else(|| {
-        "В диалоге нет ни одного user/system/tool сообщения для currentMessage".to_string()
-    })?;
+    let current_idx = history
+        .iter()
+        .rposition(|h| h.get("userInputMessage").is_some())
+        .ok_or_else(|| {
+            "В диалоге нет ни одного user/system/tool сообщения для currentMessage".to_string()
+        })?;
     let current = history.remove(current_idx);
-    let current_message = current.get("userInputMessage").cloned().unwrap_or(serde_json::json!({}));
+    let current_message = current
+        .get("userInputMessage")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
 
     let mut conversation = serde_json::json!({
         "conversationState": {
@@ -357,7 +387,10 @@ pub fn build_conversation(
     }
     // max_tokens/temperature — только если клиент их прислал (не выдумываем).
     let mut inference = serde_json::Map::new();
-    if let Some(mt) = obj.get("max_tokens").or_else(|| obj.get("max_completion_tokens")) {
+    if let Some(mt) = obj
+        .get("max_tokens")
+        .or_else(|| obj.get("max_completion_tokens"))
+    {
         inference.insert("maxTokens".to_string(), mt.clone());
     }
     if let Some(t) = obj.get("temperature") {
@@ -455,7 +488,10 @@ mod tests {
             is_enabled: true,
             relay_id: None,
             keys: Vec::new(),
-            models: vec![DiscoveredModel { id: "claude-sonnet-4.5".into(), ..Default::default() }],
+            models: vec![DiscoveredModel {
+                id: "claude-sonnet-4.5".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -465,7 +501,10 @@ mod tests {
         assert!(valid_region("us-east-1"));
         assert!(valid_region("eu-west-2"));
         assert!(!valid_region(""), "пустой регион недопустим");
-        assert!(!valid_region("us-east-1.evil.com"), "точка — инъекция в URL");
+        assert!(
+            !valid_region("us-east-1.evil.com"),
+            "точка — инъекция в URL"
+        );
         assert!(!valid_region("US-EAST-1"), "только строчные");
         assert!(!valid_region("q.us-east-1"), "только регион, не хост");
     }
@@ -501,8 +540,14 @@ mod tests {
         assert_eq!(m.len(), 2, "без id и дубликаты отброшены");
         assert_eq!(m[0].id, "claude-sonnet-4-5");
         assert_eq!(m[1].id, "glm-5");
-        assert!(parse_kiro_models(r#"{"models":[]}"#).is_err(), "пустой список — ошибка");
-        assert!(parse_kiro_models(r#"{"data":[]}"#).is_err(), "чужой формат отвергается");
+        assert!(
+            parse_kiro_models(r#"{"models":[]}"#).is_err(),
+            "пустой список — ошибка"
+        );
+        assert!(
+            parse_kiro_models(r#"{"data":[]}"#).is_err(),
+            "чужой формат отвергается"
+        );
     }
 
     #[test]
@@ -555,14 +600,22 @@ mod tests {
     fn models_request_uses_bearer_and_eventstream_accept() {
         let k = KiroProtocol;
         let cfg = GatewayConfig::default();
-        let up =
-            k.models_request(&kiro_provider(), &cfg, "tok123").expect("req");
+        let up = k
+            .models_request(&kiro_provider(), &cfg, "tok123")
+            .expect("req");
         assert_eq!(up.method, reqwest::Method::GET);
-        assert!(up.route.request_url().contains("ListAvailableModels?origin=AI_EDITOR"));
+        assert!(up
+            .route
+            .request_url()
+            .contains("ListAvailableModels?origin=AI_EDITOR"));
         let auth = up.headers.get("authorization").expect("auth");
         assert_eq!(auth.to_str().expect("str"), "Bearer tok123");
         assert_eq!(
-            up.headers.get("accept").expect("accept").to_str().expect("str"),
+            up.headers
+                .get("accept")
+                .expect("accept")
+                .to_str()
+                .expect("str"),
             "application/vnd.amazon.eventstream"
         );
     }
@@ -576,7 +629,14 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let up = k
-            .chat_request(&kiro_provider(), &cfg, "tok", &HeaderMap::new(), &payload, "m")
+            .chat_request(
+                &kiro_provider(),
+                &cfg,
+                "tok",
+                &HeaderMap::new(),
+                &payload,
+                "m",
+            )
             .expect("req");
         assert_eq!(up.route.request_url(), CHAT_ENDPOINTS[0]);
         let body: serde_json::Value = serde_json::from_slice(&up.body).expect("json");

@@ -30,8 +30,18 @@ use crate::engine::stream_diagnostics::{
     StreamDiagnostics, StreamReaderError,
 };
 
-pub use super::llm_types::{ChatAttachment, PromptFormat, LlmMessage, extract_model_filename, GenerationResult, LlmMetrics, GrammarSpec, build_base_grammar, build_json_only_grammar, build_json_object_grammar_with_keys, get_hybrid_grammar, get_hybrid_grammar_with_think_budget, get_json_contract_grammar, auto_think_budget_chars, auto_think_budget_chars_with_envelope, strict_json_string_rules, ENVELOPE_TOKENS, CHARS_PER_TOKEN, THINK_BODY_RULE, ToolDefinition, FunctionDef, ToolCall};
-pub use super::llm_gguf::{extract_string_from_gguf, extract_f32_from_gguf, extract_u32_from_gguf, extract_gguf_arch, extract_u32_with_arch};
+pub use super::llm_gguf::{
+    extract_f32_from_gguf, extract_gguf_arch, extract_string_from_gguf, extract_u32_from_gguf,
+    extract_u32_with_arch,
+};
+pub use super::llm_types::{
+    auto_think_budget_chars, auto_think_budget_chars_with_envelope, build_base_grammar,
+    build_json_object_grammar_with_keys, build_json_only_grammar, extract_model_filename,
+    get_hybrid_grammar, get_hybrid_grammar_with_think_budget, get_json_contract_grammar,
+    strict_json_string_rules, ChatAttachment, FunctionDef, GenerationResult, GrammarSpec,
+    LlmMessage, LlmMetrics, PromptFormat, ToolCall, ToolDefinition, CHARS_PER_TOKEN,
+    ENVELOPE_TOKENS, THINK_BODY_RULE,
+};
 
 /// Таймаут ожидания готовности движка (загрузка модели в память)
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -155,10 +165,22 @@ fn beellama_pinned_ram_need_mb(ctx_tokens: u32) -> f64 {
 
 /// Базовые стоп-слова, одинаковые для всех моделей
 const DEFAULT_STOP_WORDS: &[&str] = &[
-    "<|im_end|>", "<end_of_turn>", "</s>", "<|eot_id|>",
-    "<turn>", "<|eot|>", "User:", "System:", "<eos>",
-    "<turn|>", "/end_of_turn>", "<step>", "<|end_of_text|>", "<｜end of sentence｜>",
-    "</start_of_turn>", "<|channel|>",
+    "<|im_end|>",
+    "<end_of_turn>",
+    "</s>",
+    "<|eot_id|>",
+    "<turn>",
+    "<|eot|>",
+    "User:",
+    "System:",
+    "<eos>",
+    "<turn|>",
+    "/end_of_turn>",
+    "<step>",
+    "<|end_of_text|>",
+    "<｜end of sentence｜>",
+    "</start_of_turn>",
+    "<|channel|>",
 ];
 
 /// Прогноз потребления VRAM для заданного размера контекста:
@@ -170,13 +192,22 @@ const DEFAULT_STOP_WORDS: &[&str] = &[
 ///
 /// Legacy-флаги `kv_quant_*` уточняют q8_0 для источников БЕЗ своего runtime;
 /// runtime источника (BeeLlama KVarN + tail) их ПЕРЕКРЫВАЕТ (`current_kv_spec`).
-pub fn estimate_vram_mb(model_path: &str, ctx_size: u32, kv_quant_keys: bool, kv_quant_values: bool) -> f64 {
+pub fn estimate_vram_mb(
+    model_path: &str,
+    ctx_size: u32,
+    kv_quant_keys: bool,
+    kv_quant_values: bool,
+) -> f64 {
     let spec = crate::engine::vram_estimate::current_kv_spec(kv_quant_keys, kv_quant_values);
     crate::engine::vram_estimate::estimate_vram_with_spec(model_path, ctx_size, &spec).total_mb
 }
 
 /// Прогноз VRAM с ЯВНЫМ KV-spec (когда `SourceSpec` уже в скоупе — pre-flight).
-pub fn estimate_vram_mb_with_spec(model_path: &str, ctx_size: u32, spec: &crate::engine::vram_estimate::KvQuantSpec) -> f64 {
+pub fn estimate_vram_mb_with_spec(
+    model_path: &str,
+    ctx_size: u32,
+    spec: &crate::engine::vram_estimate::KvQuantSpec,
+) -> f64 {
     crate::engine::vram_estimate::estimate_vram_with_spec(model_path, ctx_size, spec).total_mb
 }
 
@@ -292,7 +323,9 @@ impl Prng {
             .unwrap_or(0);
         let pid = std::process::id() as u64;
         let mut seed = t ^ (pid << 32) ^ (pid.rotate_left(17));
-        if seed == 0 { seed = 0x9E3779B97F4A7C15; }
+        if seed == 0 {
+            seed = 0x9E3779B97F4A7C15;
+        }
         Prng(seed)
     }
     fn next(&mut self) -> u64 {
@@ -307,15 +340,48 @@ impl Prng {
 }
 
 impl LlamaEngine {
-    pub fn new<L, S>(engine_dir: &Path, model_path: &str, initial_slot_ctx: u32, kv_quant_keys: bool, kv_quant_values: bool, reasoning_budget: u32, log_cb: L, stream_cb: S) -> Result<Self, String>
-    where L: Fn(String) + Send + Sync + 'static, S: Fn(String) + Send + Sync + 'static
+    pub fn new<L, S>(
+        engine_dir: &Path,
+        model_path: &str,
+        initial_slot_ctx: u32,
+        kv_quant_keys: bool,
+        kv_quant_values: bool,
+        reasoning_budget: u32,
+        log_cb: L,
+        stream_cb: S,
+    ) -> Result<Self, String>
+    where
+        L: Fn(String) + Send + Sync + 'static,
+        S: Fn(String) + Send + Sync + 'static,
     {
-        Self::new_with_mmproj(engine_dir, model_path, None, initial_slot_ctx, kv_quant_keys, kv_quant_values, reasoning_budget, log_cb, stream_cb)
+        Self::new_with_mmproj(
+            engine_dir,
+            model_path,
+            None,
+            initial_slot_ctx,
+            kv_quant_keys,
+            kv_quant_values,
+            reasoning_budget,
+            log_cb,
+            stream_cb,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_mmproj<L, S>(engine_dir: &Path, model_path: &str, mmproj_path: Option<&str>, initial_slot_ctx: u32, kv_quant_keys: bool, kv_quant_values: bool, reasoning_budget: u32, log_cb: L, stream_cb: S) -> Result<Self, String>
-    where L: Fn(String) + Send + Sync + 'static, S: Fn(String) + Send + Sync + 'static
+    pub fn new_with_mmproj<L, S>(
+        engine_dir: &Path,
+        model_path: &str,
+        mmproj_path: Option<&str>,
+        initial_slot_ctx: u32,
+        kv_quant_keys: bool,
+        kv_quant_values: bool,
+        reasoning_budget: u32,
+        log_cb: L,
+        stream_cb: S,
+    ) -> Result<Self, String>
+    where
+        L: Fn(String) + Send + Sync + 'static,
+        S: Fn(String) + Send + Sync + 'static,
     {
         let log_cb: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::new(log_cb);
         log_cb("⚡ Запуск движка llama.cpp (llama-server)...".to_string());
@@ -325,11 +391,18 @@ impl LlamaEngine {
         let mut sys = sysinfo::System::new_all();
         if let Some(cpu) = sys.cpus().first() {
             let total_ram_mb = sys.total_memory() / 1024 / 1024;
-            log_cb(format!("   CPU: {} | RAM: {} MB", cpu.brand(), total_ram_mb));
+            log_cb(format!(
+                "   CPU: {} | RAM: {} MB",
+                cpu.brand(),
+                total_ram_mb
+            ));
         }
 
         let gpu_info = crate::engine::gpu_detector::detect_gpu();
-        log_cb(format!("   GPU: {}", crate::engine::gpu_detector::describe_gpu(&gpu_info)));
+        log_cb(format!(
+            "   GPU: {}",
+            crate::engine::gpu_detector::describe_gpu(&gpu_info)
+        ));
 
         // NVML-пробник — desktop-only (PRP 261128_0153 C3): NVML на Android/iOS
         // не существует. На мобильных vram_before=0 — все VRAM-ветки ниже
@@ -337,33 +410,43 @@ impl LlamaEngine {
         // на платформе отсутствует, use_gpu=false).
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let vram_before = match nvml_wrapper::Nvml::init() {
-            Ok(nvml) => {
-                match nvml.device_by_index(0) {
-                    Ok(device) => {
-                        match device.memory_info() {
-                            Ok(mem) => {
-                                let total_vram_mb = mem.total / 1024 / 1024;
-                                let used_vram_mb = mem.used / 1024 / 1024;
-                                let free_vram_mb = total_vram_mb - used_vram_mb;
-                                let name = device.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
-                                log_cb(format!("   GPU: {} | VRAM: {} MB (Свободно: {} MB)", name, total_vram_mb, free_vram_mb));
-                                mem.used
-                            },
-                            Err(e) => { log_cb(format!("   GPU: NVML memory_info error: {}", e)); 0 }
-                        }
-                    },
-                    Err(e) => { log_cb(format!("   GPU: NVML device error: {}", e)); 0 }
+            Ok(nvml) => match nvml.device_by_index(0) {
+                Ok(device) => match device.memory_info() {
+                    Ok(mem) => {
+                        let total_vram_mb = mem.total / 1024 / 1024;
+                        let used_vram_mb = mem.used / 1024 / 1024;
+                        let free_vram_mb = total_vram_mb - used_vram_mb;
+                        let name = device.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
+                        log_cb(format!(
+                            "   GPU: {} | VRAM: {} MB (Свободно: {} MB)",
+                            name, total_vram_mb, free_vram_mb
+                        ));
+                        mem.used
+                    }
+                    Err(e) => {
+                        log_cb(format!("   GPU: NVML memory_info error: {}", e));
+                        0
+                    }
+                },
+                Err(e) => {
+                    log_cb(format!("   GPU: NVML device error: {}", e));
+                    0
                 }
             },
             Err(e) => {
-                log_cb(format!("   GPU: NVIDIA драйверы не найдены (NVML ошибка: {}).", e));
+                log_cb(format!(
+                    "   GPU: NVIDIA драйверы не найдены (NVML ошибка: {}).",
+                    e
+                ));
                 0
             }
         };
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let vram_before: u64 = 0;
 
-        let model_size_mb = std::fs::metadata(model_path).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+        let model_size_mb = std::fs::metadata(model_path)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
         log_cb(format!("💽 Файл модели: ~{:.1} МБ.", model_size_mb));
 
         // ── Единая точка выхода с ошибкой: пишем в лог-файл + телеметрию ──
@@ -389,9 +472,8 @@ impl LlamaEngine {
                 .iter()
                 .find(|(_, v)| v.as_str() == model_path)
                 .map(|(m, _)| m.clone());
-            let resolved = via_config.or_else(|| {
-                crate::engine::find_sibling_llm_for_mmproj(&model_path, &[])
-            });
+            let resolved =
+                via_config.or_else(|| crate::engine::find_sibling_llm_for_mmproj(&model_path, &[]));
             match resolved {
                 Some(llm) => {
                     let fname = std::path::Path::new(&model_path)
@@ -448,9 +530,15 @@ impl LlamaEngine {
             .unwrap_or_else(|| source_id.clone());
         let pref = cfg_early.engine_variant.as_deref();
         let selected_variant = crate::engine::llamacpp_installer::resolve_variant(pref);
-        let installed_family = crate::engine::llamacpp_installer::EngineFamily::from_variant(&selected_variant);
+        let installed_family =
+            crate::engine::llamacpp_installer::EngineFamily::from_variant(&selected_variant);
 
-        let mut server_exe = crate::engine::llamacpp_installer::variant_dir(engine_dir, &source_id, &selected_variant).join("llama-server.exe");
+        let mut server_exe = crate::engine::llamacpp_installer::variant_dir(
+            engine_dir,
+            &source_id,
+            &selected_variant,
+        )
+        .join("llama-server.exe");
         if !server_exe.exists() {
             // Legacy-фолбэк: бинарь в корне папки движка (старый формат до миграции)
             server_exe = engine_dir.join("llama-server.exe");
@@ -504,7 +592,9 @@ impl LlamaEngine {
         // запускаем (llama-server сам упадёт в CPU, а VRAM-проверка ниже это
         // поймает и объяснит причину).
         let required_gen = crate::engine::gpu_detector::required_cuda_gen(&gpu_info);
-        let required_label = required_gen.map(|g| g.label().to_string()).unwrap_or_else(|| "cpu".to_string());
+        let required_label = required_gen
+            .map(|g| g.label().to_string())
+            .unwrap_or_else(|| "cpu".to_string());
         // То же имя, что и в дропдауне Настроек: юзер должен находить нужный
         // вариант в списке по точному названию из текста ошибки.
         let recommended_variant = required_gen
@@ -524,7 +614,10 @@ impl LlamaEngine {
             // Для 40xx cuda-13.x — лишь предпочтение свежего драйвера,
             // cuda-12.x при этом работает нормально, поэтому там только лог.
             if let Some((required_variant, _)) =
-                crate::engine::llamacpp_installer::arch_incompatibility(&gpu_info, &selected_variant)
+                crate::engine::llamacpp_installer::arch_incompatibility(
+                    &gpu_info,
+                    &selected_variant,
+                )
             {
                 log_cb(format!(
                     "❌ Бекенд «{}» не содержит вычислительных ядер для вашей видеокарты {} ({}). \
@@ -603,7 +696,11 @@ impl LlamaEngine {
             &model_path,
             &diag_ctx,
         ) {
-            log::error!("[llama-engine] startup failure (preflight {:?}): {}", diag.kind, diag.log_hint);
+            log::error!(
+                "[llama-engine] startup failure (preflight {:?}): {}",
+                diag.kind,
+                diag.log_hint
+            );
             log_cb(format!("❌ {}", diag.log_hint));
             return fail(diag.user_message);
         }
@@ -624,7 +721,9 @@ impl LlamaEngine {
                         let free_vram_mb = mem.free as f64 / (1024.0 * 1024.0);
                         preflight_free_vram_mb = free_vram_mb;
                         let mut est = crate::engine::vram_estimate::estimate_vram_with_spec(
-                            &model_path, global_ctx_limit, &kv_spec,
+                            &model_path,
+                            global_ctx_limit,
+                            &kv_spec,
                         );
                         // Запас сверх оценки на фрагментацию/пиковые compute-тензоры
                         // + CUDA-контекст/драйвер (в breakdown llama это «unaccounted»,
@@ -670,15 +769,21 @@ impl LlamaEngine {
                         // ниже, вплоть до CPU). Обе границы — измеряемые факты
                         // (окно GGUF, свободная VRAM), не оценки промпта.
                         const VRAM_MIN_CTX: u32 = 2048;
-                        let fitted_ctx = crate::engine::vram_estimate::max_fitting_ctx_vram_estimate(
-                            &est, global_ctx_limit, free_vram_mb, reserve_mb,
-                        );
+                        let fitted_ctx =
+                            crate::engine::vram_estimate::max_fitting_ctx_vram_estimate(
+                                &est,
+                                global_ctx_limit,
+                                free_vram_mb,
+                                reserve_mb,
+                            );
                         if fitted_ctx < global_ctx_limit && fitted_ctx >= VRAM_MIN_CTX {
                             // Контекстом карта спасается — режем ctx, веса на GPU.
                             let was_ctx = global_ctx_limit;
                             global_ctx_limit = fitted_ctx;
                             est = crate::engine::vram_estimate::estimate_vram_with_spec(
-                                &model_path, global_ctx_limit, &kv_spec,
+                                &model_path,
+                                global_ctx_limit,
+                                &kv_spec,
                             );
                             let note = format!(
                                 "VRAM-гейт: контекст урезан {} → {} токенов (файл {:.0} МБ + KV {:.0} МБ + буферы {:.0} МБ + запас {:.0} МБ — свободно {:.0} из {:.0} МБ), веса остаются на GPU",
@@ -702,7 +807,9 @@ impl LlamaEngine {
                             // резке слоёв ниже — она честно уведомит юзера.
                             global_ctx_limit = VRAM_MIN_CTX.min(global_ctx_limit);
                             est = crate::engine::vram_estimate::estimate_vram_with_spec(
-                                &model_path, global_ctx_limit, &kv_spec,
+                                &model_path,
+                                global_ctx_limit,
+                                &kv_spec,
                             );
                             log::warn!(
                                 "VRAM-гейт: свободной VRAM не хватает даже на веса+буферы+запас ({:.0} > {:.0} МБ) — контекст опущен до {} токенов, оффлоад уйдёт в ступенчатую резку слоёв (вплоть до CPU)",
@@ -722,10 +829,15 @@ impl LlamaEngine {
                         if need_factual_mb > free_vram_mb {
                             // Ступенчатый offload: максимальное число слоёв из бюджета
                             // (по той же фактической формуле — фактор в резку не входит).
-                            let new_ngl = crate::engine::vram_estimate::max_fitting_ngl_safe_with_spec(
-                                &model_path, global_ctx_limit, &kv_spec,
-                                free_vram_mb, reserve_mb, 1.0,
-                            );
+                            let new_ngl =
+                                crate::engine::vram_estimate::max_fitting_ngl_safe_with_spec(
+                                    &model_path,
+                                    global_ctx_limit,
+                                    &kv_spec,
+                                    free_vram_mb,
+                                    reserve_mb,
+                                    1.0,
+                                );
                             let was_ngl = gpu_layers;
                             gpu_layers = new_ngl.min(gpu_layers);
                             let components = format!(
@@ -776,7 +888,11 @@ impl LlamaEngine {
                 }
             }
         }
-        let engine_mode = if use_gpu { "gpu".to_string() } else { "cpu".to_string() };
+        let engine_mode = if use_gpu {
+            "gpu".to_string()
+        } else {
+            "cpu".to_string()
+        };
         // Неблокирующее уведомление юзеру (если pre-flight урезал оффлоад).
         if let Some(note) = vram_notice {
             crate::engine::notify_vram(note);
@@ -795,11 +911,18 @@ impl LlamaEngine {
         let ram_base_ctx = global_ctx_limit;
         sys.refresh_memory();
         let avail_ram_mb = sys.available_memory() as f64 / (1024.0 * 1024.0) - RAM_RESERVE_MB;
-        let ram_est = crate::engine::vram_estimate::estimate_vram_with_spec(&model_path, ram_base_ctx, &kv_spec);
+        let ram_est = crate::engine::vram_estimate::estimate_vram_with_spec(
+            &model_path,
+            ram_base_ctx,
+            &kv_spec,
+        );
         let ram_need_mb = crate::engine::vram_estimate::ram_for_ngl_mb(&ram_est, gpu_layers);
         let ram_need_final_mb = if ram_need_mb > avail_ram_mb {
             let ctx_new = crate::engine::vram_estimate::max_fitting_ctx_estimate(
-                &ram_est, gpu_layers, ram_base_ctx, avail_ram_mb,
+                &ram_est,
+                gpu_layers,
+                ram_base_ctx,
+                avail_ram_mb,
             );
             if ctx_new < RAM_MIN_CTX {
                 return fail(format!(
@@ -818,7 +941,12 @@ impl LlamaEngine {
             // (факт — урезание уже свершилось), а не остаётся невидимым в логе.
             crate::engine::vram::notify_vram(note.clone());
             global_ctx_limit = ctx_new;
-            crate::engine::vram_estimate::ram_for_ngl_ctx_mb(&ram_est, gpu_layers, ctx_new, ram_base_ctx)
+            crate::engine::vram_estimate::ram_for_ngl_ctx_mb(
+                &ram_est,
+                gpu_layers,
+                ctx_new,
+                ram_base_ctx,
+            )
         } else {
             ram_need_mb
         };
@@ -828,7 +956,11 @@ impl LlamaEngine {
         // при финальном ngl), обе на est окна GGUF. Бюджет компакции хоста и
         // step-up кэша привязываются К НЕМУ, а не к активному слоту:
         // переполнение слота лечится step-up, усечение — только у потолка.
-        let est_window = crate::engine::vram_estimate::estimate_vram_with_spec(&model_path, gguf_window, &kv_spec);
+        let est_window = crate::engine::vram_estimate::estimate_vram_with_spec(
+            &model_path,
+            gguf_window,
+            &kv_spec,
+        );
         let hardware_ctx_limit = crate::engine::vram_estimate::compute_hardware_ctx_ceiling(
             &est_window,
             gguf_window,
@@ -838,10 +970,18 @@ impl LlamaEngine {
             avail_ram_mb,
         );
 
-        let variant_source = if cfg_early.engine_variant.as_deref().map(|v| v == "auto" || v.is_empty()).unwrap_or(true) {
+        let variant_source = if cfg_early
+            .engine_variant
+            .as_deref()
+            .map(|v| v == "auto" || v.is_empty())
+            .unwrap_or(true)
+        {
             format!("авто-подбор по GPU → {}", required_label)
         } else {
-            format!("выбран вручную (рекомендация авто-подбора: {})", required_label)
+            format!(
+                "выбран вручную (рекомендация авто-подбора: {})",
+                required_label
+            )
         };
         log_cb(format!(
             "⚙️ Бекенд: {} ({}; {}) | GPU-слои: {} ({})",
@@ -849,10 +989,16 @@ impl LlamaEngine {
             selected_variant,
             variant_source,
             gpu_layers,
-            if use_gpu { "оффлоуд на GPU" } else { "CPU-режим" }
+            if use_gpu {
+                "оффлоуд на GPU"
+            } else {
+                "CPU-режим"
+            }
         ));
 
-        let logical_cores = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(8);
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(8);
         let threads = (logical_cores / 2).max(4);
 
         // ── Случайные порт и ключ ──
@@ -868,10 +1014,12 @@ impl LlamaEngine {
         if port == 0 {
             return fail("Не удалось найти свободный порт для движка llama.cpp".to_string());
         }
-        let api_key: String = (0..32).map(|_| {
-            const HEX: &[u8] = b"0123456789abcdef";
-            HEX[(rng.next() % 16) as usize] as char
-        }).collect();
+        let api_key: String = (0..32)
+            .map(|_| {
+                const HEX: &[u8] = b"0123456789abcdef";
+                HEX[(rng.next() % 16) as usize] as char
+            })
+            .collect();
 
         let server_log = engine_dir.join("llama_server.log");
         let _ = std::fs::remove_file(&server_log);
@@ -928,22 +1076,32 @@ impl LlamaEngine {
                     c.env("PATH", p);
                 }
                 c.current_dir(engine_dir)
-                    .arg("-m").arg(&model_path)
-                    .arg("--host").arg("127.0.0.1")
-                    .arg("--port").arg(port.to_string())
-                    .arg("--api-key").arg(&api_key)
-                    .arg("--ctx-size").arg(ctx_size.to_string())
-                // Один слот: приложение выполняет запросы строго последовательно,
-                // а llama-server умножает -c на число слотов. Без этого флага
-                // движок брал дефолт n_parallel=4 и резервировал вчетверо больший
-                // KV-кэш (см. SERVER_N_PARALLEL в vram_estimate).
-                .arg("--parallel").arg(crate::engine::vram_estimate::SERVER_N_PARALLEL.to_string())
-                .arg("-t").arg(threads.to_string())
-                .arg("-ngl").arg(gpu_layers.to_string())
-                .arg("--flash-attn").arg(if flash_attn_ok { "on" } else { "off" })
-                .arg("--no-webui")
-                .arg("--jinja")
-                .arg("--log-file").arg(&server_log);
+                    .arg("-m")
+                    .arg(&model_path)
+                    .arg("--host")
+                    .arg("127.0.0.1")
+                    .arg("--port")
+                    .arg(port.to_string())
+                    .arg("--api-key")
+                    .arg(&api_key)
+                    .arg("--ctx-size")
+                    .arg(ctx_size.to_string())
+                    // Один слот: приложение выполняет запросы строго последовательно,
+                    // а llama-server умножает -c на число слотов. Без этого флага
+                    // движок брал дефолт n_parallel=4 и резервировал вчетверо больший
+                    // KV-кэш (см. SERVER_N_PARALLEL в vram_estimate).
+                    .arg("--parallel")
+                    .arg(crate::engine::vram_estimate::SERVER_N_PARALLEL.to_string())
+                    .arg("-t")
+                    .arg(threads.to_string())
+                    .arg("-ngl")
+                    .arg(gpu_layers.to_string())
+                    .arg("--flash-attn")
+                    .arg(if flash_attn_ok { "on" } else { "off" })
+                    .arg("--no-webui")
+                    .arg("--jinja")
+                    .arg("--log-file")
+                    .arg(&server_log);
                 // Скрытые дефолты llama-server b12549 (верифицировано по common.h):
                 // cache_ram_mib = 8192 — prompt-cache до 8 ГБ ОЗУ, n_ctx_checkpoints = 32.
                 // Наш кэш движка делает prompt-cache бесполезным, а на 16 ГБ машинах
@@ -965,37 +1123,45 @@ impl LlamaEngine {
                         c.arg("--mmproj").arg(mmp);
                     }
                 }
-            // KV-квант: дефолт — чекбоксы kv_quant_* → q8_0. Если у источника
-            // задан свой runtime (напр. BeeLlama KVarN) — он ПЕРЕКРЫВАЕТ чекбокс
-            // (передаём ровно один --cache-type-k/v).
-            let src_k = source_spec.as_ref().and_then(|s| s.runtime.cache_type_k.clone());
-            let src_v = source_spec.as_ref().and_then(|s| s.runtime.cache_type_v.clone());
-            if let Some(ck) = src_k {
-                c.arg("--cache-type-k").arg(ck);
-            } else if kv_quant_keys {
-                c.arg("--cache-type-k").arg("q8_0");
-            }
-            if let Some(cv) = src_v {
-                c.arg("--cache-type-v").arg(cv);
-            } else if kv_quant_values {
-                c.arg("--cache-type-v").arg("q8_0");
-            }
-            if let Some(tail) = source_spec.as_ref().and_then(|s| s.runtime.kv_tail_tokens) {
-                c.arg("--kv-tail-tokens").arg(tail.to_string());
-            }
-            if use_reasoning {
-                // Думатель выносится в отдельное поле reasoning_content, ограничен
-                // бюджетом и НЕ сохраняется в истории слота. Если старая версия
-                // движка не знает этих флагов — fallback-перезапуск без них (ниже).
-                c.arg("--reasoning-format").arg("deepseek");
-                c.arg("--reasoning-budget").arg(reasoning_budget.to_string());
-                c.arg("--no-reasoning-preserve");
-            }
-            #[cfg(target_os = "windows")]
-            { use std::os::windows::process::CommandExt; c.creation_flags(0x08000000); }
-            // CUDA/ggml-ошибки идут в stderr (не в --log-file) — захватываем их
-            c.stderr(std::process::Stdio::piped());
-            c
+                // KV-квант: дефолт — чекбоксы kv_quant_* → q8_0. Если у источника
+                // задан свой runtime (напр. BeeLlama KVarN) — он ПЕРЕКРЫВАЕТ чекбокс
+                // (передаём ровно один --cache-type-k/v).
+                let src_k = source_spec
+                    .as_ref()
+                    .and_then(|s| s.runtime.cache_type_k.clone());
+                let src_v = source_spec
+                    .as_ref()
+                    .and_then(|s| s.runtime.cache_type_v.clone());
+                if let Some(ck) = src_k {
+                    c.arg("--cache-type-k").arg(ck);
+                } else if kv_quant_keys {
+                    c.arg("--cache-type-k").arg("q8_0");
+                }
+                if let Some(cv) = src_v {
+                    c.arg("--cache-type-v").arg(cv);
+                } else if kv_quant_values {
+                    c.arg("--cache-type-v").arg("q8_0");
+                }
+                if let Some(tail) = source_spec.as_ref().and_then(|s| s.runtime.kv_tail_tokens) {
+                    c.arg("--kv-tail-tokens").arg(tail.to_string());
+                }
+                if use_reasoning {
+                    // Думатель выносится в отдельное поле reasoning_content, ограничен
+                    // бюджетом и НЕ сохраняется в истории слота. Если старая версия
+                    // движка не знает этих флагов — fallback-перезапуск без них (ниже).
+                    c.arg("--reasoning-format").arg("deepseek");
+                    c.arg("--reasoning-budget")
+                        .arg(reasoning_budget.to_string());
+                    c.arg("--no-reasoning-preserve");
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(0x08000000);
+                }
+                // CUDA/ggml-ошибки идут в stderr (не в --log-file) — захватываем их
+                c.stderr(std::process::Stdio::piped());
+                c
             }
         };
 
@@ -1100,7 +1266,12 @@ impl LlamaEngine {
         let mut tried_host_ctx_cut = false;
 
         'launch: loop {
-            let mut c = build_cmd(attempt_reasoning, attempt_mmproj, attempt_ctx, attempt_small_ubatch);
+            let mut c = build_cmd(
+                attempt_reasoning,
+                attempt_mmproj,
+                attempt_ctx,
+                attempt_small_ubatch,
+            );
             let mut child = match c.spawn() {
                 Ok(c) => c,
                 Err(e) => return fail(format!("Ошибка запуска llama-server: {}", e)),
@@ -1147,7 +1318,10 @@ impl LlamaEngine {
                     last_progress_log = Instant::now();
                     log_cb(format!(
                         "⏳ Загрузка модели в память... ({} сек)",
-                        deadline.duration_since(Instant::now()).as_secs().min(HEALTH_TIMEOUT.as_secs())
+                        deadline
+                            .duration_since(Instant::now())
+                            .as_secs()
+                            .min(HEALTH_TIMEOUT.as_secs())
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -1213,8 +1387,14 @@ impl LlamaEngine {
             }
 
             // Фолбэк 3: VL-модель требует проектор, а мы его не передали
-            if !attempt_mmproj && mmproj_orig.is_some() && !tried_with_mmproj && is_mmproj_required_error(&log) {
-                log_cb("ℹ️ Модель мультимодальная и требует проектор — подключаем mmproj.".to_string());
+            if !attempt_mmproj
+                && mmproj_orig.is_some()
+                && !tried_with_mmproj
+                && is_mmproj_required_error(&log)
+            {
+                log_cb(
+                    "ℹ️ Модель мультимодальная и требует проектор — подключаем mmproj.".to_string(),
+                );
                 attempt_mmproj = true;
                 tried_with_mmproj = true;
                 crate::engine::process_util::unregister_engine_pid(child.id());
@@ -1270,7 +1450,11 @@ impl LlamaEngine {
                 // Факт нехватки памяти — от самого движка (тексты отказа в
                 // диагнозе). Эмитим в чат: «не хватило» здесь подкреплено
                 // отказом аллокации, в отличие от pre-flight-прогноза (G4).
-                if matches!(diag.kind, crate::engine::startup_diagnosis::StartupFailureKind::CudaOom | crate::engine::startup_diagnosis::StartupFailureKind::HostRamOom) {
+                if matches!(
+                    diag.kind,
+                    crate::engine::startup_diagnosis::StartupFailureKind::CudaOom
+                        | crate::engine::startup_diagnosis::StartupFailureKind::HostRamOom
+                ) {
                     let (what, action) = match diag.kind {
                         crate::engine::startup_diagnosis::StartupFailureKind::CudaOom => (
                             "видеопамять при загрузке модели (CUDA OOM)",
@@ -1281,14 +1465,15 @@ impl LlamaEngine {
                             "Закройте другие программы или уменьшите контекст — подсказки в сообщении ошибки.",
                         ),
                     };
-                    crate::engine::notify_vram(crate::engine::vram::vram_oom_fact_notice(what, action));
+                    crate::engine::notify_vram(crate::engine::vram::vram_oom_fact_notice(
+                        what, action,
+                    ));
                 }
                 diag.user_message
             } else {
                 format!(
                     "Движок llama-server завершился при запуске (код {}). {}",
-                    code,
-                    log
+                    code, log
                 )
             };
             return fail(msg);
@@ -1300,7 +1485,11 @@ impl LlamaEngine {
             hardware_ctx_limit,
             slot: std::cell::Cell::new(attempt_ctx),
             model_path: model_path.clone(),
-            mmproj_path: if attempt_mmproj { mmproj_orig.clone() } else { None },
+            mmproj_path: if attempt_mmproj {
+                mmproj_orig.clone()
+            } else {
+                None
+            },
             is_multimodal_engine: attempt_mmproj,
             stream_cb: std::cell::RefCell::new(Arc::new(stream_cb)),
             reasoning_cb: std::cell::RefCell::new(Arc::new(|_chunk: String| {})),
@@ -1339,7 +1528,9 @@ impl LlamaEngine {
 
         log_cb(format!(
             "✅ Движок llama-server запущен: {} (режим {}), порт {}",
-            engine.model_path, engine.engine_mode.borrow(), engine.port
+            engine.model_path,
+            engine.engine_mode.borrow(),
+            engine.port
         ));
 
         // ── Проверка: реально ли модель ушла в VRAM? ──
@@ -1350,21 +1541,32 @@ impl LlamaEngine {
             // NVML-пробник — desktop-only (PRP 261128_0153 C3): на мобильных
             // vram_before=0 → ветка недостижима, vram_after=0 (замера нет).
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let vram_after = nvml_wrapper::Nvml::init().ok().and_then(|nvml| {
-                nvml.device_by_index(0)
-                    .ok()
-                    .and_then(|device| device.memory_info().ok().map(|mem| mem.used))
-            }).unwrap_or(0);
+            let vram_after = nvml_wrapper::Nvml::init()
+                .ok()
+                .and_then(|nvml| {
+                    nvml.device_by_index(0)
+                        .ok()
+                        .and_then(|device| device.memory_info().ok().map(|mem| mem.used))
+                })
+                .unwrap_or(0);
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let vram_after: u64 = 0;
 
             let diff = vram_after as i64 - vram_before as i64;
-            let est = crate::engine::vram_estimate::estimate_vram_with_spec(&model_path, global_ctx_limit, &kv_spec);
+            let est = crate::engine::vram_estimate::estimate_vram_with_spec(
+                &model_path,
+                global_ctx_limit,
+                &kv_spec,
+            );
             let layers = est.num_layers.max(1);
             let frac = (gpu_layers.min(est.num_layers) as f64) / layers as f64;
             let expected_weights_mb = est.model_mb * frac;
             let diff_mb = diff as f64 / (1024.0 * 1024.0);
-            if use_gpu && gpu_layers > 0 && expected_weights_mb > 100.0 && diff_mb >= expected_weights_mb * 0.4 {
+            if use_gpu
+                && gpu_layers > 0
+                && expected_weights_mb > 100.0
+                && diff_mb >= expected_weights_mb * 0.4
+            {
                 engine.engine_mode.replace("gpu".to_string());
                 log_cb(format!(
                     "✅ GPU: модель загружена в VRAM. Прирост {} МБ (оффлоад {} слоёв, ожидалось ~{:.0} МБ весов).",
@@ -1389,10 +1591,16 @@ impl LlamaEngine {
                     "❌ ВНИМАНИЕ: VRAM выросла лишь на {} МБ при оффлоаде {} слоёв (ожидалось ~{:.0} МБ весов) — модель работает на CPU!",
                     diff_mb.round() as i64, gpu_layers, expected_weights_mb
                 ));
-                log_cb(format!("❌ Диагноз: {}", engine.engine_mode_detail.borrow()));
+                log_cb(format!(
+                    "❌ Диагноз: {}",
+                    engine.engine_mode_detail.borrow()
+                ));
                 log_cb("❌ Решение: Настройки → «Движок запуска нейромоделей» → выберите подходящий бекенд.".to_string());
             } else {
-                log_cb("ℹ️ GPU-ускорение не используется (CPU-режим) — VRAM не занята. Это ожидаемо.".to_string());
+                log_cb(
+                    "ℹ️ GPU-ускорение не используется (CPU-режим) — VRAM не занята. Это ожидаемо."
+                        .to_string(),
+                );
             }
         }
 
@@ -1433,20 +1641,36 @@ impl LlamaEngine {
         }
 
         let mut gguf_params = Vec::new();
-        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.temp") { gguf_params.push(format!("Temp={:.2}", v)); }
-        if let Some(v) = extract_u32_from_gguf(&model_path, "tokenizer.ggml.top_k") { gguf_params.push(format!("Top_K={}", v)); }
-        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.top_p") { gguf_params.push(format!("Top_P={:.2}", v)); }
-        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.min_p") { gguf_params.push(format!("Min_P={:.2}", v)); }
-        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.repetition_penalty") { gguf_params.push(format!("Rep_Pen={:.2}", v)); }
+        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.temp") {
+            gguf_params.push(format!("Temp={:.2}", v));
+        }
+        if let Some(v) = extract_u32_from_gguf(&model_path, "tokenizer.ggml.top_k") {
+            gguf_params.push(format!("Top_K={}", v));
+        }
+        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.top_p") {
+            gguf_params.push(format!("Top_P={:.2}", v));
+        }
+        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.min_p") {
+            gguf_params.push(format!("Min_P={:.2}", v));
+        }
+        if let Some(v) = extract_f32_from_gguf(&model_path, "tokenizer.ggml.repetition_penalty") {
+            gguf_params.push(format!("Rep_Pen={:.2}", v));
+        }
 
         if !gguf_params.is_empty() {
-            log_cb(format!("📦 Вшитые параметры GGUF: {}", gguf_params.join(", ")));
+            log_cb(format!(
+                "📦 Вшитые параметры GGUF: {}",
+                gguf_params.join(", ")
+            ));
         } else {
             log_cb("📦 Вшитые параметры GGUF: отсутствуют".to_string());
         }
 
         if let Some(mmp) = &engine.mmproj_path {
-            log_cb(format!("✅ mmproj передан движку: {} (изображения поддерживаются)", mmp));
+            log_cb(format!(
+                "✅ mmproj передан движку: {} (изображения поддерживаются)",
+                mmp
+            ));
         }
 
         Ok(engine)
@@ -1555,7 +1779,12 @@ impl LlamaEngine {
         self.last_tok_per_sec.get()
     }
 
-    pub fn build_prompt(&self, messages: &[LlmMessage], format_type: &str, log_cb: &impl Fn(String)) -> (String, PromptFormat) {
+    pub fn build_prompt(
+        &self,
+        messages: &[LlmMessage],
+        format_type: &str,
+        log_cb: &impl Fn(String),
+    ) -> (String, PromptFormat) {
         let pf = PromptFormat::from_str(format_type);
         let actual_format = if pf == PromptFormat::Auto {
             PromptFormat::detect_from_gguf(&self.model_path)
@@ -1565,25 +1794,34 @@ impl LlamaEngine {
 
         let mut full_prompt = String::new();
         if pf == PromptFormat::Auto {
-            if let Some(template) = extract_string_from_gguf(&self.model_path, "tokenizer.chat_template") {
+            if let Some(template) =
+                extract_string_from_gguf(&self.model_path, "tokenizer.chat_template")
+            {
                 if let Some(rendered) = PromptFormat::format_messages_jinja(&template, messages) {
                     full_prompt = rendered;
                     log_cb("✨ Использован Jinja шаблон из GGUF".to_string());
                 } else {
-                    log_cb("⚠️ Не удалось применить Jinja шаблон, используется фолбэк ручной склейки.".to_string());
+                    log_cb(
+                        "⚠️ Не удалось применить Jinja шаблон, используется фолбэк ручной склейки."
+                            .to_string(),
+                    );
                 }
             }
         }
 
         if full_prompt.is_empty() {
-             full_prompt = actual_format.format_messages(messages);
+            full_prompt = actual_format.format_messages(messages);
         }
 
         (full_prompt, actual_format)
     }
 
-    pub fn get_tokens_count(&self, messages: &[LlmMessage], format_type: &str) -> Result<usize, String> {
-        let (full_prompt, _) = self.build_prompt(messages, format_type, &|_|{});
+    pub fn get_tokens_count(
+        &self,
+        messages: &[LlmMessage],
+        format_type: &str,
+    ) -> Result<usize, String> {
+        let (full_prompt, _) = self.build_prompt(messages, format_type, &|_| {});
         let tokens = self.tokenize(&full_prompt)?;
         Ok(tokens.len())
     }
@@ -1616,7 +1854,8 @@ impl LlamaEngine {
     }
 
     fn is_healthy(&self) -> bool {
-        let mut req = self.client
+        let mut req = self
+            .client
             .get(self.url("/health"))
             .timeout(Duration::from_secs(3));
         if let Some(auth) = self.auth_header_opt() {
@@ -1669,14 +1908,19 @@ impl LlamaEngine {
                 timeout.as_secs(),
                 read_log_tail(&self.server_log)
             )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(
-                "Поток отправки запроса генерации оборвался до получения ответа.".to_string(),
-            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("Поток отправки запроса генерации оборвался до получения ответа.".to_string())
+            }
         }
     }
 
-    fn post_json<T: Serialize, R: DeserializeOwned>(&self, path: &str, body: &T) -> Result<R, String> {
-        let mut req = self.client
+    fn post_json<T: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<R, String> {
+        let mut req = self
+            .client
             .post(self.url(path))
             .json(body)
             // Дефолт reqwest отключён ради стрима генерации, поэтому у всех
@@ -1686,11 +1930,20 @@ impl LlamaEngine {
         if let Some(auth) = self.auth_header_opt() {
             req = req.header(AUTHORIZATION, auth);
         }
-        let resp = req.send().map_err(|e| format!("Ошибка HTTP {}: {}", path, e))?;
+        let resp = req
+            .send()
+            .map_err(|e| format!("Ошибка HTTP {}: {}", path, e))?;
         let status = resp.status();
-        let text = resp.text().map_err(|e| format!("Ошибка чтения ответа {}: {}", path, e))?;
+        let text = resp
+            .text()
+            .map_err(|e| format!("Ошибка чтения ответа {}: {}", path, e))?;
         if !status.is_success() {
-            return Err(format!("llama-server: HTTP {} на {}: {}", status, path, truncate_str(&text, 300)));
+            return Err(format!(
+                "llama-server: HTTP {} на {}: {}",
+                status,
+                path,
+                truncate_str(&text, 300)
+            ));
         }
         serde_json::from_str(&text).map_err(|e| format!("Ошибка парсинга ответа {}: {}", path, e))
     }
@@ -1706,11 +1959,14 @@ impl LlamaEngine {
         struct TokenizeResp {
             tokens: Vec<i64>,
         }
-        let resp: TokenizeResp = self.post_json("/tokenize", &TokenizeReq {
-            content: text,
-            add_special: true,
-            parse_special: true,
-        })?;
+        let resp: TokenizeResp = self.post_json(
+            "/tokenize",
+            &TokenizeReq {
+                content: text,
+                add_special: true,
+                parse_special: true,
+            },
+        )?;
         Ok(resp.tokens)
     }
 
@@ -1829,10 +2085,18 @@ impl LlamaEngine {
     }
 
     /// Ошибка генерации гарантированно уходит в единый лог (log::Log) и телеметрию.
-    fn report_generation_error(&self, ctx_label: &str, report: &crate::engine::mem_profiler::MemReport, message: &str) {
+    fn report_generation_error(
+        &self,
+        ctx_label: &str,
+        report: &crate::engine::mem_profiler::MemReport,
+        message: &str,
+    ) {
         log::error!("LLM генерация [{}]: {}", ctx_label, message);
         let primary_error = message.lines().next().unwrap_or("generation failed");
-        let primary_error = primary_error.split(" | reader=").next().unwrap_or(primary_error);
+        let primary_error = primary_error
+            .split(" | reader=")
+            .next()
+            .unwrap_or(primary_error);
         crate::engine::analytics::track_event(
             "llm_error",
             Some(json!({
@@ -1877,7 +2141,10 @@ impl LlamaEngine {
         mut progress_cb: F,
         log_cb: L,
     ) -> Result<GenerationResult, String>
-    where F: FnMut(f32, &str), L: Fn(String) {
+    where
+        F: FnMut(f32, &str),
+        L: Fn(String),
+    {
         let mut grammar = grammar;
         if tools.is_some() && grammar.is_some() {
             log_cb("🎯 tools[] заданы — GBNF/JSON-schema грамматика отключена (llama.cpp: HTTP 400 с кастомной грамматикой + tools[])".to_string());
@@ -1885,7 +2152,11 @@ impl LlamaEngine {
         }
         if let Some(g) = &grammar {
             if let Some(gbnf) = &g.gbnf {
-                log_cb(format!("🎯 Грамматика GBNF: {} символов, корень: {}", gbnf.len(), gbnf.lines().next().unwrap_or("?")));
+                log_cb(format!(
+                    "🎯 Грамматика GBNF: {} символов, корень: {}",
+                    gbnf.len(),
+                    gbnf.lines().next().unwrap_or("?")
+                ));
             } else if g.json_schema.is_some() {
                 log_cb("🎯 Грамматика: json_schema (конвертируется движком)".to_string());
             }
@@ -1945,14 +2216,19 @@ impl LlamaEngine {
         let mut messages_val: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
         let last_user_idx = messages.iter().rposition(|m| m.role == "user");
         for (i, m) in messages.iter().enumerate() {
-            let attach_here = attachments.is_some_and(|a| !a.is_empty()) && last_user_idx == Some(i);
+            let attach_here =
+                attachments.is_some_and(|a| !a.is_empty()) && last_user_idx == Some(i);
             if !attach_here {
                 let mut msg_val = json!({"role": m.role, "content": m.content});
                 // Нативный OpenAI tools[]: assistant-сообщение несёт tool_calls,
                 // сообщение результата — роль "tool" с tool_call_id.
                 if let Some(tcs) = &m.tool_calls {
                     msg_val["tool_calls"] = serde_json::Value::Array(tcs.clone());
-                    if msg_val.get("content").and_then(|c| c.as_str()).map_or(false, |c| c.is_empty()) {
+                    if msg_val
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .map_or(false, |c| c.is_empty())
+                    {
                         msg_val["content"] = serde_json::Value::Null;
                     }
                 }
@@ -2055,7 +2331,14 @@ impl LlamaEngine {
         let req_summary = String::from_utf8_lossy(&req_body).into_owned();
         if !req_summary.is_empty() {
             let head: String = req_summary.chars().take(300).collect();
-            let tail: String = req_summary.chars().rev().take(400).collect::<String>().chars().rev().collect();
+            let tail: String = req_summary
+                .chars()
+                .rev()
+                .take(400)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             log_cb(format!(
                 "🔬 Тело запроса ({} байт): head=[{}] ... tail=[{}]",
                 req_summary.len(),
@@ -2103,7 +2386,11 @@ impl LlamaEngine {
             let report = mem_guard.finish();
             let message = self.err_details(
                 &report,
-                &format!("llama-server: HTTP {} при генерации: {}", status, truncate_str(&text, 500)),
+                &format!(
+                    "llama-server: HTTP {} при генерации: {}",
+                    status,
+                    truncate_str(&text, 500)
+                ),
             );
             self.report_generation_error(ctx_label, &report, &message);
             return Err(message);
@@ -2116,14 +2403,18 @@ impl LlamaEngine {
         // так работает сторожевой таймер, при этом длинная живая генерация
         // не обрезается. До первого байта действует один бюджет (весь prompt
         // eval), после первого байта — другой (пауза между токенами).
-        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<Result<Option<String>, StreamReaderError>>();
+        let (lines_tx, lines_rx) =
+            std::sync::mpsc::channel::<Result<Option<String>, StreamReaderError>>();
         let mut reader = BufReader::new(resp);
         std::thread::spawn(move || {
             let mut line = String::new();
             loop {
                 line.clear();
                 match reader.read_line(&mut line) {
-                    Ok(0) => { let _ = lines_tx.send(Ok(None)); break; }
+                    Ok(0) => {
+                        let _ = lines_tx.send(Ok(None));
+                        break;
+                    }
                     Ok(_) => {
                         if lines_tx.send(Ok(Some(line.clone()))).is_err() {
                             break;
@@ -2169,7 +2460,10 @@ impl LlamaEngine {
                     let received_tokens = generated_tokens + reasoning_tokens;
                     if received_tokens == 0 {
                         let diagnostics = self.capture_stream_diagnostics(
-                            format!("{}Сервер закрыл поток до первого токена", STREAM_RETRY_MARKER),
+                            format!(
+                                "{}Сервер закрыл поток до первого токена",
+                                STREAM_RETRY_MARKER
+                            ),
                             response_meta.clone(),
                             Some(StreamReaderError {
                                 message: "unexpected EOF before first token".to_string(),
@@ -2198,9 +2492,16 @@ impl LlamaEngine {
                 }
                 Ok(Err(reader_error)) => {
                     let received_tokens = generated_tokens + reasoning_tokens;
-                    let marker = if received_tokens == 0 { STREAM_RETRY_MARKER } else { "" };
+                    let marker = if received_tokens == 0 {
+                        STREAM_RETRY_MARKER
+                    } else {
+                        ""
+                    };
                     let diagnostics = self.capture_stream_diagnostics(
-                        format!("{}Ошибка чтения потока генерации: {}", marker, reader_error.message),
+                        format!(
+                            "{}Ошибка чтения потока генерации: {}",
+                            marker, reader_error.message
+                        ),
                         response_meta.clone(),
                         Some(reader_error),
                         gen_start,
@@ -2246,7 +2547,11 @@ impl LlamaEngine {
                         continue;
                     }
                     let received_tokens = generated_tokens + reasoning_tokens;
-                    let marker = if received_tokens == 0 { STREAM_RETRY_MARKER } else { "" };
+                    let marker = if received_tokens == 0 {
+                        STREAM_RETRY_MARKER
+                    } else {
+                        ""
+                    };
                     let reason = if raw_lines > 0 {
                         format!(
                             "генерация остановилась: нет данных от движка {} сек",
@@ -2290,7 +2595,9 @@ impl LlamaEngine {
             stream_bytes += line.len() as u64;
             last_data_at = Some(Instant::now());
             let trimmed = line.trim();
-            let Some(data) = trimmed.strip_prefix("data:") else { continue };
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
             let data = data.trim();
             if data.is_empty() {
                 continue;
@@ -2309,7 +2616,10 @@ impl LlamaEngine {
                 let report = mem_guard.finish();
                 let message = self.err_details(
                     &report,
-                    &format!("llama-server: ошибка генерации: {}", truncate_str(data, 500)),
+                    &format!(
+                        "llama-server: ошибка генерации: {}",
+                        truncate_str(data, 500)
+                    ),
                 );
                 self.report_generation_error(ctx_label, &report, &message);
                 return Err(message);
@@ -2323,7 +2633,10 @@ impl LlamaEngine {
                         let report = mem_guard.finish();
                         let message = self.err_details(
                             &report,
-                            &format!("llama-server: ошибка генерации: {}", truncate_str(data, 500)),
+                            &format!(
+                                "llama-server: ошибка генерации: {}",
+                                truncate_str(data, 500)
+                            ),
                         );
                         self.report_generation_error(ctx_label, &report, &message);
                         return Err(message);
@@ -2349,7 +2662,11 @@ impl LlamaEngine {
                 ));
             }
 
-            if let Some(delta) = event.choices.first().and_then(|c| c.delta.content.as_deref()) {
+            if let Some(delta) = event
+                .choices
+                .first()
+                .and_then(|c| c.delta.content.as_deref())
+            {
                 if !delta.is_empty() {
                     if first_token_at.is_none() {
                         let token_at = Instant::now();
@@ -2358,7 +2675,13 @@ impl LlamaEngine {
                         // envelope-json первый токен обязан быть "{", а не "<".
                         let preview: String = delta.chars().take(120).collect();
                         let ttft = token_at.duration_since(gen_start).as_secs_f64();
-                        log_cb(format!("🔬 [{}] Первый токен через {:.1}с ({} симв.): {}", ctx_label, ttft, delta.chars().count(), preview.replace('\n', "\\n")));
+                        log_cb(format!(
+                            "🔬 [{}] Первый токен через {:.1}с ({} симв.): {}",
+                            ctx_label,
+                            ttft,
+                            delta.chars().count(),
+                            preview.replace('\n', "\\n")
+                        ));
                     }
                     generated_bytes.extend_from_slice(delta.as_bytes());
                     let current_text = String::from_utf8_lossy(&generated_bytes).into_owned();
@@ -2370,7 +2693,11 @@ impl LlamaEngine {
                     generated_tokens += 1;
                 }
             }
-            if let Some(r) = event.choices.first().and_then(|c| c.delta.reasoning_content.as_deref()) {
+            if let Some(r) = event
+                .choices
+                .first()
+                .and_then(|c| c.delta.reasoning_content.as_deref())
+            {
                 if !r.is_empty() {
                     // Размышление — тоже первый токен с точки зрения юзера:
                     // у reasoning-моделей они идут ДО ответа и могут длиться
@@ -2417,7 +2744,10 @@ impl LlamaEngine {
 
             let total_tokens = generated_tokens + reasoning_tokens;
             let gen_p = ((total_tokens as f32 / max_tokens.max(1) as f32) * 50.0).min(50.0);
-            progress_cb(50.0 + gen_p, &format!("Генерация: {} токенов...", total_tokens));
+            progress_cb(
+                50.0 + gen_p,
+                &format!("Генерация: {} токенов...", total_tokens),
+            );
 
             if let Some(t) = event.timings {
                 if is_sane_rate(t.predicted_per_second) {
@@ -2444,7 +2774,11 @@ impl LlamaEngine {
                 }
             }
 
-            if let Some(fr) = event.choices.first().and_then(|c| c.finish_reason.as_deref()) {
+            if let Some(fr) = event
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.as_deref())
+            {
                 match fr {
                     "stop" => stop_reason = "EOS".to_string(),
                     "length" => stop_reason = "MAX_TOKENS".to_string(),
@@ -2454,15 +2788,34 @@ impl LlamaEngine {
                 break;
             }
         }
-        progress_cb(100.0, &format!("Готово ({} токенов)", generated_tokens + reasoning_tokens));
+        progress_cb(
+            100.0,
+            &format!("Готово ({} токенов)", generated_tokens + reasoning_tokens),
+        );
 
         let gen_elapsed = gen_start.elapsed().as_secs_f64();
         let total_tokens = generated_tokens + reasoning_tokens;
         let speed = predicted_per_second
-            .or_else(|| final_timings.as_ref().map(|t| t.predicted_per_second).filter(|&v| is_sane_rate(v)))
-            .unwrap_or_else(|| if gen_elapsed > 0.0 { total_tokens as f64 / gen_elapsed } else { 0.0 });
+            .or_else(|| {
+                final_timings
+                    .as_ref()
+                    .map(|t| t.predicted_per_second)
+                    .filter(|&v| is_sane_rate(v))
+            })
+            .unwrap_or_else(|| {
+                if gen_elapsed > 0.0 {
+                    total_tokens as f64 / gen_elapsed
+                } else {
+                    0.0
+                }
+            });
         let prompt_speed = prompt_per_second
-            .or_else(|| final_timings.as_ref().map(|t| t.prompt_per_second).filter(|&v| is_sane_rate(v)))
+            .or_else(|| {
+                final_timings
+                    .as_ref()
+                    .map(|t| t.prompt_per_second)
+                    .filter(|&v| is_sane_rate(v))
+            })
             .unwrap_or(0.0);
         let ttft_sec = first_token_at
             .map(|t| t.duration_since(gen_start).as_secs_f64())
@@ -2497,14 +2850,23 @@ impl LlamaEngine {
         if reasoning_tokens > 0 {
             let take = 300.min(reasoning_text.chars().count());
             let preview: String = reasoning_text.chars().take(take).collect();
-            log_cb(format!("🧠 Думатель ({} токенов). Первые {} символов: {}", reasoning_tokens, take, preview.replace('\n', "\\n")));
+            log_cb(format!(
+                "🧠 Думатель ({} токенов). Первые {} символов: {}",
+                reasoning_tokens,
+                take,
+                preview.replace('\n', "\\n")
+            ));
         }
 
         if generated_tokens > 50 {
             let char_count: usize = result_text.chars().count();
             let take = 300.min(char_count);
             let preview: String = result_text.chars().take(take).collect();
-            log_cb(format!("📝 Первые {} символов: {}", take, preview.replace('\n', "\\n")));
+            log_cb(format!(
+                "📝 Первые {} символов: {}",
+                take,
+                preview.replace('\n', "\\n")
+            ));
         }
 
         // ── Пиковые показатели памяти за время генерации (сверка с прогнозом) ──
@@ -2519,7 +2881,13 @@ impl LlamaEngine {
             "{} токенов (+{} думателя) за {:.1}с ({:.0} tok/s), причина: {}",
             generated_tokens, reasoning_tokens, gen_elapsed, speed, stop_reason
         );
-        log_cb(crate::engine::peak_line(ctx_label, &report, self.vram_before, total_mb, &extra));
+        log_cb(crate::engine::peak_line(
+            ctx_label,
+            &report,
+            self.vram_before,
+            total_mb,
+            &extra,
+        ));
 
         // ── Диагностика: LCP/слот-строки llama_server.log для ЭТОГО запроса ──
         // Привязывает f_sim_best/f_keep/graphs_reused к текущей генерации.
@@ -2527,8 +2895,14 @@ impl LlamaEngine {
 
         // ── Логирование найденных tool_calls (нативный OpenAI tools[]) ──
         if !tool_calls_acc.is_empty() {
-            let names: Vec<String> = tool_calls_acc.iter().map(|t| format!("{}[{}]", t.name, t.id)).collect();
-            log_cb(format!("🔧 Модель вызвала инструменты: {}", names.join(", ")));
+            let names: Vec<String> = tool_calls_acc
+                .iter()
+                .map(|t| format!("{}[{}]", t.name, t.id))
+                .collect();
+            log_cb(format!(
+                "🔧 Модель вызвала инструменты: {}",
+                names.join(", ")
+            ));
             if stop_reason != "TOOL_CALLS" {
                 log::warn!("tool_calls присутствуют, но finish_reason={} — модель могла вызвать инструмент в середине текста", stop_reason);
             }
@@ -2583,7 +2957,8 @@ impl LlamaEngine {
         };
         let complete = content.matches('\n').count();
         let mut offset = self.server_log_line_count.lock().unwrap();
-        let selected: Vec<&str> = content.lines()
+        let selected: Vec<&str> = content
+            .lines()
             .skip(*offset)
             .take(complete.saturating_sub(*offset))
             .filter(|l| {
@@ -2607,7 +2982,12 @@ impl LlamaEngine {
             shown.len(),
             selected.len(),
             complete,
-            shown.iter().rev().map(|l| l.trim()).collect::<Vec<_>>().join(" \\n ")
+            shown
+                .iter()
+                .rev()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join(" \\n ")
         ));
     }
 
@@ -2655,7 +3035,11 @@ impl LlamaEngine {
     /// освободилась) по единой оценке; если NVML недоступен — половина текущего.
     /// шаг 2 — полный перевод в ОЗУ (0).
     fn oom_next_ngl(&self, step: u8) -> u32 {
-        Self::oom_next_ngl_impl(step, self.current_ngl.get(), self.fitting_ngl_from_current_vram())
+        Self::oom_next_ngl_impl(
+            step,
+            self.current_ngl.get(),
+            self.fitting_ngl_from_current_vram(),
+        )
     }
 
     /// Чистая версия (без NVML) — для юнит-тестов.
@@ -2687,14 +3071,16 @@ impl LlamaEngine {
         let device = nvml.device_by_index(0).ok()?;
         let mem = device.memory_info().ok()?;
         let free_mb = mem.free as f64 / (1024.0 * 1024.0);
-        Some(crate::engine::vram_estimate::max_fitting_ngl_safe_with_spec(
-            &self.model_path,
-            self.slot.get(),
-            &ctx.kv_spec,
-            free_mb,
-            crate::engine::vram_estimate::vram_reserve_mb(), // WDDM-запас (B2)
-            1.25,
-        ))
+        Some(
+            crate::engine::vram_estimate::max_fitting_ngl_safe_with_spec(
+                &self.model_path,
+                self.slot.get(),
+                &ctx.kv_spec,
+                free_mb,
+                crate::engine::vram_estimate::vram_reserve_mb(), // WDDM-запас (B2)
+                1.25,
+            ),
+        )
     }
 
     /// Android/iOS: NVML на платформе не существует (PRP 261128_0153 C3) —
@@ -2758,7 +3144,11 @@ impl LlamaEngine {
         if let Some(mut child) = old {
             let pid = child.id();
             crate::engine::process_util::unregister_engine_pid(pid);
-            log::info!("🔻 Перезапуск llama-server (pid {}) на -ngl {}", pid, new_ngl);
+            log::info!(
+                "🔻 Перезапуск llama-server (pid {}) на -ngl {}",
+                pid,
+                new_ngl
+            );
             crate::engine::process_util::kill_process_tree(&mut child);
             let _ = child.wait();
         }
@@ -2769,18 +3159,28 @@ impl LlamaEngine {
             c.env("PATH", p);
         }
         c.current_dir(&ctx.engine_dir)
-            .arg("-m").arg(&self.model_path)
-            .arg("--host").arg("127.0.0.1")
-            .arg("--port").arg(self.port.to_string())
-            .arg("--api-key").arg(&self.api_key)
-            .arg("--ctx-size").arg(new_ctx.to_string())
-            .arg("--parallel").arg(crate::engine::vram_estimate::SERVER_N_PARALLEL.to_string())
-            .arg("-t").arg(ctx.threads.to_string())
-            .arg("-ngl").arg(new_ngl.to_string())
-            .arg("--flash-attn").arg(if ctx.flash_attn { "on" } else { "off" })
+            .arg("-m")
+            .arg(&self.model_path)
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(self.port.to_string())
+            .arg("--api-key")
+            .arg(&self.api_key)
+            .arg("--ctx-size")
+            .arg(new_ctx.to_string())
+            .arg("--parallel")
+            .arg(crate::engine::vram_estimate::SERVER_N_PARALLEL.to_string())
+            .arg("-t")
+            .arg(ctx.threads.to_string())
+            .arg("-ngl")
+            .arg(new_ngl.to_string())
+            .arg("--flash-attn")
+            .arg(if ctx.flash_attn { "on" } else { "off" })
             .arg("--no-webui")
             .arg("--jinja")
-            .arg("--log-file").arg(&self.server_log);
+            .arg("--log-file")
+            .arg(&self.server_log);
         if ctx.is_pre_hopper {
             c.env("GGML_CUDA_PDL", "0");
         }
@@ -2817,15 +3217,21 @@ impl LlamaEngine {
         }
         if ctx.reasoning_enabled {
             c.arg("--reasoning-format").arg("deepseek");
-            c.arg("--reasoning-budget").arg(ctx.reasoning_budget.to_string());
+            c.arg("--reasoning-budget")
+                .arg(ctx.reasoning_budget.to_string());
             c.arg("--no-reasoning-preserve");
         }
         #[cfg(target_os = "windows")]
-        { use std::os::windows::process::CommandExt; c.creation_flags(0x08000000); }
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x08000000);
+        }
         // CUDA/ggml-ошибки идут в stderr — захватываем их (тот же паттерн, что при старте).
         c.stderr(std::process::Stdio::piped());
 
-        let mut child = c.spawn().map_err(|e| format!("Ошибка перезапуска llama-server: {}", e))?;
+        let mut child = c
+            .spawn()
+            .map_err(|e| format!("Ошибка перезапуска llama-server: {}", e))?;
         self.server_trace.begin_process(child.id());
         crate::engine::process_util::register_engine_pid(child.id());
         #[cfg(windows)]
@@ -2879,7 +3285,12 @@ impl LlamaEngine {
                     ));
                 }
                 Ok(None) => {}
-                Err(e) => return Err(format!("Ошибка ожидания перезапущенного llama-server: {}", e)),
+                Err(e) => {
+                    return Err(format!(
+                        "Ошибка ожидания перезапущенного llama-server: {}",
+                        e
+                    ))
+                }
             }
             if engine_health_check(&self.client, self.port, &self.auth_header()) {
                 break;
@@ -2905,7 +3316,10 @@ impl LlamaEngine {
                 "После CUDA OOM движок перезапущен с полной выгрузкой оффлоада в ОЗУ.".to_string(),
             );
         }
-        (self.log_cb.borrow())(format!("✅ Перезапуск движка с -ngl {} завершён, сервер здоров.", new_ngl));
+        (self.log_cb.borrow())(format!(
+            "✅ Перезапуск движка с -ngl {} завершён, сервер здоров.",
+            new_ngl
+        ));
         Ok(())
     }
 
@@ -2929,7 +3343,10 @@ impl LlamaEngine {
         mut progress_cb: F,
         log_cb: L,
     ) -> Result<GenerationResult, String>
-    where F: FnMut(f32, &str), L: Fn(String)     {
+    where
+        F: FnMut(f32, &str),
+        L: Fn(String),
+    {
         let mut step: u8 = 0;
         let mut stream_retry_used = false;
         // PRP C6: mid-turn step-up слота — один за вызов.
@@ -2948,8 +3365,12 @@ impl LlamaEngine {
         // 21.11.2026): недооценка невозможна, цена ложного срабатывания —
         // один респавн вместо 400-цикла. Реактивный step-up (HTTP 400)
         // остаётся второй линией.
-        let est_prompt_tokens =
-            (messages.iter().map(|m| m.content.chars().count()).sum::<usize>() * 10 / 27) as u32;
+        let est_prompt_tokens = (messages
+            .iter()
+            .map(|m| m.content.chars().count())
+            .sum::<usize>()
+            * 10
+            / 27) as u32;
         if let Some(target) = proactive_step_up_target(
             est_prompt_tokens,
             max_tokens as u32,
@@ -3006,12 +3427,21 @@ impl LlamaEngine {
             }
             if should_retry_stream(false, stream_retry_used, &err) {
                 stream_retry_used = true;
-                (self.log_cb.borrow())("🔄 Стрим оборвался до первого токена — повторяю запрос 1/1.".to_string());
-                log::warn!("Стрим оборвался до первого токена: {}", strip_stream_retry_marker(&err));
+                (self.log_cb.borrow())(
+                    "🔄 Стрим оборвался до первого токена — повторяю запрос 1/1.".to_string(),
+                );
+                log::warn!(
+                    "Стрим оборвался до первого токена: {}",
+                    strip_stream_retry_marker(&err)
+                );
                 continue;
             }
             if is_stream_retry_candidate(&err) {
-                log::error!("LLM генерация [{}]: {}", ctx_label, strip_stream_retry_marker(&err));
+                log::error!(
+                    "LLM генерация [{}]: {}",
+                    ctx_label,
+                    strip_stream_retry_marker(&err)
+                );
             }
             let err = strip_stream_retry_marker(&err);
             // ── Крэш грамматики gbnf-сэмплера (Баг D, 21.11.2026) ──
@@ -3043,7 +3473,9 @@ impl LlamaEngine {
             let log_tail_oom = is_cuda_oom_text(&log_tail);
             let vram_pressure = if silent_death {
                 match (vram_peak_mb_from_error(&err), current_vram_total_free_mb()) {
-                    (Some(peak_mb), Some((total_mb, _))) if total_mb > 0.0 => peak_mb >= total_mb * 0.85,
+                    (Some(peak_mb), Some((total_mb, _))) if total_mb > 0.0 => {
+                        peak_mb >= total_mb * 0.85
+                    }
                     _ => false,
                 }
             } else {
@@ -3089,10 +3521,8 @@ impl LlamaEngine {
                     let need = prompt_tokens
                         .map(|p| p.saturating_add(max_tokens as u32))
                         .unwrap_or_else(|| self.slot.get().saturating_add(1));
-                    let new_ctx = crate::engine::vram_estimate::next_tier(
-                        need,
-                        self.hardware_ctx_limit,
-                    );
+                    let new_ctx =
+                        crate::engine::vram_estimate::next_tier(need, self.hardware_ctx_limit);
                     if new_ctx > self.slot.get() {
                         step_up_used = true;
                         (self.log_cb.borrow())(format!(
@@ -3112,7 +3542,10 @@ impl LlamaEngine {
                             self.hardware_ctx_limit
                         );
                         if let Err(resp_err) = self.respawn_with(self.current_ngl.get(), new_ctx) {
-                            return Err(format!("{}\n\nНе удалось поднять слот движка: {}", err, resp_err));
+                            return Err(format!(
+                                "{}\n\nНе удалось поднять слот движка: {}",
+                                err, resp_err
+                            ));
                         }
                         continue;
                     }
@@ -3140,7 +3573,11 @@ impl LlamaEngine {
                 next_ngl,
                 step
             ));
-            log::warn!("CUDA OOM → автоперезапуск с -ngl {} (шаг {}/2)", next_ngl, step);
+            log::warn!(
+                "CUDA OOM → автоперезапуск с -ngl {} (шаг {}/2)",
+                next_ngl,
+                step
+            );
             // Факт нехватки — от самого движка (OOM-детект) → честное сообщение
             // в чат (vram.rs: «не хватило» разрешено только здесь).
             crate::engine::notify_vram(crate::engine::vram::vram_oom_fact_notice(
@@ -3230,7 +3667,10 @@ impl LlamaEngine {
         progress_cb: F,
         log_cb: L,
     ) -> Result<GenerationResult, String>
-    where F: FnMut(f32, &str), L: Fn(String) {
+    where
+        F: FnMut(f32, &str),
+        L: Fn(String),
+    {
         // Рендер промпта выполняет движок (llama.cpp jinja по GGUF chat_template) —
         // единый канонический путь для ВСЕХ моделей. Формат из GGUF нужен только
         // для стоп-слов и базовой грамматики.
@@ -3242,9 +3682,28 @@ impl LlamaEngine {
         let words = actual_format.get_stop_words();
         let stop_words = merged_stop_words(&words);
         let pending = self.take_pending_grammar();
-        let grammar = pending.or_else(|| build_base_grammar(&actual_format).map(|gbnf| GrammarSpec { gbnf: Some(gbnf), json_schema: None }));
+        let grammar = pending.or_else(|| {
+            build_base_grammar(&actual_format).map(|gbnf| GrammarSpec {
+                gbnf: Some(gbnf),
+                json_schema: None,
+            })
+        });
         let tools = self.take_pending_tools();
-        self.run_chat_completions_with_oom_retry(messages, None, max_tokens, model_params, &stop_words, grammar, disable_reasoning, cancel_flag, ctx_label, tool_choice, tools, progress_cb, log_cb)
+        self.run_chat_completions_with_oom_retry(
+            messages,
+            None,
+            max_tokens,
+            model_params,
+            &stop_words,
+            grammar,
+            disable_reasoning,
+            cancel_flag,
+            ctx_label,
+            tool_choice,
+            tools,
+            progress_cb,
+            log_cb,
+        )
     }
 }
 
@@ -3386,7 +3845,8 @@ fn detect_repetition(text: &str, log_cb: &impl Fn(String)) -> bool {
 }
 
 fn truncate_str(s: &str, max: usize) -> String {
-    let end = s.char_indices()
+    let end = s
+        .char_indices()
         .take_while(|(i, _)| *i < max)
         .last()
         .map(|(i, c)| i + c.len_utf8())
@@ -3455,8 +3915,11 @@ fn format_log_tail(content: &str) -> String {
         .rev()
         .filter(|(_, line)| {
             let lower = line.to_lowercase();
-            lower.contains("error") || lower.contains("failed") || lower.contains("oom")
-                || lower.contains("exception") || lower.contains("fatal")
+            lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("oom")
+                || lower.contains("exception")
+                || lower.contains("fatal")
         })
         .take(20)
         .map(|(index, _)| index)
@@ -3512,7 +3975,11 @@ fn is_mmproj_load_error(log: &str) -> bool {
 /// (VL-модель запущена без --mmproj).
 fn is_mmproj_required_error(log: &str) -> bool {
     let l = log.to_lowercase();
-    (l.contains("multimodal") && (l.contains("no multimodal projector") || l.contains("no mmproj") || l.contains("no projector") || l.contains("requires a multimodal")))
+    (l.contains("multimodal")
+        && (l.contains("no multimodal projector")
+            || l.contains("no mmproj")
+            || l.contains("no projector")
+            || l.contains("requires a multimodal")))
         || (l.contains("model is multimodal") && l.contains("projector"))
 }
 
@@ -3520,7 +3987,11 @@ fn is_mmproj_required_error(log: &str) -> bool {
 fn mmproj_error_detail(log: &str) -> String {
     for line in log.lines().rev() {
         let l = line.to_lowercase();
-        if (l.contains("mmproj") || l.contains("clip") || l.contains("mtmd") || l.contains("tensor") || l.contains("multimodal"))
+        if (l.contains("mmproj")
+            || l.contains("clip")
+            || l.contains("mtmd")
+            || l.contains("tensor")
+            || l.contains("multimodal"))
             && (l.contains("error") || l.contains("failed") || l.contains("exiting"))
         {
             return line.trim().to_string();
@@ -3637,7 +4108,8 @@ fn is_cuda_oom_text(text: &str) -> bool {
         || lower.contains("cuda error: out of memory")
         || lower.contains("cuda_malloc failed")
         || lower.contains("ggml_cuda: out of memory")
-        || ((lower.contains("cu memory") || lower.contains("cumemalloc")) && lower.contains("failed"))
+        || ((lower.contains("cu memory") || lower.contains("cumemalloc"))
+            && lower.contains("failed"))
         || lower.contains("not enough memory")
         || lower.contains("insufficient memory")
         || lower.contains("cudaerrormemoryallocation")
@@ -3784,18 +4256,15 @@ fn diagnose_cuda_fallback(log_path: &Path) -> String {
 /// `tool_call_id`, parts-контент (вложения — массив, только у последнего user),
 /// а также любая пара, где content не строка (null/массив).
 pub fn merge_consecutive_assistant(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let is_mergeable =
-        |m: &serde_json::Value| -> bool {
-            m.get("role").and_then(|r| r.as_str()) == Some("assistant")
-                && m.get("content").map_or(false, |c| c.is_string())
-                && m.get("tool_calls").is_none()
-                && m.get("tool_call_id").is_none()
-        };
+    let is_mergeable = |m: &serde_json::Value| -> bool {
+        m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+            && m.get("content").map_or(false, |c| c.is_string())
+            && m.get("tool_calls").is_none()
+            && m.get("tool_call_id").is_none()
+    };
     let mut out: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
     for msg in messages {
-        if is_mergeable(&msg)
-            && out.last().map_or(false, is_mergeable)
-        {
+        if is_mergeable(&msg) && out.last().map_or(false, is_mergeable) {
             if let Some(prev) = out.last_mut() {
                 let joined = format!(
                     "{}\n\n{}",
@@ -3821,10 +4290,18 @@ mod tests {
     /// reasoning-флагов (U-B4).
     #[test]
     fn unknown_flag_error_is_detected_by_all_wordings() {
-        assert!(log_shows_unknown_flag_error("error: invalid argument: --reasoning-budget"));
-        assert!(log_shows_unknown_flag_error("llama_server: unknown argument --no-reasoning-preserve"));
-        assert!(log_shows_unknown_flag_error("Unrecognized argument: --jinja"));
-        assert!(log_shows_unknown_flag_error("error: unknown option: --cache-ram"));
+        assert!(log_shows_unknown_flag_error(
+            "error: invalid argument: --reasoning-budget"
+        ));
+        assert!(log_shows_unknown_flag_error(
+            "llama_server: unknown argument --no-reasoning-preserve"
+        ));
+        assert!(log_shows_unknown_flag_error(
+            "Unrecognized argument: --jinja"
+        ));
+        assert!(log_shows_unknown_flag_error(
+            "error: unknown option: --cache-ram"
+        ));
     }
 
     /// OOM/assert-краш НЕ является flag-error: reasoning-фолбэк на нём запрещён
@@ -3849,7 +4326,9 @@ mod tests {
             r#"llama-server: HTTP 400 при генерации: {"error":{"code":400,"message":"the request exceeds the available context size...","type":"exceed_context_size_error"}}"#
         ));
         // Запасной фрагмент классического сообщения.
-        assert!(is_ctx_overflow_text("the request exceeds the available context size"));
+        assert!(is_ctx_overflow_text(
+            "the request exceeds the available context size"
+        ));
         assert!(!is_ctx_overflow_text("CUDA out of memory"));
         assert!(!is_ctx_overflow_text(""));
     }
@@ -3918,27 +4397,25 @@ mod tests {
             |_| {},
         )
         .expect("connect_external не должен падать без живого сервера (health игнорируем)");
-        assert!(engine.child.lock().unwrap().is_none(), "child обязан быть None");
+        assert!(
+            engine.child.lock().unwrap().is_none(),
+            "child обязан быть None"
+        );
         assert_eq!(engine.base_url.as_deref(), Some("http://127.0.0.1:9"));
         assert!(engine.is_multimodal_engine, "mmproj задан → мультимодалка");
         assert_eq!(engine.slot(), 4096);
-        assert!(engine.respawn_ctx.is_none(), "у внешнего сервера нет OOM-перезапуска");
+        assert!(
+            engine.respawn_ctx.is_none(),
+            "у внешнего сервера нет OOM-перезапуска"
+        );
         assert_eq!(engine.engine_mode(), "external");
     }
 
     /// Пустой base_url — честная ошибка, а не движок с пустым URL.
     #[test]
     fn connect_external_rejects_empty_base_url() {
-        let result = LlamaEngine::connect_external(
-            "   ",
-            None,
-            "m.gguf",
-            None,
-            2048,
-            0,
-            |_| {},
-            |_| {},
-        );
+        let result =
+            LlamaEngine::connect_external("   ", None, "m.gguf", None, 2048, 0, |_| {}, |_| {});
         match result {
             Ok(_) => panic!("пустой base_url обязан быть ошибкой"),
             Err(err) => assert!(err.contains("base_url")),
@@ -3955,17 +4432,29 @@ mod tests {
     fn stderr_progress_lines_from_real_log_are_recognized() {
         // Генерация: растущий n_gen каждые ~3 сек (строки 248-276 лога).
         let gen = "\u{1b}[34m2.53.844.948\u{1b}[0m \u{1b}[32mI \u{1b}[0mslot print_timing: id  0 | task 0 | n_gen =    302, tg =   5.09 t/s, tg_3s =   4.84 t/s";
-        assert!(stderr_line_shows_progress(gen), "print_timing с n_gen обязан быть прогрессом");
+        assert!(
+            stderr_line_shows_progress(gen),
+            "print_timing с n_gen обязан быть прогрессом"
+        );
         // Префилл: prompt processing с progress = 0.77 (строка 245 лога).
         let prefill = "\u{1b}[34m1.50.703.145\u{1b}[0m \u{1b}[32mI \u{1b}[0mslot print_timing: id  0 | task 0 | prompt processing, n_tokens =   1699, progress = 0.77, t =  14.17 s / 119.89 tokens per second";
-        assert!(stderr_line_shows_progress(prefill), "print_timing префилла обязан быть прогрессом");
+        assert!(
+            stderr_line_shows_progress(prefill),
+            "print_timing префилла обязан быть прогрессом"
+        );
         // Старая сборка: eval progress без print_timing.
         assert!(stderr_line_shows_progress("prompt eval progress = 0.55"));
         assert!(stderr_line_shows_progress("eval progress = 10/100"));
         // НЕ прогресс: init/слот/шаблон — на них сторож ждать не продлевает.
-        assert!(!stderr_line_shows_progress("srv init_listene: The UI is disabled"));
-        assert!(!stderr_line_shows_progress("slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1"));
-        assert!(!stderr_line_shows_progress("srv  chat_template:.chat_template"));
+        assert!(!stderr_line_shows_progress(
+            "srv init_listene: The UI is disabled"
+        ));
+        assert!(!stderr_line_shows_progress(
+            "slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1"
+        ));
+        assert!(!stderr_line_shows_progress(
+            "srv  chat_template:.chat_template"
+        ));
     }
 
     /// Зеркало stderr в лог приложения гейтится ТЕМ ЖЕ классификатором, что
@@ -3975,16 +4464,27 @@ mod tests {
     #[test]
     fn progress_lines_are_not_mirrored_to_app_log() {
         let gen = "\u{1b}[34m2.53.844.948\u{1b}[0m \u{1b}[32mI \u{1b}[0mslot print_timing: id  0 | task 0 | n_gen =    302, tg =   5.09 t/s, tg_3s =   4.84 t/s";
-        assert!(stderr_line_shows_progress(gen), "тайминг генерации — прогресс");
-        assert!(!stderr_line_mirrors_to_log(gen), "print_timing не должен попадать в лог приложения");
+        assert!(
+            stderr_line_shows_progress(gen),
+            "тайминг генерации — прогресс"
+        );
+        assert!(
+            !stderr_line_mirrors_to_log(gen),
+            "print_timing не должен попадать в лог приложения"
+        );
         let prefill = "\u{1b}[34m1.50.703.145\u{1b}[0m \u{1b}[32mI \u{1b}[0mslot print_timing: id  0 | task 0 | prompt processing, n_tokens =   1699, progress = 0.77, t =  14.17 s / 119.89 tokens per second";
-        assert!(!stderr_line_mirrors_to_log(prefill), "тайминг префилла не должен попадать в лог приложения");
+        assert!(
+            !stderr_line_mirrors_to_log(prefill),
+            "тайминг префилла не должен попадать в лог приложения"
+        );
         assert!(
             stderr_line_mirrors_to_log("slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1"),
             "слот-строки без print_timing — не прогресс, зеркалятся"
         );
         assert!(
-            stderr_line_mirrors_to_log("ggml_backend_cuda_buffer_type_alloc_buffer: failed to allocate"),
+            stderr_line_mirrors_to_log(
+                "ggml_backend_cuda_buffer_type_alloc_buffer: failed to allocate"
+            ),
             "ошибки движка зеркалятся"
         );
     }
@@ -3998,13 +4498,22 @@ mod tests {
         assert!(stream_timeout_should_wait(Duration::from_secs(60), 3_000));
         // Движок молчит 10+ сек (мёртв/завис) — обрыв, прежнее поведение.
         assert!(!stream_timeout_should_wait(Duration::from_secs(60), 10_000));
-        assert!(!stream_timeout_should_wait(Duration::from_secs(60), u64::MAX / 2));
+        assert!(!stream_timeout_should_wait(
+            Duration::from_secs(60),
+            u64::MAX / 2
+        ));
         // Свежий прогресс, но кап достигнут — патология «генерит вечно, SSE
         // не отдаёт ничего» ограничена: обрыв.
         assert!(!stream_timeout_should_wait(STREAM_LIVENESS_HARD_CAP, 0));
         // Границы строгие: порог и кап включительно считаются нарушением.
-        assert!(!stream_timeout_should_wait(Duration::from_secs(599), STREAM_LIVENESS_FRESH_MS));
-        assert!(stream_timeout_should_wait(Duration::from_secs(599), STREAM_LIVENESS_FRESH_MS - 1));
+        assert!(!stream_timeout_should_wait(
+            Duration::from_secs(599),
+            STREAM_LIVENESS_FRESH_MS
+        ));
+        assert!(stream_timeout_should_wait(
+            Duration::from_secs(599),
+            STREAM_LIVENESS_FRESH_MS - 1
+        ));
     }
 
     /// Числа сторожа выведены из худшего легитимного молчания (tasks/31.10.26):
@@ -4029,7 +4538,8 @@ mod tests {
     #[test]
     fn engine_is_launched_with_single_slot() {
         assert_eq!(
-            crate::engine::vram_estimate::SERVER_N_PARALLEL, 1,
+            crate::engine::vram_estimate::SERVER_N_PARALLEL,
+            1,
             "движок обязан запускаться с одним слотом"
         );
     }
@@ -4063,10 +4573,21 @@ mod tests {
     #[test]
     fn cuda_oom_reason_is_friendly() {
         let log_tail = "CUDA error: out of memory\n  ggml_cuda: allocating 8388608 bytes failed\n  failed to allocate 8.0 MB\n";
-        let friendly = cuda_oom_friendly_reason(log_tail, "Ошибка чтения потока генерации: error decoding response body");
+        let friendly = cuda_oom_friendly_reason(
+            log_tail,
+            "Ошибка чтения потока генерации: error decoding response body",
+        );
         assert!(friendly.contains("CUDA OOM"), "friendly: {}", friendly);
-        assert!(friendly.contains("не поместилась в видеопамять"), "friendly: {}", friendly);
-        assert!(friendly.contains("уменьшите контекст"), "friendly: {}", friendly);
+        assert!(
+            friendly.contains("не поместилась в видеопамять"),
+            "friendly: {}",
+            friendly
+        );
+        assert!(
+            friendly.contains("уменьшите контекст"),
+            "friendly: {}",
+            friendly
+        );
     }
 
     #[test]
@@ -4078,12 +4599,20 @@ mod tests {
 
     #[test]
     fn cuda_oom_text_detects_only_oom_markers() {
-        assert!(is_cuda_oom_text("ggml_cuda: out of memory\n  failed to allocate 8 MB\n"));
-        assert!(is_cuda_oom_text("llama_model_load: error loading model: not enough memory"));
+        assert!(is_cuda_oom_text(
+            "ggml_cuda: out of memory\n  failed to allocate 8 MB\n"
+        ));
+        assert!(is_cuda_oom_text(
+            "llama_model_load: error loading model: not enough memory"
+        ));
         assert!(is_cuda_oom_text("CUDA error: out of memory"));
-        assert!(is_cuda_oom_text("cuMemAlloc failed to allocate 484644864 bytes"));
+        assert!(is_cuda_oom_text(
+            "cuMemAlloc failed to allocate 484644864 bytes"
+        ));
         // НЕ путаем с другими CUDA-проблемами (нет ядер, драйвер и т.п.).
-        assert!(!is_cuda_oom_text("no kernel image is available for execution on the device"));
+        assert!(!is_cuda_oom_text(
+            "no kernel image is available for execution on the device"
+        ));
         assert!(!is_cuda_oom_text("driver version is insufficient"));
         assert!(!is_cuda_oom_text("invalid device function"));
     }
@@ -4100,7 +4629,9 @@ mod tests {
         assert!(is_host_memory_oom_text(
             "ggml_gallocr_reserve_n_impl: failed to allocate CUDA_Host buffer of size 5650288736"
         ));
-        assert!(is_host_memory_oom_text("graph_reserve: failed to allocate compute buffers"));
+        assert!(is_host_memory_oom_text(
+            "graph_reserve: failed to allocate compute buffers"
+        ));
         assert!(is_host_memory_oom_text(
             "llama_init_from_model: failed to initialize the context: failed to allocate compute pp buffers"
         ));
@@ -4112,7 +4643,9 @@ mod tests {
             "\u{1b}[31mE ggml_gallocr_reserve_n_impl: failed to allocate CUDA_Host buffer of size 4811427936\u{1b}[0m"
         ));
         // Не-ООМ строки не матчатся.
-        assert!(!is_host_memory_oom_text("srv init_listene: The UI is disabled"));
+        assert!(!is_host_memory_oom_text(
+            "srv init_listene: The UI is disabled"
+        ));
         assert!(!is_host_memory_oom_text("compute buffer size = 217.00 MiB"));
         // Дизъюнкция с CUDA-детектором: host-текст не должен уводить в respawn ngl.
         assert!(!is_cuda_oom_text(
@@ -4128,8 +4661,16 @@ mod tests {
     #[test]
     fn beellama_pinned_estimate_covers_both_measured_crashes() {
         let need = beellama_pinned_ram_need_mb(20_390);
-        assert!(need >= 5388.0, "оценка {:.0} МиБ не покрывает замер 5388 МиБ", need);
-        assert!(need <= 5388.0 * 1.10, "оценка {:.0} МиБ завышена более чем на 10%", need);
+        assert!(
+            need >= 5388.0,
+            "оценка {:.0} МиБ не покрывает замер 5388 МиБ",
+            need
+        );
+        assert!(
+            need <= 5388.0 * 1.10,
+            "оценка {:.0} МиБ завышена более чем на 10%",
+            need
+        );
     }
 
     #[test]
@@ -4190,7 +4731,10 @@ mod tests {
     #[test]
     fn grammar_crash_detected_from_real_message() {
         let real = "llama-server: ошибка генерации: {\"error\":{\"message\":\"Unexpected empty grammar stack after accepting piece: <unused6226> (262143)\",\"type\":\"runtime_error\",\"code\":0}}";
-        assert!(is_grammar_crash_text(real), "дословная строка лога юзера обязана детектиться");
+        assert!(
+            is_grammar_crash_text(real),
+            "дословная строка лога юзера обязана детектиться"
+        );
         // И голое сообщение без обёртки тоже.
         assert!(is_grammar_crash_text(
             "Unexpected empty grammar stack after accepting piece: <unused6226> (262143)"
@@ -4231,7 +4775,10 @@ mod tests {
     fn log_tail_prioritizes_errors_and_keeps_recent_lines() {
         let mut content = String::new();
         for index in 0..100 {
-            content.push_str(&format!("slot print_timing: prompt processing line {}\n", index));
+            content.push_str(&format!(
+                "slot print_timing: prompt processing line {}\n",
+                index
+            ));
         }
         content.push_str("CUDA error: out of memory\n");
         for index in 0..10 {
@@ -4247,13 +4794,21 @@ mod tests {
 
     #[test]
     fn silent_death_detects_stream_breaks_but_not_plain_errors() {
-        assert!(is_silent_generation_death("Ошибка чтения потока генерации: error decoding response body"));
-        assert!(is_silent_generation_death("reqwest: error decoding response body"));
+        assert!(is_silent_generation_death(
+            "Ошибка чтения потока генерации: error decoding response body"
+        ));
+        assert!(is_silent_generation_death(
+            "reqwest: error decoding response body"
+        ));
         assert!(is_silent_generation_death("connection reset by peer"));
         assert!(is_silent_generation_death("io error: broken pipe"));
         // Обычные HTTP-ошибки со статусом — НЕ «молчаливая смерть» стрима.
-        assert!(!is_silent_generation_death("llama-server: HTTP 400 при генерации: bad request"));
-        assert!(!is_silent_generation_death("Ошибка отправки запроса генерации: timeout"));
+        assert!(!is_silent_generation_death(
+            "llama-server: HTTP 400 при генерации: bad request"
+        ));
+        assert!(!is_silent_generation_death(
+            "Ошибка отправки запроса генерации: timeout"
+        ));
     }
 
     #[test]
@@ -4275,7 +4830,10 @@ mod tests {
         let body = "{\"error\":{\"message\":\"the request exceeds the available context size. (n_prompt_tokens=20725, n_ctx=16384, n_batch=2048)\"}}";
         assert_eq!(parse_overflow_prompt_tokens(body), Some(20725));
         assert_eq!(parse_overflow_prompt_tokens("n_prompt_tokens="), None);
-        assert_eq!(parse_overflow_prompt_tokens("никакого overflow тут нет"), None);
+        assert_eq!(
+            parse_overflow_prompt_tokens("никакого overflow тут нет"),
+            None
+        );
         // Строгое JSON-тело с n_prompt_tokens в error (новые сборки
         // llama-server): тир берётся из JSON, не слепой «тир+1»
         // (спец 21.11.2026, 07-ответ.md).
@@ -4299,16 +4857,25 @@ mod tests {
         assert_eq!(proactive_step_up_target(50000, 2048, 262144, 262144), None);
         // Потребность выше потолка — next_tier клампит к потолку (65536);
         // нехватку выше потолка ловит реактивный путь/честный отказ.
-        assert_eq!(proactive_step_up_target(50000, 2048, 16384, 262144), Some(65536));
+        assert_eq!(
+            proactive_step_up_target(50000, 2048, 16384, 262144),
+            Some(65536)
+        );
     }
 
     #[test]
     fn is_sane_rate_rejects_llama_fallback_and_garbage() {
         // Fallback llama.cpp: скорость «1 млн ток/с» при генерации 1 токена с нулевым временем.
-        assert!(!is_sane_rate(1_000_000.0), "llama fallback не должен приниматься");
+        assert!(
+            !is_sane_rate(1_000_000.0),
+            "llama fallback не должен приниматься"
+        );
         assert!(!is_sane_rate(f64::INFINITY), "inf не должен приниматься");
         assert!(!is_sane_rate(f64::NAN), "nan не должен приниматься");
-        assert!(!is_sane_rate(0.0), "0 не должен приниматься (пусто), а не скорость");
+        assert!(
+            !is_sane_rate(0.0),
+            "0 не должен приниматься (пусто), а не скорость"
+        );
         assert!(!is_sane_rate(-5.0), "отрицательная скорость — мусор");
         // Реальные скорости GPU-генерации влезают с запасом.
         assert!(is_sane_rate(0.1), "малые скорости принимаются");
@@ -4346,9 +4913,17 @@ mod tests {
             return;
         }
         let est = crate::engine::vram_estimate::estimate_vram(path, 24576, false, false);
-        assert!((est.kv_mb - 1536.0).abs() < 1.0, "KV: {} МБ (ожидалось ~1536)", est.kv_mb);
+        assert!(
+            (est.kv_mb - 1536.0).abs() < 1.0,
+            "KV: {} МБ (ожидалось ~1536)",
+            est.kv_mb
+        );
         assert!(est.kv_mb < 2000.0, "KV всё ещё завышен: {} МБ", est.kv_mb);
-        assert!(est.total_mb < 13000.0, "Завышенная оценка VRAM: {:.0} МБ", est.total_mb);
+        assert!(
+            est.total_mb < 13000.0,
+            "Завышенная оценка VRAM: {:.0} МБ",
+            est.total_mb
+        );
     }
 
     // ─── Транспорт: скрытые таймауты reqwest ───
@@ -4423,11 +4998,7 @@ mod tests {
             "поток закрылся/оборвался: скрытый таймаут оборвал чтение через {:?}",
             waited
         );
-        assert!(
-            line.contains("\"ok\""),
-            "прочитан не тот чанк: {:?}",
-            line
-        );
+        assert!(line.contains("\"ok\""), "прочитан не тот чанк: {:?}", line);
         assert!(
             waited >= stall,
             "чтение завершилось раньше паузы сервера ({:?} < {:?}) — тест не проверил ничего",
@@ -4519,6 +5090,9 @@ mod tests {
             assistant_msg("частичный ответ (prefill)"),
         ]);
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[1]["content"].as_str().unwrap(), "частичный ответ (prefill)");
+        assert_eq!(
+            merged[1]["content"].as_str().unwrap(),
+            "частичный ответ (prefill)"
+        );
     }
 }

@@ -21,7 +21,9 @@ pub struct ModelEntry {
 
 /// Список известных моделей с признаком установки (есть .gguf в `<models_dir>/<id>`).
 #[tauri::command]
-pub async fn audio_gen_list_models<R: Runtime>(app: AppHandle<R>) -> Result<Vec<ModelEntry>, String> {
+pub async fn audio_gen_list_models<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<ModelEntry>, String> {
     let dir = config_dir(&app);
     let mut settings = audio_gen_core::config::load(&dir);
     apply_config_overrides(&mut settings);

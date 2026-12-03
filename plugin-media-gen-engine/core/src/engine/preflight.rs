@@ -37,7 +37,11 @@ pub struct ImageRequestProfile {
 
 impl Default for ImageRequestProfile {
     fn default() -> Self {
-        Self { width: 1024, height: 1024, edit_mode: false }
+        Self {
+            width: 1024,
+            height: 1024,
+            edit_mode: false,
+        }
     }
 }
 
@@ -74,8 +78,7 @@ pub fn compute_buffers_for_request_mb(
     edit_mode: bool,
     fp32_gpu: bool,
 ) -> f64 {
-    let px_scale =
-        ((width.max(64) as f64) * (height.max(64) as f64)) / (1024.0 * 1024.0);
+    let px_scale = ((width.max(64) as f64) * (height.max(64) as f64)) / (1024.0 * 1024.0);
     let mode_scale: f64 = if edit_mode { 1.5 } else { 1.0 };
     let gpu_scale: f64 = if fp32_gpu { 1.5 } else { 1.0 };
     COMPUTE_BUFFERS_MB * px_scale * mode_scale * gpu_scale
@@ -164,10 +167,7 @@ pub fn estimate_image_memory_mb_for(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (vram_free_mb, vram_total_mb) = match nvml_wrapper::Nvml::init() {
         Ok(nvml) => match nvml.device_by_index(0).and_then(|d| d.memory_info()) {
-            Ok(mem) => (
-                mem.free as f64 / MIB,
-                mem.total as f64 / MIB,
-            ),
+            Ok(mem) => (mem.free as f64 / MIB, mem.total as f64 / MIB),
             Err(_) => (0.0, 0.0),
         },
         Err(_) => (0.0, 0.0),
@@ -283,7 +283,13 @@ mod tests {
                 est.disk_mb
             );
             // Full-режим дороже min (буферы/вторая копия весов) — инвариант формулы.
-            assert!(est.full_mb > est.min_mb, "{}: full {} <= min {}", e.name, est.full_mb, est.min_mb);
+            assert!(
+                est.full_mb > est.min_mb,
+                "{}: full {} <= min {}",
+                e.name,
+                est.full_mb,
+                est.min_mb
+            );
             // Замер 19.10.2026: turbo full-пик 13.0–14.6 ГБ — минимумы бандлов
             // по диапазону: diffusion 3.5–7.2 ГБ + буферы (2048) + резерв ⇒ 6–11 ГБ;
             // minimax_h3_image: diffusion 10.9 ГиБ + буферы (2048) + резерв
@@ -298,14 +304,19 @@ mod tests {
             // У КАЖДОГО набора редактирование (правило юзера): qwen/krea2 несут
             // mmproj — 4 файла; flux3 и minimax_h3_image правят нативно БЕЗ
             // mmproj (docs/flux3.md, docs/minimax_h3_image.md) — 3 файла.
-            let expected_files = if e.name.starts_with("flux3")
-                || e.name.starts_with("minimax_h3_image")
-            {
-                3
-            } else {
-                4
-            };
-            assert_eq!(e.files.len(), expected_files, "{}: файлов {}", e.name, e.files.len());
+            let expected_files =
+                if e.name.starts_with("flux3") || e.name.starts_with("minimax_h3_image") {
+                    3
+                } else {
+                    4
+                };
+            assert_eq!(
+                e.files.len(),
+                expected_files,
+                "{}: файлов {}",
+                e.name,
+                e.files.len()
+            );
         }
     }
 
@@ -348,10 +359,8 @@ mod tests {
         // той же формулой — фиксируется КОНТРАКТ «None → формула», а не число.
         let none_entry = make_entry(None);
         let est = estimate_image_memory_mb(&none_entry);
-        let fp32_gpu =
-            gpu_compute_capability().is_some_and(|(major, _)| major < 8);
-        let expected_buffers =
-            compute_buffers_for_request_mb(1024, 1024, false, fp32_gpu);
+        let fp32_gpu = gpu_compute_capability().is_some_and(|(major, _)| major < 8);
+        let expected_buffers = compute_buffers_for_request_mb(1024, 1024, false, fp32_gpu);
         assert!(
             (est.min_mb - (1024.0 + expected_buffers + SAFETY_RESERVE_MB)).abs() < 0.5,
             "min без замера = 1024 + формула({}) + SAFETY(1024), got {}",

@@ -15,7 +15,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::engine::bench_ext::read_ref_b64;
-use crate::engine::image_engine::{upscale_target_dims, Img2Img, ImageEngine};
+use crate::engine::image_engine::{upscale_target_dims, ImageEngine, Img2Img};
 use crate::engine::models_catalog::ImageBundleEntry;
 
 /// Грид денойза глазного A/B апскейла.
@@ -82,7 +82,10 @@ where
     for &(idx, seed) in sources {
         let src = dir.join(format!("P{}_S{}.png", idx, seed));
         if !src.exists() {
-            log_cb(format!("⏭ Источник P{}_S{}.png отсутствует — пропущен.", idx, seed));
+            log_cb(format!(
+                "⏭ Источник P{}_S{}.png отсутствует — пропущен.",
+                idx, seed
+            ));
             continue;
         }
         jobs.push((idx, seed, src));
@@ -106,22 +109,26 @@ where
         crate::engine::preflight::ImageRequestProfile::default(),
         log_cb.clone(),
     )?;
-    log_cb(format!("⏱ Загрузка бандла: {:.1} сек.", load_start.elapsed().as_secs_f64()));
+    log_cb(format!(
+        "⏱ Загрузка бандла: {:.1} сек.",
+        load_start.elapsed().as_secs_f64()
+    ));
 
     let mut runs = Vec::new();
     let mut failed = Vec::new();
     let log = log_cb.clone();
     for &(idx, seed, ref src) in &jobs {
-            let prompt = t2i_prompts
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| UPSCALE_PROMPT_DEFAULT.to_string());
+        let prompt = t2i_prompts
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| UPSCALE_PROMPT_DEFAULT.to_string());
         let dims = crate::engine::ref_size::dimensions_from_path(src)
             .ok_or_else(|| format!("{}: не определить размеры {}", entry.name, src.display()))?;
         let (w, h) = upscale_target_dims(dims.0, dims.1);
         for &st in strengths {
             let out_path = dir.join(upscale_file_name(idx, seed, st));
-            let (init_b64, _, _) = read_ref_b64(src).map_err(|e| format!("{}: {}", entry.name, e))?;
+            let (init_b64, _, _) =
+                read_ref_b64(src).map_err(|e| format!("{}: {}", entry.name, e))?;
             log_cb(format!(
                 "🖼 Апскейл U{}_S{}_{} — источник {} ({}x{} → {}x{}).",
                 idx,
@@ -147,7 +154,10 @@ where
                 entry.preset.custom_sigmas.as_deref(),
                 entry.preset.scheduler.as_deref(),
                 None,
-                Some(&Img2Img { init_b64, strength: st }),
+                Some(&Img2Img {
+                    init_b64,
+                    strength: st,
+                }),
                 &[],  // loras: bench_upscale работы с LoRA-стеком не ведёт
                 None, // img2img и ref_images взаимоисключающие
             ) {
@@ -161,7 +171,10 @@ where
                 Err(e) => {
                     failed.push(format!("U{}_S{}_{}: {}", idx, seed, denoise_tag(st), e));
                     if e == "CANCELLED" || e.contains("Таймаут генерации") {
-                        log_cb(format!("⚠️ {} замолчал — прерываю A/B денойза.", entry.name));
+                        log_cb(format!(
+                            "⚠️ {} замолчал — прерываю A/B денойза.",
+                            entry.name
+                        ));
                         break;
                     }
                 }
@@ -185,7 +198,12 @@ where
     let path = dir.join("report.upscale_ab.json");
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| format!("Не записать {}: {}", path.display(), e))?;
-    log_cb(format!("📄 Отчёт: {} (ок {} / упало {})", path.display(), report.runs.len(), report.failed.len()));
+    log_cb(format!(
+        "📄 Отчёт: {} (ок {} / упало {})",
+        path.display(),
+        report.runs.len(),
+        report.failed.len()
+    ));
     Ok(report)
 }
 
@@ -205,8 +223,8 @@ mod tests {
 #[cfg(test)]
 mod integration {
     use super::*;
-    use crate::engine::bench_prompts::{env_dir, load_prompts};
     use crate::engine::ab_view::AB_DEFAULT_BUNDLES;
+    use crate::engine::bench_prompts::{env_dir, load_prompts};
 
     fn resolve() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let engine_dir = env_dir("IMG_BENCH_ENGINE_DIR")
@@ -214,11 +232,15 @@ mod integration {
         let bundle_dir = env_dir("IMG_BENCH_BUNDLE_DIR")
             .or_else(|| {
                 let cfg = crate::engine::config::load_image_config_early();
-                cfg.image_bundle_dir.filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from)
+                cfg.image_bundle_dir
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
             })
             .expect("IMG_BENCH_BUNDLE_DIR не задан и в app_config.json нет image_bundle_dir");
-        let out_root = env_dir("IMG_BENCH_OUT")
-            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../king_orch_3/test/bench"));
+        let out_root = env_dir("IMG_BENCH_OUT").unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../king_orch_3/test/bench")
+        });
         std::fs::create_dir_all(&out_root).expect("создать test/bench");
         (engine_dir, bundle_dir, out_root)
     }
@@ -226,7 +248,8 @@ mod integration {
     #[test]
     #[ignore = "img2img A/B денойза: 3 источника × 3 strengths × 2 бандла (~30 мин, sd-server) — запуск по явной просьбе юзера"]
     fn ab_upscale_strengths() {
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .try_init();
         let (engine_dir, bundle_dir, out_root) = resolve();
         let bundles: Vec<String> = std::env::var("AB_BUNDLES")
             .ok()
@@ -235,7 +258,11 @@ mod integration {
             .unwrap_or_else(|| AB_DEFAULT_BUNDLES.iter().map(|s| s.to_string()).collect());
 
         let (t2i, tsrc) = load_prompts();
-        assert!(t2i.len() >= 8, "источников-промптов < 8 (источник: {})", tsrc);
+        assert!(
+            t2i.len() >= 8,
+            "источников-промптов < 8 (источник: {})",
+            tsrc
+        );
 
         let log = |m: String| {
             println!("[ab] {}", m);
@@ -257,17 +284,38 @@ mod integration {
                 .map(|f| bundle_dir.join(&f.filename))
                 .is_some_and(|p| p.exists());
             if !diff_found {
-                println!("⏭ Пропуск {}: diffusion не найден в {}", entry.name, bundle_dir.display());
+                println!(
+                    "⏭ Пропуск {}: diffusion не найден в {}",
+                    entry.name,
+                    bundle_dir.display()
+                );
                 continue;
             }
-            match run_upscale_ab(&engine_dir, &bundle_dir, entry, &out_root, &sources, UPSCALE_AB_STRENGTHS, &t2i, log.clone()) {
+            match run_upscale_ab(
+                &engine_dir,
+                &bundle_dir,
+                entry,
+                &out_root,
+                &sources,
+                UPSCALE_AB_STRENGTHS,
+                &t2i,
+                log.clone(),
+            ) {
                 Ok(r) => {
-                    println!("[ab] {}: ок {}, упало {}", entry.name, r.runs.len(), r.failed.len());
+                    println!(
+                        "[ab] {}: ок {}, упало {}",
+                        entry.name,
+                        r.runs.len(),
+                        r.failed.len()
+                    );
                     ran_any = true;
                 }
                 Err(e) => println!("⚠️ A/B апскейла {} целиком упал: {}", entry.name, e),
             }
         }
-        assert!(ran_any, "ни один бандл не прогнался — проверьте AB_BUNDLES и наличие весов/артефактов");
+        assert!(
+            ran_any,
+            "ни один бандл не прогнался — проверьте AB_BUNDLES и наличие весов/артефактов"
+        );
     }
 }

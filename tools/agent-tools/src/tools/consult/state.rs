@@ -284,10 +284,7 @@ mod tests {
     fn roundtrip_keeps_calls_and_limit() {
         let dir = tmp_dir("roundtrip");
         let path = dir.join(STATE_FILE_NAME);
-        let state = ConsultState {
-            calls: 3,
-            limit: 7,
-        };
+        let state = ConsultState { calls: 3, limit: 7 };
 
         state.save(&path).expect("сохранить состояние");
 
@@ -305,17 +302,11 @@ mod tests {
 
         assert_eq!(
             first,
-            Reservation::Reserved(ConsultState {
-                calls: 1,
-                limit: 5
-            })
+            Reservation::Reserved(ConsultState { calls: 1, limit: 5 })
         );
         assert_eq!(
             second,
-            Reservation::Reserved(ConsultState {
-                calls: 2,
-                limit: 5
-            })
+            Reservation::Reserved(ConsultState { calls: 2, limit: 5 })
         );
         assert_eq!(read_calls(&path), 2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -325,21 +316,15 @@ mod tests {
     fn reserve_at_limit_refuses_and_does_not_touch_counter() {
         let dir = tmp_dir("exhausted");
         let path = dir.join(STATE_FILE_NAME);
-        ConsultState {
-            calls: 5,
-            limit: 5,
-        }
-        .save(&path)
-        .expect("подложить состояние");
+        ConsultState { calls: 5, limit: 5 }
+            .save(&path)
+            .expect("подложить состояние");
 
         let result = ConsultState::reserve(&path).expect("резерв при лимите");
 
         assert_eq!(
             result,
-            Reservation::Exhausted(ConsultState {
-                calls: 5,
-                limit: 5
-            })
+            Reservation::Exhausted(ConsultState { calls: 5, limit: 5 })
         );
         assert_eq!(read_calls(&path), 5, "отказ не должен двигать счётчик");
         let _ = std::fs::remove_dir_all(&dir);
@@ -361,10 +346,7 @@ mod tests {
         assert_eq!(state.remaining(), 0);
 
         // Лимит 0 — жёсткая блокировка всех вызовов.
-        let blocked = ConsultState {
-            calls: 0,
-            limit: 0,
-        };
+        let blocked = ConsultState { calls: 0, limit: 0 };
         assert!(blocked.is_exhausted());
         assert_eq!(blocked.remaining(), 0);
     }
@@ -373,10 +355,7 @@ mod tests {
     fn reset_clears_calls_and_keeps_limit() {
         let dir = tmp_dir("reset");
         let path = dir.join(STATE_FILE_NAME);
-        let mut state = ConsultState {
-            calls: 4,
-            limit: 9,
-        };
+        let mut state = ConsultState { calls: 4, limit: 9 };
 
         state.reset();
 
@@ -389,10 +368,7 @@ mod tests {
 
     #[test]
     fn set_limit_changes_limit_only() {
-        let mut state = ConsultState {
-            calls: 2,
-            limit: 5,
-        };
+        let mut state = ConsultState { calls: 2, limit: 5 };
 
         state.set_limit(3);
 
@@ -407,7 +383,11 @@ mod tests {
         ConsultState::reserve(&path).expect("резерв");
         ConsultState::refund(&path).expect("возврат");
 
-        assert_eq!(read_calls(&path), 0, "неудачная попытка не должна стоить лимита");
+        assert_eq!(
+            read_calls(&path),
+            0,
+            "неудачная попытка не должна стоить лимита"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -450,17 +430,17 @@ mod tests {
 
         ConsultState::reserve(&path).expect("резерв создаёт каталоги сам");
 
-        assert!(path.is_file(), "файл состояния должен появиться в новой папке");
+        assert!(
+            path.is_file(),
+            "файл состояния должен появиться в новой папке"
+        );
         assert_eq!(ConsultState::load(&path).expect("загрузить").calls, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn status_line_is_human_readable() {
-        let state = ConsultState {
-            calls: 2,
-            limit: 5,
-        };
+        let state = ConsultState { calls: 2, limit: 5 };
         assert_eq!(state.status_line(), "Использовано 2 из 5. Осталось: 3");
     }
 

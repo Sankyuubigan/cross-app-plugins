@@ -103,7 +103,10 @@ fn resource_refs(line: &str, rel_path: &str, line_no: u32, out: &mut Vec<Tag>) {
         let mut from = 0;
         while let Some(found) = line[from..].find(keyword) {
             let tail = &line[from + found + keyword.len()..];
-            if keyword == "extends \"" || keyword.starts_with("preload") || keyword.starts_with("load") {
+            if keyword == "extends \""
+                || keyword.starts_with("preload")
+                || keyword.starts_with("load")
+            {
                 if let Some(path) = quoted_prefix(tail) {
                     if path.ends_with(".gd") {
                         out.push(Tag::reference(rel_path, &file_stem(&path), line_no));
@@ -235,7 +238,11 @@ func play_jump():
         let tags = parse();
         assert_eq!(def_line(&tags, "hit"), 4, "signal — определение");
         assert_eq!(def_line(&tags, "State"), 6, "enum — определение");
-        assert_eq!(def_line(&tags, "_ready"), 8, "метод с подчёркиванием — в карте");
+        assert_eq!(
+            def_line(&tags, "_ready"),
+            8,
+            "метод с подчёркиванием — в карте"
+        );
         assert_eq!(def_line(&tags, "play_jump"), 11);
     }
 
@@ -250,19 +257,29 @@ func play_jump():
         let tags = parse();
         // Прелоад-путь обязан дать ссылку на стем цели: без этого проекты в
         // стиле «константа = preload» не имели бы ни одного межфайлового ребра.
-        assert!(ref_lines(&tags, "SkillDB").contains(&2), "preload — ссылка на стем цели");
+        assert!(
+            ref_lines(&tags, "SkillDB").contains(&2),
+            "preload — ссылка на стем цели"
+        );
     }
 
     #[test]
     fn attribute_calls_become_references() {
         let tags = parse();
-        assert_eq!(ref_lines(&tags, "play_jump"), vec![12], "вызов .play_jump() — строка 12");
+        assert_eq!(
+            ref_lines(&tags, "play_jump"),
+            vec![12],
+            "вызов .play_jump() — строка 12"
+        );
     }
 
     #[test]
     fn extends_becomes_a_reference() {
         let tags = parse();
-        assert!(ref_lines(&tags, "Node").contains(&1), "extends Node — ссылка");
+        assert!(
+            ref_lines(&tags, "Node").contains(&1),
+            "extends Node — ссылка"
+        );
     }
 
     #[test]
@@ -280,8 +297,14 @@ func play_jump():
             "probe.gd",
             "# func fake():\nvar scene = load(\"res://Scenes/player.tscn\")\n",
         );
-        assert!(tags.iter().all(|t| t.name != "fake"), "комментарий — не определение");
-        assert!(tags.iter().all(|t| t.name != "tscn"), "расширение — не символ");
+        assert!(
+            tags.iter().all(|t| t.name != "fake"),
+            "комментарий — не определение"
+        );
+        assert!(
+            tags.iter().all(|t| t.name != "tscn"),
+            "расширение — не символ"
+        );
     }
 
     #[test]

@@ -61,7 +61,10 @@ pub struct EventStreamDecoder {
 
 impl EventStreamDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new(), offset: 0 }
+        Self {
+            buf: Vec::new(),
+            offset: 0,
+        }
     }
 
     /// Скормить чанк байт, вернуть все полные фреймы из буфера.
@@ -116,22 +119,41 @@ fn try_parse_frame(data: &[u8]) -> Result<Option<(EventFrame, usize)>, DecodeErr
     let frame = &data[..total];
     let prelude_crc = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
     if crc32(&frame[..8]) != prelude_crc {
-        return Err(DecodeError { offset: 0, reason: "не сошёлся prelude CRC".into() });
+        return Err(DecodeError {
+            offset: 0,
+            reason: "не сошёлся prelude CRC".into(),
+        });
     }
-    let message_crc =
-        u32::from_be_bytes([frame[total - 4], frame[total - 3], frame[total - 2], frame[total - 1]]);
+    let message_crc = u32::from_be_bytes([
+        frame[total - 4],
+        frame[total - 3],
+        frame[total - 2],
+        frame[total - 1],
+    ]);
     if crc32(&frame[..total - 4]) != message_crc {
-        return Err(DecodeError { offset: 0, reason: "не сошёлся message CRC".into() });
+        return Err(DecodeError {
+            offset: 0,
+            reason: "не сошёлся message CRC".into(),
+        });
     }
     let (headers, headers_end) = parse_headers(&frame[12..12 + headers_len], 12)?;
     let _ = headers_end;
     let payload_bytes = &frame[12 + headers_len..total - 4];
-    let payload: serde_json::Value = serde_json::from_slice(payload_bytes).map_err(|e| {
-        DecodeError { offset: 12 + headers_len, reason: format!("payload не JSON: {e}") }
-    })?;
+    let payload: serde_json::Value =
+        serde_json::from_slice(payload_bytes).map_err(|e| DecodeError {
+            offset: 12 + headers_len,
+            reason: format!("payload не JSON: {e}"),
+        })?;
     let message_type = headers.get(":message-type").cloned().unwrap_or_default();
     let event_type = headers.get(":event-type").cloned().unwrap_or_default();
-    Ok(Some((EventFrame { message_type, event_type, payload }, total)))
+    Ok(Some((
+        EventFrame {
+            message_type,
+            event_type,
+            payload,
+        },
+        total,
+    )))
 }
 
 fn parse_headers(
@@ -198,11 +220,9 @@ fn parse_headers(
                     })?,
                 ]) as usize;
                 i += 2;
-                let s = std::str::from_utf8(data.get(i..i + len).ok_or_else(|| {
-                    DecodeError {
-                        offset: base + i,
-                        reason: format!("обрезан заголовок «{name}»: нет значения"),
-                    }
+                let s = std::str::from_utf8(data.get(i..i + len).ok_or_else(|| DecodeError {
+                    offset: base + i,
+                    reason: format!("обрезан заголовок «{name}»: нет значения"),
                 })?)
                 .map_err(|_| DecodeError {
                     offset: base + i,
@@ -248,7 +268,11 @@ pub fn crc32(data: &[u8]) -> u32 {
         for (i, slot) in t.iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
-                c = if c & 1 == 1 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 == 1 {
+                    0xEDB88320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
             *slot = c;
         }
@@ -312,7 +336,10 @@ mod tests {
         let raw = build_frame("event", "assistantResponseEvent", &payload("hi"));
         let mut d = EventStreamDecoder::new();
         let cut = raw.len() / 2;
-        assert!(d.feed(&raw[..cut]).expect("part").is_empty(), "полфрейма — не фрейм");
+        assert!(
+            d.feed(&raw[..cut]).expect("part").is_empty(),
+            "полфрейма — не фрейм"
+        );
         let frames = d.feed(&raw[cut..]).expect("rest");
         assert_eq!(frames.len(), 1);
     }
@@ -339,7 +366,8 @@ mod tests {
     #[test]
     fn garbage_length_is_rejected() {
         let mut d = EventStreamDecoder::new();
-        let err = d.feed(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0])
+        let err = d
+            .feed(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0])
             .expect_err("гигантская длина обязана отвергаться");
         assert!(err.to_string().contains("длина фрейма"), "{err}");
     }
@@ -349,7 +377,9 @@ mod tests {
         let raw = build_frame(
             "exception",
             "com.amazon.codewhisperer#ValidationException",
-            &serde_json::json!({ "message": "bad request" }).to_string().into_bytes(),
+            &serde_json::json!({ "message": "bad request" })
+                .to_string()
+                .into_bytes(),
         );
         let mut d = EventStreamDecoder::new();
         let frames = d.feed(&raw).expect("decode");

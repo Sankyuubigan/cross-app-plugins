@@ -81,7 +81,9 @@ fn collect_files(entry: &catalog::ModelEntry) -> Vec<FileStatus> {
 
     for file in &entry.files {
         let local = catalog::local_path(entry, &file.remote);
-        let size_bytes = std::fs::metadata(&local).map(|meta| meta.len()).unwrap_or(0);
+        let size_bytes = std::fs::metadata(&local)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         let kind = if file.remote == "model.onnx" {
             "model"
         } else {
@@ -156,7 +158,11 @@ pub async fn download_all<R: Runtime>(app: AppHandle<R>) -> Result<ModelState, S
     crate::provisioning::download(&entry)
         .await
         .map_err(|error| {
-            log::error!("[system1] скачивание модели {} не удалось: {}", model_id, error);
+            log::error!(
+                "[system1] скачивание модели {} не удалось: {}",
+                model_id,
+                error
+            );
             format!("не скачать модель {}: {}", model_id, error)
         })?;
 
@@ -176,7 +182,11 @@ pub async fn download_all<R: Runtime>(app: AppHandle<R>) -> Result<ModelState, S
     if !paths::onnxruntime_dll().is_file() {
         return Err("ONNX Runtime не появился после скачивания".to_string());
     }
-    log::info!("[system1] комплект готов: модель {} в {}", model_id, state.dir);
+    log::info!(
+        "[system1] комплект готов: модель {} в {}",
+        model_id,
+        state.dir
+    );
     Ok(state)
 }
 
@@ -225,10 +235,7 @@ pub async fn download_model<R: Runtime>(
 
 /// Удалить скачанную модель с диска.
 #[tauri::command]
-pub fn remove_model<R: Runtime>(
-    app: AppHandle<R>,
-    model_id: Option<String>,
-) -> Result<(), String> {
+pub fn remove_model<R: Runtime>(app: AppHandle<R>, model_id: Option<String>) -> Result<(), String> {
     let model_id = model_id.unwrap_or_else(catalog::default_model_id);
     // Каталог удаляем целиком, поэтому проверка записи нужна не для пути, а чтобы
     // отличить «модель не установлена» (не ошибка) от «имя неизвестно» (ошибка).
@@ -266,7 +273,10 @@ pub fn decide<R: Runtime>(
     let model_id = catalog::default_model_id();
     let model = state.get_or_load(&model_id).map_err(|error| {
         let classified = System1Error::from_message(error);
-        log::error!("[system1] модель не загружена: {}", classified.user_message());
+        log::error!(
+            "[system1] модель не загружена: {}",
+            classified.user_message()
+        );
         classified.user_message()
     })?;
 

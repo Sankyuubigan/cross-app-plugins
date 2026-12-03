@@ -70,11 +70,7 @@ impl DialogEngine {
     }
 
     fn reap(&self) {
-        let child = self
-            .child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         match child {
             Some(c) => Self::kill_now(c, job),
@@ -139,8 +135,7 @@ impl DialogEngine {
         let port = if settings.port != 0 {
             settings.port
         } else {
-            Self::pick_port()
-                .ok_or_else(|| "не удалось подобрать свободный порт".to_string())?
+            Self::pick_port().ok_or_else(|| "не удалось подобрать свободный порт".to_string())?
         };
 
         // Модель передаём ТОЛЬКО путём к локальному .gguf (docs/models.md:
@@ -148,29 +143,29 @@ impl DialogEngine {
         // нельзя: тогда движок сам сходит на HF и положит GGUF в свой кэш
         // `%LOCALAPPDATA%\speech.cpp\models` — на диск C. Качает кнопка в UI
         // (напрямую с HF в выбранную папку).
-        let model_arg = match crate::download::resolve_haru_path(&settings.model, &settings.models_dir)
-        {
-            Some(path) if path.exists() => path.to_string_lossy().to_string(),
-            Some(path) => {
-                *self.status.lock().unwrap() = DialogStatus::Error("модель не скачана".into());
-                Self::emit_status(&self.status.lock().unwrap());
-                return Err(format!(
-                    "модель не найдена: {}\nСкачай её кнопкой «Скачать модель» — \
+        let model_arg =
+            match crate::download::resolve_haru_path(&settings.model, &settings.models_dir) {
+                Some(path) if path.exists() => path.to_string_lossy().to_string(),
+                Some(path) => {
+                    *self.status.lock().unwrap() = DialogStatus::Error("модель не скачана".into());
+                    Self::emit_status(&self.status.lock().unwrap());
+                    return Err(format!(
+                        "модель не найдена: {}\nСкачай её кнопкой «Скачать модель» — \
                      файл тянется напрямую с Hugging Face в выбранную папку.",
-                    path.display()
-                ));
-            }
-            None => {
-                *self.status.lock().unwrap() = DialogStatus::Error("неизвестная модель".into());
-                Self::emit_status(&self.status.lock().unwrap());
-                return Err(format!(
-                    "«{}» — неизвестная модель. Укажи путь к локальному .gguf или \
+                        path.display()
+                    ));
+                }
+                None => {
+                    *self.status.lock().unwrap() = DialogStatus::Error("неизвестная модель".into());
+                    Self::emit_status(&self.status.lock().unwrap());
+                    return Err(format!(
+                        "«{}» — неизвестная модель. Укажи путь к локальному .gguf или \
                      haru-4b / haru-4b:q8_0 / q6_k / q5_k / q4_k. Имя каталога \
                      не передаётся движку: он скачал бы файл в кэш на диск C.",
-                    settings.model
-                ));
-            }
-        };
+                        settings.model
+                    ));
+                }
+            };
 
         let args = vec![
             "serve".to_string(),

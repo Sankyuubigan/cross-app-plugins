@@ -52,8 +52,8 @@ pub struct ExternalProvider {
 /// диспетчер «успешно» разбирал чужие форматы как тысячи провайдеров с пустыми
 /// моделями — и подсказки из настоящих фолбэков терялись (поймано E2E).
 pub fn parse_models_dev(raw: &str) -> Result<Vec<ExternalProvider>, String> {
-    let root: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| format!("models.dev: не JSON: {}", e))?;
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("models.dev: не JSON: {}", e))?;
     let providers_map = root
         .get("providers")
         .unwrap_or(&root)
@@ -106,7 +106,13 @@ pub fn parse_models_dev(raw: &str) -> Result<Vec<ExternalProvider>, String> {
             })
             .unwrap_or_default();
 
-        out.push(ExternalProvider { id, name, api, api_docs_url, models });
+        out.push(ExternalProvider {
+            id,
+            name,
+            api,
+            api_docs_url,
+            models,
+        });
     }
     if out.is_empty() {
         return Err("models.dev: ни одной пригодной записи провайдера".to_string());
@@ -145,18 +151,28 @@ mod tests {
     #[test]
     fn parses_acme_shape() {
         let list = parse_models_dev(FIXTURE).expect("parse");
-        assert_eq!(list.len(), 5, "запись-не-объект пропускается, остальные берутся");
+        assert_eq!(
+            list.len(),
+            5,
+            "запись-не-объект пропускается, остальные берутся"
+        );
         let acme = list.iter().find(|p| p.id == "acme").expect("acme");
         assert_eq!(acme.name, "Acme AI");
         assert_eq!(acme.api.as_deref(), Some("https://api.acme.example/v1"));
-        assert_eq!(acme.api_docs_url.as_deref(), Some("https://docs.acme.example/models"));
+        assert_eq!(
+            acme.api_docs_url.as_deref(),
+            Some("https://docs.acme.example/models")
+        );
         assert_eq!(acme.models, vec!["m1".to_string(), "m2".to_string()]);
     }
 
     #[test]
     fn dotted_id_is_slugified() {
         let list = parse_models_dev(FIXTURE).expect("parse");
-        assert!(list.iter().any(|p| p.id == "wafer-ai"), "точка обязана стать дефисом");
+        assert!(
+            list.iter().any(|p| p.id == "wafer-ai"),
+            "точка обязана стать дефисом"
+        );
         assert!(!list.iter().any(|p| p.id.contains('.')));
     }
 
@@ -174,8 +190,14 @@ mod tests {
         let list = parse_models_dev(FIXTURE).expect("parse");
         let no_api = list.iter().find(|p| p.id == "no-api").expect("no-api");
         assert_eq!(no_api.api, None);
-        let templated = list.iter().find(|p| p.id == "templated").expect("templated");
-        assert_eq!(templated.api.as_deref(), Some("https://${TEMPLATED_HOST}/v1"));
+        let templated = list
+            .iter()
+            .find(|p| p.id == "templated")
+            .expect("templated");
+        assert_eq!(
+            templated.api.as_deref(),
+            Some("https://${TEMPLATED_HOST}/v1")
+        );
     }
 
     #[test]
@@ -189,15 +211,25 @@ mod tests {
     #[test]
     fn rejects_broken_and_empty() {
         assert!(parse_models_dev("nope").is_err());
-        assert!(parse_models_dev(r#"{"providers":{}}"#).is_err(), "пустая карта запрещена");
-        assert!(parse_models_dev(r#"{"x":1}"#).is_err(), "нет карты провайдеров");
+        assert!(
+            parse_models_dev(r#"{"providers":{}}"#).is_err(),
+            "пустая карта запрещена"
+        );
+        assert!(
+            parse_models_dev(r#"{"x":1}"#).is_err(),
+            "нет карты провайдеров"
+        );
     }
 
     #[test]
     fn models_hint_is_capped() {
-        let models: String =
-            (0..MODELS_HINT_LIMIT + 20).map(|i| format!("\"m{i}\":{{}}")).collect::<Vec<_>>().join(",");
-        let raw = format!(r#"{{"big":{{"name":"Big","api":"https://big.example/v1","models":{{{models}}}}}}}"#);
+        let models: String = (0..MODELS_HINT_LIMIT + 20)
+            .map(|i| format!("\"m{i}\":{{}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!(
+            r#"{{"big":{{"name":"Big","api":"https://big.example/v1","models":{{{models}}}}}}}"#
+        );
         let list = parse_models_dev(&raw).expect("parse");
         assert_eq!(list[0].models.len(), MODELS_HINT_LIMIT);
     }
@@ -209,7 +241,11 @@ mod tests {
         let mut ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 2, "коллизия после slugify обязана разрешиться суффиксом");
+        assert_eq!(
+            ids.len(),
+            2,
+            "коллизия после slugify обязана разрешиться суффиксом"
+        );
     }
 
     #[test]
@@ -218,12 +254,10 @@ mod tests {
         // как тысячи «провайдеров» с пустыми моделями, и подсказки терялись.
         // Дискриминатор — ключ `models` (проверено: api.json 232/232,
         // models.json 0/552, litellm ни у одной записи).
-        let litellm_like =
-            r#"{"gemini-flash-x1":{"litellm_provider":"gemini","mode":"chat","max_input_tokens":100}}"#;
+        let litellm_like = r#"{"gemini-flash-x1":{"litellm_provider":"gemini","mode":"chat","max_input_tokens":100}}"#;
         let err = parse_models_dev(litellm_like).expect_err("litellm-тело обязано отвергаться");
         assert!(err.contains("пригодной записи"), "{err}");
-        let models_like =
-            r#"{"sao10k/l3-lunaris-8b":{"id":"sao10k/l3-lunaris-8b","name":"Lunaris","modalities":{"input":["text"],"output":["text"]}}}"#;
+        let models_like = r#"{"sao10k/l3-lunaris-8b":{"id":"sao10k/l3-lunaris-8b","name":"Lunaris","modalities":{"input":["text"],"output":["text"]}}}"#;
         let err = parse_models_dev(models_like).expect_err("models.json-тело обязано отвергаться");
         assert!(err.contains("пригодной записи"), "{err}");
     }

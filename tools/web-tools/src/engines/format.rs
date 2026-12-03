@@ -5,11 +5,7 @@
 use super::{dedupe, extract_domain, Failure, SearchResult};
 
 /// Формат одного запроса — порт `formatResults` (байт-в-байт с текстом TS).
-pub fn format_results(
-    all: Vec<SearchResult>,
-    failures: &[Failure],
-    limit: usize,
-) -> String {
+pub fn format_results(all: Vec<SearchResult>, failures: &[Failure], limit: usize) -> String {
     let deduped = dedupe(all).into_iter().take(limit).collect::<Vec<_>>();
     let mut lines: Vec<String> = deduped
         .iter()
@@ -26,7 +22,11 @@ pub fn format_results(
                 r.title,
                 extra,
                 r.url,
-                if r.snippet.is_empty() { "—".to_string() } else { r.snippet.clone() }
+                if r.snippet.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.snippet.clone()
+                }
             )
         })
         .collect();
@@ -74,14 +74,22 @@ pub fn format_multi_results(
                 }
                 seen_domains.insert(domain);
             }
-            let extra = if r.source.is_empty() { String::new() } else { format!(" ({})", r.source) };
+            let extra = if r.source.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", r.source)
+            };
             out.push(format!(
                 "[{}] {}{}\nСсылка: {}\nОписание: {}",
                 index,
                 r.title,
                 extra,
                 r.url,
-                if r.snippet.is_empty() { "—".to_string() } else { r.snippet.clone() }
+                if r.snippet.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.snippet.clone()
+                }
             ));
             index += 1;
             printed += 1;
@@ -116,7 +124,12 @@ mod tests {
     use super::*;
 
     fn hit(url: &str) -> SearchResult {
-        SearchResult { title: "t".into(), url: url.into(), snippet: "s".into(), source: "".into() }
+        SearchResult {
+            title: "t".into(),
+            url: url.into(),
+            snippet: "s".into(),
+            source: "".into(),
+        }
     }
 
     #[test]
@@ -127,7 +140,10 @@ mod tests {
             snippet: "описание".into(),
             source: "site.ru".into(),
         }];
-        let failures = vec![Failure { name: "brave".into(), message: "капча".into() }];
+        let failures = vec![Failure {
+            name: "brave".into(),
+            message: "капча".into(),
+        }];
         let text = format_results(all, &failures, 8);
         assert_eq!(
             text,
@@ -149,27 +165,41 @@ mod tests {
 
     #[test]
     fn format_results_dedupes_urls_and_respects_limit() {
-        let all = vec![hit("https://a/1"), hit("https://a/1"), hit("https://b/1"), hit("https://c/1")];
+        let all = vec![
+            hit("https://a/1"),
+            hit("https://a/1"),
+            hit("https://b/1"),
+            hit("https://c/1"),
+        ];
         let text = format_results(all, &[], 3);
         assert!(text.contains("[1] t"));
         assert!(text.contains("https://b/1"));
         assert!(text.contains("https://c/1"));
         // limit=3, уникальных 3 — всё влезло; [4] не должно появиться.
-        assert!(!text.contains("[4]"), "n° результата за пределами лимита нет");
+        assert!(
+            !text.contains("[4]"),
+            "n° результата за пределами лимита нет"
+        );
     }
 
     #[test]
     fn multi_format_numbers_across_queries_and_dedups_domains() {
         let q1 = vec![hit("https://a.com/1"), hit("https://b.com/2")];
         let q2 = vec![hit("https://a.com/3"), hit("https://a.com/4")];
-        let failures1 = vec![Failure { name: "bing".into(), message: "HTTP 429".into() }];
+        let failures1 = vec![Failure {
+            name: "bing".into(),
+            message: "HTTP 429".into(),
+        }];
         let text = format_multi_results(&[("первый", q1, failures1), ("второй", q2, vec![])], 8);
         assert!(text.contains("=== Запрос: первый ==="));
         assert!(text.contains("[1] t"));
         assert!(text.contains("https://a.com/1"));
         assert!(text.contains("https://b.com/2"));
         // Домен a.com во втором запросе НЕ занят первым: дедуп пер-запросный.
-        assert!(text.contains("https://a.com/3"), "a.com/3 показывается во втором запросе");
+        assert!(
+            text.contains("https://a.com/3"),
+            "a.com/3 показывается во втором запросе"
+        );
         // Внутри второго запроса домен уже занят a.com/3 → a.com/4 скрыт.
         assert!(!text.contains("https://a.com/4"));
         assert!(text.contains("⚠️ Движки с ошибками: bing (HTTP 429)"));
@@ -181,7 +211,11 @@ mod tests {
         // получает честную пометку вместо голого заголовка.
         let text = format_multi_results(
             &[
-                ("первый", vec![hit("https://a.com/1"), hit("https://b.com/2")], vec![]),
+                (
+                    "первый",
+                    vec![hit("https://a.com/1"), hit("https://b.com/2")],
+                    vec![],
+                ),
                 ("второй", vec![hit("https://a.com/1")], vec![]),
                 ("третий", Vec::new(), vec![]),
             ],

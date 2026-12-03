@@ -6,12 +6,12 @@
 //! функции ([`download_installer`], [`installer_path`], план NSIS) — прямые
 //! реэкспорты ядра, вызовы хостов не меняются.
 
+use about_updates_core::install_report::InstallKind;
+use about_updates_core::installer as core;
 pub use about_updates_core::installer::{
     download_installer, installer_file_name, installer_path, nsis_launch_plan, spawn_installer,
     LaunchPlan, NSIS_ARGS,
 };
-use about_updates_core::install_report::InstallKind;
-use about_updates_core::installer as core;
 use tauri::{AppHandle, Manager, Runtime};
 
 /// Полный цикл установки релиза: скачать → зафиксировать намерение в отчёте →

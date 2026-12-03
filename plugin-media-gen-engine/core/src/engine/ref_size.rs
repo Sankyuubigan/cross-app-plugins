@@ -187,7 +187,11 @@ mod tests {
         assert!(h > w, "портретный референс должен дать портретный canvas");
         let preset_area = 1024.0 * 1024.0;
         let area = f64::from(w) * f64::from(h);
-        assert!((area - preset_area).abs() / preset_area < 0.05, "площадь {}", area);
+        assert!(
+            (area - preset_area).abs() / preset_area < 0.05,
+            "площадь {}",
+            area
+        );
     }
 
     #[test]

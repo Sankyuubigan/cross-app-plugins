@@ -162,7 +162,9 @@ fn json_grammar_rules(string_char: &str) -> String {
 /// Для `PromptFormat::Auto` (Jinja-шаблон) грамматика НЕ задаётся —
 /// формат токенов недетерминирован.
 pub fn build_base_grammar(format: &PromptFormat) -> Option<String> {
-    if *format == PromptFormat::Auto { return None; }
+    if *format == PromptFormat::Auto {
+        return None;
+    }
     Some(format!(
         "root ::= seq\n\
          seq ::= (plain-char | \"\\n\" | \"\\r\" | \"\\t\" | json-object)*\n\
@@ -302,12 +304,7 @@ pub fn auto_think_budget_chars(
     reasoning_budget: usize,
     drafts: usize,
 ) -> Option<usize> {
-    auto_think_budget_chars_with_envelope(
-        max_gen_tokens,
-        reasoning_budget,
-        drafts,
-        ENVELOPE_TOKENS,
-    )
+    auto_think_budget_chars_with_envelope(max_gen_tokens, reasoning_budget, drafts, ENVELOPE_TOKENS)
 }
 
 /// То же, что [`auto_think_budget_chars`], но резерв под конверт задаёт
@@ -482,18 +479,31 @@ impl PromptFormat {
 
     pub fn detect_from_path(path: &str) -> Self {
         let lower = path.to_lowercase();
-        if lower.contains("gemma-4") || lower.contains("gemma4") { PromptFormat::Gemma4 }
-        else if lower.contains("gemma") { PromptFormat::Gemma }
-        else if lower.contains("llama-3") || lower.contains("llama3") { PromptFormat::Llama3 }
-        else { PromptFormat::ChatML }
+        if lower.contains("gemma-4") || lower.contains("gemma4") {
+            PromptFormat::Gemma4
+        } else if lower.contains("gemma") {
+            PromptFormat::Gemma
+        } else if lower.contains("llama-3") || lower.contains("llama3") {
+            PromptFormat::Llama3
+        } else {
+            PromptFormat::ChatML
+        }
     }
 
     pub fn detect_from_gguf(path: &str) -> Self {
         if let Some(template) = extract_string_from_gguf(path, "tokenizer.chat_template") {
-            if template.contains("<|im_start|>") { return PromptFormat::ChatML; }
-            if template.contains("<|start_header_id|>") { return PromptFormat::Llama3; }
-            if template.contains("<|turn>") || template.contains("<turn|>") { return PromptFormat::Gemma4; }
-            if template.contains("<start_of_turn>") { return PromptFormat::Gemma; }
+            if template.contains("<|im_start|>") {
+                return PromptFormat::ChatML;
+            }
+            if template.contains("<|start_header_id|>") {
+                return PromptFormat::Llama3;
+            }
+            if template.contains("<|turn>") || template.contains("<turn|>") {
+                return PromptFormat::Gemma4;
+            }
+            if template.contains("<start_of_turn>") {
+                return PromptFormat::Gemma;
+            }
         }
         Self::detect_from_path(path)
     }
@@ -514,7 +524,8 @@ impl PromptFormat {
         tmpl.render(minijinja::context! {
             messages => msgs_val,
             add_generation_prompt => true
-        }).ok()
+        })
+        .ok()
     }
 
     pub fn format_messages(&self, messages: &[LlmMessage]) -> String {
@@ -522,16 +533,21 @@ impl PromptFormat {
         match self {
             PromptFormat::ChatML | PromptFormat::Auto => {
                 for msg in messages {
-                    full_prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, msg.content));
+                    full_prompt.push_str(&format!(
+                        "<|im_start|>{}\n{}<|im_end|>\n",
+                        msg.role, msg.content
+                    ));
                 }
                 full_prompt.push_str("<|im_start|>assistant\n");
-            },
+            }
             PromptFormat::Gemma => {
                 let mut system_text = String::new();
                 for msg in messages {
                     let role = &*msg.role;
                     if role == "system" {
-                        if !system_text.is_empty() { system_text.push_str("\n\n"); }
+                        if !system_text.is_empty() {
+                            system_text.push_str("\n\n");
+                        }
                         system_text.push_str(&msg.content);
                         continue;
                     }
@@ -542,20 +558,32 @@ impl PromptFormat {
                     } else {
                         msg.content.clone()
                     };
-                    let out_role = if role == "assistant" { "model".to_string() } else { role.to_string() };
-                    full_prompt.push_str(&format!("<start_of_turn>{}\n{}<end_of_turn>\n", out_role, content));
+                    let out_role = if role == "assistant" {
+                        "model".to_string()
+                    } else {
+                        role.to_string()
+                    };
+                    full_prompt.push_str(&format!(
+                        "<start_of_turn>{}\n{}<end_of_turn>\n",
+                        out_role, content
+                    ));
                 }
                 if !system_text.is_empty() {
-                    full_prompt.push_str(&format!("<start_of_turn>user\n{}<end_of_turn>\n", system_text));
+                    full_prompt.push_str(&format!(
+                        "<start_of_turn>user\n{}<end_of_turn>\n",
+                        system_text
+                    ));
                 }
                 full_prompt.push_str("<start_of_turn>model\n");
-            },
+            }
             PromptFormat::Gemma4 => {
                 let mut system_text = String::new();
                 for msg in messages {
                     let role = &*msg.role;
                     if role == "system" {
-                        if !system_text.is_empty() { system_text.push_str("\n\n"); }
+                        if !system_text.is_empty() {
+                            system_text.push_str("\n\n");
+                        }
                         system_text.push_str(&msg.content);
                         continue;
                     }
@@ -566,17 +594,24 @@ impl PromptFormat {
                     } else {
                         msg.content.clone()
                     };
-                    let out_role = if role == "assistant" { "model".to_string() } else { role.to_string() };
+                    let out_role = if role == "assistant" {
+                        "model".to_string()
+                    } else {
+                        role.to_string()
+                    };
                     full_prompt.push_str(&format!("<|turn>{}\n{}<turn|>\n", out_role, content));
                 }
                 if !system_text.is_empty() {
                     full_prompt.push_str(&format!("<|turn>user\n{}<turn|>\n", system_text));
                 }
                 full_prompt.push_str("<|turn>model\n");
-            },
+            }
             PromptFormat::Llama3 => {
                 for msg in messages {
-                    full_prompt.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", msg.role, msg.content));
+                    full_prompt.push_str(&format!(
+                        "<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>",
+                        msg.role, msg.content
+                    ));
                 }
                 full_prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
             }
@@ -611,7 +646,11 @@ mod tests {
         assert!(chatml.contains("plain-char ::= [^{}]"), "{}", chatml);
         // Mixed-грамматика НЕ строгий контракт: raw «<» в строковых значениях
         // разрешён (проза не является машиночитаемым контрактом).
-        assert!(chatml.contains("string-char ::= [^\"\\\\] | escape"), "{}", chatml);
+        assert!(
+            chatml.contains("string-char ::= [^\"\\\\] | escape"),
+            "{}",
+            chatml
+        );
     }
 
     #[test]
@@ -626,7 +665,10 @@ mod tests {
 
     #[test]
     fn key_exact_grammar_lists_keys_without_options() {
-        let bool_keys = vec!["has_problem".to_string(), "scenario_established".to_string()];
+        let bool_keys = vec![
+            "has_problem".to_string(),
+            "scenario_established".to_string(),
+        ];
         let string_keys = vec!["rewritten_query".to_string()];
         let g = build_json_object_grammar_with_keys(&bool_keys, &string_keys);
         assert!(g.starts_with("root ::= \"{\" sp"), "{}", g);
@@ -658,7 +700,11 @@ mod tests {
         // легитимный «<» остаётся доступен как escape \u003c.
         let bool_keys = vec!["has_problem".to_string()];
         let strict = build_json_object_grammar_with_keys(&bool_keys, &[]);
-        assert!(strict.contains("string-char ::= [^\"\\\\<] | escape"), "{}", strict);
+        assert!(
+            strict.contains("string-char ::= [^\"\\\\<] | escape"),
+            "{}",
+            strict
+        );
         assert!(
             !strict.contains("string-char ::= [^\"\\\\] | escape"),
             "старый свободный класс просочился в строгий контракт: {}",
@@ -676,7 +722,11 @@ mod tests {
         // плагиновые строгие контракты; отдельного текста класса больше нет.
         let rules = strict_json_string_rules();
         assert!(rules.contains("json-string ::="), "{}", rules);
-        assert!(rules.contains("string-char ::= [^\"\\\\<] | escape"), "{}", rules);
+        assert!(
+            rules.contains("string-char ::= [^\"\\\\<] | escape"),
+            "{}",
+            rules
+        );
         assert!(rules.contains("escape ::="), "{}", rules);
         assert!(
             build_json_only_grammar().contains(&rules),
@@ -727,7 +777,11 @@ mod tests {
         let g = get_json_contract_grammar(&base, 2048, 1500, 1);
         assert!(g.contains("root ::= think-block json-object"), "{}", g);
         assert!(g.contains("think-char{0,3000}"), "нет авто-потолка: {}", g);
-        assert!(g.contains("think-char ::= [^<]"), "тело think не разрешает «<»: {}", g);
+        assert!(
+            g.contains("think-char ::= [^<]"),
+            "тело think не разрешает «<»: {}",
+            g
+        );
         assert!(g.contains("has_problem"), "потерян ключ: {}", g);
         // Нулевой бюджет — деградация к неограниченной гибридной, не Some(0).
         let unbounded = get_json_contract_grammar(&base, 256, 0, 1);

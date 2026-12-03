@@ -18,7 +18,11 @@ pub fn load_trellis_dir() -> Option<String> {
     let data = json_store::read_text(&config_path()).ok()??;
     let value: serde_json::Value = serde_json::from_str(&data).ok()?;
     let raw = value.get("trellis_dir")?.as_str()?.trim().to_string();
-    if raw.is_empty() { None } else { Some(raw) }
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
 }
 
 /// Записать ключ `trellis_dir` (перезапись только этого ключа).
@@ -28,7 +32,10 @@ pub fn save_trellis_dir(path: &str) -> Result<(), String> {
             *root = serde_json::json!({});
         }
         if let serde_json::Value::Object(map) = root {
-            map.insert("trellis_dir".to_string(), serde_json::Value::String(path.to_string()));
+            map.insert(
+                "trellis_dir".to_string(),
+                serde_json::Value::String(path.to_string()),
+            );
         }
     })
 }
@@ -52,7 +59,11 @@ pub fn load_skintokens_dir() -> Option<String> {
     let data = json_store::read_text(&config_path()).ok()??;
     let value: serde_json::Value = serde_json::from_str(&data).ok()?;
     let raw = value.get("skintokens_dir")?.as_str()?.trim().to_string();
-    if raw.is_empty() { None } else { Some(raw) }
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
 }
 
 /// Записать ключ `skintokens_dir` (перезапись только этого ключа) — зеркало
@@ -63,7 +74,10 @@ pub fn save_skintokens_dir(path: &str) -> Result<(), String> {
             *root = serde_json::json!({});
         }
         if let serde_json::Value::Object(map) = root {
-            map.insert("skintokens_dir".to_string(), serde_json::Value::String(path.to_string()));
+            map.insert(
+                "skintokens_dir".to_string(),
+                serde_json::Value::String(path.to_string()),
+            );
         }
     })
 }

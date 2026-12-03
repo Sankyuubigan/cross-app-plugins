@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::engine::bench::{nvml_now, BenchReport, BenchRun, MIB, VramSampler};
+use crate::engine::bench::{nvml_now, BenchReport, BenchRun, VramSampler, MIB};
 use crate::engine::bench_prompts::{hires_payload, HIRES_DENOISE, HIRES_SCALE, HIRES_UPSCALER};
 use crate::engine::image_engine::ImageEngine;
 use crate::engine::models_catalog::{bundle_disk_bytes, ImageBundleEntry};
@@ -44,7 +44,10 @@ pub fn phash_diff_vs(candidate_dir: &Path, base_dir: &Path) -> Result<Vec<PhashR
             .iter()
             .find(|(bn, _)| bn == &name)
             .map(|(_, bh)| cand.dist(bh));
-        rows.push(PhashRow { image: name, distance });
+        rows.push(PhashRow {
+            image: name,
+            distance,
+        });
     }
     Ok(rows)
 }
@@ -55,13 +58,21 @@ pub fn phash_mean(rows: &[PhashRow]) -> Option<f64> {
     if n == 0 {
         return None;
     }
-    let sum: f64 = rows.iter().filter_map(|r| r.distance).map(|d| d as f64).sum();
+    let sum: f64 = rows
+        .iter()
+        .filter_map(|r| r.distance)
+        .map(|d| d as f64)
+        .sum();
     Some(sum / n as f64)
 }
 
 /// Хэши всех PNG папки, отсортированные по имени.
-fn hash_dir(dir: &Path, hasher: &image_hasher::Hasher) -> Result<Vec<(String, image_hasher::ImageHash)>, String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("Не открыть {}: {}", dir.display(), e))?;
+fn hash_dir(
+    dir: &Path,
+    hasher: &image_hasher::Hasher,
+) -> Result<Vec<(String, image_hasher::ImageHash)>, String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("Не открыть {}: {}", dir.display(), e))?;
     let mut out = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
@@ -73,7 +84,8 @@ fn hash_dir(dir: &Path, hasher: &image_hasher::Hasher) -> Result<Vec<(String, im
         if !is_png {
             continue;
         }
-        let img = image::open(&path).map_err(|e| format!("Не открыть {}: {}", path.display(), e))?;
+        let img =
+            image::open(&path).map_err(|e| format!("Не открыть {}: {}", path.display(), e))?;
         let short = path
             .file_name()
             .and_then(|x| x.to_str())
@@ -97,9 +109,11 @@ fn ext_file_name(warmup: bool, kind: &str, prompt_idx: usize, seed: i64) -> Stri
 
 /// Референс edit-прогона: файл на диске → (base64, width, height).
 pub(crate) fn read_ref_b64(path: &Path) -> Result<(String, u32, u32), String> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("Не найден референс {}: {}", path.display(), e))?;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("Не найден референс {}: {}", path.display(), e))?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).map_err(|e| format!("Ошибка чтения {}: {}", path.display(), e))?;
+    f.read_to_end(&mut buf)
+        .map_err(|e| format!("Ошибка чтения {}: {}", path.display(), e))?;
     let dims = ref_size::dimensions_from_path(path)
         .ok_or_else(|| format!("Не определить размеры референса {}", path.display()))?;
     use base64::Engine;
@@ -251,11 +265,28 @@ where
 
     let mut warmup = Vec::new();
     if let (Some(p0), Some(&s0)) = (prompts.first(), seeds.first()) {
-        match ext_generate(&engine, entry, &dir, true, kind, 0, p0, s0, canvas.0, canvas.1, refs_b64, hires, log_cb.clone()) {
+        match ext_generate(
+            &engine,
+            entry,
+            &dir,
+            true,
+            kind,
+            0,
+            p0,
+            s0,
+            canvas.0,
+            canvas.1,
+            refs_b64,
+            hires,
+            log_cb.clone(),
+        ) {
             Ok(run) => warmup.push(run),
             Err(e) => {
                 failed.push(format!("warmup ({}): {}", entry.name, e));
-                log_cb(format!("⚠️ Warm-up не удался ({}): {} — замеры продолжаются.", entry.name, e));
+                log_cb(format!(
+                    "⚠️ Warm-up не удался ({}): {} — замеры продолжаются.",
+                    entry.name, e
+                ));
             }
         }
     }
@@ -264,7 +295,21 @@ where
     let mut runs = Vec::new();
     'outer: for (idx, prompt) in prompts.iter().enumerate() {
         for &seed in seeds {
-            match ext_generate(&engine, entry, &dir, false, kind, idx, prompt, seed, canvas.0, canvas.1, refs_b64, hires, log_cb.clone()) {
+            match ext_generate(
+                &engine,
+                entry,
+                &dir,
+                false,
+                kind,
+                idx,
+                prompt,
+                seed,
+                canvas.0,
+                canvas.1,
+                refs_b64,
+                hires,
+                log_cb.clone(),
+            ) {
                 Ok(run) => runs.push(run),
                 Err(e) => {
                     failed.push(format!("{}{}_S{} ({}): {}", kind, idx, seed, entry.name, e));
@@ -281,7 +326,19 @@ where
 
     let (free_after, _) = nvml_now();
 
-    let report = new_report(entry, resolution, load_time_s, total, free_before, peak, free_after, warmup, runs, failed, extra_notes);
+    let report = new_report(
+        entry,
+        resolution,
+        load_time_s,
+        total,
+        free_before,
+        peak,
+        free_after,
+        warmup,
+        runs,
+        failed,
+        extra_notes,
+    );
     let path = dir.join(report_file);
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| format!("Не записать {}: {}", path.display(), e))?;
@@ -308,7 +365,8 @@ where
     L: Fn(String) + Clone,
 {
     let (ref_b64, ref_w, ref_h) = read_ref_b64(ref_path)?;
-    let (canvas_w, canvas_h) = ref_size::canvas_for_ref((entry.preset.width, entry.preset.height), (ref_w, ref_h));
+    let (canvas_w, canvas_h) =
+        ref_size::canvas_for_ref((entry.preset.width, entry.preset.height), (ref_w, ref_h));
     if (canvas_w, canvas_h) != (entry.preset.width, entry.preset.height) {
         log_cb(format!(
             "ℹ️ Canvas по пропорциям <image 1>: {}x{} → {}x{}.",
@@ -375,7 +433,10 @@ where
         &[],
         Some(&hires),
         (entry.preset.width, entry.preset.height),
-        format!("{}x{} → {}x{}", entry.preset.width, entry.preset.height, tw, th),
+        format!(
+            "{}x{} → {}x{}",
+            entry.preset.width, entry.preset.height, tw, th
+        ),
         vec![
             format!(
                 "Hires-fix: второй проход \"{}\", scale {}, denoise {:.2}, steps = {} (пресетные).",
@@ -402,8 +463,14 @@ mod tests {
     #[test]
     fn mean_skips_missing_pairs() {
         let rows = vec![
-            PhashRow { image: "a".into(), distance: Some(10) },
-            PhashRow { image: "b".into(), distance: None },
+            PhashRow {
+                image: "a".into(),
+                distance: Some(10),
+            },
+            PhashRow {
+                image: "b".into(),
+                distance: None,
+            },
         ];
         assert_eq!(phash_mean(&rows), Some(10.0));
         assert_eq!(phash_mean(&[]), None);
@@ -423,14 +490,17 @@ mod integration {
         let bundle_dir = env_dir("IMG_BENCH_BUNDLE_DIR")
             .or_else(|| {
                 let cfg = crate::engine::config::load_image_config_early();
-                cfg.image_bundle_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+                cfg.image_bundle_dir
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
             })
             .expect(
                 "IMG_BENCH_BUNDLE_DIR не задан и в app_config.json нет image_bundle_dir — \
                  скачайте бандл в приложении либо задайте переменную",
             );
-        let out_root = env_dir("IMG_BENCH_OUT")
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../king_orch_3/test/bench"));
+        let out_root = env_dir("IMG_BENCH_OUT").unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../king_orch_3/test/bench")
+        });
         std::fs::create_dir_all(&out_root).expect("создать test/bench");
         (engine_dir, bundle_dir, out_root)
     }
@@ -439,7 +509,8 @@ mod integration {
     #[ignore = "spawn sd-server + edit/hires 8×2 на КАЖДЫЙ бандл — запуск только по явной просьбе юзера (test_bench.bat)"]
     fn bench_modes_integration() {
         // Серверные строки sd-server (pipe_log → log::info!) — в bench_run.log.
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .try_init();
         let (engine_dir, bundle_dir, out_root) = resolve_common();
 
         // IMG_BENCH_MODES — csv «edit,hires[,t2i]»; дефолт: edit+hires
@@ -447,16 +518,39 @@ mod integration {
         let modes: Vec<String> = std::env::var("IMG_BENCH_MODES")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .map(|s| s.split(',').map(|m| m.trim().to_ascii_lowercase()).collect())
+            .map(|s| {
+                s.split(',')
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .collect()
+            })
             .unwrap_or_else(|| vec!["edit".to_string(), "hires".to_string()]);
-        let only = std::env::var("IMG_BENCH_ONLY").ok().filter(|s| !s.trim().is_empty());
-        println!("modes: {:?}; фильтр бандла (IMG_BENCH_ONLY): {:?}; сиды: [42, 1337]", modes, only);
+        let only = std::env::var("IMG_BENCH_ONLY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        println!(
+            "modes: {:?}; фильтр бандла (IMG_BENCH_ONLY): {:?}; сиды: [42, 1337]",
+            modes, only
+        );
 
         let (prompts, src) = load_prompts();
-        assert!(prompts.len() >= 8, "hires-бенч требует >= 8 промптов (источник: {})", src);
+        assert!(
+            prompts.len() >= 8,
+            "hires-бенч требует >= 8 промптов (источник: {})",
+            src
+        );
         let (edit_prompts, esrc) = load_edit_prompts();
-        assert!(edit_prompts.len() >= 8, "edit-бенч требует >= 8 промптов (источник: {})", esrc);
-        println!("Промптов t2i: {} ({}), edit: {} ({})", prompts.len(), src, edit_prompts.len(), esrc);
+        assert!(
+            edit_prompts.len() >= 8,
+            "edit-бенч требует >= 8 промптов (источник: {})",
+            esrc
+        );
+        println!(
+            "Промптов t2i: {} ({}), edit: {} ({})",
+            prompts.len(),
+            src,
+            edit_prompts.len(),
+            esrc
+        );
         let seeds: Vec<i64> = vec![42, 1337];
 
         let log = |m: String| {
@@ -481,7 +575,11 @@ mod integration {
                 .map(|f| bundle_dir.join(&f.filename))
                 .is_some_and(|p| p.exists());
             if !diff_exists {
-                println!("⏭ Пропуск {}: diffusion не найден в {}", entry.name, bundle_dir.display());
+                println!(
+                    "⏭ Пропуск {}: diffusion не найден в {}",
+                    entry.name,
+                    bundle_dir.display()
+                );
                 continue;
             }
 
@@ -494,9 +592,17 @@ mod integration {
                         entry.name,
                         ref_path.display()
                     );
-                } else if let Err(e) =
-                    run_edit_bench(&engine_dir, &bundle_dir, entry, &edit_prompts, &seeds, &out_root, &ref_path, None, log.clone())
-                {
+                } else if let Err(e) = run_edit_bench(
+                    &engine_dir,
+                    &bundle_dir,
+                    entry,
+                    &edit_prompts,
+                    &seeds,
+                    &out_root,
+                    &ref_path,
+                    None,
+                    log.clone(),
+                ) {
                     println!("⚠️ Edit {} упал целиком: {}", entry.name, e);
                 } else {
                     ran_any = true;
@@ -504,7 +610,16 @@ mod integration {
             }
 
             if modes.iter().any(|m| m == "hires") {
-                if let Err(e) = run_hires_bench(&engine_dir, &bundle_dir, entry, &prompts, &seeds, &out_root, None, log.clone()) {
+                if let Err(e) = run_hires_bench(
+                    &engine_dir,
+                    &bundle_dir,
+                    entry,
+                    &prompts,
+                    &seeds,
+                    &out_root,
+                    None,
+                    log.clone(),
+                ) {
                     println!("⚠️ Hires {} упал целиком: {}", entry.name, e);
                 } else {
                     ran_any = true;
@@ -512,7 +627,16 @@ mod integration {
             }
 
             if modes.iter().any(|m| m == "t2i") {
-                if let Err(e) = run_bench(&engine_dir, &bundle_dir, entry, &prompts, &seeds, &out_root, None, log.clone()) {
+                if let Err(e) = run_bench(
+                    &engine_dir,
+                    &bundle_dir,
+                    entry,
+                    &prompts,
+                    &seeds,
+                    &out_root,
+                    None,
+                    log.clone(),
+                ) {
                     println!("⚠️ T2I {} упал целиком: {}", entry.name, e);
                 } else {
                     ran_any = true;

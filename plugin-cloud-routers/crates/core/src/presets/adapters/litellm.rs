@@ -51,7 +51,9 @@ const LITELLM_PROVIDER_TO_PRESET: &[(&str, &str)] = &[
 pub fn parse_litellm_hints(raw: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("litellm: не JSON: {}", e))?;
-    let map = root.as_object().ok_or_else(|| "litellm: нет карты моделей".to_string())?;
+    let map = root
+        .as_object()
+        .ok_or_else(|| "litellm: нет карты моделей".to_string())?;
     if map.is_empty() {
         return Err("litellm: карта моделей пуста".to_string());
     }
@@ -59,11 +61,15 @@ pub fn parse_litellm_hints(raw: &str) -> Result<Vec<(String, Vec<String>)>, Stri
     let mut by_preset: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for (key, entry) in map {
-        let Some(obj) = entry.as_object() else { continue };
-        let Some(provider) = obj.get("litellm_provider").and_then(|v| v.as_str()) else {
-            continue
+        let Some(obj) = entry.as_object() else {
+            continue;
         };
-        let Some(preset_id) = provider_to_preset(provider) else { continue };
+        let Some(provider) = obj.get("litellm_provider").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(preset_id) = provider_to_preset(provider) else {
+            continue;
+        };
         if !is_chat_mode(obj.get("mode").and_then(|v| v.as_str())) {
             continue;
         }
@@ -100,7 +106,10 @@ fn provider_to_preset(litellm_provider: &str) -> Option<&'static str> {
 /// Эмбеддинги, модерация, реранк и генерация картинок — не чат: предложить их
 /// как чат-модели значило бы соврать пользователю о возможностях провайдера.
 fn is_chat_mode(mode: Option<&str>) -> bool {
-    matches!(mode, Some("chat") | Some("completion") | Some("responses") | None)
+    matches!(
+        mode,
+        Some("chat") | Some("completion") | Some("responses") | None
+    )
 }
 
 /// Убрать префикс провайдера из ключа записи.
@@ -140,16 +149,32 @@ mod tests {
     }"#;
 
     fn hints_for<'a>(hints: &'a [(String, Vec<String>)], preset: &str) -> &'a Vec<String> {
-        hints.iter().find(|(id, _)| id == preset).map(|(_, m)| m).expect("preset hints")
+        hints
+            .iter()
+            .find(|(id, _)| id == preset)
+            .map(|(_, m)| m)
+            .expect("preset hints")
     }
 
     #[test]
     fn prefixed_keys_are_stripped_and_grouped() {
         let hints = parse_litellm_hints(FIXTURE).expect("parse");
         let google = hints_for(&hints, "google");
-        assert!(google.contains(&"gemini-flash-x1".to_string()), "{:?}", google);
-        assert!(google.contains(&"gemini-pro-x2".to_string()), "{:?}", google);
-        assert!(google.contains(&"vertex_ai-plain".to_string()), "{:?}", google);
+        assert!(
+            google.contains(&"gemini-flash-x1".to_string()),
+            "{:?}",
+            google
+        );
+        assert!(
+            google.contains(&"gemini-pro-x2".to_string()),
+            "{:?}",
+            google
+        );
+        assert!(
+            google.contains(&"vertex_ai-plain".to_string()),
+            "{:?}",
+            google
+        );
     }
 
     #[test]

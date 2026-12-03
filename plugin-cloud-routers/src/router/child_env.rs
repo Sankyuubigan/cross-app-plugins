@@ -79,10 +79,7 @@ pub fn effective_env(cmd: &Command) -> BTreeMap<String, String> {
         let key = key.to_string_lossy().to_string();
         // Windows сравнивает имена переменных без учёта регистра, поэтому и мы
         // обязаны: иначе `Path=...` добавил бы вторую `PATH` рядом с унаследованной.
-        let existing = env
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(&key))
-            .cloned();
+        let existing = env.keys().find(|k| k.eq_ignore_ascii_case(&key)).cloned();
         if let Some(k) = existing {
             env.remove(&k);
         }
@@ -156,12 +153,7 @@ pub fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> Option<
     let extensions: Vec<String> = env
         .get("PATHEXT")
         .map(|v| v.split(';').map(|s| s.trim().to_string()).collect())
-        .unwrap_or_else(|| {
-            DEFAULT_PATHEXT
-                .split(';')
-                .map(|s| s.to_string())
-                .collect()
-        });
+        .unwrap_or_else(|| DEFAULT_PATHEXT.split(';').map(|s| s.to_string()).collect());
 
     for dir in std::env::split_paths(
         env.get("PATH")
@@ -170,8 +162,8 @@ pub fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> Option<
             .as_os_str(),
     ) {
         // Сначала имя как есть, затем с расширениями: Windows проверяет так же.
-        let names = std::iter::once(String::new())
-            .chain(extensions.iter().map(|e| e.to_lowercase()));
+        let names =
+            std::iter::once(String::new()).chain(extensions.iter().map(|e| e.to_lowercase()));
         for ext in names {
             let file = dir.join(format!("{}{}", program, ext));
             if file.is_file() {
@@ -275,7 +267,10 @@ mod tests {
         let mut cmd = Command::new("cmd");
         cmd.env("cr_test_dup", "new");
         let env = effective_env(&cmd);
-        let dups = env.keys().filter(|k| k.eq_ignore_ascii_case("CR_TEST_DUP")).count();
+        let dups = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("CR_TEST_DUP"))
+            .count();
         assert_eq!(dups, 1, "в снимке две записи одного имени:\n{:#?}", env);
         assert_eq!(env.get("cr_test_dup").map(String::as_str), Some("new"));
         std::env::remove_var("CR_TEST_DUP");
@@ -327,7 +322,11 @@ mod tests {
                 .to_string(),
         );
         let found = resolve_program("node", &env).expect("node.exe должен найтись");
-        assert_eq!(found, theirs.join("node.exe"), "победил первый каталог в PATH");
+        assert_eq!(
+            found,
+            theirs.join("node.exe"),
+            "победил первый каталог в PATH"
+        );
         let _ = root;
     }
 
@@ -343,7 +342,11 @@ mod tests {
                 .to_string(),
         );
         let found = resolve_program("node", &env).expect("node.exe должен найтись");
-        assert_eq!(found, ours.join("node.exe"), "наш node обязан победить первым");
+        assert_eq!(
+            found,
+            ours.join("node.exe"),
+            "наш node обязан победить первым"
+        );
         let _ = root;
     }
 
@@ -351,10 +354,7 @@ mod tests {
     fn расширение_подставляется_как_у_windows() {
         let (root, ours, _theirs) = two_node_dirs("resolve_pathext");
         let mut env = BTreeMap::new();
-        env.insert(
-            "PATH".to_string(),
-            ours.to_string_lossy().to_string(),
-        );
+        env.insert("PATH".to_string(), ours.to_string_lossy().to_string());
         // Ищем без расширения, а на диске только `node.exe`.
         let found = resolve_program("node", &env).expect("node.exe должен найтись через PATHEXT");
         assert_eq!(found, ours.join("node.exe"));

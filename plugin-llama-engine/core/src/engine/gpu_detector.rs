@@ -184,7 +184,9 @@ pub fn requires_driver_update(info: &GpuInfo) -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn detect_via_nvml() -> Result<GpuInfo, String> {
     let nvml = nvml_wrapper::Nvml::init().map_err(|e| format!("NVML init: {}", e))?;
-    let device = nvml.device_by_index(0).map_err(|e| format!("NVML device: {}", e))?;
+    let device = nvml
+        .device_by_index(0)
+        .map_err(|e| format!("NVML device: {}", e))?;
     let name = device.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
     let driver = nvml
         .sys_driver_version()
@@ -221,7 +223,10 @@ fn detect_via_nvml() -> Result<GpuInfo, String> {
 fn detect_via_nvidia_smi() -> Result<GpuInfo, String> {
     let mut cmd = Command::new("nvidia-smi");
     #[cfg(target_os = "windows")]
-    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     let output = cmd
         .output()
         .map_err(|e| format!("nvidia-smi not found: {}", e))?;
@@ -266,7 +271,10 @@ fn query_compute_capability() -> (u32, u32) {
     let mut cmd = Command::new("nvidia-smi");
     cmd.args(["--query-gpu=compute_cap", "--format=csv,noheader"]);
     #[cfg(target_os = "windows")]
-    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     let output = match cmd.output() {
         Ok(o) if o.status.success() => o,
         _ => return (0, 0),
@@ -421,7 +429,10 @@ mod tests {
             );
         }
         // sm_61 с минорной частью — тот же вывод
-        assert_eq!(required_cuda_gen(&gpu(true, 13, 6, 1)), Some(CudaGen::Cuda12));
+        assert_eq!(
+            required_cuda_gen(&gpu(true, 13, 6, 1)),
+            Some(CudaGen::Cuda12)
+        );
     }
 
     #[test]
@@ -458,7 +469,10 @@ mod tests {
         assert_eq!(required_cuda_gen(&info), Some(CudaGen::Cuda12));
         assert!(!cuda13_arch_supported(&info));
         // Старый драйвер CUDA 12 на той же карте — тоже cuda-12.4
-        assert_eq!(required_cuda_gen(&gpu(true, 12, 5, 2)), Some(CudaGen::Cuda12));
+        assert_eq!(
+            required_cuda_gen(&gpu(true, 12, 5, 2)),
+            Some(CudaGen::Cuda12)
+        );
     }
 
     #[test]
@@ -487,6 +501,10 @@ mod tests {
         assert_eq!(compute_label(&gpu(true, 13, 0, 0)), "не определена");
         // Turing+ без предупреждения
         let text = describe_gpu(&gpu(true, 13, 8, 6));
-        assert!(!text.contains("Внимание"), "для Turing лишнее предупреждение: {}", text);
+        assert!(
+            !text.contains("Внимание"),
+            "для Turing лишнее предупреждение: {}",
+            text
+        );
     }
 }

@@ -37,8 +37,12 @@ pub fn post_generate(
     fields: &GenerateFields,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(image_path)
-        .map_err(|e| format!("не удалось прочитать изображение {}: {e}", image_path.display()))?;
+    let bytes = std::fs::read(image_path).map_err(|e| {
+        format!(
+            "не удалось прочитать изображение {}: {e}",
+            image_path.display()
+        )
+    })?;
     let file_name = image_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -84,7 +88,10 @@ pub fn post_generate(
         .map_err(|e| format!("[mesh] тело ответа /generate: {e}"))?;
 
     if !status.is_success() {
-        return Err(format!("[mesh] сервер вернул {status}: {}", server_error_text(&body)));
+        return Err(format!(
+            "[mesh] сервер вернул {status}: {}",
+            server_error_text(&body)
+        ));
     }
     if !content_type.starts_with("model/gltf-binary") {
         return Err(format!(

@@ -48,7 +48,11 @@ pub fn set_auto_download(enabled: bool) {
     AUTO_DOWNLOAD.store(enabled, Ordering::SeqCst);
     log::info!(
         "[system1] автоскачивание артефактов {}",
-        if enabled { "включено" } else { "выключено" }
+        if enabled {
+            "включено"
+        } else {
+            "выключено"
+        }
     );
 }
 
@@ -176,7 +180,10 @@ mod tests {
     #[test]
     fn shared_slot_is_the_managed_slot() {
         let managed = shared();
-        assert!(!managed.is_loaded(), "в тесте модель не должна быть загружена");
+        assert!(
+            !managed.is_loaded(),
+            "в тесте модель не должна быть загружена"
+        );
         // Проверка идентичности: release() на копии виден через shared().
         managed.release();
         assert!(!shared().is_loaded());

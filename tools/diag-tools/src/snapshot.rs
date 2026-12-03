@@ -107,7 +107,9 @@ impl Diagnosis {
     pub fn render(&self) -> String {
         let elevated = match sys_helpers::is_elevated() {
             Some(true) => "администратор",
-            Some(false) => "обычный пользователь (часть проверок будет недоступна — причины в секциях)",
+            Some(false) => {
+                "обычный пользователь (часть проверок будет недоступна — причины в секциях)"
+            }
             None => "не удалось определить (нет net.exe?)",
         };
         let mut out = format!(
@@ -116,7 +118,12 @@ impl Diagnosis {
             super::VERSION,
         );
         for s in &self.sections {
-            out.push_str(&format!("\n\n### {} [{}]\n{}", s.title, s.status_str(), s.body));
+            out.push_str(&format!(
+                "\n\n### {} [{}]\n{}",
+                s.title,
+                s.status_str(),
+                s.body
+            ));
         }
         out
     }
@@ -141,15 +148,27 @@ mod tests {
     fn snapshot_has_all_sections_and_render_names_statuses() {
         // Живой запуск: PowerShell ×3 + реестр. Медленно, но это CORE-путь.
         let d = run_snapshot(None);
-        assert!(d.sections.len() >= 9, "секций обязано быть ≥ 9: {}", d.sections.len());
+        assert!(
+            d.sections.len() >= 9,
+            "секций обязано быть ≥ 9: {}",
+            d.sections.len()
+        );
         for s in &d.sections {
             assert!(!s.body.is_empty(), "секция «{}» пустая", s.title);
         }
         let rendered = d.render();
         assert!(rendered.contains("ДИАГНОСТИКА ПК"));
-        assert!(rendered.contains("[OK]") || rendered.contains("[НАЙДЕНО]") || rendered.contains("[НЕ УДАЛОСЬ]"),
-            "статусы обязаны быть в рендере:\n{rendered:.200}");
-        assert!(rendered.len() < 60_000, "рендер обязан быть компактным: {} байт", rendered.len());
+        assert!(
+            rendered.contains("[OK]")
+                || rendered.contains("[НАЙДЕНО]")
+                || rendered.contains("[НЕ УДАЛОСЬ]"),
+            "статусы обязаны быть в рендере:\n{rendered:.200}"
+        );
+        assert!(
+            rendered.len() < 60_000,
+            "рендер обязан быть компактным: {} байт",
+            rendered.len()
+        );
     }
 
     #[test]
@@ -158,14 +177,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Пустой каталог → честное «нет логов».
         let empty = recorder_logs_section(&dir);
-        assert_eq!(empty.status_str(), "OK", "пусто = OK, не Failed:\n{}", empty.body);
+        assert_eq!(
+            empty.status_str(),
+            "OK",
+            "пусто = OK, не Failed:\n{}",
+            empty.body
+        );
 
         // Файл рекордера в каталоге → секция НАЙДЕНО с путём.
         let log = dir.join(format!("{}1.log", recorder::FILE_PREFIX));
         std::fs::write(&log, "tick").unwrap();
         let sec = recorder_logs_section(&dir);
-        assert_eq!(sec.status_str(), "НАЙДЕНО", "лог должен найтись:\n{}", sec.body);
-        assert!(sec.body.contains("diag_recorder_1.log"), "путь в теле:\n{}", sec.body);
+        assert_eq!(
+            sec.status_str(),
+            "НАЙДЕНО",
+            "лог должен найтись:\n{}",
+            sec.body
+        );
+        assert!(
+            sec.body.contains("diag_recorder_1.log"),
+            "путь в теле:\n{}",
+            sec.body
+        );
     }
 
     #[test]
@@ -174,7 +207,11 @@ mod tests {
         // Каталог не создаём: read_dir даст NotFound → честный Failed.
         let sec = recorder_logs_section(&dir);
         assert_eq!(sec.status_str(), "НЕ УДАЛОСЬ");
-        assert!(sec.body.contains("не читается"), "причина в теле:\n{}", sec.body);
+        assert!(
+            sec.body.contains("не читается"),
+            "причина в теле:\n{}",
+            sec.body
+        );
     }
 
     #[test]
@@ -185,7 +222,9 @@ mod tests {
         std::fs::write(&log, "tick").unwrap();
         let d = run_snapshot(Some(&dir));
         assert!(
-            d.sections.iter().any(|s| s.title.contains("ЛОГИ ЧЁРНОГО ЯЩИКА")),
+            d.sections
+                .iter()
+                .any(|s| s.title.contains("ЛОГИ ЧЁРНОГО ЯЩИКА")),
             "секция рекордера обязана быть при переданном каталоге"
         );
     }

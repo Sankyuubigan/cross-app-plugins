@@ -19,7 +19,10 @@ fn ytdlp_dir(app: &AppHandle) -> PathBuf {
         }
     }
     let exe_dir = match std::env::current_exe() {
-        Ok(p) => p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
+        Ok(p) => p
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
         Err(_) => app
             .path()
             .executable_dir()
@@ -114,11 +117,9 @@ pub async fn install_deno(app: AppHandle) -> Result<YtdlpStatus, String> {
 #[tauri::command]
 pub async fn fetch_video_info(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
     let dir = ytdlp_dir(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        downloader::fetch_info(&dir, &url)
-    })
-    .await
-    .map_err(|e| format!("Ошибка получения информации: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || downloader::fetch_info(&dir, &url))
+        .await
+        .map_err(|e| format!("Ошибка получения информации: {e}"))?
 }
 
 #[tauri::command]
@@ -191,8 +192,11 @@ pub async fn grab_ytdlp_cookies(
     profile_dir: Option<String>,
 ) -> Result<GrabCookiesStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (outcome, path) =
-            crate::browser_cookies::grab_and_save(&app, browser.as_deref(), profile_dir.as_deref())?;
+        let (outcome, path) = crate::browser_cookies::grab_and_save(
+            &app,
+            browser.as_deref(),
+            profile_dir.as_deref(),
+        )?;
         // Источник — в конфиг для префилла UI (даже при 0 кукисов, как в dpi_gui);
         // сбой сохранения конфига не роняет результат захвата.
         let mut cfg = engine::load_config(&app);
@@ -245,7 +249,10 @@ pub async fn prepare_transcript(
 
 /// Чанк транскрипта (1-based) из кеша модуля субтитров.
 #[tauri::command]
-pub async fn get_transcript_chunk(url: String, chunk_index: usize) -> Result<engine::subtitles::TranscriptChunk, String> {
+pub async fn get_transcript_chunk(
+    url: String,
+    chunk_index: usize,
+) -> Result<engine::subtitles::TranscriptChunk, String> {
     tauri::async_runtime::spawn_blocking(move || {
         engine::subtitles::get_transcript_chunk(&url, chunk_index)
     })

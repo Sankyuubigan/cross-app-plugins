@@ -12,9 +12,9 @@
 
 use crate::engine::presets::{weights_dir, MeshQuant};
 use downloader_core::api::{download, DownloadOptions};
-use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 
 /// kind событий `downloader:progress` (по нему фильтрует UI-панель).
 pub const PROGRESS_KIND: &str = "mesh-engine";
@@ -101,7 +101,11 @@ fn nvidia_compute_cap() -> Option<f32> {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — консоль не мелькает
     let out = cmd.output().ok()?;
-    let first = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
     first.parse::<f32>().ok()
 }
 
@@ -146,8 +150,12 @@ fn write_installed_meta(dir: &Path, tag: &str, backend: &str) -> Result<(), Stri
     };
     let text = serde_json::to_string_pretty(&meta)
         .map_err(|e| format!("Ошибка сериализации меты: {e}"))?;
-    std::fs::write(installed_meta_path(dir), text)
-        .map_err(|e| format!("Ошибка записи меты {}: {e}", installed_meta_path(dir).display()))
+    std::fs::write(installed_meta_path(dir), text).map_err(|e| {
+        format!(
+            "Ошибка записи меты {}: {e}",
+            installed_meta_path(dir).display()
+        )
+    })
 }
 
 /// Последний релизный тег trellis.cpp (GitHub API). Сеть недоступна → Err —
@@ -188,9 +196,11 @@ pub fn update_decision(
         return Ok(None);
     }
     match meta {
-        None => Err("Установленная версия неизвестна (движок поставлен до записи меты) \
+        None => Err(
+            "Установленная версия неизвестна (движок поставлен до записи меты) \
                      — нажмите «Докачать / обновить», после установки версия запишется."
-            .to_string()),
+                .to_string(),
+        ),
         Some(m) if m.tag == latest => Ok(None),
         Some(_) => Ok(Some(latest.to_string())),
     }
@@ -278,12 +288,16 @@ async fn install_server_bundle(
     download(&server_zip_url(backend), &zip_path, opts, Some(on_log)).await?;
     on_log("📦 Распаковка server-бандла…".to_string());
     extract_all(&zip_path, &extract_dir, on_log)?;
-    let exe_src = find_file(&extract_dir, SERVER_EXE)
-        .ok_or_else(|| format!("В бандле не найден {SERVER_EXE} — установка прервана (старая версия не тронута)"))?;
+    let exe_src = find_file(&extract_dir, SERVER_EXE).ok_or_else(|| {
+        format!("В бандле не найден {SERVER_EXE} — установка прервана (старая версия не тронута)")
+    })?;
     let source_root = exe_src.parent().unwrap_or(&extract_dir).to_path_buf();
     copy_tree_overwrite(&source_root, dir)?;
     if !dir.join(SERVER_EXE).is_file() {
-        return Err(format!("{SERVER_EXE} не появился в {} — установка прервана", dir.display()));
+        return Err(format!(
+            "{SERVER_EXE} не появился в {} — установка прервана",
+            dir.display()
+        ));
     }
     clear_dir(&staging);
     on_log(format!("✅ Движок: {}", dir.join(SERVER_EXE).display()));
@@ -299,7 +313,10 @@ async fn install_trellis2_weights(
     on_log: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(), String> {
     let quant_dir = quant.dir_name();
-    on_log(format!("Веса TRELLIS.2 ({quant_dir}) — {} файлов", TRELLIS2_FILES.len()));
+    on_log(format!(
+        "Веса TRELLIS.2 ({quant_dir}) — {} файлов",
+        TRELLIS2_FILES.len()
+    ));
     for file in TRELLIS2_FILES {
         download_gguf(&trellis2_url(&quant_dir, file), &weights.join(file), on_log).await?;
     }
@@ -310,27 +327,43 @@ async fn install_pixal3d_weights(
     weights: &Path,
     on_log: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(), String> {
-    on_log(format!("Веса Pixal3D (f16, {} файлов)", PIXAL3D_FILES.len()));
+    on_log(format!(
+        "Веса Pixal3D (f16, {} файлов)",
+        PIXAL3D_FILES.len()
+    ));
     for file in PIXAL3D_FILES {
         download_gguf(&pixal3d_url(file), &weights.join(file), on_log).await?;
     }
     Ok(())
 }
 
-async fn download_gguf(url: &str, dest: &Path, on_log: &(dyn Fn(String) + Send + Sync)) -> Result<(), String> {
+async fn download_gguf(
+    url: &str,
+    dest: &Path,
+    on_log: &(dyn Fn(String) + Send + Sync),
+) -> Result<(), String> {
     let mut opts = DownloadOptions::gguf();
-    opts.label = format!("Веса: {}", dest.file_name().unwrap_or_default().to_string_lossy());
+    opts.label = format!(
+        "Веса: {}",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    );
     opts.kind = PROGRESS_KIND.to_string();
     download(url, dest, opts, Some(on_log)).await
 }
 
-fn extract_all(zip_path: &Path, dest_dir: &Path, on_log: &(dyn Fn(String) + Send + Sync)) -> Result<u32, String> {
+fn extract_all(
+    zip_path: &Path,
+    dest_dir: &Path,
+    on_log: &(dyn Fn(String) + Send + Sync),
+) -> Result<u32, String> {
     let data = std::fs::read(zip_path).map_err(|e| format!("Ошибка чтения zip: {e}"))?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
         .map_err(|e| format!("Ошибка чтения zip: {e}"))?;
     let mut count = 0u32;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Ошибка zip-записи: {e}"))?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Ошибка zip-записи: {e}"))?;
         let name = entry.name().replace('\\', "/");
         let clean = name.trim_start_matches('/');
         if clean.is_empty() || clean.ends_with('/') {
@@ -372,14 +405,21 @@ fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
 /// Рекурсивное копирование содержимого `src` в `dst` (файлы перезаписываются).
 fn copy_tree_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("Ошибка создания {}: {e}", dst.display()))?;
-    for entry in std::fs::read_dir(src).map_err(|e| format!("Ошибка чтения {}: {e}", src.display()))? {
+    for entry in
+        std::fs::read_dir(src).map_err(|e| format!("Ошибка чтения {}: {e}", src.display()))?
+    {
         let path = entry.map_err(|e| e.to_string())?.path();
         let target = dst.join(path.file_name().expect("имя файла есть"));
         if path.is_dir() {
             copy_tree_overwrite(&path, &target)?;
         } else {
-            std::fs::copy(&path, &target)
-                .map_err(|e| format!("Ошибка копирования {} → {}: {e}", path.display(), target.display()))?;
+            std::fs::copy(&path, &target).map_err(|e| {
+                format!(
+                    "Ошибка копирования {} → {}: {e}",
+                    path.display(),
+                    target.display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -462,7 +502,13 @@ pub async fn install_rig_weights(
         let mut opts = DownloadOptions::gguf();
         opts.label = format!("Веса риггинга: {file}");
         opts.kind = RIG_PROGRESS_KIND.to_string();
-        download(&skintokens_url(file), &weights_dir.join(file), opts, Some(on_log)).await?;
+        download(
+            &skintokens_url(file),
+            &weights_dir.join(file),
+            opts,
+            Some(on_log),
+        )
+        .await?;
     }
     Ok(rig_status(rig_dir))
 }

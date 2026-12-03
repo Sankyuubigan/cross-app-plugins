@@ -19,7 +19,7 @@
 //! Формат каталога для **нашего** кэша версионируется полем `version`
 //! (см. [`super::MIN_SUPPORTED_VERSION`]) и парсится [`super::parse`].
 
-use super::{ProviderPreset, ProviderPresetsCatalog, is_valid_provider_id};
+use super::{is_valid_provider_id, ProviderPreset, ProviderPresetsCatalog};
 
 /// Основной источник: провайдеры, их endpoints и модели.
 ///
@@ -48,8 +48,12 @@ pub const LITELLM_PRICES: &str =
 ///
 /// `MODELS_DEV_API` первый: единственный источник, который даёт и провайдеров,
 /// и base_url (у ~205 из ~230). Остальные — фолбэки.
-pub const DEFAULT_SOURCES: &[&str] =
-    &[MODELS_DEV_API, MODELS_DEV_CATALOG, MODELS_DEV_MODELS, LITELLM_PRICES];
+pub const DEFAULT_SOURCES: &[&str] = &[
+    MODELS_DEV_API,
+    MODELS_DEV_CATALOG,
+    MODELS_DEV_MODELS,
+    LITELLM_PRICES,
+];
 
 /// Таймаут одного источника, секунды.
 ///
@@ -148,17 +152,18 @@ pub fn merge_catalogs(
 ) -> Result<ProviderPresetsCatalog, String> {
     let overrides = base_url_overrides()?;
     let override_presets: Vec<ProviderPreset> = overrides.iter().map(|o| o.as_preset()).collect();
-    let hints_by_id: std::collections::HashMap<&str, &[String]> =
-        extra_hints.iter().map(|(id, m)| (id.as_str(), m.as_slice())).collect();
+    let hints_by_id: std::collections::HashMap<&str, &[String]> = extra_hints
+        .iter()
+        .map(|(id, m)| (id.as_str(), m.as_slice()))
+        .collect();
 
     let mut providers: Vec<ProviderPreset> = Vec::with_capacity(external.len() + 8);
     let mut seen: Vec<String> = Vec::with_capacity(external.len() + 8);
 
     // Curated-слой: встроенный seed + overrides. Ключ — id провайдера.
     let seed = super::embedded();
-    let mut curated: std::collections::HashMap<&str, &ProviderPreset> = std::collections::HashMap::with_capacity(
-        seed.providers.len() + override_presets.len(),
-    );
+    let mut curated: std::collections::HashMap<&str, &ProviderPreset> =
+        std::collections::HashMap::with_capacity(seed.providers.len() + override_presets.len());
     for p in &seed.providers {
         curated.insert(p.id.as_str(), p);
     }
@@ -206,7 +211,9 @@ pub fn merge_catalogs(
         let name = if !ext.name.trim().is_empty() {
             ext.name.clone()
         } else {
-            curated_preset.map(|p| p.name.clone()).unwrap_or_else(|| ext.id.clone())
+            curated_preset
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| ext.id.clone())
         };
         let api_docs_url = ext
             .api_docs_url
@@ -214,7 +221,11 @@ pub fn merge_catalogs(
             .or_else(|| curated_preset.and_then(|p| p.api_docs_url.clone()));
 
         let mut models: Vec<String> = Vec::with_capacity(MODELS_HINT_LIMIT);
-        for m in ext.models.iter().chain(hints_by_id.get(ext.id.as_str()).copied().unwrap_or(&[])) {
+        for m in ext
+            .models
+            .iter()
+            .chain(hints_by_id.get(ext.id.as_str()).copied().unwrap_or(&[]))
+        {
             let m = m.trim();
             if m.is_empty() || models.iter().any(|x| x == m) {
                 continue;
@@ -232,7 +243,11 @@ pub fn merge_catalogs(
             default_base_url: base_url,
             api_docs_url,
             icon_url: None,
-            default_models_hint: if models.is_empty() { None } else { Some(models) },
+            default_models_hint: if models.is_empty() {
+                None
+            } else {
+                Some(models)
+            },
             // Внешние каталоги протокола не знают: их провайдеры — OpenAI по
             // определению (иначе base_url из них был бы непригоден). Kiro
             // приходит только curated-путём (шаг 4/5).
@@ -274,10 +289,16 @@ pub fn base_url_overrides() -> Result<Vec<BaseUrlOverride>, String> {
             return Err(format!("Некорректный id в overrides: «{}»", item.id));
         }
         if !(item.base_url.starts_with("http://") || item.base_url.starts_with("https://")) {
-            return Err(format!("У «{}» base_url без схемы: «{}»", item.id, item.base_url));
+            return Err(format!(
+                "У «{}» base_url без схемы: «{}»",
+                item.id, item.base_url
+            ));
         }
         if item.proof.trim().is_empty() {
-            return Err(format!("У «{}» нет доказательства URL (поле proof)", item.id));
+            return Err(format!(
+                "У «{}» нет доказательства URL (поле proof)",
+                item.id
+            ));
         }
     }
     Ok(items)
@@ -312,10 +333,20 @@ mod tests {
     fn external_url_used_when_no_curated() {
         let external = vec![ext("brand-new", Some("https://api.brand-new.example/v1"))];
         let c = merge_catalogs(external, &[], "2026-10-16").expect("merge");
-        let p = c.providers.iter().find(|p| p.id == "brand-new").expect("brand-new");
+        let p = c
+            .providers
+            .iter()
+            .find(|p| p.id == "brand-new")
+            .expect("brand-new");
         assert_eq!(p.default_base_url, "https://api.brand-new.example/v1");
-        assert_eq!(p.api_docs_url.as_deref(), Some("https://docs.brand-new.example"));
-        assert_eq!(p.default_models_hint.as_deref(), Some(&["m1".to_string(), "m2".to_string()][..]));
+        assert_eq!(
+            p.api_docs_url.as_deref(),
+            Some("https://docs.brand-new.example")
+        );
+        assert_eq!(
+            p.default_models_hint.as_deref(),
+            Some(&["m1".to_string(), "m2".to_string()][..])
+        );
     }
 
     #[test]
@@ -336,7 +367,11 @@ mod tests {
         // Внешний источник пуст по локальным движкам — `ollama` обязан остаться.
         let external = vec![ext("some-cloud", Some("https://some-cloud.example/v1"))];
         let c = merge_catalogs(external, &[], "2026-10-16").expect("merge");
-        let ollama = c.providers.iter().find(|p| p.id == "ollama").expect("ollama survives");
+        let ollama = c
+            .providers
+            .iter()
+            .find(|p| p.id == "ollama")
+            .expect("ollama survives");
         assert_eq!(ollama.default_base_url, "http://localhost:11434/v1");
     }
 
@@ -346,8 +381,15 @@ mod tests {
         // base_url обязан прийти из overrides.
         let external = vec![ext("google", None)];
         let c = merge_catalogs(external, &[], "2026-10-16").expect("merge");
-        let google = c.providers.iter().find(|p| p.id == "google").expect("google");
-        assert_eq!(google.default_base_url, "https://generativelanguage.googleapis.com/v1beta/openai");
+        let google = c
+            .providers
+            .iter()
+            .find(|p| p.id == "google")
+            .expect("google");
+        assert_eq!(
+            google.default_base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
     }
 
     #[test]
@@ -358,7 +400,11 @@ mod tests {
             vec!["m2".to_string(), "m3".to_string(), "  ".to_string()],
         )];
         let c = merge_catalogs(external, &extra, "2026-10-16").expect("merge");
-        let p = c.providers.iter().find(|p| p.id == "some-cloud").expect("some-cloud");
+        let p = c
+            .providers
+            .iter()
+            .find(|p| p.id == "some-cloud")
+            .expect("some-cloud");
         // m1, m2 из источника + m3 из litellm; дубликат m2 и пустая строка отброшены.
         assert_eq!(
             p.default_models_hint.as_deref(),
@@ -369,12 +415,22 @@ mod tests {
     #[test]
     fn overrides_table_is_valid() {
         let ov = base_url_overrides().expect("overrides parse");
-        assert!(ov.iter().any(|o| o.id == "google"), "без google задача не решена");
-        assert!(ov.iter().any(|o| o.id == "groq"), "без groq сломаем рабочую маршрутизацию");
+        assert!(
+            ov.iter().any(|o| o.id == "google"),
+            "без google задача не решена"
+        );
+        assert!(
+            ov.iter().any(|o| o.id == "groq"),
+            "без groq сломаем рабочую маршрутизацию"
+        );
         assert!(ov.iter().any(|o| o.id == "cerebras"));
         for o in &ov {
             // `proof` уже проверен парсером; здесь — инвариант таблицы как данных.
-            assert!(!o.proof.trim().is_empty(), "{}: нет доказательства URL", o.id);
+            assert!(
+                !o.proof.trim().is_empty(),
+                "{}: нет доказательства URL",
+                o.id
+            );
             assert!(o.base_url.starts_with("https://"), "{}", o.id);
         }
     }
@@ -382,7 +438,9 @@ mod tests {
     #[test]
     fn default_sources_list_starts_with_models_dev() {
         assert_eq!(DEFAULT_SOURCES[0], MODELS_DEV_API);
-        assert!(DEFAULT_SOURCES.contains(&LITELLM_PRICES), "litellm — фолбэк подсказок");
+        assert!(
+            DEFAULT_SOURCES.contains(&LITELLM_PRICES),
+            "litellm — фолбэк подсказок"
+        );
     }
 }
-

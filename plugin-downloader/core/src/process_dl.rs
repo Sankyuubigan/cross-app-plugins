@@ -149,7 +149,15 @@ pub async fn bitsadmin(task: &TaskHandle, url: &str, dest: &Path) -> Result<u64,
     let _ = std::fs::remove_file(dest);
 
     let child = spawn_hidden("bitsadmin")
-        .args(["/transfer", &job_name, "/download", "/priority", "high", url, &dest_str])
+        .args([
+            "/transfer",
+            &job_name,
+            "/download",
+            "/priority",
+            "high",
+            url,
+            &dest_str,
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -209,7 +217,10 @@ fn find_deno() -> Result<PathBuf, String> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .ok_or_else(|| "Не удалось определить папку приложения".to_string())?;
     let suffix = if cfg!(windows) { ".exe" } else { "" };
-    for rel in [format!("bins/deno{}", suffix), format!("llamacpp/deno{}", suffix)] {
+    for rel in [
+        format!("bins/deno{}", suffix),
+        format!("llamacpp/deno{}", suffix),
+    ] {
         let p = exe_dir.join(&rel);
         if p.exists() {
             return Ok(p);

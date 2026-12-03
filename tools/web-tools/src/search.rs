@@ -72,9 +72,7 @@ pub fn search_blocking(args: &Value, opts: &SearchOpts) -> Result<String, Search
 /// как в TS (`0 || MAX_RESULTS`).
 pub fn parse_limit(raw: Option<&Value>) -> usize {
     let parsed: Option<i64> = match raw {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
         Some(Value::String(s)) => js_parse_int(s),
         _ => None,
     };
@@ -108,7 +106,8 @@ fn js_parse_int(s: &str) -> Option<i64> {
     s[idx..end].parse::<i64>().ok().and_then(|v| {
         // Переполнение на u64-диапазоне практических значений не бывает;
         // всё равно защищаемся.
-        sign.checked_mul(v).or(Some(if sign > 0 { i64::MAX } else { i64::MIN }))
+        sign.checked_mul(v)
+            .or(Some(if sign > 0 { i64::MAX } else { i64::MIN }))
     })
 }
 
@@ -193,7 +192,9 @@ pub async fn search(args: &Value, opts: &SearchOpts) -> Result<String, SearchErr
         queries = vec![query];
     }
     if queries.is_empty() {
-        return Err(SearchError::Input("WebSearch: укажи 'query' или 'queries'.".into()));
+        return Err(SearchError::Input(
+            "WebSearch: укажи 'query' или 'queries'.".into(),
+        ));
     }
 
     let limit = parse_limit(args.get("limit"));
@@ -258,7 +259,11 @@ pub async fn search(args: &Value, opts: &SearchOpts) -> Result<String, SearchErr
     if total == 0 {
         let reasons = per_query
             .iter()
-            .flat_map(|(_, _, failures)| failures.iter().map(|f| format!("{}: {}", f.name, f.message)))
+            .flat_map(|(_, _, failures)| {
+                failures
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.message))
+            })
             .collect::<Vec<_>>()
             .join("; ");
         let tail = if reasons.is_empty() {
@@ -266,7 +271,9 @@ pub async fn search(args: &Value, opts: &SearchOpts) -> Result<String, SearchErr
         } else {
             format!("Причины: {reasons}")
         };
-        return Err(SearchError::Network(format!("Поиск не дал результатов. {tail}")));
+        return Err(SearchError::Network(format!(
+            "Поиск не дал результатов. {tail}"
+        )));
     }
 
     let out = if queries.len() == 1 {
@@ -299,11 +306,8 @@ mod tests {
     fn temp_dir() -> PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!(
-            "web-tools-search-{}-{}",
-            std::process::id(),
-            seq
-        ));
+        let d =
+            std::env::temp_dir().join(format!("web-tools-search-{}-{}", std::process::id(), seq));
         let _ = std::fs::create_dir_all(&d);
         d
     }
@@ -311,7 +315,12 @@ mod tests {
     #[test]
     fn search_requires_query_or_queries() {
         let err = runtime()
-            .block_on(search(&json!({}), &SearchOpts { data_dir: temp_dir() }))
+            .block_on(search(
+                &json!({}),
+                &SearchOpts {
+                    data_dir: temp_dir(),
+                },
+            ))
             .unwrap_err();
         assert!(matches!(err, SearchError::Input(_)));
         assert!(err.message().contains("укажи 'query'"));
@@ -353,7 +362,10 @@ mod tests {
         // (dead-движки отсеиваются), поэтому проверяем честные инварианты.
         assert!(!engines.is_empty(), "дефолтная цепочка не пустая");
         for name in &engines {
-            assert!(engines::ENGINE_NAMES.contains(&name.as_str()), "имя {name} из реестра");
+            assert!(
+                engines::ENGINE_NAMES.contains(&name.as_str()),
+                "имя {name} из реестра"
+            );
         }
     }
 
@@ -362,7 +374,10 @@ mod tests {
         let (engines, parallel) =
             resolve_engines(&json!({ "engines": ["EXA", "yahoo", "wiby"] }), &temp_dir())
                 .expect("валидные имена остаются");
-        assert!(parallel, "в TS параллельность ставится ДО отсечения неизвестных");
+        assert!(
+            parallel,
+            "в TS параллельность ставится ДО отсечения неизвестных"
+        );
         assert_eq!(engines, vec!["exa".to_string(), "wiby".to_string()]);
     }
 
@@ -395,8 +410,14 @@ mod tests {
         args.get("queries")
             .and_then(Value::as_array)
             .map(|items| {
-                items.iter().filter_map(Value::as_str).map(str::trim)
-                    .filter(|q| !q.is_empty()).map(str::to_string).take(5).collect()
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .map(str::to_string)
+                    .take(5)
+                    .collect()
             })
             .unwrap_or_default()
     }

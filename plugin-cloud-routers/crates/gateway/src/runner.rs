@@ -151,7 +151,11 @@ mod tests {
         // server.json означает «есть живой отдельный процесс». Embedded его
         // писать не вправе: плагин поверил бы в чужой процесс и пытался убить.
         let record = cloud_routers_core::store::server_record_path(&dir);
-        assert!(!record.exists(), "embedded записал {} — плагин увидит фантомный процесс", record.display());
+        assert!(
+            !record.exists(),
+            "embedded записал {} — плагин увидит фантомный процесс",
+            record.display()
+        );
         handle.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -169,7 +173,11 @@ mod tests {
                 .expect("запрос");
             // 409 = «в этом режиме операция недоступна». 200 здесь означал бы,
             // что шлюз убил приложение-хост.
-            assert_eq!(resp.status().as_u16(), 409, "{path} обязан отказать в embedded");
+            assert_eq!(
+                resp.status().as_u16(),
+                409,
+                "{path} обязан отказать в embedded"
+            );
         }
         // Сервер жив после отказов — доказательство, что exit не выполнился.
         let (status, _) = get(&format!("{}/health", handle.base_url())).await;

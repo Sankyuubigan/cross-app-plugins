@@ -103,9 +103,15 @@ pub fn prepare_transcript(
     chunk_size: usize,
     cookies_file: Option<&Path>,
 ) -> Result<PreparedTranscript, SubtitlesError> {
-    let chunk_size = if chunk_size == 0 { DEFAULT_CHUNK_SIZE } else { chunk_size };
+    let chunk_size = if chunk_size == 0 {
+        DEFAULT_CHUNK_SIZE
+    } else {
+        chunk_size
+    };
     {
-        let map = cache().lock().map_err(|_| SubtitlesError::Io(CACHE_BROKEN.into()))?;
+        let map = cache()
+            .lock()
+            .map_err(|_| SubtitlesError::Io(CACHE_BROKEN.into()))?;
         if let Some(chunks) = map.get(url) {
             return Ok(PreparedTranscript {
                 video_id: extract_video_id(url).unwrap_or_default(),
@@ -122,7 +128,9 @@ pub fn prepare_transcript(
     let clean = parse_vtt(&vtt, &sponsors);
     let chunks = chunk_text(&clean, chunk_size);
 
-    let mut map = cache().lock().map_err(|_| SubtitlesError::Io(CACHE_BROKEN.into()))?;
+    let mut map = cache()
+        .lock()
+        .map_err(|_| SubtitlesError::Io(CACHE_BROKEN.into()))?;
     map.insert(url.to_string(), chunks.clone());
     Ok(PreparedTranscript {
         video_id,
@@ -133,7 +141,9 @@ pub fn prepare_transcript(
 
 /// Текст чанка (1-based index) — дословный порт TS `getChunk`.
 pub fn get_transcript_chunk(url: &str, index: usize) -> Result<TranscriptChunk, SubtitlesError> {
-    let map = cache().lock().map_err(|_| SubtitlesError::Io(CACHE_BROKEN.into()))?;
+    let map = cache()
+        .lock()
+        .map_err(|_| SubtitlesError::Io(CACHE_BROKEN.into()))?;
     let Some(chunks) = map.get(url) else {
         return Err(SubtitlesError::Usage(
             "Видео не найдено в кэше. Сначала вызови prepare_video.".into(),
@@ -192,7 +202,11 @@ fn fetch_sponsors(video_id: &str) -> Vec<(f64, f64)> {
 /// Скачать субтитры через yt-dlp: temp-каталог → запуск → найти .vtt →
 /// прочитать → удалить каталог. Ошибки запуска глотаются (паритет TS):
 /// гейт успеха — наличие .vtt; но отсутствие бинаря — честная ошибка.
-fn download_vtt(dir: &Path, url: &str, cookies_file: Option<&Path>) -> Result<String, SubtitlesError> {
+fn download_vtt(
+    dir: &Path,
+    url: &str,
+    cookies_file: Option<&Path>,
+) -> Result<String, SubtitlesError> {
     let exe = ytdlp_manager::get_exe_path(dir);
     if !ytdlp_manager::is_installed(dir) {
         return Err(SubtitlesError::NotFound(format!(
@@ -201,8 +215,8 @@ fn download_vtt(dir: &Path, url: &str, cookies_file: Option<&Path>) -> Result<St
         )));
     }
 
-    let tmp: PathBuf = std::env::temp_dir()
-        .join(format!("yt-{}-{}", std::process::id(), next_seq()));
+    let tmp: PathBuf =
+        std::env::temp_dir().join(format!("yt-{}-{}", std::process::id(), next_seq()));
     std::fs::create_dir_all(&tmp)
         .map_err(|e| SubtitlesError::Io(format!("Не удалось создать temp-каталог: {e}")))?;
     let out_tmpl = tmp.join("%(id)s.%(ext)s");
@@ -278,9 +292,9 @@ fn parse_vtt(vtt: &str, sponsors: &[(f64, f64)]) -> String {
             && !line.contains("-->")
             && !line.bytes().all(|b| b.is_ascii_digit())
         {
-            let is_sponsor = sponsors
-                .iter()
-                .any(|&(start, end)| (current_start as f64) >= start && (current_start as f64) <= end);
+            let is_sponsor = sponsors.iter().any(|&(start, end)| {
+                (current_start as f64) >= start && (current_start as f64) <= end
+            });
             if !is_sponsor {
                 // Снять inline-теги VTT (<c>, <00:00:01.000> и т.п.).
                 let text = strip_tags(line);
@@ -403,17 +417,32 @@ mod tests {
     #[test]
     fn sponsor_window_cuts_lines_by_timecode() {
         let out = parse_vtt(SYNTHETIC_VTT, &[(25.0, 40.0)]);
-        assert!(!out.contains("Спонсор"), "спонсорский сегмент обязан вырезаться: {out}");
+        assert!(
+            !out.contains("Спонсор"),
+            "спонсорский сегмент обязан вырезаться: {out}"
+        );
         assert!(out.contains("Первый заголовок"));
         assert!(out.contains("Финал"));
     }
 
     #[test]
     fn timecode_extraction_matches_ts_regex() {
-        assert_eq!(extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
-        assert_eq!(extract_video_id("https://youtu.be/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
-        assert_eq!(extract_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
-        assert_eq!(extract_video_id("https://www.youtube.com/embed/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("https://youtu.be/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/embed/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
         assert!(extract_video_id("https://example.com/nothing-here").is_none());
         assert!(extract_video_id("https://youtu.be/короткий").is_none());
     }
@@ -425,9 +454,18 @@ mod tests {
             .collect();
         let chunks = chunk_text(&lines, 200);
         // Строка = 62 символа; 3 строки = 189 ≤ 200, 4-я даёт 251 > 200 → чанки по 3 строки.
-        assert_eq!(chunks.len(), 4, "10 строк при бюджете 200 → чанки по 3 строки (3+3+3+1), got {}", chunks.len());
+        assert_eq!(
+            chunks.len(),
+            4,
+            "10 строк при бюджете 200 → чанки по 3 строки (3+3+3+1), got {}",
+            chunks.len()
+        );
         assert!(chunks[0].starts_with("[0:00]"));
-        assert!(chunks[3].contains("[9:00]"), "последняя строка — в 4-м чанке: {:?}", chunks[3]);
+        assert!(
+            chunks[3].contains("[9:00]"),
+            "последняя строка — в 4-м чанке: {:?}",
+            chunks[3]
+        );
     }
 
     #[test]
@@ -438,19 +476,24 @@ mod tests {
 
     #[test]
     fn get_chunk_without_prepare_is_honest_error() {
-        let err = get_transcript_chunk("https://youtu.be/aaaaaaaaaaa-not-prepared", 1)
-            .unwrap_err();
+        let err = get_transcript_chunk("https://youtu.be/aaaaaaaaaaa-not-prepared", 1).unwrap_err();
         assert!(matches!(err, SubtitlesError::Usage(_)));
-        assert!(err.message().contains("Сначала вызови prepare_video"), "got: {err}");
+        assert!(
+            err.message().contains("Сначала вызови prepare_video"),
+            "got: {err}"
+        );
     }
 
     #[test]
     fn prepare_without_ytdlp_is_honest_error_with_hint() {
         let dir = std::env::temp_dir().join(format!("ytdlp-missing-{}", std::process::id()));
-        let err = prepare_transcript(&dir, "https://youtu.be/dQw4w9WgXcQ", 12_000, None)
-            .unwrap_err();
+        let err =
+            prepare_transcript(&dir, "https://youtu.be/dQw4w9WgXcQ", 12_000, None).unwrap_err();
         assert!(matches!(err, SubtitlesError::NotFound(_)), "got: {err:?}");
         assert!(err.message().contains("yt-dlp не установлен"), "got: {err}");
-        assert!(err.message().contains("Движки"), "подсказка установки обязана быть в ошибке: {err}");
+        assert!(
+            err.message().contains("Движки"),
+            "подсказка установки обязана быть в ошибке: {err}"
+        );
     }
 }

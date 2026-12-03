@@ -43,7 +43,10 @@ fn interval_below_minimum_is_honestly_rejected() {
         Ok(_) => panic!("интервал 30 мс обязан дать отказ, а не запуститься"),
         Err(e) => e,
     };
-    assert!(err.contains("200"), "причина обязана называть минимум: {err}");
+    assert!(
+        err.contains("200"),
+        "причина обязана называть минимум: {err}"
+    );
 }
 
 #[test]
@@ -55,7 +58,11 @@ fn ticks_are_written_and_stopped() {
     // Даём потоку 3-4 тика (3 × 200 мс) + запас на НОЛЬ-тик при CI-е.
     thread::sleep(Duration::from_millis(900));
     let summary = stop_recording(control, &cfg);
-    assert!(summary.ticks >= 1, "должен быть хотя бы один тик: {}", summary.ticks);
+    assert!(
+        summary.ticks >= 1,
+        "должен быть хотя бы один тик: {}",
+        summary.ticks
+    );
     assert!(!summary.tail.is_empty(), "хвост обязан быть");
     assert!(
         summary.path.exists(),
@@ -87,7 +94,11 @@ fn latest_log_finds_file_or_none() {
     thread::sleep(Duration::from_millis(500));
     stop_recording(control, &cfg);
     let found = latest_log(&dir).expect("файл рекордера обязан найтись");
-    assert!(found.starts_with(&dir), "найден в каталоге: {}", found.display());
+    assert!(
+        found.starts_with(&dir),
+        "найден в каталоге: {}",
+        found.display()
+    );
 }
 
 #[test]
@@ -95,10 +106,18 @@ fn next_recorder_file_is_monotonic() {
     let dir = sandbox("monotonic");
     std::fs::create_dir_all(&dir).unwrap();
     let first = next_recorder_file(&dir).unwrap();
-    assert!(first.ends_with("diag_recorder_1.log"), "первый = _1: {}", first.display());
+    assert!(
+        first.ends_with("diag_recorder_1.log"),
+        "первый = _1: {}",
+        first.display()
+    );
     std::fs::write(&first, "tick").unwrap();
     let second = next_recorder_file(&dir).unwrap();
-    assert!(second.ends_with("diag_recorder_2.log"), "второй = _2: {}", second.display());
+    assert!(
+        second.ends_with("diag_recorder_2.log"),
+        "второй = _2: {}",
+        second.display()
+    );
 }
 
 #[test]
@@ -123,7 +142,10 @@ fn spawn_throttle_first_logs_burst_suppressed_window_expires() {
     th.get_mut("taskhostw.exe").unwrap().last_logged = Instant::now() - SPAWN_SUPPRESS_WINDOW;
     let after = spawn_line_decision(&mut th, "taskhostw.exe", "12:00:06.000", 4, 9)
         .expect("после окна строка возвращается");
-    assert!(after.contains("[+2 повторов"), "счётчик подавленных в строке: {after}");
+    assert!(
+        after.contains("[+2 повторов"),
+        "счётчик подавленных в строке: {after}"
+    );
     // Другое имя троттлингом не затронуто.
     assert!(
         spawn_line_decision(&mut th, "game.exe", "12:00:06.100", 5, 100).is_some(),
@@ -138,7 +160,11 @@ fn read_log_tail_happy_and_missing() {
     let file = dir.join("не_рекордер.log");
     std::fs::write(&file, "a\nb\nc\nd\ne\n").unwrap();
     let tail = read_log_tail(&file, 2);
-    assert_eq!(tail, vec!["d".to_string(), "e".to_string()], "хвост — 2 последние строки: {tail:?}");
+    assert_eq!(
+        tail,
+        vec!["d".to_string(), "e".to_string()],
+        "хвост — 2 последние строки: {tail:?}"
+    );
     // Больше строк, чем есть → весь файл.
     assert_eq!(read_log_tail(&file, 50).len(), 5);
     // Нет файла → пустой хвост (не паника): причина окончит fs-доступ.

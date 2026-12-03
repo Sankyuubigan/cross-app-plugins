@@ -15,9 +15,9 @@
 //! 1) корень `<llamacpp_dir>/llama-server.exe` → `backends/ggml-org/<variant>/`;
 //! 2) старый плоский формат `backends/<variant>/` → `backends/ggml-org/<variant>/`.
 
-use downloader_core::DownloadOptions;
 use crate::engine::gpu_detector::GpuInfo;
 use crate::engine::sources::{self, SourceSpec};
+use downloader_core::DownloadOptions;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Cursor, Read};
@@ -199,9 +199,7 @@ pub fn arch_incompatibility(
 ) -> Option<(&'static str, &'static str)> {
     match EngineFamily::from_variant(installed_variant) {
         // В сборке cuda-13.x ядра только от sm_75: Maxwell/Pascal/Volta не входят.
-        EngineFamily::Cuda13
-            if !crate::engine::gpu_detector::cuda13_arch_supported(gpu) =>
-        {
+        EngineFamily::Cuda13 if !crate::engine::gpu_detector::cuda13_arch_supported(gpu) => {
             Some((VARIANT_CUDA, VARIANT_CUDA13))
         }
         // В сборке cuda-12.x нет ядер Blackwell (sm_120).
@@ -352,7 +350,8 @@ fn find_engine_asset<'a>(
     // Фолбэк по маске: могло измениться форматирование имени
     let prefix = &spec.asset_prefix;
     if let Some(asset) = release.assets.iter().find(|a| {
-        a.name.starts_with(&format!("{}{}-bin-win-{}", prefix, tag, variant))
+        a.name
+            .starts_with(&format!("{}{}-bin-win-{}", prefix, tag, variant))
             && a.name.ends_with("-x64.zip")
             && !a.name.contains("cudart")
     }) {
@@ -400,8 +399,7 @@ fn find_cudart_asset<'a>(
         if asset.name.contains("-bin-win-") && !asset.name.contains("cudart-") {
             continue;
         }
-        let actual =
-            variant_from_asset_name(&asset.name).unwrap_or_else(|| variant.to_string());
+        let actual = variant_from_asset_name(&asset.name).unwrap_or_else(|| variant.to_string());
         return Some((asset, actual));
     }
     None
@@ -413,7 +411,9 @@ pub fn meta_path(dir: &Path, source: &str, variant: &str) -> PathBuf {
 
 /// Установлен ли конкретный вариант бекенда: главный бинарь на месте
 pub fn is_installed(dir: &Path, source: &str, variant: &str) -> bool {
-    variant_dir(dir, source, variant).join("llama-server.exe").exists()
+    variant_dir(dir, source, variant)
+        .join("llama-server.exe")
+        .exists()
 }
 
 /// Метаданные установленного варианта (None если не установлен)
@@ -486,8 +486,10 @@ pub fn migrate_legacy_layout(dir: &Path) -> Result<Option<String>, String> {
         return Ok(Some(variant));
     }
 
-    fs::create_dir_all(&target).map_err(|e| format!("Не удалось создать {}: {}", target.display(), e))?;
-    let entries = fs::read_dir(dir).map_err(|e| format!("Ошибка чтения {}: {}", dir.display(), e))?;
+    fs::create_dir_all(&target)
+        .map_err(|e| format!("Не удалось создать {}: {}", target.display(), e))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Ошибка чтения {}: {}", dir.display(), e))?;
     let mut moved = 0u32;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -592,7 +594,10 @@ pub fn ensure_vc_redist(engine_exe_dir: &Path, on_log: &dyn Fn(String)) {
             }
         }
         if copied {
-            on_log(format!("  ✓ Рантайм VC++ добавлен рядом с движком: {}", dll));
+            on_log(format!(
+                "  ✓ Рантайм VC++ добавлен рядом с движком: {}",
+                dll
+            ));
         } else {
             on_log(format!(
                 "  ⚠️ Рантайм VC++ {} не найден рядом с приложением — если его нет в System32, движок не запустится.",
@@ -645,13 +650,15 @@ async fn fetch_release_with_engine(
 ) -> Result<GitHubRelease, String> {
     // 1) Основной путь: сканируем список релизов (новые сначала).
     let releases_url = sources::releases_url(spec);
-    let resp = client
-        .get(&releases_url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса GitHub API: {}", crate::engine::llm::chain_err(&e, 3)))?;
+    let resp = client.get(&releases_url).send().await.map_err(|e| {
+        format!(
+            "Ошибка запроса GitHub API: {}",
+            crate::engine::llm::chain_err(&e, 3)
+        )
+    })?;
     let status = resp.status();
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
         return Err(
             "Превышен лимит запросов к GitHub API. Подождите несколько минут и повторите установку."
                 .to_string(),
@@ -710,13 +717,19 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("Ошибка чтения: {}", e))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Ошибка чтения: {}", e))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
     Ok(hex)
 }
 
@@ -781,11 +794,7 @@ pub fn cudart_dir(dir: &Path, family: EngineFamily) -> Option<PathBuf> {
 /// Общая папка — основной вариант. Рядом с exe и в System32 проверяются ради
 /// обратной совместимости: установки, сделанные до появления `_cudart/`, держат
 /// DLL в папке варианта и продолжают работать как раньше.
-pub fn cudart_ready(
-    dir: &Path,
-    family: EngineFamily,
-    variant_dir: &Path,
-) -> Result<(), String> {
+pub fn cudart_ready(dir: &Path, family: EngineFamily, variant_dir: &Path) -> Result<(), String> {
     let Some(dll) = required_cudart_dll(family) else {
         return Ok(()); // не CUDA-вариант — CUDA-рантайм не нужен
     };
@@ -814,15 +823,15 @@ pub fn child_path_with_cudart(dir: &Path, family: EngineFamily) -> Option<String
         return None;
     }
     let existing = std::env::var("PATH").unwrap_or_default();
-Some(format!("{};{}", shared.display(), existing))
+    Some(format!("{};{}", shared.display(), existing))
 }
 
 /// Извлечение ВСЕГО содержимого архива в dest_dir (с подпапками, например backends/)
 fn extract_all<L: Fn(String)>(zip_path: &Path, dest_dir: &Path, on_log: &L) -> Result<u32, String> {
     on_log("📦 Распаковка движка llama.cpp...".to_string());
     let data = fs::read(zip_path).map_err(|e| format!("Ошибка чтения zip: {}", e))?;
-    let mut archive = zip::ZipArchive::new(Cursor::new(data))
-        .map_err(|e| format!("Ошибка чтения zip: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("Ошибка чтения zip: {}", e))?;
 
     let mut count = 0u32;
     for i in 0..archive.len() {
@@ -872,12 +881,18 @@ fn clear_dir(dir: &Path) {
 fn find_server_dir(root: &Path) -> Option<PathBuf> {
     let mut queue: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(cur) = queue.pop() {
-        let Ok(entries) = fs::read_dir(&cur) else { continue };
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 queue.push(path);
-            } else if path.file_name().map(|n| n == "llama-server.exe").unwrap_or(false) {
+            } else if path
+                .file_name()
+                .map(|n| n == "llama-server.exe")
+                .unwrap_or(false)
+            {
                 return Some(cur);
             }
         }
@@ -892,13 +907,20 @@ fn lift_server_files(variant_root: &Path, on_log: &dyn Fn(String)) -> Result<(),
         return Ok(());
     }
     let Some(src) = find_server_dir(variant_root) else {
-        return Err("После распаковки llama-server.exe не найден — архив повреждён или изменил структуру.".to_string());
+        return Err(
+            "После распаковки llama-server.exe не найден — архив повреждён или изменил структуру."
+                .to_string(),
+        );
     };
     if src == variant_root {
         return Ok(());
     }
-    on_log(format!("📁 Архив имел вложенную структуру — поднимаю файлы из {}", src.display()));
-    let entries = fs::read_dir(&src).map_err(|e| format!("Ошибка чтения {}: {}", src.display(), e))?;
+    on_log(format!(
+        "📁 Архив имел вложенную структуру — поднимаю файлы из {}",
+        src.display()
+    ));
+    let entries =
+        fs::read_dir(&src).map_err(|e| format!("Ошибка чтения {}: {}", src.display(), e))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1021,7 +1043,10 @@ async fn install_inner<L: Fn(String) + Send + Sync>(
         // и не копируется в папку варианта. Поэтому второй источник того же
         // семейства (BeeLlama поверх ggml-org) его не перекачивает и не дублирует.
         let shared = cudart_dir(&dir, family).ok_or_else(|| {
-            format!("Неизвестное семейство движка для CUDA-рантайма: {}", actual_variant)
+            format!(
+                "Неизвестное семейство движка для CUDA-рантайма: {}",
+                actual_variant
+            )
         })?;
         let dll = required_cudart_dll(family).unwrap_or_default();
 
@@ -1039,9 +1064,8 @@ async fn install_inner<L: Fn(String) + Send + Sync>(
             })?;
             on_log(format!("⬇️ Дополнение CUDA-рантайма: {}", cudart.0.name));
             let cudart_zip = shared.join("cudart.zip");
-            fs::create_dir_all(&shared).map_err(|e| {
-                format!("Не удалось создать {}: {}", shared.display(), e)
-            })?;
+            fs::create_dir_all(&shared)
+                .map_err(|e| format!("Не удалось создать {}: {}", shared.display(), e))?;
             downloader_core::download(
                 &cudart.0.browser_download_url,
                 &cudart_zip,
@@ -1116,7 +1140,12 @@ fn swap_staging_into_target(
 ) -> Result<(), String> {
     let backup = match target.file_name() {
         Some(name) => target.with_file_name(format!("{}.staging_old", name.to_string_lossy())),
-        None => return Err(format!("Не удалось определить имя папки движка: {}", target.display())),
+        None => {
+            return Err(format!(
+                "Не удалось определить имя папки движка: {}",
+                target.display()
+            ))
+        }
     };
 
     // Хвост прошлой неудачной установки не должен блокировать rename.
@@ -1146,7 +1175,10 @@ fn swap_staging_into_target(
 
     let _ = fs::remove_dir_all(&backup);
     if had_old {
-        on_log("🔁 Старая версия заменена новой без удаления заранее (обновление атомарно)".to_string());
+        on_log(
+            "🔁 Старая версия заменена новой без удаления заранее (обновление атомарно)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1173,13 +1205,21 @@ pub async fn check_update<L: Fn(String)>(
         ));
         Ok(Some(release.tag_name))
     } else {
-        on_log(format!("Бекенд llama.cpp актуален ({}): {}", variant, meta.tag));
+        on_log(format!(
+            "Бекенд llama.cpp актуален ({}): {}",
+            variant, meta.tag
+        ));
         Ok(None)
     }
 }
 
 /// Удаление конкретного варианта бекенда (освобождает ~300-500 МБ)
-pub fn remove<L: Fn(String)>(dir: &Path, source: &str, variant: &str, on_log: &L) -> Result<(), String> {
+pub fn remove<L: Fn(String)>(
+    dir: &Path,
+    source: &str,
+    variant: &str,
+    on_log: &L,
+) -> Result<(), String> {
     let target = variant_dir(dir, source, variant);
     if !target.exists() {
         return Ok(());
@@ -1222,7 +1262,10 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("llama-server.exe"), "new").unwrap();
         swap_staging_into_target(&staging, &target, &|_| {}).unwrap();
-        assert_eq!(fs::read_to_string(target.join("llama-server.exe")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(target.join("llama-server.exe")).unwrap(),
+            "new"
+        );
         assert!(!staging.exists(), "staging переименован в target");
         assert!(!target.with_file_name("b5857.staging_old").exists());
 
@@ -1230,7 +1273,10 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("llama-server.exe"), "newer").unwrap();
         swap_staging_into_target(&staging, &target, &|_| {}).unwrap();
-        assert_eq!(fs::read_to_string(target.join("llama-server.exe")).unwrap(), "newer");
+        assert_eq!(
+            fs::read_to_string(target.join("llama-server.exe")).unwrap(),
+            "newer"
+        );
         assert!(!staging.exists());
         assert!(!target.with_file_name("b5857.staging_old").exists());
 
@@ -1313,18 +1359,22 @@ mod tests {
                 "llama-prism-b10826-c9c34bc-bin-win-vulkan-x64.zip",
             ],
         );
-        let (asset, actual) =
-            find_engine_asset(&release, &prismml(), VARIANT_CUDA13).unwrap();
-        assert_eq!(asset.name, "llama-prism-b10826-c9c34bc-bin-win-cuda-13.3-x64.zip");
+        let (asset, actual) = find_engine_asset(&release, &prismml(), VARIANT_CUDA13).unwrap();
+        assert_eq!(
+            asset.name,
+            "llama-prism-b10826-c9c34bc-bin-win-cuda-13.3-x64.zip"
+        );
         assert_eq!(actual, "cuda-13.3");
 
         let (asset, actual) = find_engine_asset(&release, &prismml(), VARIANT_CPU).unwrap();
         assert_eq!(asset.name, "llama-prism-b10826-c9c34bc-bin-win-cpu-x64.zip");
         assert_eq!(actual, "cpu");
 
-        let (asset, actual) =
-            find_engine_asset(&release, &prismml(), VARIANT_VULKAN).unwrap();
-        assert_eq!(asset.name, "llama-prism-b10826-c9c34bc-bin-win-vulkan-x64.zip");
+        let (asset, actual) = find_engine_asset(&release, &prismml(), VARIANT_VULKAN).unwrap();
+        assert_eq!(
+            asset.name,
+            "llama-prism-b10826-c9c34bc-bin-win-vulkan-x64.zip"
+        );
         assert_eq!(actual, "vulkan");
 
         // cudart PrismML — та же схема, что у ggml-org (cudart-llama-bin-win-…)
@@ -1393,15 +1443,27 @@ mod tests {
             variant_from_asset_name("beellama-v0.4.6-bin-win-cuda-12.4-x64.zip").unwrap(),
             "cuda-12.4"
         );
-        assert_eq!(variant_from_asset_name("llama-b10278-bin-win-cuda-13.3-x64.zip.asc"), None);
+        assert_eq!(
+            variant_from_asset_name("llama-b10278-bin-win-cuda-13.3-x64.zip.asc"),
+            None
+        );
     }
 
     #[test]
     fn family_from_variant() {
         assert_eq!(EngineFamily::from_variant("cpu"), EngineFamily::Cpu);
-        assert_eq!(EngineFamily::from_variant("cuda-12.4"), EngineFamily::Cuda12);
-        assert_eq!(EngineFamily::from_variant("cuda-13.3"), EngineFamily::Cuda13);
-        assert_eq!(EngineFamily::from_variant("cuda-13.7"), EngineFamily::Cuda13);
+        assert_eq!(
+            EngineFamily::from_variant("cuda-12.4"),
+            EngineFamily::Cuda12
+        );
+        assert_eq!(
+            EngineFamily::from_variant("cuda-13.3"),
+            EngineFamily::Cuda13
+        );
+        assert_eq!(
+            EngineFamily::from_variant("cuda-13.7"),
+            EngineFamily::Cuda13
+        );
         assert_eq!(EngineFamily::from_variant("vulkan"), EngineFamily::Vulkan);
         assert_eq!(EngineFamily::from_variant("hip-radeon"), EngineFamily::Hip);
         assert_eq!(EngineFamily::from_variant(""), EngineFamily::Cpu);
@@ -1430,14 +1492,20 @@ mod tests {
     #[test]
     fn variant_labels_and_notes_are_user_friendly() {
         assert_eq!(variant_label("auto"), "Авто (рекомендуется)");
-        assert_eq!(variant_label("hip-radeon"), "HIP / ROCm (AMD RX 6000/7000+)");
+        assert_eq!(
+            variant_label("hip-radeon"),
+            "HIP / ROCm (AMD RX 6000/7000+)"
+        );
         // Подсказка для HIP предупреждает про старые AMD
         assert!(variant_note("hip-radeon").contains("старых AMD"));
         assert!(variant_note("vulkan").contains("Любые видеокарты"));
         // CUDA 13.x — не «только RTX 50xx»: подходит для Turing+ (GTX 16xx, RTX 20xx–50xx)
         // с драйвером 580+. Подпись обязана называть нижнюю границу архитектуры,
         // иначе юзер выберет вариант, который гарантированно упадёт.
-        assert_eq!(variant_label("cuda-13.3"), "CUDA 13.x (NVIDIA, драйвер 580+)");
+        assert_eq!(
+            variant_label("cuda-13.3"),
+            "CUDA 13.x (NVIDIA, драйвер 580+)"
+        );
         assert!(variant_note("cuda-13.3").contains("GTX 16xx"));
         assert!(variant_note("cuda-13.3").contains("RTX 20xx"));
         assert!(variant_note("cuda-13.3").contains("580"));
@@ -1624,8 +1692,7 @@ mod tests {
         assert_eq!(asset.name, "beellama-v0.4.6-cudart-win-cuda-13.3-x64.zip");
         assert_eq!(actual, "cuda-13.3");
         assert_ne!(
-            asset.name,
-            "beellama-v0.4.6-bin-win-cuda-13.3-x64.zip",
+            asset.name, "beellama-v0.4.6-bin-win-cuda-13.3-x64.zip",
             "cudart НИКОГДА не должен быть main-bin ассетом"
         );
     }
@@ -1727,11 +1794,16 @@ mod tests {
 
         // Миграция → backends/ggml-org/cuda-12.4/
         let default_src = sources::default_source_id();
-        assert_eq!(migrate_legacy_layout(&tmp).unwrap().as_deref(), Some("cuda-12.4"));
+        assert_eq!(
+            migrate_legacy_layout(&tmp).unwrap().as_deref(),
+            Some("cuda-12.4")
+        );
         assert!(is_installed(&tmp, &default_src, "cuda-12.4"));
         assert!(!tmp.join("llama-server.exe").exists());
         assert_eq!(
-            installed_meta(&tmp, &default_src, "cuda-12.4").unwrap().variant,
+            installed_meta(&tmp, &default_src, "cuda-12.4")
+                .unwrap()
+                .variant,
             "cuda-12.4"
         );
         assert_eq!(
@@ -1780,7 +1852,10 @@ mod tests {
             fs::write(d.join("llama-server.exe"), "bin").unwrap();
             fs::write(
                 d.join("engine_meta.json"),
-                format!(r#"{{"tag":"t","variant":"cuda-12.4","source":"{}","installed_at":"0"}}"#, src),
+                format!(
+                    r#"{{"tag":"t","variant":"cuda-12.4","source":"{}","installed_at":"0"}}"#,
+                    src
+                ),
             )
             .unwrap();
         }
@@ -1833,7 +1908,8 @@ mod tests {
 
     #[test]
     fn cudart_ready_accepts_shared_dir_legacy_variant_dir_and_skips_non_cuda() {
-        let tmp = std::env::temp_dir().join(format!("kingorch_cudart_ready_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("kingorch_cudart_ready_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let variant = tmp.join("backends/ggml-org/cuda-12.4");
         fs::create_dir_all(&variant).unwrap();
@@ -1849,7 +1925,8 @@ mod tests {
         assert!(cudart_ready(&tmp, EngineFamily::Cuda12, &variant).is_ok());
 
         // Legacy-установка: DLL в папке варианта (до появления _cudart) — тоже ок
-        let tmp2 = std::env::temp_dir().join(format!("kingorch_cudart_legacy_{}", std::process::id()));
+        let tmp2 =
+            std::env::temp_dir().join(format!("kingorch_cudart_legacy_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp2);
         let v2 = tmp2.join("backends/ggml-org/cuda-12.4");
         fs::create_dir_all(&v2).unwrap();
@@ -1956,7 +2033,9 @@ mod tests {
             &["llama-b10621-bin-win-vulkan-x64.zip"],
         )];
         assert_eq!(
-            first_release_with_engine(&releases, &ggml(), VARIANT_VULKAN).unwrap().tag_name,
+            first_release_with_engine(&releases, &ggml(), VARIANT_VULKAN)
+                .unwrap()
+                .tag_name,
             "b10621"
         );
     }
@@ -1965,8 +2044,7 @@ mod tests {
     fn find_engine_asset_resilient_to_renamed_tag() {
         // Если llama.cpp сменит схему имён (тег v9.9.9, минорная версия CUDA 12.4→12.9)
         // — движок всё равно должен найтись по семейству -win-cuda-12.
-        let release =
-            release_with_tag("v9.9.9", &["llama-v9.9.9-bin-win-cuda-12.9-x64.zip"]);
+        let release = release_with_tag("v9.9.9", &["llama-v9.9.9-bin-win-cuda-12.9-x64.zip"]);
         let (asset, actual) = find_engine_asset(&release, &ggml(), VARIANT_CUDA).unwrap();
         assert_eq!(asset.name, "llama-v9.9.9-bin-win-cuda-12.9-x64.zip");
         assert_eq!(actual, "cuda-12.9");

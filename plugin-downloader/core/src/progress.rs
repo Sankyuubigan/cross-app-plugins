@@ -330,7 +330,9 @@ fn kill_pid(pid: u32) {
 
 #[cfg(not(windows))]
 fn kill_pid(pid: u32) {
-    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .output();
 }
 
 #[cfg(test)]
@@ -410,7 +412,10 @@ mod tests {
         assert!(task.is_cancelled());
         assert!(task.check_cancel().is_err());
         assert!(!cancel("dl_несуществующий"));
-        assert!(list_active().iter().any(|v| v["task_id"] == task.id), "живая задача в реестре");
+        assert!(
+            list_active().iter().any(|v| v["task_id"] == task.id),
+            "живая задача в реестре"
+        );
         drop(task);
         assert!(
             list_active().iter().all(|v| v["task_id"] != "cancel"),

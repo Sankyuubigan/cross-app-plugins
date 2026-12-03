@@ -12,7 +12,7 @@ use crate::exit::Exit;
 
 use super::check;
 use super::mcp;
-use code_tools::{AllowWithinRoot, ToolCtx, ToolError, all_code_tools};
+use code_tools::{all_code_tools, AllowWithinRoot, ToolCtx, ToolError};
 
 /// Разбор одной сабкоманды: имя программы + имя тула + аргументы.
 #[derive(Debug, Parser)]
@@ -72,7 +72,9 @@ impl Cli {
     /// Настройки для тестов: пустой корень — операции обязаны честно вернуть
     /// ошибку, а не выдумать результат.
     pub fn for_tests() -> Cli {
-        Cli { root: PathBuf::from(".") }
+        Cli {
+            root: PathBuf::from("."),
+        }
     }
 
     /// Вызвать тул ядра по имени с произвольными JSON-аргументами.
@@ -116,7 +118,9 @@ pub fn run(argv: Vec<String>) -> Exit {
 
     match parsed.command {
         CodeSub::Call(args) => {
-            let cli = Cli { root: root_of(args.root) };
+            let cli = Cli {
+                root: root_of(args.root),
+            };
             // Невалидный JSON обязан быть честной ошибкой ввода, а не молчаливым
             // '{}': потерянный по невнимательности путь не должен выглядеть
             // как пустой успешный вызов.
@@ -131,7 +135,9 @@ pub fn run(argv: Vec<String>) -> Exit {
             finish(result)
         }
         CodeSub::Mcp(args) => {
-            let cli = Cli { root: root_of(args.root) };
+            let cli = Cli {
+                root: root_of(args.root),
+            };
             mcp::serve(cli)
         }
         CodeSub::Check(args) => check::run(args),
@@ -176,7 +182,8 @@ mod tests {
     }
 
     fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("agent_tools_code_{name}_{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("agent_tools_code_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -222,7 +229,9 @@ mod tests {
             CodeSub::Check(args) => {
                 assert_eq!(args.file, "src/a.rs");
                 assert_eq!(
-                    args.root.as_ref().map(|path| path.to_string_lossy().to_string()),
+                    args.root
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().to_string()),
                     Some("D:/projects/demo".to_string())
                 );
             }
@@ -284,15 +293,15 @@ mod tests {
                 }),
             )
             .unwrap_err();
-        assert!(matches!(err, ToolError::Forbidden(_)), "запись вне корня обязана запрещаться: {err}");
+        assert!(
+            matches!(err, ToolError::Forbidden(_)),
+            "запись вне корня обязана запрещаться: {err}"
+        );
     }
 
     #[test]
     fn exit_mapping_usage_is_input_others_internal() {
-        assert_eq!(
-            finish(Err(ToolError::Usage("n".to_string()))),
-            Exit::Input
-        );
+        assert_eq!(finish(Err(ToolError::Usage("n".to_string()))), Exit::Input);
         assert_eq!(
             finish(Err(ToolError::NotFound("n".to_string()))),
             Exit::Internal

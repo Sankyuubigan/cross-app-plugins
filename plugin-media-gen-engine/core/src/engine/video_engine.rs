@@ -83,7 +83,11 @@ impl VideoMode {
 
 /// Режим по заполненным полям + честные отказы на запретные комбинации
 /// (api.md: Ref2VA нельзя комбинировать с init/end; FL2VA требует оба кадра).
-pub fn resolve_mode(init: Option<&str>, end: Option<&str>, refs: &[String]) -> Result<VideoMode, String> {
+pub fn resolve_mode(
+    init: Option<&str>,
+    end: Option<&str>,
+    refs: &[String],
+) -> Result<VideoMode, String> {
     let has_init = init.is_some();
     let has_end = end.is_some();
     let has_refs = !refs.is_empty();
@@ -286,10 +290,7 @@ pub(crate) fn video_lora_spawn_dir(
 ///   сэмплер каталога, discrete, shift не шлётся, без LoRA}.
 /// (Качество-режим final (euler 20) удалён 07.11.26 — блок 2.5 Euler-PRP:
 /// качественный путь = драфт + рефайн, третьего режима нет.)
-pub fn sampling_plan_for_quality(
-    entry: &VideoBundleEntry,
-    bundle_dir: &Path,
-) -> VideoSamplingPlan {
+pub fn sampling_plan_for_quality(entry: &VideoBundleEntry, bundle_dir: &Path) -> VideoSamplingPlan {
     let p = &entry.preset;
     let lora_ready = lora_draft_file(entry)
         .map(|f| bundle_dir.join(&f.filename).exists())
@@ -341,9 +342,8 @@ pub fn file_to_b64(path_or_data_url: &str) -> Result<String, String> {
         let b64 = rest.split_once(',').map(|(_, b)| b).unwrap_or(rest);
         return Ok(b64.to_string());
     }
-    let bytes = std::fs::read(path_or_data_url).map_err(|e| {
-        format!("Не удалось прочитать кадр {}: {}", path_or_data_url, e)
-    })?;
+    let bytes = std::fs::read(path_or_data_url)
+        .map_err(|e| format!("Не удалось прочитать кадр {}: {}", path_or_data_url, e))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }
 
@@ -386,26 +386,38 @@ pub fn build_spawn_args(
     );
     let diffusion_path = bundle_dir.join(&diffusion.filename);
     let need = [
-        ("--diffusion-model", diffusion_path.to_string_lossy().into_owned()),
+        (
+            "--diffusion-model",
+            diffusion_path.to_string_lossy().into_owned(),
+        ),
         (
             "--vae",
             weights
                 .get("vae")
-                .ok_or_else(|| format!("нет файла роли «vae» (spawn видео-бандла «{}»)", entry.name))?
+                .ok_or_else(|| {
+                    format!("нет файла роли «vae» (spawn видео-бандла «{}»)", entry.name)
+                })?
                 .clone(),
         ),
         (
             "--audio-vae",
             weights
                 .get("audio_vae")
-                .ok_or_else(|| format!("нет файла роли «audio_vae» (spawn видео-бандла «{}»)", entry.name))?
+                .ok_or_else(|| {
+                    format!(
+                        "нет файла роли «audio_vae» (spawn видео-бандла «{}»)",
+                        entry.name
+                    )
+                })?
                 .clone(),
         ),
         (
             "--llm",
             weights
                 .get("llm")
-                .ok_or_else(|| format!("нет файла роли «llm» (spawn видео-бандла «{}»)", entry.name))?
+                .ok_or_else(|| {
+                    format!("нет файла роли «llm» (spawn видео-бандла «{}»)", entry.name)
+                })?
                 .clone(),
         ),
     ];
@@ -545,7 +557,10 @@ pub fn build_payload(params: &VideoRequest) -> Result<serde_json::Value, String>
     // работает модельный дефолт, «шлём ноль» невозможно конструктивно.
     let mut sample_params = serde_json::Map::new();
     sample_params.insert("scheduler".to_string(), serde_json::json!(params.scheduler));
-    sample_params.insert("sample_method".to_string(), serde_json::json!(params.sample_method));
+    sample_params.insert(
+        "sample_method".to_string(),
+        serde_json::json!(params.sample_method),
+    );
     sample_params.insert("sample_steps".to_string(), serde_json::json!(params.steps));
     sample_params.insert("eta".to_string(), serde_json::json!(1.0));
     sample_params.insert("shifted_timestep".to_string(), serde_json::json!(0));
@@ -745,7 +760,8 @@ pub fn preflight_video(
             "{}: нужно ≥ {:.1} ГБ на карте, фактически {:.1} ГБ. \
              Возьмите бандл с меньшим квантом (Q3_K для карт ~8 ГБ).",
             preflight::resource_markers::VRAM,
-            need_vram_gb, vram_total_gb
+            need_vram_gb,
+            vram_total_gb
         ));
     }
     if free_ram < need_ram_gb {
@@ -753,7 +769,8 @@ pub fn preflight_video(
             "{}: нужно ≥ {:.1} ГБ свободной, фактически {:.1} ГБ. \
              Закройте другие приложения или возьмите бандл легче.",
             preflight::resource_markers::RAM,
-            need_ram_gb, free_ram
+            need_ram_gb,
+            free_ram
         ));
     }
     if missing_bytes > 0.0 {
@@ -954,17 +971,16 @@ impl VideoEngine {
     {
         let source = "leejet";
         let variant = sdcpp_installer::resolve_variant(variant_pref);
-        let mut server_exe = sdcpp_installer::variant_dir(engine_dir, source, &variant).join("sd-server.exe");
+        let mut server_exe =
+            sdcpp_installer::variant_dir(engine_dir, source, &variant).join("sd-server.exe");
         if !server_exe.exists() {
             let legacy = engine_dir.join("sd-server.exe");
             if legacy.exists() {
                 server_exe = legacy;
             } else {
-                return Err(
-                    "Движок видео не установлен (нет sd-server.exe).\n\
+                return Err("Движок видео не установлен (нет sd-server.exe).\n\
                      Откройте Настройки → «Движок изображений» и нажмите «Установить движок»."
-                        .to_string(),
-                );
+                    .to_string());
             }
         }
         log_cb(format!(
@@ -1091,7 +1107,8 @@ impl VideoEngine {
             if start.elapsed() > VIDEO_HEALTH_TIMEOUT {
                 return Err(
                     "sd-server видео не стал готов за 300 сек — веса H3 не загрузились. \
-                     Диагностика в логе [sd-server-video].".to_string(),
+                     Диагностика в логе [sd-server-video]."
+                        .to_string(),
                 );
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -1123,7 +1140,11 @@ impl VideoEngine {
             params.video_frames,
             params.fps,
             params.ref_images_b64.len(),
-            if params.init_b64.is_some() { ", init_image задан" } else { "" },
+            if params.init_b64.is_some() {
+                ", init_image задан"
+            } else {
+                ""
+            },
         ));
         if !params.ref_audios_b64.is_empty() {
             // Гейт ДО submit: отказ старого движка не должен тратить прогон
@@ -1175,9 +1196,8 @@ impl VideoEngine {
         };
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!("Не удалось создать папку {}: {}", parent.display(), e)
-                })?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
             }
         }
         std::fs::write(&out_path, &bytes)
@@ -1235,14 +1255,16 @@ impl VideoEngine {
                         "Job завершён «completed», но без result-контейнера (аварийный ответ сервера)."
                             .to_string()
                     })?;
-                    let b64 = r
-                        .b64_json
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "result.b64_json пуст — сервер не вернул контейнер.".to_string())?;
+                    let b64 = r.b64_json.filter(|s| !s.is_empty()).ok_or_else(|| {
+                        "result.b64_json пуст — сервер не вернул контейнер.".to_string()
+                    })?;
                     let mime = r.mime_type.unwrap_or_else(|| "video/webm".to_string());
                     let fps = r.fps.unwrap_or(24);
                     let frames = r.frame_count.unwrap_or(0);
-                    log_cb(format!("🎬 job {} готов: {} кадр. (fps {}).", job_id, frames, fps));
+                    log_cb(format!(
+                        "🎬 job {} готов: {} кадр. (fps {}).",
+                        job_id, frames, fps
+                    ));
                     return Ok((b64, mime, fps, frames));
                 }
                 "failed" => {
@@ -1264,7 +1286,10 @@ impl VideoEngine {
             }
             poll_tick += 1;
             if poll_tick % 5 == 0 {
-                log_cb(format!("⏳ Рендер видео… {:.0} сек", start.elapsed().as_secs()));
+                log_cb(format!(
+                    "⏳ Рендер видео… {:.0} сек",
+                    start.elapsed().as_secs()
+                ));
             }
             std::thread::sleep(VIDEO_POLL_INTERVAL);
         }
@@ -1352,13 +1377,14 @@ pub fn resolve_video_dimensions<L: FnMut(String)>(
         return Ok(preset);
     }
     let path = init_path.unwrap_or_default();
-    let frame = crate::engine::ref_size::dimensions_from_path(Path::new(path)).ok_or_else(|| {
-        format!(
-            "Не удалось прочитать размеры первого кадра «{}» (битый файл или формат вне \
+    let frame =
+        crate::engine::ref_size::dimensions_from_path(Path::new(path)).ok_or_else(|| {
+            format!(
+                "Не удалось прочитать размеры первого кадра «{}» (битый файл или формат вне \
              PNG/JPEG/WebP). Размеры canvas не подменяются молча — проверьте файл.",
-            path
-        )
-    })?;
+                path
+            )
+        })?;
     let ar = f64::from(frame.0) / f64::from(frame.1);
     let ((w, h), label) = adaptive_video_canvas(preset, frame);
     let warn = if label == "square" {
@@ -1451,7 +1477,10 @@ where
                     .unwrap_or_else(|| "размер неизвестен".to_string())
             ));
             let b64 = file_to_b64(path)?;
-            log_cb(format!("🖼 первый кадр закодирован: {} симв. b64", b64.len()));
+            log_cb(format!(
+                "🖼 первый кадр закодирован: {} симв. b64",
+                b64.len()
+            ));
             Some(b64)
         }
         None => None,
@@ -1460,8 +1489,8 @@ where
     if !refs.is_empty() {
         log_cb(format!("🖼 mode=ref2va: читаю {} референс(ов)", refs.len()));
         for (i, path) in refs.iter().enumerate() {
-            let b64 = file_to_b64(path)
-                .map_err(|e| format!("референс #{} ({}): {}", i + 1, path, e))?;
+            let b64 =
+                file_to_b64(path).map_err(|e| format!("референс #{} ({}): {}", i + 1, path, e))?;
             log_cb(format!(
                 "🖼 референс #{} закодирован: {} симв. b64",
                 i + 1,
@@ -1543,8 +1572,7 @@ where
 mod tests {
     use super::*;
     use crate::engine::models_catalog::{
-        resolve_placement,
-        BundleFile, VideoPlacement, VideoPreset,
+        resolve_placement, BundleFile, VideoPlacement, VideoPreset,
         {bundle_files_weights, default_video_bundle_entry},
     };
     use std::collections::HashMap;
@@ -1663,10 +1691,7 @@ mod tests {
             !root.join("minimax_h3").join("dmad.safetensors").exists(),
             "файл не выдумывается"
         );
-        assert_eq!(
-            dir.as_deref(),
-            Some(root.join("minimax_h3").as_path())
-        );
+        assert_eq!(dir.as_deref(), Some(root.join("minimax_h3").as_path()));
     }
 
     /// Легаси (lora_base = None): каталог сервера — bundle_dir при наличии
@@ -1688,12 +1713,7 @@ mod tests {
                 .as_deref(),
             Some(bundle_dir.as_path())
         );
-        let bare = synthetic_entry(
-            vec![("diffusion", "d.gguf", Some(1))],
-            None,
-            None,
-            None,
-        );
+        let bare = synthetic_entry(vec![("diffusion", "d.gguf", Some(1))], None, None, None);
         assert!(video_lora_spawn_dir(&bare, &bundle_dir, &root)
             .expect("без lora_draft")
             .is_none());
@@ -1704,7 +1724,8 @@ mod tests {
     /// Файлы роли lora_draft НЕ создаются: это дефолтное состояние продукта
     /// (роль в каталоге, файл ещё не скачан) — draft обязан уходить в fallback.
     fn catalog_bundle_with_files() -> (VideoBundleEntry, PathBuf) {
-        let entry = default_video_bundle_entry().expect("дефолтный видео-бандл обязан существовать");
+        let entry =
+            default_video_bundle_entry().expect("дефолтный видео-бандл обязан существовать");
         let dir = std::env::temp_dir().join(format!("ko_video_engine_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp папка создалась");
         for f in &entry.files {
@@ -1726,8 +1747,14 @@ mod tests {
             resolve_mode(Some("data:image/png;base64,AA"), None, &[]).unwrap(),
             VideoMode::I2Va
         );
-        assert_eq!(resolve_mode(Some("AA"), Some("BB"), &[]).unwrap(), VideoMode::Fl2Va);
-        assert_eq!(resolve_mode(None, None, &[String::from("AA")]).unwrap(), VideoMode::Ref2Va);
+        assert_eq!(
+            resolve_mode(Some("AA"), Some("BB"), &[]).unwrap(),
+            VideoMode::Fl2Va
+        );
+        assert_eq!(
+            resolve_mode(None, None, &[String::from("AA")]).unwrap(),
+            VideoMode::Ref2Va
+        );
         // ref2va + init — запрещено (api.md).
         assert!(resolve_mode(Some("AA"), None, &[String::from("X")]).is_err());
         // end без init — запрещено (FL2VA требует оба).
@@ -1759,8 +1786,14 @@ mod tests {
         ] {
             assert!(j.contains(flag), "не хватает флага {}", flag);
         }
-        assert!(!j.contains("--auto-fit"), "auto-fit доминирован te_disk и удалён из лестницы");
-        assert!(!j.contains("--offload-to-cpu"), "offload не входит в лестницу q4km");
+        assert!(
+            !j.contains("--auto-fit"),
+            "auto-fit доминирован te_disk и удалён из лестницы"
+        );
+        assert!(
+            !j.contains("--offload-to-cpu"),
+            "offload не входит в лестницу q4km"
+        );
         assert!(!j.contains("--fa"), "image-флаг запрещён видео");
         assert!(!j.contains("--diffusion-fa"), "image-флаг запрещён видео");
     }
@@ -1785,27 +1818,52 @@ mod tests {
         build_spawn_args(&offload, &dir, &weights, 19900, Some(100.0), "t2va")
             .expect("offload-политика валидна");
         // 2) явная params-политика валидна (disk-стриминг, бенч 29.10.26).
-        let params = edit_flags(&entry, "--params-backend te=disk,diffusion=cpu,vae=disk --rng cpu");
+        let params = edit_flags(
+            &entry,
+            "--params-backend te=disk,diffusion=cpu,vae=disk --rng cpu",
+        );
         build_spawn_args(&params, &dir, &weights, 19900, Some(100.0), "t2va")
             .expect("params-политика (disk) валидна");
         // 3) auto-fit без max-vram — отказ (бюджет VRAM обязан быть явным).
         let no_budget = edit_flags(&entry, "--auto-fit on --rng cpu");
-        let err = build_spawn_args(&no_budget, &dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
-        assert!(err.contains("--max-vram"), "отказ называет --max-vram: {}", err);
+        let err =
+            build_spawn_args(&no_budget, &dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
+        assert!(
+            err.contains("--max-vram"),
+            "отказ называет --max-vram: {}",
+            err
+        );
         // 4) смесь offload + auto-fit — отказ (params-backend отключает auto-fit).
-        let mixed = edit_flags(&entry, "--offload-to-cpu --auto-fit on --max-vram -1 --rng cpu");
+        let mixed = edit_flags(
+            &entry,
+            "--offload-to-cpu --auto-fit on --max-vram -1 --rng cpu",
+        );
         let err = build_spawn_args(&mixed, &dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
-        assert!(err.contains("смешивает"), "отказ про смесь политик: {}", err);
+        assert!(
+            err.contains("смешивает"),
+            "отказ про смесь политик: {}",
+            err
+        );
         // 5) смесь params + auto-fit — отказ по той же причине.
-        let mixed2 = edit_flags(&entry, "--params-backend te=disk --auto-fit on --max-vram -1 --rng cpu");
-        let err = build_spawn_args(&mixed2, &dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
-        assert!(err.contains("смешивает"), "отказ про смесь params+autofit: {}", err);
+        let mixed2 = edit_flags(
+            &entry,
+            "--params-backend te=disk --auto-fit on --max-vram -1 --rng cpu",
+        );
+        let err =
+            build_spawn_args(&mixed2, &dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
+        assert!(
+            err.contains("смешивает"),
+            "отказ про смесь params+autofit: {}",
+            err
+        );
         // 6) ни одной политики — отказ (веса H3 не размещаются сами), отказ
         // называет ВСЕ три канона.
         let none = edit_flags(&entry, "--rng cpu");
         let err = build_spawn_args(&none, &dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
         assert!(
-            err.contains("--offload-to-cpu") && err.contains("--auto-fit") && err.contains("--params-backend"),
+            err.contains("--offload-to-cpu")
+                && err.contains("--auto-fit")
+                && err.contains("--params-backend"),
             "отказ называет три политики: {}",
             err
         );
@@ -1841,26 +1899,37 @@ mod tests {
         let weights = bundle_files_weights(&dir, &e.files);
 
         // 32 ГБ машина: влезают все три → самый требовательный (autofit).
-        let args = build_spawn_args(&e, &dir, &weights, 19900, Some(29.0), "t2va").expect("args собраны");
+        let args =
+            build_spawn_args(&e, &dir, &weights, 19900, Some(29.0), "t2va").expect("args собраны");
         assert!(args.join(" ").contains("--auto-fit"), "выбран autofit");
         // Средняя машина: autofit не влез → te_disk.
-        let args = build_spawn_args(&e, &dir, &weights, 19900, Some(17.0), "t2va").expect("args собраны");
+        let args =
+            build_spawn_args(&e, &dir, &weights, 19900, Some(17.0), "t2va").expect("args собраны");
         let j = args.join(" ");
-        assert!(j.contains("--params-backend") && j.contains("diffusion=cpu"), "выбран te_disk: {}", j);
+        assert!(
+            j.contains("--params-backend") && j.contains("diffusion=cpu"),
+            "выбран te_disk: {}",
+            j
+        );
         assert!(!j.contains("--auto-fit"), "autofit не выбран");
         // Мало ОЗУ: только all_disk влезает.
-        let args = build_spawn_args(&e, &dir, &weights, 19900, Some(9.5), "t2va").expect("args собраны");
-        assert!(
-            args.join(" ").contains("diffusion=disk"),
-            "выбран all_disk"
-        );
+        let args =
+            build_spawn_args(&e, &dir, &weights, 19900, Some(9.5), "t2va").expect("args собраны");
+        assert!(args.join(" ").contains("diffusion=disk"), "выбран all_disk");
         // Не влез никто → отказ с маркером RAM и порогом самого лёгкого.
         let err = build_spawn_args(&e, &dir, &weights, 19900, Some(3.0), "t2va").unwrap_err();
-        assert!(err.starts_with(preflight::resource_markers::RAM), "маркер RAM: {}", err);
+        assert!(
+            err.starts_with(preflight::resource_markers::RAM),
+            "маркер RAM: {}",
+            err
+        );
         assert!(err.contains("9.0"), "порог самого лёгкого (9.0): {}", err);
         // Фактов ОЗУ нет (None) → консервативно самый лёгкий (all_disk).
         let args = build_spawn_args(&e, &dir, &weights, 19900, None, "t2va").expect("args собраны");
-        assert!(args.join(" ").contains("diffusion=disk"), "None → самый лёгкий");
+        assert!(
+            args.join(" ").contains("diffusion=disk"),
+            "None → самый лёгкий"
+        );
         // resolve_placement напрямую: None → самый лёгкий, не ошибка.
         assert_eq!(resolve_placement(&e, None).unwrap().policy, "all_disk");
         assert_eq!(resolve_placement(&e, Some(29.0)).unwrap().policy, "autofit");
@@ -1875,12 +1944,7 @@ mod tests {
         let err = build_spawn_args(&entry, &dir, &empty, 19900, Some(100.0), "t2va").unwrap_err();
         assert!(err.contains("vae"), "отказ называет роль: {}", err);
         // 2) пустые spawn_flags → дефект каталога, честный отказ.
-        let mut noflag = synthetic_entry(
-            vec![("diffusion", "w.gguf", Some(1))],
-            None,
-            None,
-            None,
-        );
+        let mut noflag = synthetic_entry(vec![("diffusion", "w.gguf", Some(1))], None, None, None);
         noflag.name = "noflag".to_string();
         std::fs::write(dir.join("w.gguf"), b"weights").expect("стаб diffusion-файла");
         let w = bundle_files_weights(&dir, &entry.files);
@@ -1894,7 +1958,8 @@ mod tests {
         let (entry, _) = catalog_bundle_with_files();
         let ghost_dir = std::env::temp_dir().join("ko_video_engine_ghost_missing_dir");
         let weights = bundle_files_weights(&ghost_dir, &entry.files);
-        let err = build_spawn_args(&entry, &ghost_dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
+        let err =
+            build_spawn_args(&entry, &ghost_dir, &weights, 19900, Some(100.0), "t2va").unwrap_err();
         assert!(
             err.contains("Файл видео-бандла не найден"),
             "отказ называет путь: {}",
@@ -1920,24 +1985,41 @@ mod tests {
             None,
         );
         entry.name = "uni-stub".to_string();
-        entry.modes = vec!["t2va".to_string(), "i2va".to_string(), "fl2va".to_string(), "ref2va".to_string()];
-        entry.files.insert(0, BundleFile {
-            role: "diffusion".to_string(),
-            filename: "fl2va.gguf".to_string(),
-            download_url: String::new(),
-            size_bytes: Some(1),
-            modes: vec!["t2va".to_string(), "i2va".to_string(), "fl2va".to_string()],
-            is_default: true,
-        });
-        entry.files.insert(1, BundleFile {
-            role: "diffusion".to_string(),
-            filename: "ref2va.gguf".to_string(),
-            download_url: String::new(),
-            size_bytes: Some(1),
-            modes: vec!["t2va".to_string(), "ref2va".to_string()],
-            is_default: false,
-        });
-        for name in ["fl2va.gguf", "ref2va.gguf", "v.safetensors", "av.safetensors", "te.gguf"] {
+        entry.modes = vec![
+            "t2va".to_string(),
+            "i2va".to_string(),
+            "fl2va".to_string(),
+            "ref2va".to_string(),
+        ];
+        entry.files.insert(
+            0,
+            BundleFile {
+                role: "diffusion".to_string(),
+                filename: "fl2va.gguf".to_string(),
+                download_url: String::new(),
+                size_bytes: Some(1),
+                modes: vec!["t2va".to_string(), "i2va".to_string(), "fl2va".to_string()],
+                is_default: true,
+            },
+        );
+        entry.files.insert(
+            1,
+            BundleFile {
+                role: "diffusion".to_string(),
+                filename: "ref2va.gguf".to_string(),
+                download_url: String::new(),
+                size_bytes: Some(1),
+                modes: vec!["t2va".to_string(), "ref2va".to_string()],
+                is_default: false,
+            },
+        );
+        for name in [
+            "fl2va.gguf",
+            "ref2va.gguf",
+            "v.safetensors",
+            "av.safetensors",
+            "te.gguf",
+        ] {
             std::fs::write(dir.join(name), b"weights").expect("стаб-файл создан");
         }
         let weights = bundle_files_weights(&dir, &entry.files);
@@ -1947,16 +2029,25 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {}", mode, e))
         };
         let after = |args: &[String]| {
-            let i = args.iter().position(|a| a == "--diffusion-model").expect("флаг есть");
+            let i = args
+                .iter()
+                .position(|a| a == "--diffusion-model")
+                .expect("флаг есть");
             args[i + 1].clone()
         };
         // t2va умеют оба файла → детерминированно is_default (fl2va-файл).
-        assert!(after(&args_for("t2va")).ends_with("fl2va.gguf"), "t2va → default");
+        assert!(
+            after(&args_for("t2va")).ends_with("fl2va.gguf"),
+            "t2va → default"
+        );
         // i2va/fl2va — только fl2va-файл.
         assert!(after(&args_for("i2va")).ends_with("fl2va.gguf"));
         assert!(after(&args_for("fl2va")).ends_with("fl2va.gguf"));
         // ref2va — второй файл.
-        assert!(after(&args_for("ref2va")).ends_with("ref2va.gguf"), "ref2va → ref2va-файл");
+        assert!(
+            after(&args_for("ref2va")).ends_with("ref2va.gguf"),
+            "ref2va → ref2va-файл"
+        );
     }
 
     #[test]
@@ -2084,8 +2175,7 @@ mod tests {
         assert_eq!(lora_arr.len(), 1, "одна turbo-лора");
         let lora0 = &lora_arr[0];
         assert_eq!(
-            lora0["path"],
-            "dmad_minimax_h3_4step_full_critic.safetensors",
+            lora0["path"], "dmad_minimax_h3_4step_full_critic.safetensors",
             "путь turbo-лоры каталога"
         );
         assert_eq!(lora0["is_high_noise"], false);
@@ -2125,7 +2215,9 @@ mod tests {
             lora: vec![],
         };
         let body = build_payload(&p).expect("payload собран");
-        let sp = body["sample_params"].as_object().expect("sample_params — объект");
+        let sp = body["sample_params"]
+            .as_object()
+            .expect("sample_params — объект");
         assert!(
             !sp.contains_key("flow_shift"),
             "ключ flow_shift при None обязан отсутствовать (0.0 = CUDA crash у H3), got: {:?}",
@@ -2163,7 +2255,8 @@ mod tests {
         let fl2va = build_payload(&base(Some("AA"), Some("BB"), vec![])).expect("fl2va");
         assert_eq!(fl2va["init_image"], "AA");
         assert_eq!(fl2va["end_image"], "BB");
-        let ref2va = build_payload(&base(None, None, vec!["R1".into(), "R2".into()])).expect("ref2va");
+        let ref2va =
+            build_payload(&base(None, None, vec!["R1".into(), "R2".into()])).expect("ref2va");
         assert_eq!(ref2va["ref_images"], serde_json::json!(["R1", "R2"]));
         assert_eq!(ref2va["init_image"], serde_json::Value::Null);
         // Запретные комбинации → честный отказ, а не payload.
@@ -2203,13 +2296,21 @@ mod tests {
         assert_eq!(with_max["ref_image_args"], "ref_image_size=max");
         let plain_refs = build_payload(&base(vec!["R".into()], false)).expect("ref2va");
         assert!(
-            plain_refs.as_object().unwrap().get("ref_image_args").is_none(),
+            plain_refs
+                .as_object()
+                .unwrap()
+                .get("ref_image_args")
+                .is_none(),
             "без флага ключ ref_image_args отсутствует: {:?}",
             plain_refs.get("ref_image_args")
         );
         let t2va_max = build_payload(&base(vec![], true)).expect("t2va");
         assert!(
-            t2va_max.as_object().unwrap().get("ref_image_args").is_none(),
+            t2va_max
+                .as_object()
+                .unwrap()
+                .get("ref_image_args")
+                .is_none(),
             "флаг без референсов ключ не ставит"
         );
     }
@@ -2315,7 +2416,12 @@ mod tests {
         // порога 16000 ГБ — отказ вернёт «RAM», а не успех.
         let dir = std::env::temp_dir().join("ko_video_engine_pf_ram");
         std::fs::create_dir_all(&dir).unwrap();
-        let e = synthetic_entry(vec![("diffusion", "w.gguf", Some(1))], Some("--offload-to-cpu"), None, Some(16000.0));
+        let e = synthetic_entry(
+            vec![("diffusion", "w.gguf", Some(1))],
+            Some("--offload-to-cpu"),
+            None,
+            Some(16000.0),
+        );
         let err = preflight_video(&e, &dir, Some(4.0)).unwrap_err();
         // Канон маркера — SSOT preflight::resource_markers (инцидент 27.10.26:
         // «Не хватает RAM» не совпал с детектором хоста → слепые ретраи).
@@ -2331,7 +2437,8 @@ mod tests {
     fn preflight_rejects_on_disk_threshold() {
         // Свежая temp-папка: файл бандла отсутствует → докачке нужен весь
         // размер; u64::MAX не бывает свободным → честный отказ «места на диске».
-        let dir = std::env::temp_dir().join(format!("ko_video_engine_pf_disk_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ko_video_engine_pf_disk_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let e = synthetic_entry(
             vec![("diffusion", "huge.gguf", Some(u64::MAX))],
@@ -2360,7 +2467,11 @@ mod tests {
             12.0,
             8.0
         );
-        assert!(msg.starts_with("Недостаточно VRAM: нужно ≥ 12.0"), "{}", msg);
+        assert!(
+            msg.starts_with("Недостаточно VRAM: нужно ≥ 12.0"),
+            "{}",
+            msg
+        );
     }
 
     /// file_to_b64 (SSOT чтения кадра): путь → raw base64 (контракт api.md —
@@ -2386,7 +2497,10 @@ mod tests {
             .decode(&b64)
             .expect("b64 декодируется");
         assert_eq!(decoded, png, "roundtrip байт сохранён");
-        assert!(!b64.starts_with("data:"), "отдаётся raw base64, не data URL");
+        assert!(
+            !b64.starts_with("data:"),
+            "отдаётся raw base64, не data URL"
+        );
         // Data URL → b64-часть.
         let from_url = file_to_b64(&format!("data:image/png;base64,{}", b64)).unwrap();
         assert_eq!(from_url, b64);
@@ -2432,7 +2546,10 @@ mod tests {
         // ref2va-ветка: список референсов с битым вторым файлом → ошибка
         // называет номер и путь; init+refs одновременно — отказ до чтения.
         let refs = vec![
-            ghost.with_file_name("no_such_frame.png").to_string_lossy().into_owned(),
+            ghost
+                .with_file_name("no_such_frame.png")
+                .to_string_lossy()
+                .into_owned(),
             ghost.to_string_lossy().into_owned(),
         ];
         let err2 = generate_video_simple(
@@ -2538,12 +2655,16 @@ mod tests {
         let mut logs = Vec::new();
         // Даже с путём кадра: t2va/ref2va не адаптируются.
         for mode in ["t2va", "ref2va"] {
-            let (w, h) = resolve_video_dimensions((864, 480), mode, Some("/ghost/frame.png"), None, |m| logs.push(m))
+            let (w, h) =
+                resolve_video_dimensions((864, 480), mode, Some("/ghost/frame.png"), None, |m| {
+                    logs.push(m)
+                })
                 .expect("пресет без изменений");
             assert_eq!((w, h), (864, 480), "mode={mode}");
         }
         // i2va без пути кадра → пресет.
-        let (w, h) = resolve_video_dimensions((864, 480), "i2va", None, None, |_| {}).expect("пресет");
+        let (w, h) =
+            resolve_video_dimensions((864, 480), "i2va", None, None, |_| {}).expect("пресет");
         assert_eq!((w, h), (864, 480));
         // Ни один passthrough-случай не логирует адаптацию.
         assert!(logs.is_empty(), "без адаптации логов нет: {:?}", logs);
@@ -2551,8 +2672,14 @@ mod tests {
 
     #[test]
     fn resolve_dimensions_user_size_wins_over_everything() {
-        let (w, h) = resolve_video_dimensions((864, 480), "i2va", Some("/ghost/frame.png"), Some((512, 320)), |_| {})
-            .expect("явная пара выигрывает");
+        let (w, h) = resolve_video_dimensions(
+            (864, 480),
+            "i2va",
+            Some("/ghost/frame.png"),
+            Some((512, 320)),
+            |_| {},
+        )
+        .expect("явная пара выигрывает");
         assert_eq!((w, h), (512, 320));
     }
 
@@ -2563,16 +2690,16 @@ mod tests {
         let frame = dir.join("portrait.png");
         std::fs::write(&frame, png_bytes(600, 900)).expect("кадр записан");
         let mut logs = Vec::new();
-        let (w, h) = resolve_video_dimensions(
-            (864, 480),
-            "i2va",
-            frame.to_str(),
-            None,
-            |m| logs.push(m),
-        )
-        .expect("резолв по файлу");
+        let (w, h) =
+            resolve_video_dimensions((864, 480), "i2va", frame.to_str(), None, |m| logs.push(m))
+                .expect("резолв по файлу");
         assert_eq!((w, h), (480, 864), "портретный кадр → свап пресета");
-        assert!(logs.iter().any(|l| l.contains("portrait") && l.contains("600x900")), "лог адаптации: {:?}", logs);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("portrait") && l.contains("600x900")),
+            "лог адаптации: {:?}",
+            logs
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2583,17 +2710,13 @@ mod tests {
         let frame = dir.join("square.png");
         std::fs::write(&frame, png_bytes(1000, 1000)).expect("кадр записан");
         let mut logs = Vec::new();
-        let (w, h) = resolve_video_dimensions(
-            (864, 480),
-            "i2va",
-            frame.to_str(),
-            None,
-            |m| logs.push(m),
-        )
-        .expect("квадрат → пресет");
+        let (w, h) =
+            resolve_video_dimensions((864, 480), "i2va", frame.to_str(), None, |m| logs.push(m))
+                .expect("квадрат → пресет");
         assert_eq!((w, h), (864, 480), "квадратный кадр — пресет без свапа");
         assert!(
-            logs.iter().any(|l| l.contains("square") && l.contains("адаптивной пары пока нет")),
+            logs.iter()
+                .any(|l| l.contains("square") && l.contains("адаптивной пары пока нет")),
             "warn-лог квадрата: {:?}",
             logs
         );

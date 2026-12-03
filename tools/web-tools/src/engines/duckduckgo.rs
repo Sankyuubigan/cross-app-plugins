@@ -26,12 +26,17 @@ pub(super) fn ddg_normalize_url(raw: &str) -> String {
     if host == "duckduckgo.com" && u.path().starts_with("/l/") {
         // searchParams.get возвращает значение уже декодированным; TS разъюэзит
         // его ВТОРОЙ раз (в uddg лежит double-encoded URL).
-        let uddg = u.query_pairs().find(|(k, _)| k == "uddg").map(|(_, v)| v.into_owned());
+        let uddg = u
+            .query_pairs()
+            .find(|(k, _)| k == "uddg")
+            .map(|(_, v)| v.into_owned());
         if let Some(first_decode) = uddg {
             // TS: decodeURIComponent бросает → catch в try/конструкции → url остаётся
             // как есть; но если повторная normalize дала пусто — TS присваивает
             // url='' и возвращает '' (исходный url теряется).
-            if let Ok(second_decode) = percent_encoding::percent_decode_str(&first_decode).decode_utf8() {
+            if let Ok(second_decode) =
+                percent_encoding::percent_decode_str(&first_decode).decode_utf8()
+            {
                 return http::normalize_http_url(&second_decode, Some("https://duckduckgo.com/"))
                     .unwrap_or_default();
             }
@@ -58,14 +63,33 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
                     // AbstractText — «краткий ответ» целиком.
                     if let Some(text) = json.get("AbstractText").and_then(|v| v.as_str()) {
                         if !text.is_empty() {
-                            let title = json.get("Heading").and_then(|v| v.as_str()).unwrap_or("Краткий ответ").to_string();
-                            let url = json.get("AbstractURL").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                            all.push(SearchResult { title, url, snippet: text.to_string(), source: String::new() });
+                            let title = json
+                                .get("Heading")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Краткий ответ")
+                                .to_string();
+                            let url = json
+                                .get("AbstractURL")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            all.push(SearchResult {
+                                title,
+                                url,
+                                snippet: text.to_string(),
+                                source: String::new(),
+                            });
                         }
                     }
-                    let topics = json.get("RelatedTopics").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let topics = json
+                        .get("RelatedTopics")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
                     for topic in topics {
-                        if let Some(nested) = topic.get("Topics").and_then(|v| v.as_array()).cloned() {
+                        if let Some(nested) =
+                            topic.get("Topics").and_then(|v| v.as_array()).cloned()
+                        {
                             for t in nested {
                                 push_topic(&mut all, &t);
                             }
@@ -87,7 +111,10 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
                 method: Some("POST".into()),
                 body: Some(body.clone()),
                 headers: vec![
-                    ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+                    (
+                        "Content-Type".into(),
+                        "application/x-www-form-urlencoded".into(),
+                    ),
                     ("Referer".into(), "https://html.duckduckgo.com/".into()),
                 ],
                 timeout_ms: Some(6000),
@@ -110,7 +137,9 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
                         )
                         .expect("константная регулярка");
                         for block in http::parse_blocks_by_class(&res.text, "result") {
-                            let Some(a) = link_re.captures(&block) else { continue };
+                            let Some(a) = link_re.captures(&block) else {
+                                continue;
+                            };
                             let url = ddg_normalize_url(&a[1]);
                             let title = http::strip_tags(&a[2]);
                             if url.is_empty() || title.is_empty() {
@@ -120,7 +149,12 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
                                 .captures(&block)
                                 .map(|s| http::strip_tags(&s[1]))
                                 .unwrap_or_default();
-                            all.push(SearchResult { title, url, snippet, source: String::new() });
+                            all.push(SearchResult {
+                                title,
+                                url,
+                                snippet,
+                                source: String::new(),
+                            });
                         }
                         if all.len() >= 3 {
                             break;
@@ -140,7 +174,10 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
             method: Some("POST".into()),
             body: Some(body),
             headers: vec![
-                ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+                (
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
                 ("Referer".into(), "https://lite.duckduckgo.com/".into()),
             ],
             timeout_ms: Some(6000),
@@ -185,7 +222,12 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
                             .captures(after)
                             .map(|s| http::strip_tags(&s[1]))
                             .unwrap_or_default();
-                        all.push(SearchResult { title, url, snippet, source: String::new() });
+                        all.push(SearchResult {
+                            title,
+                            url,
+                            snippet,
+                            source: String::new(),
+                        });
                     }
                 }
             }
@@ -205,8 +247,16 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
 
 fn push_topic(all: &mut Vec<SearchResult>, t: &serde_json::Value) {
     // Порт pushTopic: FirstURL | Url → ddgNormalizeUrl, Text | Result → text.
-    let raw_url = t.get("FirstURL").or_else(|| t.get("Url")).and_then(|v| v.as_str()).unwrap_or_default();
-    let raw_text = t.get("Text").or_else(|| t.get("Result")).and_then(|v| v.as_str()).unwrap_or_default();
+    let raw_url = t
+        .get("FirstURL")
+        .or_else(|| t.get("Url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let raw_text = t
+        .get("Text")
+        .or_else(|| t.get("Result"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let url = ddg_normalize_url(raw_url);
     let text = http::strip_tags(raw_text);
     if url.is_empty() || text.is_empty() {
@@ -214,7 +264,11 @@ fn push_topic(all: &mut Vec<SearchResult>, t: &serde_json::Value) {
     }
     // title: Text (до 120 символов), иначе URL; snippet — до 400.
     let chars = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-    let title = if raw_text.is_empty() { chars(&url, 120) } else { chars(raw_text, 120) };
+    let title = if raw_text.is_empty() {
+        chars(&url, 120)
+    } else {
+        chars(raw_text, 120)
+    };
     all.push(SearchResult {
         title,
         url,
@@ -248,7 +302,7 @@ mod tests {
        </div>
        "##;
 
-const FIXTURE_LITE: &str = r##"
+    const FIXTURE_LITE: &str = r##"
 <tr><td><a class='result-link' href="https://one.test/a">First</a></td></tr>
 <tr><td class='result-snippet'>first snippet</td></tr>
 <tr><td><a href="https://two.test/b" class='result-link'>Second</a></td></tr>
@@ -256,16 +310,31 @@ const FIXTURE_LITE: &str = r##"
 "##;
 
     fn parse_html_fixture(html: &str) -> Vec<SearchResult> {
-        let link_re = Regex::new(r#"(?i)class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).unwrap();
-        let snip_re = Regex::new(r#"(?i)class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</a>"#).unwrap();
+        let link_re =
+            Regex::new(r#"(?i)class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#)
+                .unwrap();
+        let snip_re =
+            Regex::new(r#"(?i)class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</a>"#).unwrap();
         let mut out = Vec::new();
         for block in http::parse_blocks_by_class(html, "result") {
-            let Some(a) = link_re.captures(&block) else { continue };
+            let Some(a) = link_re.captures(&block) else {
+                continue;
+            };
             let url = ddg_normalize_url(&a[1]);
             let title = http::strip_tags(&a[2]);
-            if url.is_empty() || title.is_empty() { continue; }
-            let snippet = snip_re.captures(&block).map(|s| http::strip_tags(&s[1])).unwrap_or_default();
-            out.push(SearchResult { title, url, snippet, source: String::new() });
+            if url.is_empty() || title.is_empty() {
+                continue;
+            }
+            let snippet = snip_re
+                .captures(&block)
+                .map(|s| http::strip_tags(&s[1]))
+                .unwrap_or_default();
+            out.push(SearchResult {
+                title,
+                url,
+                snippet,
+                source: String::new(),
+            });
         }
         out
     }
@@ -295,19 +364,26 @@ const FIXTURE_LITE: &str = r##"
         let link_re = Regex::new(concat!(
             r#"(?i)<a[^>]+class='result-link'[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#,
             r#"|<a[^>]+href="([^"]+)"[^>]+class='result-link'[^>]*>([\s\S]*?)</a>"#
-        )).unwrap();
+        ))
+        .unwrap();
         let snip_re = Regex::new(r#"(?i)<td class='result-snippet'>([\s\S]*?)</td>"#).unwrap();
         let mut out = Vec::new();
         for caps in link_re.captures_iter(FIXTURE_LITE) {
             let (u, t) = match (caps.get(1), caps.get(2)) {
                 (Some(u), Some(t)) => (u.as_str(), t.as_str()),
-                _ => (caps.get(3).map(|m| m.as_str()).unwrap_or(""), caps.get(4).map(|m| m.as_str()).unwrap_or("")),
+                _ => (
+                    caps.get(3).map(|m| m.as_str()).unwrap_or(""),
+                    caps.get(4).map(|m| m.as_str()).unwrap_or(""),
+                ),
             };
             let after = &FIXTURE_LITE[caps.get(0).unwrap().end()..];
             out.push((
                 ddg_normalize_url(u),
                 http::strip_tags(t),
-                snip_re.captures(after).map(|s| http::strip_tags(&s[1])).unwrap_or_default(),
+                snip_re
+                    .captures(after)
+                    .map(|s| http::strip_tags(&s[1]))
+                    .unwrap_or_default(),
             ));
         }
         assert_eq!(out.len(), 2);
@@ -320,10 +396,13 @@ const FIXTURE_LITE: &str = r##"
     #[test]
     fn topic_push_builds_title_and_snippet() {
         let mut all = Vec::new();
-        push_topic(&mut all, &serde_json::json!({
-            "FirstURL": "https://topic.test/x",
-            "Text": "Тема про <b>rust</b> с деталями"
-        }));
+        push_topic(
+            &mut all,
+            &serde_json::json!({
+                "FirstURL": "https://topic.test/x",
+                "Text": "Тема про <b>rust</b> с деталями"
+            }),
+        );
         assert_eq!(all[0].url, "https://topic.test/x");
         // В TS title берётся из СЫРОГО t.Text (с тегами) — порт поведению 1-в-1.
         assert_eq!(all[0].title, "Тема про <b>rust</b> с деталями");

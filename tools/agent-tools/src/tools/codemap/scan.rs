@@ -52,7 +52,7 @@ use std::fs;
 use std::path::Path;
 
 use super::lang::Lang;
-use super::model::{FileEntry, IgnoredDir, IgnoreReason};
+use super::model::{FileEntry, IgnoreReason, IgnoredDir};
 
 /// Каталоги, которые не содержат исходников проекта.
 const SKIP_DIRS: &[&str] = &[
@@ -132,7 +132,10 @@ fn visit(dir: &Path, root: &Path, ignore: &mut GitIgnore, scan: &mut Scan) -> Re
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                log::warn!("codemap: элемент каталога не прочитан в {}: {e}", dir.display());
+                log::warn!(
+                    "codemap: элемент каталога не прочитан в {}: {e}",
+                    dir.display()
+                );
                 continue;
             }
         };
@@ -157,7 +160,10 @@ fn visit(dir: &Path, root: &Path, ignore: &mut GitIgnore, scan: &mut Scan) -> Re
             // хотя это окружение, и самая частая причина пропуска не называлась
             // бы. Здесь, а не в `skip_reason`: у того нет доступа к `Path`.
             if path.join("pyvenv.cfg").is_file() {
-                scan.ignored.push(IgnoredDir { path: rel, reason: IgnoreReason::Venv });
+                scan.ignored.push(IgnoredDir {
+                    path: rel,
+                    reason: IgnoreReason::Venv,
+                });
                 continue;
             }
             if let Some(reason) = skip_reason(&name, &rel, ignore) {
@@ -217,7 +223,8 @@ fn skip_reason(name: &str, rel: &str, ignore: &GitIgnore) -> Option<IgnoreReason
 /// `Ok(None)` — файл сознательно неиндексируем (слишком большой). Это не
 /// ошибка и не повод для лога: правило размера известно заранее.
 fn describe(rel_path: &str, path: &Path) -> Result<Option<FileEntry>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("не получить свойства {}: {e}", path.display()))?;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("не получить свойства {}: {e}", path.display()))?;
     if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
         return Ok(None);
     }
@@ -458,7 +465,11 @@ mod tests {
 
         let found = walk(&root).expect("обход").files;
         let paths: Vec<&str> = found.iter().map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(paths, vec!["src/main.rs"], "ожидался только исходник, получили {paths:?}");
+        assert_eq!(
+            paths,
+            vec!["src/main.rs"],
+            "ожидался только исходник, получили {paths:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -470,7 +481,11 @@ mod tests {
         write(&root, "src/main.rs", "fn main() {}\n");
         let scan = walk(&root).expect("обход");
         let paths: Vec<&str> = scan.ignored.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(paths, vec!["node_modules"], "каталог обязан попасть в сводку");
+        assert_eq!(
+            paths,
+            vec!["node_modules"],
+            "каталог обязан попасть в сводку"
+        );
         assert_eq!(scan.ignored[0].reason, IgnoreReason::Build);
         let _ = fs::remove_dir_all(&root);
     }
@@ -485,7 +500,9 @@ mod tests {
         write(&root, "src/main.rs", "fn main() {}\n");
         let scan = walk(&root).expect("обход");
         assert!(
-            scan.ignored.iter().any(|d| d.path == "tasks" && d.reason == IgnoreReason::GitIgnore),
+            scan.ignored
+                .iter()
+                .any(|d| d.path == "tasks" && d.reason == IgnoreReason::GitIgnore),
             "каталог из .gitignore обязан быть виден с правильной причиной: {:?}",
             scan.ignored
         );
@@ -498,20 +515,34 @@ mod tests {
     fn python_venv_is_skipped_by_marker_not_by_name() {
         let root = temp_root("venv_marker");
         // Имя намеренно нестандартное — в SKIP_DIRS такого нет.
-        write(&root, "virt_env/pyvenv.cfg", "home = /usr/bin\nversion = 3.12.0\n");
-        write(&root, "virt_env/lib/python3.12/site-packages/pkg/mod.py", "x = 1\n");
+        write(
+            &root,
+            "virt_env/pyvenv.cfg",
+            "home = /usr/bin\nversion = 3.12.0\n",
+        );
+        write(
+            &root,
+            "virt_env/lib/python3.12/site-packages/pkg/mod.py",
+            "x = 1\n",
+        );
         write(&root, "src/main.py", "print('hi')\n");
 
         let scan = walk(&root).expect("обход");
         // Каталог окружения не раскрыт и назван с правильной причиной.
         assert!(
-            scan.ignored.iter().any(|d| d.path == "virt_env" && d.reason == IgnoreReason::Venv),
+            scan.ignored
+                .iter()
+                .any(|d| d.path == "virt_env" && d.reason == IgnoreReason::Venv),
             "venv обязан попасть в сводку с причиной Venv: {:?}",
             scan.ignored
         );
         // Файлы зависимостей внутрь индекса не попали.
         let paths: Vec<&str> = scan.files.iter().map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(paths, vec!["src/main.py"], "ожидался только исходник проекта, получили {paths:?}");
+        assert_eq!(
+            paths,
+            vec!["src/main.py"],
+            "ожидался только исходник проекта, получили {paths:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -544,7 +575,9 @@ mod tests {
         write(&root, "src/app.py", "x = 2\n");
         let scan = walk(&root).expect("обход");
         assert!(
-            scan.ignored.iter().any(|d| d.path == "venv" && d.reason == IgnoreReason::Venv),
+            scan.ignored
+                .iter()
+                .any(|d| d.path == "venv" && d.reason == IgnoreReason::Venv),
             "каталог с маркером обязан иметь причину Venv, а не Build: {:?}",
             scan.ignored
         );
@@ -559,7 +592,9 @@ mod tests {
         write(&root, "venv/lib.py", "x = 1\n");
         let scan = walk(&root).expect("обход");
         assert!(
-            scan.ignored.iter().any(|d| d.path == "venv" && d.reason == IgnoreReason::Build),
+            scan.ignored
+                .iter()
+                .any(|d| d.path == "venv" && d.reason == IgnoreReason::Build),
             "`venv` без маркера пропускается по имени как артефакт: {:?}",
             scan.ignored
         );
@@ -582,12 +617,18 @@ mod tests {
             .map(|f| f.rel_path)
             .collect();
         assert!(paths.contains(&"a.rs".to_string()));
-        assert!(!paths.contains(&"debug.log".to_string()), "*.log обязан исключаться");
+        assert!(
+            !paths.contains(&"debug.log".to_string()),
+            "*.log обязан исключаться"
+        );
         assert!(
             paths.contains(&"keep.log".to_string()),
             "правило с `!` обязано отменять исключение"
         );
-        assert!(!paths.contains(&"build/out.rs".to_string()), "build/ обязан исключаться");
+        assert!(
+            !paths.contains(&"build/out.rs".to_string()),
+            "build/ обязан исключаться"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -661,9 +702,9 @@ mod tests {
     }
 
     /// Обход отдаёт МЕТАДАННЫЕ и ничего больше: размер, язык и дату изменения.
-/// Размерность (строки, токены) проставляет разбор — иначе сверить индекс с
-/// диском было бы нечем, а именно ради этого обход и не читает файлы.
-#[test]
+    /// Размерность (строки, токены) проставляет разбор — иначе сверить индекс с
+    /// диском было бы нечем, а именно ради этого обход и не читает файлы.
+    #[test]
     fn walk_yields_metadata_without_reading_the_file() {
         let root = temp_root("entry");
         write(&root, "a.rs", "fn a() {}\nfn b() {}\n");
@@ -671,9 +712,18 @@ mod tests {
         let entry = found.first().expect("один файл");
         assert_eq!(entry.lang, Lang::Rust);
         assert!(entry.bytes > 0, "размер берётся из метаданных");
-        assert!(entry.mtime_secs > 0, "дата изменения обязана быть известна — по ней сверяется кеш");
-        assert_eq!(entry.lines, 0, "обход не читает файл: строки проставит разбор");
-        assert_eq!(entry.tokens, 0, "обход не читает файл: токены проставит разбор");
+        assert!(
+            entry.mtime_secs > 0,
+            "дата изменения обязана быть известна — по ней сверяется кеш"
+        );
+        assert_eq!(
+            entry.lines, 0,
+            "обход не читает файл: строки проставит разбор"
+        );
+        assert_eq!(
+            entry.tokens, 0,
+            "обход не читает файл: токены проставит разбор"
+        );
         assert!(!entry.parsed, "на обходе файл ещё не разобран");
         let _ = fs::remove_dir_all(&root);
     }
@@ -684,7 +734,12 @@ mod tests {
         write(&root, "z.rs", "fn z() {}\n");
         write(&root, "a.rs", "fn a() {}\n");
         write(&root, "m/b.rs", "fn b() {}\n");
-        let paths: Vec<String> = walk(&root).expect("обход").files.into_iter().map(|f| f.rel_path).collect();
+        let paths: Vec<String> = walk(&root)
+            .expect("обход")
+            .files
+            .into_iter()
+            .map(|f| f.rel_path)
+            .collect();
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted, "обход обязан давать стабильный порядок");
@@ -696,7 +751,12 @@ mod tests {
         let root = temp_root("locks");
         write(&root, "Cargo.lock", "[[package]]\n");
         write(&root, "a.rs", "fn a() {}\n");
-        let paths: Vec<String> = walk(&root).expect("обход").files.into_iter().map(|f| f.rel_path).collect();
+        let paths: Vec<String> = walk(&root)
+            .expect("обход")
+            .files
+            .into_iter()
+            .map(|f| f.rel_path)
+            .collect();
         assert_eq!(paths, vec!["a.rs".to_string()]);
         let _ = fs::remove_dir_all(&root);
     }

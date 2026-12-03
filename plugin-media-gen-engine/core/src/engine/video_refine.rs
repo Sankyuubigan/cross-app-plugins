@@ -273,7 +273,12 @@ pub(crate) fn build_refine_args(
     args.push(refine.denoising_strength.to_string());
     if let Some(up) = learned_upscaler {
         args.push("--hires-upscalers-dir".into());
-        args.push(up.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned());
+        args.push(
+            up.parent()
+                .unwrap_or(Path::new("."))
+                .to_string_lossy()
+                .into_owned(),
+        );
         args.push("--hires-upscaler".into());
         // CLI ждёт стем без расширения.
         args.push(
@@ -414,7 +419,11 @@ where
         plan.sample_method,
         plan.scheduler,
         plan.flow_shift,
-        if plan.lora.is_empty() { "нет" } else { "есть" }
+        if plan.lora.is_empty() {
+            "нет"
+        } else {
+            "есть"
+        }
     ));
     let lora_dir = video_lora_spawn_dir(
         entry,
@@ -491,7 +500,11 @@ where
         refine,
         learned.as_deref(),
     );
-    log_cb(format!("🎬 spawn sd-cli (рефайн): {} {}", cli.display(), args.join(" ")));
+    log_cb(format!(
+        "🎬 spawn sd-cli (рефайн): {} {}",
+        cli.display(),
+        args.join(" ")
+    ));
 
     let mut cmd = std::process::Command::new(&cli);
     cmd.args(&args);
@@ -516,7 +529,11 @@ where
     log_cb(format!("✅ sd-cli (рефайн) запущен (PID {})", child.id()));
     let stderr_tail: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     pipe_log(child.stdout.take(), "sd-cli-refine");
-    pipe_log_with_tail(child.stderr.take(), "sd-cli-refine", Some(stderr_tail.clone()));
+    pipe_log_with_tail(
+        child.stderr.take(),
+        "sd-cli-refine",
+        Some(stderr_tail.clone()),
+    );
 
     let t0 = Instant::now();
     loop {
@@ -564,8 +581,8 @@ where
 
     if !out_path.exists() {
         let tail = drain_stderr_tail(&stderr_tail);
-        let base =
-            "sd-cli отчитался успехом, но файл клипа не создан — смотри лог движка выше.".to_string();
+        let base = "sd-cli отчитался успехом, но файл клипа не создан — смотри лог движка выше."
+            .to_string();
         if tail.is_empty() {
             return Err(base);
         }
@@ -656,10 +673,16 @@ mod tests {
         // Режим и весы.
         assert_eq!(positions(&args, "-M"), vec![0]);
         assert_eq!(value_after(&args, "-M"), Some("vid_gen"));
-        assert_eq!(value_after(&args, "--diffusion-model"), Some("C:/b/diffusion.gguf"));
+        assert_eq!(
+            value_after(&args, "--diffusion-model"),
+            Some("C:/b/diffusion.gguf")
+        );
         assert_eq!(value_after(&args, "--llm"), Some("C:/b/llm.gguf"));
         assert_eq!(value_after(&args, "--vae"), Some("C:/b/vae.safetensors"));
-        assert_eq!(value_after(&args, "--audio-vae"), Some("C:/b/audio_vae.safetensors"));
+        assert_eq!(
+            value_after(&args, "--audio-vae"),
+            Some("C:/b/audio_vae.safetensors")
+        );
         // Placement-флаги каталога — разрезаны по пробелам.
         assert!(args.iter().any(|a| a == "--params-backend"));
         assert_eq!(value_after(&args, "--max-vram"), Some("-2"));
@@ -675,19 +698,28 @@ mod tests {
         assert_eq!(value_after(&args, "-s"), Some("777"));
         // Референсы: по -r на каждый + ref_image_size=max.
         assert_eq!(positions(&args, "-r").len(), 2);
-        assert_eq!(value_after(&args, "--ref-image-args"), Some("ref_image_size=max"));
+        assert_eq!(
+            value_after(&args, "--ref-image-args"),
+            Some("ref_image_size=max")
+        );
         // Голос карточки — файл напрямую (CLI-путь).
         assert_eq!(value_after(&args, "--ref-audio"), Some("C:/card/voice.wav"));
         // Turbo-LoRA каталогом (единственный механизм CLI).
         assert_eq!(value_after(&args, "--lora-model-dir"), Some("C:/vlora"));
         // Промпт — только через файл (UTF-8-квирка позиционного промпта).
-        assert_eq!(value_after(&args, "--prompt-file"), Some("C:/out/refine_prompt.txt"));
+        assert_eq!(
+            value_after(&args, "--prompt-file"),
+            Some("C:/out/refine_prompt.txt")
+        );
         // Hires-цели — ТОЛЬКО из пресета каталога (гейт G5).
         assert!(args.iter().any(|a| a == "--hires"));
         assert_eq!(value_after(&args, "--hires-width"), Some("1152"));
         assert_eq!(value_after(&args, "--hires-height"), Some("640"));
         assert_eq!(value_after(&args, "--hires-steps"), Some("6"));
-        assert_eq!(value_after(&args, "--hires-denoising-strength"), Some("0.4"));
+        assert_eq!(
+            value_after(&args, "--hires-denoising-strength"),
+            Some("0.4")
+        );
         // Learned-апскейлер: каталог + стем БЕЗ расширения.
         assert_eq!(
             value_after(&args, "--hires-upscalers-dir"),
@@ -771,12 +803,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Стем без расширения (канон каталога).
         std::fs::write(dir.join("up.safetensors"), b"x").unwrap();
-        let got = learned_upscaler_file(&dir, Some("up".to_string()).as_ref()).expect("стем → файл");
+        let got =
+            learned_upscaler_file(&dir, Some("up".to_string()).as_ref()).expect("стем → файл");
         assert!(got.ends_with("up.safetensors"), "{}", got.display());
         // Имя с расширением — прямое чтение.
-        let got =
-            learned_upscaler_file(&dir, Some("up.safetensors".to_string()).as_ref())
-                .expect("прямое имя → файл");
+        let got = learned_upscaler_file(&dir, Some("up.safetensors".to_string()).as_ref())
+            .expect("прямое имя → файл");
         assert!(got.ends_with("up.safetensors"));
         // Файла нет → None (не отказ: встроенный апскейлер движка).
         assert!(learned_upscaler_file(&dir, Some("missing".to_string()).as_ref()).is_none());
@@ -789,9 +821,15 @@ mod tests {
     #[test]
     fn voice_forces_builtin_upscaler_only_with_voice() {
         let learned = Path::new("up.safetensors");
-        assert!(voice_forces_builtin_upscaler(Some(learned), &["voice.wav".to_string()]));
+        assert!(voice_forces_builtin_upscaler(
+            Some(learned),
+            &["voice.wav".to_string()]
+        ));
         assert!(!voice_forces_builtin_upscaler(Some(learned), &[]));
-        assert!(!voice_forces_builtin_upscaler(None, &["voice.wav".to_string()]));
+        assert!(!voice_forces_builtin_upscaler(
+            None,
+            &["voice.wav".to_string()]
+        ));
     }
 
     /// Отказ движка с хвостом stderr несёт маркер ENGINE_LOG_REASON и сами

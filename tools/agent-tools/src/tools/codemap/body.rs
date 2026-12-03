@@ -22,8 +22,7 @@ pub fn body(view: &FileView, symbol: &str) -> Result<String, LookupError> {
     }
 
     let defs = view.definitions();
-    let matching: Vec<&&super::tags::Tag> =
-        defs.iter().filter(|tag| tag.name == name).collect();
+    let matching: Vec<&&super::tags::Tag> = defs.iter().filter(|tag| tag.name == name).collect();
 
     if matching.is_empty() {
         return Err(LookupError::Input(format!(
@@ -49,10 +48,7 @@ pub fn body(view: &FileView, symbol: &str) -> Result<String, LookupError> {
         view.rel_path
     ));
     if matching.len() > 1 {
-        let lines: Vec<String> = matching
-            .iter()
-            .map(|tag| tag.line.to_string())
-            .collect();
+        let lines: Vec<String> = matching.iter().map(|tag| tag.line.to_string()).collect();
         out.push_str(&format!(
             "Внимание: символ объявлен {} раз (строки {}); показано первое вхождение.\n",
             matching.len(),
@@ -115,10 +111,7 @@ pub fn beta() -> u32 {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let dir = std::env::temp_dir().join(format!(
-            "codemap_body_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("codemap_body_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("каталог");
         let path = dir.join("sample.rs");
         std::fs::write(&path, source).expect("фикстура");
@@ -162,6 +155,9 @@ pub fn beta() -> u32 {
     #[test]
     fn last_symbol_body_runs_to_the_end_of_file() {
         let text = body(&view(SOURCE), "beta").expect("тело найдено");
-        assert!(text.contains("alpha()"), "тело последнего символа до конца: {text}");
+        assert!(
+            text.contains("alpha()"),
+            "тело последнего символа до конца: {text}"
+        );
     }
 }

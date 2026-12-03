@@ -142,7 +142,10 @@ mod tests {
         assert_eq!(layout.mode(), LayoutMode::Standard);
         assert_eq!(layout.engines_dir(), data_dir.path().join("engines"));
         let artifacts = layout.artifacts_dir(ArtifactKind::Image, "sess_2");
-        assert_eq!(artifacts, data_dir.path().join("image_outputs").join("sess_2"));
+        assert_eq!(
+            artifacts,
+            data_dir.path().join("image_outputs").join("sess_2")
+        );
     }
 
     #[test]
@@ -166,9 +169,6 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let layout = DesktopPathLayout::portable(dir.path().to_path_buf());
         let kind = ArtifactKind::Other("rig_outputs".to_string());
-        assert_eq!(
-            layout.artifacts_root(kind),
-            dir.path().join("rig_outputs")
-        );
+        assert_eq!(layout.artifacts_root(kind), dir.path().join("rig_outputs"));
     }
 }

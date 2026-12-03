@@ -72,8 +72,8 @@ pub mod downloader {
 }
 
 pub mod ytdlp_manager {
-    use std::path::Path;
     use super::YtdlpStatus;
+    use std::path::Path;
 
     pub use ytdlp_core::ytdlp_manager::{
         check_update, default_dir, get_deno_path, get_exe_path, get_ffmpeg_path, get_version,

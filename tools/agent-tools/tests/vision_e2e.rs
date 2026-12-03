@@ -77,7 +77,11 @@ impl Stub {
                                     )
                                 };
                                 requests.lock().expect("reqs").push(cap);
-                                let ctype = if is_health { "application/json" } else { "text/event-stream" };
+                                let ctype = if is_health {
+                                    "application/json"
+                                } else {
+                                    "text/event-stream"
+                                };
                                 let response = format!(
                                     "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                                     body.len()
@@ -255,7 +259,10 @@ fn no_media_is_exit_2_without_request() {
     let run = run_vision(&["--prompt", "что", "--server-url", &stub.base_url]);
     run.assert_code(2);
     std::thread::sleep(Duration::from_millis(150));
-    assert!(stub.requests().is_empty(), "при ошибке ввода запрос не уходит");
+    assert!(
+        stub.requests().is_empty(),
+        "при ошибке ввода запрос не уходит"
+    );
 }
 
 #[test]
@@ -314,7 +321,13 @@ fn empty_model_output_is_exit_3() {
 fn live_image_vlm() {
     let dir = tmp_dir("live");
     let img = make_png(&dir, "live.png", 64, 64);
-    let run = run_vision(&["--prompt", "Опиши изображение", "--image", &img, "--no-think"]);
+    let run = run_vision(&[
+        "--prompt",
+        "Опиши изображение",
+        "--image",
+        &img,
+        "--no-think",
+    ]);
     run.assert_code(0);
 }
 
@@ -367,5 +380,8 @@ fn video_request_sends_multiple_frames() {
     let content = json["messages"][0]["content"].to_string();
     // 4 кадра → 4 вхождения `"image_url":{` (ключа url; `type:image_url` не считаем).
     let count = content.matches("\"image_url\":{").count();
-    assert_eq!(count, 4, "ожидалось 4 image_url (по кадру), получили {count}");
+    assert_eq!(
+        count, 4,
+        "ожидалось 4 image_url (по кадру), получили {count}"
+    );
 }

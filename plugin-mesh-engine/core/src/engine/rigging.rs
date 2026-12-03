@@ -51,10 +51,7 @@ pub fn weights_file_paths(rig_dir: &Path) -> Vec<PathBuf> {
 /// Валидация `--device` (чистая, тестится без fs/сети). None → дефолт `cpu`
 /// (пробная сборка без Vulkan — честный дефолт, а не «auto наугад»).
 pub fn validate_device(device: Option<&str>) -> Result<String, String> {
-    let raw = device
-        .unwrap_or(DEFAULT_DEVICE)
-        .trim()
-        .to_ascii_lowercase();
+    let raw = device.unwrap_or(DEFAULT_DEVICE).trim().to_ascii_lowercase();
     if DEVICES_ALLOWED.contains(&raw.as_str()) {
         Ok(raw)
     } else {
@@ -108,7 +105,10 @@ fn next_rigged_sequence(out_dir: &Path) -> Result<u32, String> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if let Some(rest) = name.strip_prefix("rigged-").and_then(|r| r.strip_suffix(".glb")) {
+        if let Some(rest) = name
+            .strip_prefix("rigged-")
+            .and_then(|r| r.strip_suffix(".glb"))
+        {
             if let Ok(n) = rest.parse::<u32>() {
                 max = max.max(n);
             }

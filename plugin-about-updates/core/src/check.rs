@@ -131,7 +131,10 @@ async fn github_latest(
 
     // 404 = релизов нет вообще: это Graceful Empty, а не ошибка.
     if resp.status().as_u16() == 404 {
-        log::info!("[about-updates] релизов в {} нет — Обновлений пока нет", cfg.repo);
+        log::info!(
+            "[about-updates] релизов в {} нет — Обновлений пока нет",
+            cfg.repo
+        );
         return Ok(None);
     }
     if !resp.status().is_success() {
@@ -153,7 +156,10 @@ async fn github_latest(
         return Ok(None);
     }
     let Some(download_url) = history::setup_asset_url(&rel) else {
-        log::info!("[about-updates] у релиза {} нет ассета -setup.exe — Обновлений пока нет", version);
+        log::info!(
+            "[about-updates] у релиза {} нет ассета -setup.exe — Обновлений пока нет",
+            version
+        );
         return Ok(None);
     };
     if compare_versions(&version, current) != Ordering::Greater {
@@ -170,7 +176,10 @@ async fn github_latest(
 
     Ok(Some(UpdateCandidate {
         version,
-        notes: rel.get("body").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        notes: rel
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         pub_date: rel
             .get("published_at")
             .and_then(|v| v.as_str())
@@ -207,7 +216,11 @@ async fn fetch_sig_asset(
             }
         },
         Ok(resp) => {
-            log::warn!("[about-updates] .sig {} вернул HTTP {}", sig_url, resp.status());
+            log::warn!(
+                "[about-updates] .sig {} вернул HTTP {}",
+                sig_url,
+                resp.status()
+            );
             None
         }
         Err(e) => {
@@ -245,9 +258,13 @@ mod tests {
         assert_eq!(c.signature.as_deref(), Some("sig-text"));
 
         // та же версия → «Обновлений пока нет»
-        assert!(primary_candidate(&parsed, "26.12.0").expect("разбор").is_none());
+        assert!(primary_candidate(&parsed, "26.12.0")
+            .expect("разбор")
+            .is_none());
         // latest.json отстал от локальной версии → тоже нет
-        assert!(primary_candidate(&parsed, "26.13.0").expect("разбор").is_none());
+        assert!(primary_candidate(&parsed, "26.13.0")
+            .expect("разбор")
+            .is_none());
     }
 
     /// Артефакта для текущей платформы нет → Err (нужен фолбэк на GitHub).
@@ -269,7 +286,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let out = rt.block_on(github_latest(&cfg, "26.11.5")).expect("graceful");
+        let out = rt
+            .block_on(github_latest(&cfg, "26.11.5"))
+            .expect("graceful");
         assert!(out.is_none());
     }
 

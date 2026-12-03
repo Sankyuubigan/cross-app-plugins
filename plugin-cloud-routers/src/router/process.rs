@@ -102,7 +102,10 @@ fn console_lossy(bytes: &[u8]) -> String {
 pub fn kill_pid_tree(pid: u32) -> KillReport {
     let mut kill = std::process::Command::new("taskkill");
     kill.args(["/F", "/T", "/PID", &pid.to_string()]);
-    { use std::os::windows::process::CommandExt; kill.creation_flags(0x08000000); }
+    {
+        use std::os::windows::process::CommandExt;
+        kill.creation_flags(0x08000000);
+    }
     match kill.output() {
         Ok(out) => {
             let rep = KillReport {
@@ -120,21 +123,35 @@ pub fn kill_pid_tree(pid: u32) -> KillReport {
             if rep.succeeded {
                 log::info!("taskkill pid {}: успех {}", pid, rep.detail);
             } else {
-                log::warn!("taskkill pid {}: отказ ({}): {}", pid, out.status, rep.detail);
+                log::warn!(
+                    "taskkill pid {}: отказ ({}): {}",
+                    pid,
+                    out.status,
+                    rep.detail
+                );
             }
             rep
         }
         Err(e) => {
             log::warn!("taskkill pid {}: не запустился: {}", pid, e);
-            KillReport { pid, succeeded: false, detail: e.to_string() }
+            KillReport {
+                pid,
+                succeeded: false,
+                detail: e.to_string(),
+            }
         }
     }
 }
 
 #[cfg(not(windows))]
 pub fn kill_pid_tree(pid: u32) -> KillReport {
-    let _ = std::process::Command::new("pkill").args(["-P", &pid.to_string()]).output();
-    match std::process::Command::new("kill").args(["-9", &pid.to_string()]).output() {
+    let _ = std::process::Command::new("pkill")
+        .args(["-P", &pid.to_string()])
+        .output();
+    match std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .output()
+    {
         Ok(out) => {
             let rep = KillReport {
                 pid,
@@ -153,7 +170,11 @@ pub fn kill_pid_tree(pid: u32) -> KillReport {
             }
             rep
         }
-        Err(e) => KillReport { pid, succeeded: false, detail: e.to_string() },
+        Err(e) => KillReport {
+            pid,
+            succeeded: false,
+            detail: e.to_string(),
+        },
     }
 }
 
@@ -191,7 +212,12 @@ pub enum GatewayState {
     ForeignOccupant(u32),
 }
 
-pub fn gateway_state(router_id: RouterId, port: u16, router_dir: &Path, data_dir: &Path) -> GatewayState {
+pub fn gateway_state(
+    router_id: RouterId,
+    port: u16,
+    router_dir: &Path,
+    data_dir: &Path,
+) -> GatewayState {
     if !port_open(port, Duration::from_millis(400)) {
         return GatewayState::NotListening;
     }
@@ -204,7 +230,11 @@ pub fn gateway_state(router_id: RouterId, port: u16, router_dir: &Path, data_dir
 
     if let Some(pid) = listener_pid(port) {
         if pid != 0 {
-            if active_pids()[router_id.index()].lock().unwrap().contains(&pid) {
+            if active_pids()[router_id.index()]
+                .lock()
+                .unwrap()
+                .contains(&pid)
+            {
                 return GatewayState::OursRunning;
             }
             if process_exe_matches(pid, &node_exe(router_dir)) {
@@ -355,14 +385,22 @@ pub fn wait_port_closed(port: u16, timeout: Duration) -> bool {
     false
 }
 
-pub fn start_server(app: &AppHandle, router_id: RouterId, cfg: &RouterConfig) -> Result<u32, String> {
+pub fn start_server(
+    app: &AppHandle,
+    router_id: RouterId,
+    cfg: &RouterConfig,
+) -> Result<u32, String> {
     let port = cfg.port_or_default(router_id);
     let dir = crate::router::config::router_dir(app, router_id);
     let data_dir = router_data_dir(app, router_id);
 
     match gateway_state(router_id, port, &dir, &data_dir) {
         GatewayState::OursRunning => {
-            log::info!("🟢 {} уже запущен на порту {} (наш сервер)", router_id, port);
+            log::info!(
+                "🟢 {} уже запущен на порту {} (наш сервер)",
+                router_id,
+                port
+            );
             if read_server_record(&data_dir).is_none() {
                 if let Some(pid) = listener_pid(port) {
                     write_server_record(&data_dir, pid, port, None);
@@ -392,7 +430,10 @@ pub fn start_server(app: &AppHandle, router_id: RouterId, cfg: &RouterConfig) ->
 
     let node = node_exe(&dir);
     if !node.exists() {
-        return Err(format!("Установите {} (портативный Node.js отсутствует).", router_id));
+        return Err(format!(
+            "Установите {} (портативный Node.js отсутствует).",
+            router_id
+        ));
     }
 
     let dist = crate::router::config::dist_dir(&dir);
@@ -432,8 +473,16 @@ pub fn start_server(app: &AppHandle, router_id: RouterId, cfg: &RouterConfig) ->
         cmd.stderr(std::process::Stdio::null());
     }
 
-    log::info!("🚀 Запуск {}: {} {} (DATA_DIR={})", router_id, node.display(), server.display(), data_dir.display());
-    let child = cmd.spawn().map_err(|e| format!("Не удалось запустить {}: {}", router_id, e))?;
+    log::info!(
+        "🚀 Запуск {}: {} {} (DATA_DIR={})",
+        router_id,
+        node.display(),
+        server.display(),
+        data_dir.display()
+    );
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить {}: {}", router_id, e))?;
     let pid = child.id();
     register_server_pid(router_id, pid);
     write_server_record(&data_dir, pid, port, None);
@@ -629,7 +678,14 @@ pub fn stop_server(
         let alive: Vec<u32> = targets.iter().copied().filter(|p| pid_alive(*p)).collect();
         let rep = reports
             .iter()
-            .map(|r| format!("pid {}: {} ({})", r.pid, if r.succeeded { "ok" } else { "отказ" }, r.detail))
+            .map(|r| {
+                format!(
+                    "pid {}: {} ({})",
+                    r.pid,
+                    if r.succeeded { "ok" } else { "отказ" },
+                    r.detail
+                )
+            })
             .collect::<Vec<_>>()
             .join("; ");
         log::warn!(
@@ -662,7 +718,10 @@ pub fn reconcile_server_state(app: &AppHandle, router_id: RouterId) {
 
     if let Some(rec) = read_server_record(&data_dir) {
         if pid_alive(rec.pid) {
-            log::info!("cloud-routers: обнаружен работающий наш сервер (pid {})", rec.pid);
+            log::info!(
+                "cloud-routers: обнаружен работающий наш сервер (pid {})",
+                rec.pid
+            );
             return;
         } else {
             clear_server_record(&data_dir);
@@ -713,7 +772,11 @@ pub fn kill_node_processes(target: &Path) {
 
 pub fn append_log(dir: &Path, line: &str) {
     let log_path = dir.join("server.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
         let _ = writeln!(f, "{}", line);
     }
 }
@@ -761,7 +824,8 @@ mod port_owner {
             table_class: u32,
             reserved: u32,
         ) -> u32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> HANDLE;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+            -> HANDLE;
         fn QueryFullProcessImageNameW(
             h_process: HANDLE,
             dw_flags: u32,
@@ -804,16 +868,10 @@ mod port_owner {
         if table.num_entries == 0 {
             return None;
         }
-        let rows = unsafe {
-            std::slice::from_raw_parts(
-                table.table.as_ptr(),
-                table.num_entries as usize,
-            )
-        };
+        let rows =
+            unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.num_entries as usize) };
         for row in rows {
-            if row.state == MIB_TCP_STATE_LISTEN
-                && decode_local_port(row.local_port) == port
-            {
+            if row.state == MIB_TCP_STATE_LISTEN && decode_local_port(row.local_port) == port {
                 return Some(row.owning_pid);
             }
         }
@@ -858,9 +916,7 @@ mod tests {
     fn console_lossy_decodes_cp866_taskkill_error_readably() {
         // «Ошибка: Не удалось завершить процесс ... Причина: Отказано в доступе.»
         // «Ошибка: » (О=0x8E, ш=0xE8, и=0xA8, б=0xA1, к=0xAA, а=0xA0)
-        let cp866: &[u8] = &[
-            0x8E, 0xE8, 0xA8, 0xA1, 0xAA, 0xA0, 0x3A, 0x20,
-        ];
+        let cp866: &[u8] = &[0x8E, 0xE8, 0xA8, 0xA1, 0xAA, 0xA0, 0x3A, 0x20];
         let decoded = console_lossy(cp866);
         assert!(decoded.starts_with("Ошибка:"), "получено: {:?}", decoded);
         // На Windows байты всегда трактуются как CP866 (консольная OEM-страница),
@@ -898,7 +954,10 @@ mod tests {
         // неустановимой. Текст не проверяем — он зависит от локали ОС.
         let rep = kill_pid_tree(u32::MAX - 7);
         assert_eq!(rep.pid, u32::MAX - 7);
-        assert!(!rep.succeeded, "kill несуществующего pid обязан вернуть отказ");
+        assert!(
+            !rep.succeeded,
+            "kill несуществующего pid обязан вернуть отказ"
+        );
         assert!(!rep.detail.is_empty(), "у отказа обязана быть причина");
     }
 
@@ -944,10 +1003,20 @@ mod tests {
         let port = free_test_port();
         let err = stop_server(RouterId::NineRouter, &router_dir, port, &data_dir)
             .expect_err("чужой pid убивать нельзя");
-        assert!(err.contains("чужой"), "ошибка обязана называть причину: {}", err);
+        assert!(
+            err.contains("чужой"),
+            "ошибка обязана называть причину: {}",
+            err
+        );
         let rec = crate::router::config::read_server_record(&data_dir).expect("запись цела");
-        assert_eq!(rec.pid, my_pid, "запись о живом процессе обязана пережить отказ");
-        assert!(pid_alive(my_pid), "тестовый процесс обязан быть жив — его не убили");
+        assert_eq!(
+            rec.pid, my_pid,
+            "запись о живом процессе обязана пережить отказ"
+        );
+        assert!(
+            pid_alive(my_pid),
+            "тестовый процесс обязан быть жив — его не убили"
+        );
     }
 
     #[test]

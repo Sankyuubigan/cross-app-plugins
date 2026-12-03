@@ -258,7 +258,10 @@ mod tests {
         assert_eq!(how, AdoptHow::Moved);
         assert!(dest.exists());
         assert_eq!(file_size(&dest), Some(1000));
-        assert!(!legacy.join("shared.gguf").exists(), "файл перенесён, а не скопирован");
+        assert!(
+            !legacy.join("shared.gguf").exists(),
+            "файл перенесён, а не скопирован"
+        );
     }
 
     #[test]
@@ -304,15 +307,16 @@ mod tests {
         write(&dir.join("a.gguf"), 1000);
         write(&dir.join("b.safetensors"), 2000);
 
-        assert!(verify_files(&[("a.gguf", Some(1000)), ("b.safetensors", Some(2000))], &dir).is_ok());
+        assert!(verify_files(
+            &[("a.gguf", Some(1000)), ("b.safetensors", Some(2000))],
+            &dir
+        )
+        .is_ok());
         // Размер не задан в каталоге — проверяется только существование.
         assert!(verify_files(&[("a.gguf", None)], &dir).is_ok());
 
-        let err = verify_files(
-            &[("a.gguf", Some(1000)), ("missing.gguf", Some(1))],
-            &dir,
-        )
-        .unwrap_err();
+        let err =
+            verify_files(&[("a.gguf", Some(1000)), ("missing.gguf", Some(1))], &dir).unwrap_err();
         assert!(err.contains("missing.gguf — файл отсутствует"), "{}", err);
         assert!(err.contains("Докачать файлы"), "{}", err);
 
@@ -358,7 +362,8 @@ mod tests {
         write(&pool.join("gone.gguf"), 100);
         write(&pool.join("stay.gguf"), 200);
 
-        let removed = remove_orphans(&pool, &["gone.gguf".to_string()], &set_of(&["stay.gguf"])).unwrap();
+        let removed =
+            remove_orphans(&pool, &["gone.gguf".to_string()], &set_of(&["stay.gguf"])).unwrap();
         assert_eq!(removed, vec!["gone.gguf".to_string()]);
         assert!(!pool.join("gone.gguf").exists());
         assert!(pool.join("stay.gguf").exists());
@@ -370,13 +375,26 @@ mod tests {
         write(&pool.join("needed.gguf"), 100);
 
         // Имя снова стало нужным каталогу (гонка с обновлением) — отказ.
-        let err = remove_orphans(&pool, &["needed.gguf".to_string()], &set_of(&["needed.gguf"])).unwrap_err();
-        assert!(err.contains("больше не считается неиспользуемым"), "{}", err);
+        let err = remove_orphans(
+            &pool,
+            &["needed.gguf".to_string()],
+            &set_of(&["needed.gguf"]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("больше не считается неиспользуемым"),
+            "{}",
+            err
+        );
         assert!(pool.join("needed.gguf").exists(), "нужный файл не удалён");
 
         // Path traversal — отказ.
         for bad in ["../escape.gguf", "sub/x.gguf", "..", ""] {
-            assert!(remove_orphans(&pool, &[bad.to_string()], &set_of(&[])).is_err(), "{}", bad);
+            assert!(
+                remove_orphans(&pool, &[bad.to_string()], &set_of(&[])).is_err(),
+                "{}",
+                bad
+            );
         }
         assert!(!pool.parent().unwrap().join("escape.gguf").exists());
     }

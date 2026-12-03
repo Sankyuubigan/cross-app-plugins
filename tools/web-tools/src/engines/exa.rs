@@ -46,9 +46,18 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
         serde_json::from_str(&res.text).map_err(|_| "невалидный JSON".to_string())?;
 
     let mut out = Vec::new();
-    for r in json.get("results").and_then(|d| d.as_array()).into_iter().flatten() {
-        let Some(url) = str_field(r, "url").filter(|u| !u.is_empty()) else { continue };
-        let Some(title_raw) = str_field(r, "title").filter(|t| !t.is_empty()) else { continue };
+    for r in json
+        .get("results")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(url) = str_field(r, "url").filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let Some(title_raw) = str_field(r, "title").filter(|t| !t.is_empty()) else {
+            continue;
+        };
         // Основной сниппет — из поля text (payload просит "text": true);
         // раньше он выбрасывался и «Описание» оставалось пустым или
         // мета-строкой про автора.
@@ -88,11 +97,21 @@ mod tests {
     use super::*;
 
     fn parse_json(text: &str) -> Result<Vec<SearchResult>, String> {
-        let json: serde_json::Value = serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
+        let json: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
         let mut out = Vec::new();
-        for r in json.get("results").and_then(|d| d.as_array()).into_iter().flatten() {
-            let Some(url) = str_field(r, "url").filter(|u| !u.is_empty()) else { continue };
-            let Some(title_raw) = str_field(r, "title").filter(|t| !t.is_empty()) else { continue };
+        for r in json
+            .get("results")
+            .and_then(|d| d.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(url) = str_field(r, "url").filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            let Some(title_raw) = str_field(r, "title").filter(|t| !t.is_empty()) else {
+                continue;
+            };
             let mut snippet_parts: Vec<String> = Vec::new();
             if let Some(text) = str_field(r, "text").filter(|t| !t.is_empty()) {
                 snippet_parts.push(clip_chars(&http::strip_tags(&text), 300));
@@ -111,7 +130,9 @@ mod tests {
                 title: clip_chars(&title_raw, 200),
                 url: url.clone(),
                 snippet: snippet_parts.join("\n"),
-                source: url::Url::parse(&url).map(|u| u.host_str().unwrap_or_default().to_string()).unwrap_or_default(),
+                source: url::Url::parse(&url)
+                    .map(|u| u.host_str().unwrap_or_default().to_string())
+                    .unwrap_or_default(),
             });
         }
         Ok(out)
@@ -129,7 +150,10 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].title, "Neural search deep dive");
         assert_eq!(out[0].url, "https://exa-blog.test/post");
-        assert_eq!(out[0].snippet, "Neural search explainer body\nАвтор: Иванов. Опубликовано: 2024-01-05");
+        assert_eq!(
+            out[0].snippet,
+            "Neural search explainer body\nАвтор: Иванов. Опубликовано: 2024-01-05"
+        );
         assert_eq!(out[0].source, "exa-blog.test");
     }
 

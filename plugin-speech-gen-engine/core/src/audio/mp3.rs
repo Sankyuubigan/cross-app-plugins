@@ -112,9 +112,7 @@ mod tests {
         let rate = 24_000u32;
         let n = rate as usize / 2; // ~0.5 с
         let samples: Vec<f32> = (0..n)
-            .map(|i| {
-                0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin()
-            })
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin())
             .collect();
 
         let mut wav_bytes = Vec::new();
@@ -125,8 +123,8 @@ mod tests {
                 bits_per_sample: 16,
                 sample_format: SampleFormat::Int,
             };
-            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_bytes), spec)
-                .expect("writer");
+            let mut w =
+                hound::WavWriter::new(std::io::Cursor::new(&mut wav_bytes), spec).expect("writer");
             for s in &samples {
                 w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
                     .expect("sample");
@@ -135,7 +133,11 @@ mod tests {
         }
 
         let mp3 = encode_wav_to_mp3_default(&wav_bytes).expect("mp3 закодировался");
-        assert!(mp3.len() > 1024, "mp3 подозрительно маленький: {} байт", mp3.len());
+        assert!(
+            mp3.len() > 1024,
+            "mp3 подозрительно маленький: {} байт",
+            mp3.len()
+        );
 
         // Обратный декод: валидный MP3 читается symphonia без ошибок.
         let (channels, decoded_rate, decoded) =
@@ -172,8 +174,8 @@ mod tests {
         };
         let mut wav_bytes = Vec::new();
         {
-            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_bytes), spec)
-                .expect("writer");
+            let mut w =
+                hound::WavWriter::new(std::io::Cursor::new(&mut wav_bytes), spec).expect("writer");
             w.write_sample(0i32).expect("sample");
             w.finalize().expect("finalize");
         }

@@ -336,7 +336,10 @@ impl Cli {
         }
         let mut out = format!("Найдено по запросу «{query}»:\n");
         for hit in hits {
-            out.push_str(&format!("  {}:{}  [{}]  {}\n", hit.rel_path, hit.line, hit.kind, hit.snippet));
+            out.push_str(&format!(
+                "  {}:{}  [{}]  {}\n",
+                hit.rel_path, hit.line, hit.kind, hit.snippet
+            ));
         }
         Ok(out)
     }
@@ -586,7 +589,9 @@ mod tests {
         // Имя программы + подкоманда: ровно то, что делает `run`.
         let mut argv: Vec<String> = vec!["agent-tools".to_string()];
         argv.extend(items.iter().map(|item| item.to_string()));
-        CodemapParser::try_parse_from(&argv).expect("разбор").command
+        CodemapParser::try_parse_from(&argv)
+            .expect("разбор")
+            .command
     }
 
     /// Регрессия: `run` отбрасывал первые два argv и передавал clap остаток,
@@ -686,7 +691,8 @@ mod tests {
         std::fs::create_dir_all(&root).expect("временный каталог");
         // fixture.rs ссылается на core: без внешней ссылки core не ранжировался
         // бы вовсе (определения поднимают только кросс-файловые рёбра).
-        std::fs::write(root.join("core.rs"), "pub fn core_entry() -> u32 { 1 }\n").expect("исходник");
+        std::fs::write(root.join("core.rs"), "pub fn core_entry() -> u32 { 1 }\n")
+            .expect("исходник");
         std::fs::write(
             root.join("fixture.rs"),
             "pub fn fixture_entry() -> u32 { core_entry() }\n",
@@ -707,7 +713,10 @@ mod tests {
             !map.contains("fixture.rs:"),
             "у исключённого файла нет блока кода в карте:\n{map}"
         );
-        assert!(map.contains("core_entry"), "остальные файлы на месте:\n{map}");
+        assert!(
+            map.contains("core_entry"),
+            "остальные файлы на месте:\n{map}"
+        );
         assert!(
             map.contains("fixture.rs"),
             "инвентарь обязан называть файл и после исключения — он в проекте: {map}"
@@ -722,56 +731,59 @@ mod tests {
     }
 
     /// Фокус обязан менять карту — иначе `--file` объявлен, а не работает.
-/// Проверяется сквозным путём `Cli::map`, а не вызовом `graph::build`: чинить
-/// пришлось именно проводку (флаг разбирался и никуда не передавался), и тест
-/// на внутренний вызов такой поломки не увидел бы.
-///
-/// Фикстура — цепочка `f0 ← f1 ← … ← f9`, где каждая следующая ссылается на
-/// предыдущую. Без фокуса ранг убывает от `f0` к `f9`; фокус на `f5` обязан
-/// поднять его выше прежнего места. Сравниваются позиции одного и того же файла,
-/// а не «какой файл первый»: порядок первого зависит от того, насколько сильно
-/// разошлись ранги, и проверять его здесь нечего.
-#[test]
-fn gate12_focus_flag_moves_the_focused_file_up_the_map() {
-    let root = std::env::temp_dir().join("codemap_focus_map");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("временный каталог");
-    for i in 0..10usize {
-        let mut source = format!(
+    /// Проверяется сквозным путём `Cli::map`, а не вызовом `graph::build`: чинить
+    /// пришлось именно проводку (флаг разбирался и никуда не передавался), и тест
+    /// на внутренний вызов такой поломки не увидел бы.
+    ///
+    /// Фикстура — цепочка `f0 ← f1 ← … ← f9`, где каждая следующая ссылается на
+    /// предыдущую. Без фокуса ранг убывает от `f0` к `f9`; фокус на `f5` обязан
+    /// поднять его выше прежнего места. Сравниваются позиции одного и того же файла,
+    /// а не «какой файл первый»: порядок первого зависит от того, насколько сильно
+    /// разошлись ранги, и проверять его здесь нечего.
+    #[test]
+    fn gate12_focus_flag_moves_the_focused_file_up_the_map() {
+        let root = std::env::temp_dir().join("codemap_focus_map");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("временный каталог");
+        for i in 0..10usize {
+            let mut source = format!(
             "pub fn sym{i}_first() -> u32 {{\n    {i}\n}}\n\npub fn sym{i}_second() -> u32 {{\n    {}\n}}\n",
             i * 2
         );
-        if i > 0 {
-            source.push_str(&format!(
-                "\npub fn sym{i}_third() -> u32 {{\n    sym{}_first()\n}}\n",
-                i - 1
-            ));
+            if i > 0 {
+                source.push_str(&format!(
+                    "\npub fn sym{i}_third() -> u32 {{\n    sym{}_first()\n}}\n",
+                    i - 1
+                ));
+            }
+            std::fs::write(root.join(format!("f{i}.rs")), source).expect("исходник");
         }
-        std::fs::write(root.join(format!("f{i}.rs")), source).expect("исходник");
+
+        let cli = Cli {
+            root: root.clone(),
+            tokens: 2_048,
+            no_cache: false,
+            rank: rank::RankOptions::default(),
+        };
+        let plain = cli.map(2_048, &[], false).expect("карта без фокуса");
+        let focused = cli
+            .map(2_048, &["f5.rs".to_string()], false)
+            .expect("карта с фокусом");
+
+        let at = |text: &str, name: &str| {
+            text.find(&format!("{name}:"))
+                .unwrap_or_else(|| panic!("файла {name} нет в карте:\n{text}"))
+        };
+        assert_ne!(
+            plain, focused,
+            "--file обязан менять карту, а не быть прочитанным флагом"
+        );
+        assert!(
+            at(&focused, "f5.rs") < at(&plain, "f5.rs"),
+            "фокусный файл обязан подняться в карте:\n{focused}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
-
-    let cli = Cli {
-        root: root.clone(),
-        tokens: 2_048,
-        no_cache: false,
-        rank: rank::RankOptions::default(),
-    };
-    let plain = cli.map(2_048, &[], false).expect("карта без фокуса");
-    let focused = cli
-        .map(2_048, &["f5.rs".to_string()], false)
-        .expect("карта с фокусом");
-
-    let at = |text: &str, name: &str| {
-        text.find(&format!("{name}:"))
-            .unwrap_or_else(|| panic!("файла {name} нет в карте:\n{text}"))
-    };
-    assert_ne!(plain, focused, "--file обязан менять карту, а не быть прочитанным флагом");
-    assert!(
-        at(&focused, "f5.rs") < at(&plain, "f5.rs"),
-        "фокусный файл обязан подняться в карте:\n{focused}"
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
 
     #[test]
     fn search_requires_query_positionally() {
@@ -887,7 +899,10 @@ fn gate12_focus_flag_moves_the_focused_file_up_the_map() {
 
     #[test]
     fn missing_query_is_rejected_rather_than_defaulted() {
-        let argv: Vec<String> = ["codemap", "search"].iter().map(|s| s.to_string()).collect();
+        let argv: Vec<String> = ["codemap", "search"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert!(
             CodemapParser::try_parse_from(&argv).is_err(),
             "пустой запрос обязан быть ошибкой ввода, а не пустым поиском"

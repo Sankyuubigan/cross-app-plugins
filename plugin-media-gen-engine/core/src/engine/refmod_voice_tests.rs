@@ -102,10 +102,17 @@ fn voice_set_and_change_in_place() {
     let src = png_source(&root, "s.png", 64, 64);
     save_refmod_card_in(&root, "test_char", "Тест", "", &[src]).unwrap();
     let clean = load_refmod_card_in(&root, "test_char").unwrap();
-    assert!(clean.voice.is_none() && clean.voice_desc.is_none(), "save-фн голос не ставит");
+    assert!(
+        clean.voice.is_none() && clean.voice_desc.is_none(),
+        "save-фн голос не ставит"
+    );
 
-    let card = set_card_voice_in(&root, "test_char", &sine_wav_bytes(44_100, 2, 0.05),
-        Some("низкий бас".to_string()))
+    let card = set_card_voice_in(
+        &root,
+        "test_char",
+        &sine_wav_bytes(44_100, 2, 0.05),
+        Some("низкий бас".to_string()),
+    )
     .expect("голос задан");
     assert!(card.voice.as_ref().unwrap().ends_with(VOICE_WAV_FILE));
     assert_eq!(card.voice_desc.as_deref(), Some("низкий бас"));
@@ -120,10 +127,17 @@ fn voice_set_and_change_in_place() {
         .expect("голос сменён");
     assert_eq!(changed.slug, "test_char");
     assert!(changed.voice.is_some());
-    assert_eq!(changed.voice_desc, None, "старое описание сменившегося тембра не живёт");
+    assert_eq!(
+        changed.voice_desc, None,
+        "старое описание сменившегося тембра не живёт"
+    );
     let on_disk = std::fs::read(changed.voice.as_ref().unwrap()).unwrap();
     let reread = normalize_voice(&on_disk).unwrap();
-    assert_eq!((reread.sample_rate, reread.channels), (22_050, 1), "файл перезаписан");
+    assert_eq!(
+        (reread.sample_rate, reread.channels),
+        (22_050, 1),
+        "файл перезаписан"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -135,8 +149,12 @@ fn save_overwrite_inherits_voice() {
     let s1 = png_source(&src_dir, "a.png", 64, 64);
     let s2 = png_source(&src_dir, "b.png", 64, 64);
     save_refmod_card_in(&root, "test_char", "Первый", "", &[s1]).unwrap();
-    set_card_voice_in(&root, "test_char", &sine_wav_bytes(44_100, 1, 0.02),
-        Some("тенор".to_string()))
+    set_card_voice_in(
+        &root,
+        "test_char",
+        &sine_wav_bytes(44_100, 1, 0.02),
+        Some("тенор".to_string()),
+    )
     .unwrap();
 
     // Перезапись кадров того же slug (edit с ops + overwrite): тембр не
@@ -148,20 +166,40 @@ fn save_overwrite_inherits_voice() {
     assert_eq!(card.voice_desc.as_deref(), Some("тенор"));
     let loaded = load_refmod_card_in(&root, "test_char").unwrap();
     let on_disk = std::fs::read(loaded.voice.expect("голос жив после перезаписи")).unwrap();
-    assert!(normalize_voice(&on_disk).is_ok(), "унаследованный voice.wav валиден");
+    assert!(
+        normalize_voice(&on_disk).is_ok(),
+        "унаследованный voice.wav валиден"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn voice_set_requires_existing_card() {    let root = voice_root("voice_missing");
-    let err = set_card_voice_in(&root, "nobody", &sine_wav_bytes(44_100, 1, 0.02), None).unwrap_err();
-    assert!(matches!(err, RefModError::NotFound(ref m) if m.contains("nobody")), "{:?}", err);
+fn voice_set_requires_existing_card() {
+    let root = voice_root("voice_missing");
+    let err =
+        set_card_voice_in(&root, "nobody", &sine_wav_bytes(44_100, 1, 0.02), None).unwrap_err();
+    assert!(
+        matches!(err, RefModError::NotFound(ref m) if m.contains("nobody")),
+        "{:?}",
+        err
+    );
     // Slug-гейт раньше диска.
-    let err = set_card_voice_in(&root, "../evil", &sine_wav_bytes(44_100, 1, 0.02), None).unwrap_err();
+    let err =
+        set_card_voice_in(&root, "../evil", &sine_wav_bytes(44_100, 1, 0.02), None).unwrap_err();
     assert!(matches!(err, RefModError::Usage(_)), "{:?}", err);
     // Нет голоса и нет карточки → NotFound (не Usage декода).
     let wav = sine_wav_bytes(44_100, 1, 0.02);
-    let err = write_card_voice_in(&root, "nobody", &VoiceWav { samples: vec![0; 4410], sample_rate: 44_100, channels: 1 }, None).unwrap_err();
+    let err = write_card_voice_in(
+        &root,
+        "nobody",
+        &VoiceWav {
+            samples: vec![0; 4410],
+            sample_rate: 44_100,
+            channels: 1,
+        },
+        None,
+    )
+    .unwrap_err();
     assert!(matches!(err, RefModError::NotFound(_)), "{:?}", err);
     let _ = wav; // keep alive for readability of assertions above
     let _ = std::fs::remove_dir_all(root);
@@ -181,10 +219,15 @@ fn voice_desc_edit_requires_existing_voice() {
         err
     );
 
-    set_card_voice_in(&root, "test_char", &sine_wav_bytes(16_000, 1, 0.02),
-        Some("звонкий".to_string()))
+    set_card_voice_in(
+        &root,
+        "test_char",
+        &sine_wav_bytes(16_000, 1, 0.02),
+        Some("звонкий".to_string()),
+    )
     .unwrap();
-    let card = update_voice_desc_in(&root, "test_char", "хриплый".to_string()).expect("desc правится");
+    let card =
+        update_voice_desc_in(&root, "test_char", "хриплый".to_string()).expect("desc правится");
     assert_eq!(card.voice_desc.as_deref(), Some("хриплый"));
     assert!(card.voice.is_some(), "правка desc не трогает голос-файл");
 
@@ -202,8 +245,12 @@ fn copy_voice_inherits_and_skips_cleanly() {
     let s1 = png_source(&src_dir, "a.png", 64, 64);
     let s2 = png_source(&src_dir, "b.png", 64, 64);
     save_refmod_card_in(&root, "v1_char", "Версия 1", "", &[s1.clone()]).unwrap();
-    set_card_voice_in(&root, "v1_char", &sine_wav_bytes(32_000, 2, 0.02),
-        Some("мягкий тембр".to_string()))
+    set_card_voice_in(
+        &root,
+        "v1_char",
+        &sine_wav_bytes(32_000, 2, 0.02),
+        Some("мягкий тембр".to_string()),
+    )
     .unwrap();
     // «v2» из ops-правки: новая карточка (slug другой) — save-фн голос не ставит.
     save_refmod_card_in(&root, "v1_char_v2", "Версия 2", "", &[s2]).unwrap();
@@ -213,7 +260,13 @@ fn copy_voice_inherits_and_skips_cleanly() {
     assert!(dst.voice.is_some());
     assert_eq!(dst.voice_desc.as_deref(), Some("мягкий тембр"));
     // Файл идентичен исходному (тот же нормализованный WAV).
-    let a = std::fs::read(load_refmod_card_in(&root, "v1_char").unwrap().voice.unwrap()).unwrap();
+    let a = std::fs::read(
+        load_refmod_card_in(&root, "v1_char")
+            .unwrap()
+            .voice
+            .unwrap(),
+    )
+    .unwrap();
     let b = std::fs::read(dst.voice.unwrap()).unwrap();
     assert_eq!(a, b, "наследование — байт-в-байт тот же voice.wav");
 
@@ -221,7 +274,10 @@ fn copy_voice_inherits_and_skips_cleanly() {
     save_refmod_card_in(&root, "mute_char", "Без голоса", "", &[s1]).unwrap();
     copy_card_voice_in(&root, "mute_char", "v1_char_v2").unwrap();
     let dst = load_refmod_card_in(&root, "v1_char_v2").unwrap();
-    assert!(dst.voice.is_some(), "нет голоса у источника — копирование не стирает");
+    assert!(
+        dst.voice.is_some(),
+        "нет голоса у источника — копирование не стирает"
+    );
 
     // Несуществующий src → NotFound.
     let err = copy_card_voice_in(&root, "nobody", "v1_char_v2").unwrap_err();
@@ -236,15 +292,22 @@ fn declared_voice_without_file_degrades_not_breaks() {
     let root = voice_root("degrade");
     let src = png_source(&root, "s.png", 64, 64);
     let _card = save_refmod_card_in(&root, "test_char", "Тест", "", &[src]).unwrap();
-    set_card_voice_in(&root, "test_char", &sine_wav_bytes(44_100, 1, 0.02),
-        Some("пропавший".to_string()))
+    set_card_voice_in(
+        &root,
+        "test_char",
+        &sine_wav_bytes(44_100, 1, 0.02),
+        Some("пропавший".to_string()),
+    )
     .unwrap();
     // Ручное удаление voice.wav: meta объявляет голос — файла нет.
     std::fs::remove_file(card_dir_of(&root, "test_char").join(VOICE_WAV_FILE)).unwrap();
 
     let loaded = load_refmod_card_in(&root, "test_char").expect("карточка НЕ бричится");
     assert!(loaded.voice.is_none(), "файла нет — голос None");
-    assert!(loaded.voice_desc.is_some(), "desc в meta остаётся как записан");
+    assert!(
+        loaded.voice_desc.is_some(),
+        "desc в meta остаётся как записан"
+    );
 
     // Каталог НЕ обещает голос: prompt молчит, пока voice фактически None.
     let prompt = refmods_prompt_in(&root);
@@ -266,15 +329,23 @@ fn prompt_marks_voice_cards() {
     let s1 = png_source(&src_dir, "a.png", 64, 64);
     let s2 = png_source(&src_dir, "b.png", 64, 64);
     save_refmod_card_in(&root, "voiced_char", "С голосом", "описание", &[s1]).unwrap();
-    set_card_voice_in(&root, "voiced_char", &sine_wav_bytes(44_100, 1, 0.02),
-        Some("низкий бас".to_string()))
+    set_card_voice_in(
+        &root,
+        "voiced_char",
+        &sine_wav_bytes(44_100, 1, 0.02),
+        Some("низкий бас".to_string()),
+    )
     .unwrap();
     save_refmod_card_in(&root, "mute_char", "Без голоса", "", &[s2]).unwrap();
 
     let prompt = refmods_prompt_in(&root);
     assert!(prompt.contains("🎤 голос: низкий бас"), "{}", prompt);
     let voiced_line = prompt.lines().find(|l| l.contains("voiced_char")).unwrap();
-    assert!(voiced_line.contains("🎤 голос: низкий бас"), "{}", voiced_line);
+    assert!(
+        voiced_line.contains("🎤 голос: низкий бас"),
+        "{}",
+        voiced_line
+    );
     let mute_line = prompt.lines().find(|l| l.contains("mute_char")).unwrap();
     assert!(!mute_line.contains("🎤"), "{}", mute_line);
 

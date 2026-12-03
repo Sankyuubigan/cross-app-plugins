@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use code_tools::{LintGate, LintProblem};
 
 use crate::tools::codemap::lookup::LookupError;
-use crate::tools::codemap::syntax::{SyntaxStatus, inspect_file};
+use crate::tools::codemap::syntax::{inspect_file, SyntaxStatus};
 
 /// Гейт синтаксической проверки ядровых записей.
 pub struct SyntaxGate {
@@ -85,7 +85,12 @@ impl LintGate for SyntaxGate {
         baseline: &[LintProblem],
     ) -> Result<Option<Vec<LintProblem>>, String> {
         let status = match self.inspect(path)? {
-            Err(reason) => return Err(format!("после записи файл не проверен: {}", reason.reason())),
+            Err(reason) => {
+                return Err(format!(
+                    "после записи файл не проверен: {}",
+                    reason.reason()
+                ))
+            }
             Ok(status) => status,
         };
         match status {
@@ -115,7 +120,8 @@ mod tests {
     use std::fs;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("agent_tools_gate_{name}_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("agent_tools_gate_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

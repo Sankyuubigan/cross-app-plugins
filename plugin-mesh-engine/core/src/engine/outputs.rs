@@ -11,7 +11,11 @@ pub fn save_glb_sequenced(session_dir: &Path, glb: &[u8]) -> Result<PathBuf, Str
     let path = session_dir.join(format!("mesh-{}.glb", next_sequence(session_dir)?));
     std::fs::write(&path, glb)
         .map_err(|e| format!("не удалось записать {}: {e}", path.display()))?;
-    log::info!("[mesh] GLB сохранён: {} ({} байт)", path.display(), glb.len());
+    log::info!(
+        "[mesh] GLB сохранён: {} ({} байт)",
+        path.display(),
+        glb.len()
+    );
     Ok(path)
 }
 
@@ -23,7 +27,10 @@ fn next_sequence(session_dir: &Path) -> Result<u32, String> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if let Some(rest) = name.strip_prefix("mesh-").and_then(|r| r.strip_suffix(".glb")) {
+        if let Some(rest) = name
+            .strip_prefix("mesh-")
+            .and_then(|r| r.strip_suffix(".glb"))
+        {
             if let Ok(n) = rest.parse::<u32>() {
                 max = max.max(n);
             }

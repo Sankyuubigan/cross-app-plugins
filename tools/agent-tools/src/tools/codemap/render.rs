@@ -168,9 +168,9 @@ fn best_rank(by_file: &HashMap<&str, Vec<&RankedDefinition>>, rel: &&str) -> f64
     by_file
         .get(*rel)
         .and_then(|list| {
-            list.iter()
-                .map(|d| d.rank)
-                .fold(None, |acc, r| Some(acc.map_or(r, |best: f64| if r > best { r } else { best })))
+            list.iter().map(|d| d.rank).fold(None, |acc, r| {
+                Some(acc.map_or(r, |best: f64| if r > best { r } else { best }))
+            })
         })
         .unwrap_or(0.0)
 }
@@ -253,19 +253,19 @@ impl Sources {
     }
 
     fn lines(&mut self, rel_path: &str) -> Option<&[String]> {
-        let entry = self
-            .cache
-            .entry(rel_path.to_string())
-            .or_insert_with(|| match std::fs::read_to_string(self.root.join(rel_path)) {
-                Ok(source) => Some(source.lines().map(str::to_string).collect()),
-                Err(error) => {
-                    // Файл был в индексе, но исчез или стал нечитаемым. Молчать
-                    // здесь нельзя: агент увидел бы каталог и решил, что кода
-                    // в нём нет.
-                    log::warn!("codemap: {rel_path} прочитан с потерями: {error}");
-                    None
-                }
-            });
+        let entry =
+            self.cache.entry(rel_path.to_string()).or_insert_with(
+                || match std::fs::read_to_string(self.root.join(rel_path)) {
+                    Ok(source) => Some(source.lines().map(str::to_string).collect()),
+                    Err(error) => {
+                        // Файл был в индексе, но исчез или стал нечитаемым. Молчать
+                        // здесь нельзя: агент увидел бы каталог и решил, что кода
+                        // в нём нет.
+                        log::warn!("codemap: {rel_path} прочитан с потерями: {error}");
+                        None
+                    }
+                },
+            );
         entry.as_deref()
     }
 }
@@ -315,11 +315,7 @@ fn render_lines(lines: &[String], wanted: &[&RankedDefinition]) -> String {
 /// Нужна внешним вызывающим (MCP и хост-приложение), чтобы показать агенту место
 /// символа без повторного чтения файла.
 pub fn locate<'a>(index: &'a Index, name: &str) -> Vec<&'a Tag> {
-    index
-        .tags
-        .iter()
-        .filter(|tag| tag.name == name)
-        .collect()
+    index.tags.iter().filter(|tag| tag.name == name).collect()
 }
 
 #[cfg(test)]
@@ -406,7 +402,10 @@ pub fn entry() -> u32 {
         let root = temp_root("lines");
         std::fs::write(root.join("a.rs"), SOURCE).expect("исходник");
         let (text, _) = render_map(&root, &index(), &ranked(), &[], 10_000);
-        assert!(text.contains("pub fn entry"), "карта обязана содержать строки кода");
+        assert!(
+            text.contains("pub fn entry"),
+            "карта обязана содержать строки кода"
+        );
         assert!(text.contains("a.rs:"), "карта обязана называть файл");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -421,8 +420,8 @@ pub fn entry() -> u32 {
     }
 
     /// Внутри одного файла определения идут в порядке исходника, а не по рангу:
-/// карта обязана читаться как код, а не как выжимка. Ранг определяет, какие
-/// строки вообще попадут в карту и в каком порядке идут **файлы**.
+    /// карта обязана читаться как код, а не как выжимка. Ранг определяет, какие
+    /// строки вообще попадут в карту и в каком порядке идут **файлы**.
     #[test]
     fn definitions_inside_a_file_keep_source_order() {
         let root = temp_root("order");
@@ -431,7 +430,10 @@ pub fn entry() -> u32 {
         let run_at = text.find("pub fn run").expect("run есть");
         let helper_at = text.find("fn helper").expect("helper есть");
         let entry_at = text.find("pub fn entry").expect("entry есть");
-        assert!(run_at < helper_at, "порядок в файле обязан следовать исходнику");
+        assert!(
+            run_at < helper_at,
+            "порядок в файле обязан следовать исходнику"
+        );
         assert!(helper_at < entry_at);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -502,7 +504,10 @@ pub fn entry() -> u32 {
             cost as f64 <= budget as f64 * 1.15 + 1.0,
             "карта обязана укладываться в бюджет {budget}, получилось {cost}"
         );
-        assert!(!text.is_empty(), "карта не должна выродиться в пустую строку");
+        assert!(
+            !text.is_empty(),
+            "карта не должна выродиться в пустую строку"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -631,7 +636,10 @@ pub fn entry() -> u32 {
             rank: 10.0,
         }];
         let (text, _used) = render_map(&root, &index(), &definitions, &[], 4_000);
-        assert!(!text.contains("ghost.rs:"), "нечитаемый файл не должен давать блок");
+        assert!(
+            !text.contains("ghost.rs:"),
+            "нечитаемый файл не должен давать блок"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -664,7 +672,10 @@ pub fn entry() -> u32 {
         ];
 
         let (text, _) = render_map(&root, &index, &ranked(), &[], 2_048);
-        assert!(text.contains("## 📚 Документация"), "секция обязана появиться:\n{text}");
+        assert!(
+            text.contains("## 📚 Документация"),
+            "секция обязана появиться:\n{text}"
+        );
         assert!(text.contains("ARCHITECTURE.md"), "{text}");
         assert!(text.contains("| Архитектура"), "{text}");
         assert!(text.contains("| Слои"), "{text}");
@@ -678,7 +689,10 @@ pub fn entry() -> u32 {
         let root = temp_root("no_docs");
         std::fs::write(root.join("a.rs"), SOURCE).expect("исходник");
         let (text, _) = render_map(&root, &index(), &ranked(), &[], 2_048);
-        assert!(!text.contains("Документация"), "секции без доков быть не должно:\n{text}");
+        assert!(
+            !text.contains("Документация"),
+            "секции без доков быть не должно:\n{text}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

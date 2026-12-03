@@ -70,7 +70,9 @@ fn gguf_count(dir: &Path) -> usize {
 }
 
 fn pixal3d_count(dir: &Path) -> usize {
-    count_matching(dir, |name| name.starts_with("pixal3d_") && name.ends_with(".gguf"))
+    count_matching(dir, |name| {
+        name.starts_with("pixal3d_") && name.ends_with(".gguf")
+    })
 }
 
 fn count_matching(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {

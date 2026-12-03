@@ -216,7 +216,10 @@ mod tests {
         )
         .unwrap();
         let report = prepare_log_session(&log);
-        assert!(report.previous_abrupt, "нет маркера штатного выхода — обрыв");
+        assert!(
+            report.previous_abrupt,
+            "нет маркера штатного выхода — обрыв"
+        );
         assert_eq!(
             report.last_line.as_deref(),
             Some("[t] [ERROR] что-то началось"),
@@ -224,7 +227,10 @@ mod tests {
         );
         let prev = tmp.path().join("app.prev.log");
         assert!(prev.exists(), "прошлая сессия переименована в .prev.log");
-        assert!(!log.exists(), "текущий файл уехал в prev, место для новой сессии свободно");
+        assert!(
+            !log.exists(),
+            "текущий файл уехал в prev, место для новой сессии свободно"
+        );
     }
 
     #[test]
@@ -237,7 +243,10 @@ mod tests {
         )
         .unwrap();
         let report = prepare_log_session(&log);
-        assert!(!report.previous_abrupt, "маркер штатного выхода найден — WARN не нужен");
+        assert!(
+            !report.previous_abrupt,
+            "маркер штатного выхода найден — WARN не нужен"
+        );
     }
 
     #[test]
@@ -249,7 +258,10 @@ mod tests {
         std::fs::write(&log, "latest session\n").unwrap();
         prepare_log_session(&log);
         let content = std::fs::read_to_string(&prev).unwrap();
-        assert_eq!(content, "latest session\n", "хранится ровно один .prev — последний");
+        assert_eq!(
+            content, "latest session\n",
+            "хранится ровно один .prev — последний"
+        );
         assert!(!content.contains("two sessions ago"));
     }
 
@@ -258,10 +270,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("app.log");
         let report = prepare_log_session(&log);
-        assert!(!report.previous_abrupt, "первый запуск вообще без лога — не обрыв");
+        assert!(
+            !report.previous_abrupt,
+            "первый запуск вообще без лога — не обрыв"
+        );
         std::fs::write(&log, "").unwrap();
         let report2 = prepare_log_session(&log);
-        assert!(!report2.previous_abrupt, "пустой файл — не сессия, обрыва нет");
+        assert!(
+            !report2.previous_abrupt,
+            "пустой файл — не сессия, обрыва нет"
+        );
     }
 
     #[test]
@@ -293,11 +311,21 @@ mod tests {
             std::fs::read_to_string(&sidecar).unwrap().trim(),
             "[t] pid=1 uptime=0с"
         );
-        assert!(!log.exists(), "heartbeat не создаёт и не трогает основной лог");
+        assert!(
+            !log.exists(),
+            "heartbeat не создаёт и не трогает основной лог"
+        );
         write_heartbeat(&log, "[t2] pid=1 uptime=60с");
         let second = std::fs::read_to_string(&sidecar).unwrap();
-        assert!(second.contains("uptime=60с"), "sidecar заменяется: {second}");
-        assert_eq!(second.lines().count(), 1, "ровно одна строка, без накопления");
+        assert!(
+            second.contains("uptime=60с"),
+            "sidecar заменяется: {second}"
+        );
+        assert_eq!(
+            second.lines().count(),
+            1,
+            "ровно одна строка, без накопления"
+        );
     }
 
     #[test]

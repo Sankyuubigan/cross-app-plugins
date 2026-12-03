@@ -73,8 +73,7 @@ pub fn build_concept_prompt(subject_en: &str, kind: ConceptKind) -> Result<Strin
     let subject = subject_en.trim();
     if subject.is_empty() {
         return Err(
-            "subject_en пуст: опиши объект по-английски (сам объект, без фона и сцены)"
-                .to_string(),
+            "subject_en пуст: опиши объект по-английски (сам объект, без фона и сцены)".to_string(),
         );
     }
     let template = match kind {
@@ -115,7 +114,11 @@ mod tests {
             ),
             (
                 CONCEPT_TEMPLATE_WEAPON,
-                vec!["45-degree perspective", "no bloom, no lens flare", "#FFFFFF"],
+                vec![
+                    "45-degree perspective",
+                    "no bloom, no lens flare",
+                    "#FFFFFF",
+                ],
             ),
             (
                 CONCEPT_TEMPLATE_CHARACTER,

@@ -80,7 +80,10 @@ mod tests {
     use super::*;
 
     fn numbered_lines(count: usize) -> String {
-        (1..=count).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n")
+        (1..=count)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -104,7 +107,10 @@ mod tests {
         assert_eq!(chunks[0].line, 1);
         // Последний чанк обязан добирать до конца файла.
         let last = chunks.last().expect("есть последний чанок");
-        assert_eq!(last.text.lines().count(), (200 - (last.line as usize - 1)).min(CHUNK_LINES));
+        assert_eq!(
+            last.text.lines().count(),
+            (200 - (last.line as usize - 1)).min(CHUNK_LINES)
+        );
         // Перекрытие есть: шаг меньше длины чанка.
         assert!(CHUNK_LINES - OVERLAP_LINES < CHUNK_LINES);
     }
@@ -130,7 +136,10 @@ mod tests {
     #[test]
     fn chunk_line_numbers_are_one_based_and_ascending() {
         let chunks = chunks("a.md", &numbered_lines(150));
-        assert!(chunks.windows(2).all(|w| w[0].line < w[1].line), "номера строк обязаны расти");
+        assert!(
+            chunks.windows(2).all(|w| w[0].line < w[1].line),
+            "номера строк обязаны расти"
+        );
         assert_eq!(chunks[0].line, 1);
     }
 }

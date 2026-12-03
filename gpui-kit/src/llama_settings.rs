@@ -12,14 +12,14 @@
 //! Subscription надо СОХРАНИТЬ, правило скилла gpui-kit) и рендерит
 //! [`LlamaSettingsCard`] со своей entity. Так стейт Select переживает кадры.
 
-use gpui_kit::base::StyledExt as _;
 use crate::AppCard;
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, IndexPath};
 use gpui_kit::{
-    App, AppContext, Context, Entity, IntoElement, ParentElement as _, RenderOnce, SharedString,
-    Styled, StyleRefinement, Subscription, Window, div, px,
+    div, px, App, AppContext, Context, Entity, IntoElement, ParentElement as _, RenderOnce,
+    SharedString, StyleRefinement, Styled, Subscription, Window,
 };
 use llama_engine_core::engine::config::EngineConfig;
 use std::path::Path;
@@ -74,7 +74,11 @@ pub fn build_model_items(engine: Option<&EngineConfig>) -> Vec<LlamaModelItem> {
             } else {
                 (format!("{} — файл не найден", file_label(m)), true)
             };
-            items.push(LlamaModelItem { label, path: m.clone(), missing });
+            items.push(LlamaModelItem {
+                label,
+                path: m.clone(),
+                missing,
+            });
         }
     }
     items
@@ -112,15 +116,16 @@ pub fn wire_model_select<T: 'static>(
     cx: &mut Context<T>,
     mut on_pick: impl FnMut(&mut T, Option<String>, &mut Context<T>) + 'static,
 ) -> Subscription {
-    cx.subscribe(select, move |this, _, event: &SelectEvent<Vec<LlamaModelItem>>, cx| {
-        match event {
+    cx.subscribe(
+        select,
+        move |this, _, event: &SelectEvent<Vec<LlamaModelItem>>, cx| match event {
             SelectEvent::Confirm(Some(v)) => {
                 let picked = if v.is_empty() { None } else { Some(v.clone()) };
                 on_pick(this, picked, cx);
             }
             SelectEvent::Confirm(None) => {}
-        }
-    })
+        },
+    )
 }
 
 /// Карточка «Модель для AI-подбора»: Select моделей (entity хоста) + опц.
@@ -174,11 +179,7 @@ impl RenderOnce for LlamaSettingsCard {
                     .menu_width(px(420.0)),
             );
         if let Some(note) = self.note {
-            card = card.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note),
-            );
+            card = card.child(div().text_color(cx.theme().muted_foreground).child(note));
         }
         card
     }
@@ -224,11 +225,21 @@ mod tests {
                 path: String::new(),
                 missing: false,
             },
-            LlamaModelItem { label: "a.gguf".into(), path: "D:/a.gguf".into(), missing: false },
+            LlamaModelItem {
+                label: "a.gguf".into(),
+                path: "D:/a.gguf".into(),
+                missing: false,
+            },
         ];
         let row = |ix: Option<IndexPath>| ix.map(|p| p.row);
         assert_eq!(row(selected_model_index(&items, None)), Some(0));
-        assert_eq!(row(selected_model_index(&items, Some("D:/a.gguf"))), Some(1));
-        assert_eq!(row(selected_model_index(&items, Some("X:/b.gguf"))), Some(0));
+        assert_eq!(
+            row(selected_model_index(&items, Some("D:/a.gguf"))),
+            Some(1)
+        );
+        assert_eq!(
+            row(selected_model_index(&items, Some("X:/b.gguf"))),
+            Some(0)
+        );
     }
 }

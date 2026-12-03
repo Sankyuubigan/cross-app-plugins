@@ -56,7 +56,10 @@ pub enum CloudStreamError {
     Http { message: String },
     /// В HTTP 200 пришёл кадр с полем `error`. `raw_frame` — сырой кадр для
     /// диагностики, `message` — извлечённое тело ошибки, если удалось.
-    InStreamError { raw_frame: String, message: Option<String> },
+    InStreamError {
+        raw_frame: String,
+        message: Option<String>,
+    },
     /// Один из кадров `data:` не распарсился. `raw_frame` — сырой кадр.
     UnparseableFrame { raw_frame: String },
     /// HTTP 200, стрим закрыт, но ни контента, ни размышлений, ни tool-вызовов,
@@ -178,10 +181,17 @@ mod display_tests {
     /// чтения кода — текст обязан содержать маркер и человеческую причину.
     #[test]
     fn timed_out_display_carries_marker_and_reason() {
-        let text = CloudStreamError::TimedOut { idle_secs: 600, phase: "body" }.to_string();
+        let text = CloudStreamError::TimedOut {
+            idle_secs: 600,
+            phase: "body",
+        }
+        .to_string();
         assert!(text.contains(CLOUD_TIMEOUT_MARKER), "текст: {text}");
         assert!(text.contains("600"), "текст: {text}");
-        assert!(text.contains("молчал") || text.contains("не отдавал"), "текст: {text}");
+        assert!(
+            text.contains("молчал") || text.contains("не отдавал"),
+            "текст: {text}"
+        );
     }
 
     /// Инвариант совместимости: оркестратор хостов распознаёт отмену строкой
@@ -201,7 +211,10 @@ mod display_tests {
         let text = CloudStreamError::EmptySuccess { frames: 3 }.to_string();
         assert!(text.contains(CLOUD_EMPTY_STREAM_MARKER), "текст: {text}");
         assert!(text.contains("Причина неизвестна"), "текст: {text}");
-        assert!(text.contains("3"), "текст обязан нести число кадров: {text}");
+        assert!(
+            text.contains("3"),
+            "текст обязан нести число кадров: {text}"
+        );
         assert!(!text.contains("пустой ответ"), "текст: {text}");
     }
 

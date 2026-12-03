@@ -65,11 +65,7 @@ impl SttEngine {
     }
 
     fn reap(&self) {
-        let child = self
-            .child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         match child {
             Some(c) => Self::kill_now(c, job),
@@ -150,7 +146,10 @@ impl SttEngine {
         args.push("--stream-length".into());
         args.push(settings.stream_length_ms.to_string());
 
-        crate::log::app_log(&format!("[stt] starting CrispASR: {} {:?}", engine_exe, args));
+        crate::log::app_log(&format!(
+            "[stt] starting CrispASR: {} {:?}",
+            engine_exe, args
+        ));
 
         let mut cmd = Command::new(&engine_exe);
         cmd.args(&args);
@@ -292,10 +291,7 @@ impl SttEngine {
             .map(|s| s.to_string());
         match text {
             Some(t) => Ok(t),
-            None => Err(format!(
-                "STT: пустой текст в ответе сервера: {}",
-                json
-            )),
+            None => Err(format!("STT: пустой текст в ответе сервера: {}", json)),
         }
     }
 }

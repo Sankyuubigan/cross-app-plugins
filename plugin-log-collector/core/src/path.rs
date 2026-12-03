@@ -146,4 +146,3 @@ pub fn resolve_last_logs_file() -> Option<PathBuf> {
     }
     None
 }
-

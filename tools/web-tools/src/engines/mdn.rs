@@ -37,7 +37,10 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
 }
 
 fn str_field(v: &serde_json::Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -48,10 +51,17 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
         let mut out = Vec::new();
-        for doc in json.get("documents").and_then(|v| v.as_array()).into_iter().flatten() {
+        for doc in json
+            .get("documents")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
             let title = clip_chars(&str_field(doc, "title"), 120);
             let path = str_field(doc, "mdn_url");
-            if title.is_empty() || path.is_empty() { continue; }
+            if title.is_empty() || path.is_empty() {
+                continue;
+            }
             out.push(SearchResult {
                 title,
                 url: format!("https://developer.mozilla.org{path}"),
@@ -78,8 +88,14 @@ mod tests {
         let out = parse_json(FIXTURE).expect("парсится");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].title, "Compiling from Rust to WebAssembly");
-        assert_eq!(out[0].url, "https://developer.mozilla.org/en-US/docs/WebAssembly/Guides/Rust_to_Wasm");
-        assert_eq!(out[0].snippet, "This tutorial shows you how to compile a Rust project into WebAssembly.");
+        assert_eq!(
+            out[0].url,
+            "https://developer.mozilla.org/en-US/docs/WebAssembly/Guides/Rust_to_Wasm"
+        );
+        assert_eq!(
+            out[0].snippet,
+            "This tutorial shows you how to compile a Rust project into WebAssembly."
+        );
         assert_eq!(out[0].source, "developer.mozilla.org");
     }
 }

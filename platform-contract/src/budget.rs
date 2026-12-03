@@ -55,7 +55,9 @@ fn parse_meminfo(text: &str) -> Option<MemoryBudget> {
     let mut total_kb: Option<u64> = None;
     let mut available_kb: Option<u64> = None;
     for line in text.lines() {
-        let Some((key, rest)) = line.split_once(':') else { continue };
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
         match key.trim() {
             "MemTotal" => total_kb = meminfo_first_number(rest),
             "MemAvailable" => available_kb = meminfo_first_number(rest),
@@ -131,7 +133,10 @@ mod budget_reader_tests {
         assert_eq!(scaled.total_mb, raw.total_mb, "total не ужимается");
         let expected = (8000f64 / 1024.0 * ANDROID_SAFETY_FRACTION) as u64;
         assert_eq!(scaled.available_mb, expected, "доля 0.45 от MemAvailable");
-        assert!(scaled.available_mb < raw.available_mb, "доля обязана резать");
+        assert!(
+            scaled.available_mb < raw.available_mb,
+            "доля обязана резать"
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -161,8 +166,7 @@ mod tests {
         };
         let json = serde_json::to_string(&budget).expect("serialize");
         assert_eq!(
-            json,
-            r#"{"total_mb":8192,"available_mb":4096,"kind":"vram"}"#,
+            json, r#"{"total_mb":8192,"available_mb":4096,"kind":"vram"}"#,
             "MemoryBudget: {json}"
         );
         let back: MemoryBudget = serde_json::from_str(&json).expect("deserialize");
@@ -182,9 +186,17 @@ mod tests {
 
     #[test]
     fn available_fraction_math() {
-        let ok = MemoryBudget { total_mb: 1000, available_mb: 450, kind: MemoryKind::Unified };
+        let ok = MemoryBudget {
+            total_mb: 1000,
+            available_mb: 450,
+            kind: MemoryKind::Unified,
+        };
         assert!((ok.available_fraction().expect("fraction") - 0.45).abs() < 1e-9);
-        let zero = MemoryBudget { total_mb: 0, available_mb: 0, kind: MemoryKind::Unified };
+        let zero = MemoryBudget {
+            total_mb: 0,
+            available_mb: 0,
+            kind: MemoryKind::Unified,
+        };
         assert_eq!(zero.available_fraction(), None, "total=0 → None, не ноль");
     }
 }

@@ -9,8 +9,7 @@
 
 use std::path::Path;
 
-use serde_json::{Value, json};
-
+use serde_json::{json, Value};
 
 const CACHE_FILE: &str = "search_cache.json";
 const CACHE_TTL_MS: u64 = 30 * 60 * 1000;
@@ -99,8 +98,11 @@ fn prune_over_limit(data: &mut Value) {
         .map(|(k, v)| (k.clone(), v.get("ts").and_then(|t| t.as_u64()).unwrap_or(0)))
         .collect();
     entries.sort_by(|a, b| b.1.cmp(&a.1));
-    let keep: std::collections::HashSet<String> =
-        entries.into_iter().take(MAX_ENTRIES).map(|(k, _)| k).collect();
+    let keep: std::collections::HashSet<String> = entries
+        .into_iter()
+        .take(MAX_ENTRIES)
+        .map(|(k, _)| k)
+        .collect();
     let stale: Vec<String> = map.keys().filter(|k| !keep.contains(*k)).cloned().collect();
     for k in stale {
         map.remove(&k);
@@ -120,11 +122,8 @@ mod tests {
     fn temp_dir() -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!(
-            "agent-tools-cache-{}-{}",
-            std::process::id(),
-            seq
-        ));
+        let d =
+            std::env::temp_dir().join(format!("agent-tools-cache-{}-{}", std::process::id(), seq));
         let _ = std::fs::create_dir_all(&d);
         d
     }
@@ -132,7 +131,12 @@ mod tests {
     #[test]
     fn key_matches_ts_scope_mode_engines_query() {
         assert_eq!(
-            cache_key("web", &["duckduckgo".to_string(), "exa".to_string()], false, "запрос"),
+            cache_key(
+                "web",
+                &["duckduckgo".to_string(), "exa".to_string()],
+                false,
+                "запрос"
+            ),
             "web::c:duckduckgo,exa::запрос"
         );
         assert_eq!(
@@ -164,7 +168,11 @@ mod tests {
         let engines = vec!["exa".to_string()];
         for i in 0..308 {
             *TEST_NOW.lock().expect("крюк") = Some(1000 + i as u64);
-            cache_put(&dir, &cache_key("web", &engines, false, &format!("q{i}")), &format!("t{i}"));
+            cache_put(
+                &dir,
+                &cache_key("web", &engines, false, &format!("q{i}")),
+                &format!("t{i}"),
+            );
         }
         *TEST_NOW.lock().expect("крюк") = None;
         let data = load_from(&dir);
@@ -174,5 +182,4 @@ mod tests {
         assert!(map.contains_key("web::c:exa::q15"));
         assert!(!map.contains_key("web::c:exa::q0"));
     }
-
 }

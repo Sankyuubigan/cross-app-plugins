@@ -35,7 +35,11 @@ pub fn default_dir(exe_dir: &Path) -> PathBuf {
 }
 
 pub fn get_exe_path(dir: &Path) -> PathBuf {
-    let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    let exe_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
     dir.join("bin").join(exe_name)
 }
 
@@ -161,12 +165,14 @@ pub fn get_status(dir: &Path, data_dir: &Path) -> Result<YtdlpStatus, String> {
     })
 }
 
-pub fn install_or_update(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) -> Result<(), String> {
+pub fn install_or_update(
+    dir: &Path,
+    callback: &(dyn Fn(String) + Send + Sync),
+) -> Result<(), String> {
     callback("Скачивание yt-dlp с GitHub...".to_string());
 
     let bin_dir = dir.join("bin");
-    fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("Не удалось создать директорию: {e}"))?;
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Не удалось создать директорию: {e}"))?;
 
     let exe = get_exe_path(dir);
     let url = get_download_url();
@@ -191,8 +197,7 @@ pub fn install_or_update(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) 
     if exe.exists() {
         let _ = fs::remove_file(&exe);
     }
-    fs::rename(&temp_file, &exe)
-        .map_err(|e| format!("Ошибка переименования: {e}"))?;
+    fs::rename(&temp_file, &exe).map_err(|e| format!("Ошибка переименования: {e}"))?;
 
     #[cfg(unix)]
     {
@@ -208,7 +213,10 @@ pub fn install_or_update(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) 
     Ok(())
 }
 
-pub fn check_update(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) -> Result<Option<String>, String> {
+pub fn check_update(
+    dir: &Path,
+    callback: &(dyn Fn(String) + Send + Sync),
+) -> Result<Option<String>, String> {
     let current = get_version(dir);
     if current.is_none() {
         callback("yt-dlp не установлен — обновление невозможно".to_string());
@@ -252,8 +260,7 @@ pub fn install_deno(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) -> Re
     callback("Скачивание Deno...".to_string());
 
     let deno_dir = dir.join("deno");
-    fs::create_dir_all(&deno_dir)
-        .map_err(|e| format!("Не удалось создать директорию: {e}"))?;
+    fs::create_dir_all(&deno_dir).map_err(|e| format!("Не удалось создать директорию: {e}"))?;
 
     let url = if cfg!(windows) {
         "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
@@ -279,13 +286,12 @@ pub fn install_deno(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) -> Re
 
     callback("Распаковка Deno...".to_string());
 
-    let file = fs::File::open(&temp_zip)
-        .map_err(|e| format!("Ошибка открытия zip: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Ошибка чтения zip: {e}"))?;
+    let file = fs::File::open(&temp_zip).map_err(|e| format!("Ошибка открытия zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка чтения zip: {e}"))?;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)
+        let mut entry = archive
+            .by_index(i)
             .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
         let name = entry.name().to_string();
         let out_path = deno_dir.join(&name);
@@ -298,10 +304,9 @@ pub fn install_deno(dir: &Path, callback: &(dyn Fn(String) + Send + Sync)) -> Re
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Ошибка создания директории: {e}"))?;
             }
-            let mut out = fs::File::create(&out_path)
-                .map_err(|e| format!("Ошибка создания файла: {e}"))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("Ошибка записи: {e}"))?;
+            let mut out =
+                fs::File::create(&out_path).map_err(|e| format!("Ошибка создания файла: {e}"))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("Ошибка записи: {e}"))?;
         }
     }
 

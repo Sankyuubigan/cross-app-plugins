@@ -29,7 +29,9 @@ impl VisionError {
     /// Единственное место маппинга ошибки в код процесса.
     pub fn to_exit(&self) -> Exit {
         match self {
-            VisionError::Input(_) | VisionError::Media(_) | VisionError::ConfigMissing(_) => Exit::Input,
+            VisionError::Input(_) | VisionError::Media(_) | VisionError::ConfigMissing(_) => {
+                Exit::Input
+            }
             VisionError::Backend(_) | VisionError::Timeout(_) => Exit::Network,
             VisionError::Internal(_) => Exit::Internal,
         }
@@ -70,7 +72,10 @@ mod tests {
     fn input_family_maps_to_exit_2() {
         assert_eq!(VisionError::Input("x".into()).to_exit(), Exit::Input);
         assert_eq!(VisionError::Media("x".into()).to_exit(), Exit::Input);
-        assert_eq!(VisionError::ConfigMissing("x".into()).to_exit(), Exit::Input);
+        assert_eq!(
+            VisionError::ConfigMissing("x".into()).to_exit(),
+            Exit::Input
+        );
     }
 
     #[test]

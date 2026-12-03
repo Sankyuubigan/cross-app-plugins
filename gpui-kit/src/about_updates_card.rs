@@ -30,16 +30,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use about_updates_core::{
-    backup_before_rollback, check_for_update, fetch_release_history, install_report,
-    run_install, DownloadProgress, InstallKind, InstallOptions, ReleaseInfo, UpdateConfig,
-    set_progress_hook,
+    backup_before_rollback, check_for_update, fetch_release_history, install_report, run_install,
+    set_progress_hook, DownloadProgress, InstallKind, InstallOptions, ReleaseInfo, UpdateConfig,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme, h_flex};
+use gpui_kit::component::{h_flex, ActiveTheme};
 use gpui_kit::{
-    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled, StyleRefinement, Window, div, px,
+    div, px, App, Context, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
 };
 
 /// Период watch-цикла (паритет drain-цикла VibeBridge).
@@ -180,7 +179,9 @@ impl AboutUpdatesState {
             (g.cfg.clone(), action_allowed(&g.phase, Action::Check))
         };
         if !allowed {
-            log::warn!("[about-updates] идёт проверка/установка — повторная проверка проигнорирована");
+            log::warn!(
+                "[about-updates] идёт проверка/установка — повторная проверка проигнорирована"
+            );
             return;
         }
         {
@@ -200,12 +201,18 @@ impl AboutUpdatesState {
                 };
                 let result = runtime()
                     .map(|rt| rt.block_on(check_for_update(&ucfg, &cfg.current_version)))
-                    .unwrap_or_else(|| Err("tokio-runtime недоступен (проверка не выполнена)".into()));
+                    .unwrap_or_else(|| {
+                        Err("tokio-runtime недоступен (проверка не выполнена)".into())
+                    });
                 let mut g = lock(&inner);
                 g.dirty = true;
                 match result {
                     Ok(Some(cand)) => {
-                        log::info!("[about-updates] доступно обновление {} ({})", cand.version, cand.source);
+                        log::info!(
+                            "[about-updates] доступно обновление {} ({})",
+                            cand.version,
+                            cand.source
+                        );
                         g.phase = UpdatePhase::UpdateAvailable {
                             version: cand.version,
                             notes: cand.notes,
@@ -241,15 +248,23 @@ impl AboutUpdatesState {
                 UpdatePhase::UpdateAvailable { signature, .. } => signature.clone(),
                 _ => None,
             };
-            (g.cfg.clone(), action_allowed(&g.phase, Action::Install), sig)
+            (
+                g.cfg.clone(),
+                action_allowed(&g.phase, Action::Install),
+                sig,
+            )
         };
         if !allowed {
-            log::warn!("[about-updates] идёт проверка/установка — повторная установка проигнорирована");
+            log::warn!(
+                "[about-updates] идёт проверка/установка — повторная установка проигнорирована"
+            );
             return;
         }
         {
             let mut g = lock(&self.0);
-            g.phase = UpdatePhase::Installing { version: version.to_string() };
+            g.phase = UpdatePhase::Installing {
+                version: version.to_string(),
+            };
             g.last_error = None;
             g.progress = None;
             g.dirty = true;
@@ -272,9 +287,11 @@ impl AboutUpdatesState {
         let cand = {
             let g = lock(&self.0);
             match &g.phase {
-                UpdatePhase::UpdateAvailable { version, download_url, .. } => {
-                    Some((version.clone(), download_url.clone()))
-                }
+                UpdatePhase::UpdateAvailable {
+                    version,
+                    download_url,
+                    ..
+                } => Some((version.clone(), download_url.clone())),
                 _ => None,
             }
         };
@@ -301,7 +318,9 @@ impl AboutUpdatesState {
             .spawn(move || {
                 let result = runtime()
                     .map(|rt| rt.block_on(fetch_release_history(&cfg.repo, &cfg.current_version)))
-                    .unwrap_or_else(|| Err("tokio-runtime недоступен (история не получена)".into()));
+                    .unwrap_or_else(
+                        || Err("tokio-runtime недоступен (история не получена)".into()),
+                    );
                 let mut g = lock(&inner);
                 g.history_loading = false;
                 g.dirty = true;
@@ -373,7 +392,9 @@ fn install_in_thread(
     match result {
         Ok(()) => {
             log::info!("[about-updates] установщик {version} запущен; хост закрывает приложение (NSIS /R перезапустит)");
-            g.phase = UpdatePhase::InstallSpawned { version: version.to_string() };
+            g.phase = UpdatePhase::InstallSpawned {
+                version: version.to_string(),
+            };
         }
         Err(e) => {
             log::error!("[about-updates] установка {version} не удалась: {e}");
@@ -394,15 +415,13 @@ pub fn watch_updates<T: 'static>(
     on_change: impl Fn(&mut T, &mut Context<T>) + 'static,
 ) {
     let state = state.clone();
-    cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor().timer(WATCH_TICK).await;
-            if !state.take_dirty() {
-                continue;
-            }
-            if this.update(cx, |this, cx| on_change(this, cx)).is_err() {
-                break;
-            }
+    cx.spawn(async move |this, cx| loop {
+        cx.background_executor().timer(WATCH_TICK).await;
+        if !state.take_dirty() {
+            continue;
+        }
+        if this.update(cx, |this, cx| on_change(this, cx)).is_err() {
+            break;
         }
     })
     .detach();
@@ -553,7 +572,11 @@ impl RenderOnce for AboutUpdatesCard {
 
 /// Секция истории релизов: заголовок + «Обновить» (ленивая загрузка) + строки
 /// с кнопкой «Откатить» (is_current — без кнопки).
-fn history_section(snap: &UpdatesSnapshot, state: &AboutUpdatesState, cx: &App) -> impl IntoElement {
+fn history_section(
+    snap: &UpdatesSnapshot,
+    state: &AboutUpdatesState,
+    cx: &App,
+) -> impl IntoElement {
     let state_for_hist = state.clone();
     let section = div().flex().flex_col().gap_1().child(
         h_flex()
@@ -561,7 +584,11 @@ fn history_section(snap: &UpdatesSnapshot, state: &AboutUpdatesState, cx: &App) 
             .child(div().flex_1().child("История релизов"))
             .child(
                 Button::new("au_history")
-                    .label(if snap.history_loading { "Загрузка…" } else { "Обновить" })
+                    .label(if snap.history_loading {
+                        "Загрузка…"
+                    } else {
+                        "Обновить"
+                    })
                     .ghost()
                     .on_click(move |_, _, _| state_for_hist.refresh_history()),
             ),
@@ -624,7 +651,10 @@ fn status_text(snap: &UpdatesSnapshot) -> String {
         UpdatePhase::Checking => "Проверка обновлений…".into(),
         UpdatePhase::UpToDate => format!("У вас последняя версия ({})", snap.current_version),
         UpdatePhase::UpdateAvailable { version, .. } => {
-            format!("Доступна новая версия: {version} (сейчас {})", snap.current_version)
+            format!(
+                "Доступна новая версия: {version} (сейчас {})",
+                snap.current_version
+            )
         }
         UpdatePhase::Installing { version } => format!("Установка {version}…"),
         UpdatePhase::InstallSpawned { version } => format!(
@@ -674,7 +704,8 @@ fn bytes_value_unit(v: u64) -> (String, &'static str) {
 
 /// ISO-дату GitHub — до дня («2026-11-15T18:00:00Z» → «2026-11-15»).
 fn date_short(iso: Option<&str>) -> String {
-    iso.map(|d| d.chars().take(10).collect()).unwrap_or_default()
+    iso.map(|d| d.chars().take(10).collect())
+        .unwrap_or_default()
 }
 
 /// Открыть URL в браузере по умолчанию (Windows: `cmd /C start`, прочие:
@@ -802,11 +833,15 @@ mod tests {
         assert!(action_allowed(&UpdatePhase::UpToDate, Action::Install));
         assert!(!action_allowed(&UpdatePhase::Checking, Action::Check));
         assert!(!action_allowed(
-            &UpdatePhase::Installing { version: "1.2.3".into() },
+            &UpdatePhase::Installing {
+                version: "1.2.3".into()
+            },
             Action::Install
         ));
         assert!(!action_allowed(
-            &UpdatePhase::InstallSpawned { version: "1.2.3".into() },
+            &UpdatePhase::InstallSpawned {
+                version: "1.2.3".into()
+            },
             Action::Check
         ));
     }

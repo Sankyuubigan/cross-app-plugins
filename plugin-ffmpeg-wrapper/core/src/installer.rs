@@ -122,7 +122,9 @@ fn install(dir: &Path, on_log: &dyn Fn(String)) -> Result<(), String> {
     let mut last_err: Option<String> = None;
 
     for attempt in 1..=DOWNLOAD_RETRIES {
-        on_log(format!("Скачивание FFmpeg… (попытка {attempt}/{DOWNLOAD_RETRIES})"));
+        on_log(format!(
+            "Скачивание FFmpeg… (попытка {attempt}/{DOWNLOAD_RETRIES})"
+        ));
         let step = download_and_extract(&zip_path, &bin_dir, on_log).and_then(|_| verify(dir));
         match step {
             Ok(version) => {
@@ -176,8 +178,7 @@ pub(crate) fn extract_executables(
     on_log: &dyn Fn(String),
 ) -> Result<(), String> {
     let file = fs::File::open(zip_path).map_err(|e| format!("Не удалось открыть zip: {e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Битый zip-архив: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Битый zip-архив: {e}"))?;
 
     let want = [exe_name("ffmpeg"), exe_name("ffprobe")];
     let mut extracted: Vec<PathBuf> = Vec::new();
@@ -196,9 +197,8 @@ pub(crate) fn extract_executables(
         }
         let dest = bin_dir.join(&base);
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("Не удалось создать папку {}: {e}", parent.display())
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
         }
         let mut out = fs::File::create(&dest)
             .map_err(|e| format!("Не удалось создать {}: {e}", dest.display()))?;
@@ -221,7 +221,11 @@ pub(crate) fn extract_executables(
         bin_dir.display(),
         extracted
             .iter()
-            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
+            .map(|p| p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string())
             .collect::<Vec<_>>()
             .join(", ")
     ));
@@ -233,9 +237,8 @@ fn verify(dir: &Path) -> Result<String, String> {
     let ff = ffmpeg_exe(dir);
     let fp = ffprobe_exe(dir);
     for exe in [&ff, &fp] {
-        let meta = fs::metadata(exe).map_err(|e| {
-            format!("{} не появился после распаковки: {e}", exe.display())
-        })?;
+        let meta = fs::metadata(exe)
+            .map_err(|e| format!("{} не появился после распаковки: {e}", exe.display()))?;
         if meta.len() <= MIN_EXE_SIZE {
             return Err(format!(
                 "{} подозрительно мал ({} байт) — сборка битая",
@@ -268,7 +271,11 @@ mod tests {
         assert!(ff.starts_with(dir.join("bin")));
         assert!(ff.file_name().unwrap().to_string_lossy().contains("ffmpeg"));
         let fp = ffprobe_exe(dir);
-        assert!(fp.file_name().unwrap().to_string_lossy().contains("ffprobe"));
+        assert!(fp
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("ffprobe"));
     }
 
     #[test]

@@ -77,7 +77,8 @@ fn render_entries(mut entries: Vec<DumpEntry>) -> Vec<String> {
         .into_iter()
         .take(MAX_DUMP_ENTRIES)
         .map(|e| {
-            let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(e.modified_unix_secs);
+            let mtime =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(e.modified_unix_secs);
             let time = chrono::DateTime::<chrono::Utc>::from(mtime)
                 .with_timezone(&Local)
                 .format("%Y-%m-%d %H:%M:%S")
@@ -161,7 +162,8 @@ pub fn dumps_sections() -> Vec<Section> {
         Err(_) => {
             out.push(Section::new_ok(
                 title,
-                "Полного дампа нет (система настроена на Minidump или сбоев ядра не было).".to_string(),
+                "Полного дампа нет (система настроена на Minidump или сбоев ядра не было)."
+                    .to_string(),
             ));
         }
     }
@@ -191,13 +193,33 @@ mod tests {
     #[test]
     fn render_entries_sorts_newest_first() {
         let entries = vec![
-            DumpEntry { path: "a".into(), size_kb: 1, modified_unix_secs: 1_000 },
-            DumpEntry { path: "b".into(), size_kb: 2, modified_unix_secs: 2_000 },
+            DumpEntry {
+                path: "a".into(),
+                size_kb: 1,
+                modified_unix_secs: 1_000,
+            },
+            DumpEntry {
+                path: "b".into(),
+                size_kb: 2,
+                modified_unix_secs: 2_000,
+            },
         ];
         let rendered = render_entries(entries);
         assert_eq!(rendered.len(), 2, "оба выше потолка 20");
-        assert!(rendered[0].contains("КБ | b"), "новый первым:\n{:?}", rendered);
-        assert!(rendered[1].contains("КБ | a"), "старый вторым:\n{:?}", rendered);
-        assert!(!rendered[0].starts_with(' '), "время обязано начинать строку:\n{:?}", rendered);
+        assert!(
+            rendered[0].contains("КБ | b"),
+            "новый первым:\n{:?}",
+            rendered
+        );
+        assert!(
+            rendered[1].contains("КБ | a"),
+            "старый вторым:\n{:?}",
+            rendered
+        );
+        assert!(
+            !rendered[0].starts_with(' '),
+            "время обязано начинать строку:\n{:?}",
+            rendered
+        );
     }
 }

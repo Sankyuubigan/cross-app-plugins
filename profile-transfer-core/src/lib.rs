@@ -99,8 +99,8 @@ pub fn export_encrypted(data: &[u8], password: &str) -> Result<Vec<u8>, Transfer
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce_bytes);
     let key = derive_key(password, &salt)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&key)
-        .map_err(|e| TransferError::Crypto(e.to_string()))?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&key).map_err(|e| TransferError::Crypto(e.to_string()))?;
     let ciphertext = cipher
         .encrypt(&Nonce::from(nonce_bytes), data)
         .map_err(|e| TransferError::Crypto(e.to_string()))?;
@@ -122,8 +122,8 @@ pub fn import_encrypted(bytes: &[u8], password: &str) -> Result<Vec<u8>, Transfe
     let mut nonce_bytes = [0u8; NONCE_LEN];
     nonce_bytes.copy_from_slice(&bytes[MAGIC.len() + SALT_LEN..head]);
     let key = derive_key(password, salt)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&key)
-        .map_err(|e| TransferError::Crypto(e.to_string()))?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&key).map_err(|e| TransferError::Crypto(e.to_string()))?;
     cipher
         .decrypt(&Nonce::from(nonce_bytes), &bytes[head..])
         .map_err(|_| TransferError::Decrypt)
@@ -134,8 +134,8 @@ pub fn import_encrypted(bytes: &[u8], password: &str) -> Result<Vec<u8>, Transfe
 fn seal_with_key(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, TransferError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| TransferError::Crypto(e.to_string()))?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).map_err(|e| TransferError::Crypto(e.to_string()))?;
     let ct = cipher
         .encrypt(&Nonce::from(nonce_bytes), data)
         .map_err(|e| TransferError::Crypto(e.to_string()))?;
@@ -153,8 +153,8 @@ fn open_with_key(bytes: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, TransferError>
     }
     let mut nonce_bytes = [0u8; NONCE_LEN];
     nonce_bytes.copy_from_slice(&bytes[MAGIC.len()..head]);
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| TransferError::Crypto(e.to_string()))?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).map_err(|e| TransferError::Crypto(e.to_string()))?;
     cipher
         .decrypt(&Nonce::from(nonce_bytes), &bytes[head..])
         .map_err(|_| TransferError::Decrypt)
@@ -387,7 +387,9 @@ pub fn parse_pair_uri(uri: &str) -> Result<PairUri, TransferError> {
         }
     }
     let port = port.ok_or_else(|| TransferError::BadUri("нет port".into()))?;
-    let id = id.filter(|s| !s.is_empty()).ok_or_else(|| TransferError::BadUri("нет id".into()))?;
+    let id = id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| TransferError::BadUri("нет id".into()))?;
     let key_vec = key.ok_or_else(|| TransferError::BadUri("нет k".into()))?;
     if ips.is_empty() {
         return Err(TransferError::BadUri("нет ips".into()));
@@ -459,7 +461,8 @@ pub fn qr_svg(qr_uri: &str) -> Result<String, TransferError> {
 mod tests {
     use super::*;
 
-    const PROFILE: &[u8] = br#"{"providers":[{"name":"openrouter","api_key":"sk-test-SECRET123"}]}"#;
+    const PROFILE: &[u8] =
+        br#"{"providers":[{"name":"openrouter","api_key":"sk-test-SECRET123"}]}"#;
 
     #[test]
     fn export_import_roundtrip() {
@@ -497,21 +500,36 @@ mod tests {
     fn uri_roundtrip_and_rejects_garbage() {
         let key = [7u8; 32];
         let key_b64 = URL_SAFE_NO_PAD.encode(key);
-        let uri = build_pair_uri(&[IpAddr::from([192, 168, 1, 237])], 45454, "abcDEF", &key_b64);
+        let uri = build_pair_uri(
+            &[IpAddr::from([192, 168, 1, 237])],
+            45454,
+            "abcDEF",
+            &key_b64,
+        );
         let parsed = parse_pair_uri(&uri).unwrap();
         assert_eq!(parsed.ips, vec![IpAddr::from([192, 168, 1, 237])]);
         assert_eq!(parsed.port, 45454);
         assert_eq!(parsed.id, "abcDEF");
         assert_eq!(parsed.key, key);
 
-        assert!(matches!(parse_pair_uri("https://evil"), Err(TransferError::BadUri(_))));
-        assert!(matches!(parse_pair_uri("kingorch://pair?port=1&id=x&k=y"), Err(TransferError::BadUri(_))));
+        assert!(matches!(
+            parse_pair_uri("https://evil"),
+            Err(TransferError::BadUri(_))
+        ));
+        assert!(matches!(
+            parse_pair_uri("kingorch://pair?port=1&id=x&k=y"),
+            Err(TransferError::BadUri(_))
+        ));
     }
 
     #[test]
     fn qr_uri_is_short_and_has_no_provider_keys() {
         let session = start_lan_handoff(PROFILE.to_vec(), 30).unwrap();
-        assert!(session.qr_uri.len() < 512, "QR длиннее 512: {}", session.qr_uri.len());
+        assert!(
+            session.qr_uri.len() < 512,
+            "QR длиннее 512: {}",
+            session.qr_uri.len()
+        );
         assert!(!session.qr_uri.contains("sk-test"));
         assert!(!session.qr_uri.contains("SECRET123"));
         assert!(session.qr_uri.starts_with("kingorch://pair?"));
@@ -533,7 +551,10 @@ mod tests {
         let data = fetch_lan_handoff(&local).unwrap();
         assert_eq!(data, PROFILE);
         // Второй GET — сервер уже выдал данные, ссылка мёртва.
-        assert!(matches!(fetch_lan_handoff(&local), Err(TransferError::Gone)));
+        assert!(matches!(
+            fetch_lan_handoff(&local),
+            Err(TransferError::Gone)
+        ));
     }
 
     #[test]
@@ -553,6 +574,9 @@ mod tests {
     #[test]
     fn crate_has_no_tauri_dependency() {
         let manifest = include_str!("../Cargo.toml");
-        assert!(!manifest.contains("tauri"), "L1-крейт обязан быть без Tauri");
+        assert!(
+            !manifest.contains("tauri"),
+            "L1-крейт обязан быть без Tauri"
+        );
     }
 }

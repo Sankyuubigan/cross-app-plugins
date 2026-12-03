@@ -102,8 +102,12 @@ impl VramSampler {
             // пик VRAM в отчёте бенча просто отсутствует.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                let Ok(nvml) = nvml_wrapper::Nvml::init() else { return };
-                let Ok(dev) = nvml.device_by_index(0) else { return };
+                let Ok(nvml) = nvml_wrapper::Nvml::init() else {
+                    return;
+                };
+                let Ok(dev) = nvml.device_by_index(0) else {
+                    return;
+                };
                 while !s_stop.load(Ordering::SeqCst) {
                     if let Ok(mem) = dev.memory_info() {
                         let used = (mem.total as f64 - mem.free as f64) / MIB;
@@ -120,12 +124,20 @@ impl VramSampler {
                 let _ = (&s_stop, &s_peak);
             }
         });
-        Self { stop, peak_used, handle: Some(handle) }
+        Self {
+            stop,
+            peak_used,
+            handle: Some(handle),
+        }
     }
 
     pub(crate) fn peak(&self) -> Option<f64> {
         let p = *self.peak_used.lock().unwrap();
-        if p > 0.0 { Some(p) } else { None }
+        if p > 0.0 {
+            Some(p)
+        } else {
+            None
+        }
     }
 }
 
@@ -242,7 +254,10 @@ where
             Ok(run) => warmup.push(run),
             Err(e) => {
                 failed.push(format!("warmup ({}): {}", entry.name, e));
-                log_cb(format!("⚠️ Warm-up не удался ({}): {} — замеры продолжаются.", entry.name, e));
+                log_cb(format!(
+                    "⚠️ Warm-up не удался ({}): {} — замеры продолжаются.",
+                    entry.name, e
+                ));
             }
         }
     }
@@ -251,7 +266,16 @@ where
     let mut runs = Vec::new();
     'outer: for (idx, prompt) in prompts.iter().enumerate() {
         for &seed in seeds {
-            match bench_generate(&engine, entry, &dir, false, idx, prompt, seed, log_cb.clone()) {
+            match bench_generate(
+                &engine,
+                entry,
+                &dir,
+                false,
+                idx,
+                prompt,
+                seed,
+                log_cb.clone(),
+            ) {
                 Ok(run) => runs.push(run),
                 Err(e) => {
                     failed.push(format!("P{}_S{} ({}): {}", idx, seed, entry.name, e));
@@ -291,7 +315,8 @@ where
         runs,
         failed,
         notes: vec![
-            "Пик VRAM — занятая память ВСЕЙ карты (NVML ~2 сек), чужие процессы включены.".to_string(),
+            "Пик VRAM — занятая память ВСЕЙ карты (NVML ~2 сек), чужие процессы включены."
+                .to_string(),
             "RAM-пик не замерялся: оценка по размеру весов бандла.".to_string(),
             "Warm-up прогон (первый по времени) в средние не входит.".to_string(),
         ],

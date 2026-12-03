@@ -28,8 +28,7 @@ pub async fn chrome_cdp(task: &TaskHandle, url: &str, dest: &Path) -> Result<u64
             .unwrap_or_default()
             .as_millis()
     ));
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Ошибка temp-директории: {}", e))?;
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Ошибка temp-директории: {}", e))?;
 
     let _ = std::fs::remove_file(super::reqwest_dl::part_path(dest));
     let _ = std::fs::remove_file(dest);
@@ -209,8 +208,7 @@ async fn cdp_download_file(
                 if m.len() > 0 && last_growth.elapsed() > Duration::from_secs(3) {
                     // Файл стабилен 3 сек — считаем завершённым.
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    let final_size =
-                        std::fs::metadata(dest).map(|m| m.len()).unwrap_or(m.len());
+                    let final_size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(m.len());
                     if final_size > 0 {
                         task.emit_progress(final_size, final_size, 0.0, "Chrome CDP done", true);
                         return Ok(final_size);
@@ -242,7 +240,11 @@ async fn send_cdp_message(
         frame.extend_from_slice(&(len as u64).to_be_bytes());
     }
     frame.extend_from_slice(&mask);
-    let masked: Vec<u8> = payload.iter().enumerate().map(|(i, &b)| b ^ mask[i % 4]).collect();
+    let masked: Vec<u8> = payload
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ mask[i % 4])
+        .collect();
     frame.extend_from_slice(&masked);
 
     writer

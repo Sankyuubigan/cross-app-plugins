@@ -92,8 +92,13 @@ pub fn save_oauth_sessions(
     sessions: &std::collections::BTreeMap<String, crate::protocol::OAuthSession>,
 ) -> Result<(), String> {
     let json = serde_json::to_string_pretty(sessions).map_err(|e| e.to_string())?;
-    json_store::write_atomic(&oauth_sessions_path(data_dir), &json)
-        .map_err(|e| format!("Не удалось записать {}: {}", oauth_sessions_path(data_dir).display(), e))
+    json_store::write_atomic(&oauth_sessions_path(data_dir), &json).map_err(|e| {
+        format!(
+            "Не удалось записать {}: {}",
+            oauth_sessions_path(data_dir).display(),
+            e
+        )
+    })
 }
 
 /// Прочитать конфигурацию.
@@ -165,8 +170,14 @@ pub fn load(data_dir: &Path) -> GatewayConfig {
 ///   если список пуст; если список уже задан — старое игнорируется с `warn!`
 ///   (два хозяина у одного смысла недопустимы).
 fn migrate_legacy_presets_sync_url(cfg: &mut GatewayConfig, path: &Path) {
-    let Some(legacy) = cfg.extra.remove("presets_sync_url") else { return };
-    let url = legacy.as_str().map(str::trim).unwrap_or_default().to_string();
+    let Some(legacy) = cfg.extra.remove("presets_sync_url") else {
+        return;
+    };
+    let url = legacy
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
     if url.is_empty() {
         log::info!(
             "cloud-routers: {}: пустой presets_sync_url удалён (поле заменено presets_sources)",
@@ -200,11 +211,18 @@ fn migrate_legacy_presets_sync_url(cfg: &mut GatewayConfig, path: &Path) {
 pub fn save(data_dir: &Path, cfg: &GatewayConfig) -> Result<(), String> {
     let problems = cfg.validate();
     if !problems.is_empty() {
-        return Err(format!("Конфигурация не прошла проверку: {}", problems.join("; ")));
+        return Err(format!(
+            "Конфигурация не прошла проверку: {}",
+            problems.join("; ")
+        ));
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     json_store::write_atomic(&config_path(data_dir), &json).map_err(|e| {
-        format!("Не удалось записать {}: {}", config_path(data_dir).display(), e)
+        format!(
+            "Не удалось записать {}: {}",
+            config_path(data_dir).display(),
+            e
+        )
     })
 }
 
@@ -288,8 +306,16 @@ mod tests {
             base_url: "https://api.groq.com/openai/v1".into(),
             is_enabled: true,
             use_relay: false,
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk_test".into(), is_active: true, name: None }],
-            models: vec![DiscoveredModel { id: "llama-3.3-70b-versatile".into(), ..Default::default() }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk_test".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: vec![DiscoveredModel {
+                id: "llama-3.3-70b-versatile".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         });
         cfg
@@ -351,7 +377,10 @@ mod tests {
         cfg.providers[0].id = "bad/id".into();
         let err = save(&d, &cfg).expect_err("must reject");
         assert!(err.contains("разделитель"), "{err}");
-        assert!(!config_path(&d).exists(), "невалидный конфиг не должен попасть на диск");
+        assert!(
+            !config_path(&d).exists(),
+            "невалидный конфиг не должен попасть на диск"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -411,10 +440,19 @@ mod tests {
     #[test]
     fn migration_moves_custom_legacy_url_first() {
         let d = tmp_dir("mig1");
-        write_raw(&d, r#"{"port":20131,"providers":[],"presets_sync_url":"https://example.com/mine.json"}"#);
+        write_raw(
+            &d,
+            r#"{"port":20131,"providers":[],"presets_sync_url":"https://example.com/mine.json"}"#,
+        );
         let cfg = load(&d);
-        assert_eq!(cfg.presets_sources, vec!["https://example.com/mine.json".to_string()]);
-        assert!(!cfg.extra.contains_key("presets_sync_url"), "legacy-поле обязано исчезнуть");
+        assert_eq!(
+            cfg.presets_sources,
+            vec!["https://example.com/mine.json".to_string()]
+        );
+        assert!(
+            !cfg.extra.contains_key("presets_sync_url"),
+            "legacy-поле обязано исчезнуть"
+        );
         // Повторная загрузка идемпотентна: поле уже в списке, миграции нечего делать.
         let cfg2 = load(&d);
         assert_eq!(cfg2.presets_sources, cfg.presets_sources);
@@ -432,7 +470,10 @@ mod tests {
             ),
         );
         let cfg = load(&d);
-        assert!(cfg.presets_sources.is_empty(), "мёртвый URL не должен попасть в список");
+        assert!(
+            cfg.presets_sources.is_empty(),
+            "мёртвый URL не должен попасть в список"
+        );
         assert_eq!(
             cfg.effective_presets_sources()[0],
             crate::presets::sources::MODELS_DEV_API,
@@ -449,7 +490,10 @@ mod tests {
             r#"{"port":20131,"providers":[],"presets_sources":["https://example.com/a.json"],"presets_sync_url":"https://example.com/old.json"}"#,
         );
         let cfg = load(&d);
-        assert_eq!(cfg.presets_sources, vec!["https://example.com/a.json".to_string()]);
+        assert_eq!(
+            cfg.presets_sources,
+            vec!["https://example.com/a.json".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -496,7 +540,12 @@ mod tests {
             r#"{"port":20131,"providers":[{"id":"groq","name":"Groq","base_url":"https://a.dev","use_relay":true}],"relays":[{"id":"vercel","kind":"vercel","url":"https://r.vercel.app","relay_secret":"tok"}],"active_relay":"vercel"}"#,
         );
         let cfg = load(&d);
-        assert_eq!(cfg.providers[0].relay_id.as_deref(), Some("vercel"), "{:?}", cfg.providers[0]);
+        assert_eq!(
+            cfg.providers[0].relay_id.as_deref(),
+            Some("vercel"),
+            "{:?}",
+            cfg.providers[0]
+        );
         assert!(!cfg.providers[0].use_relay, "флаг снят миграцией");
         // Идемпотентность повторной загрузки того же файла.
         let cfg2 = load(&d);
@@ -539,7 +588,10 @@ mod tests {
         let d = tmp_dir("oauth3");
         std::fs::create_dir_all(&d).expect("mkdir");
         std::fs::write(oauth_sessions_path(&d), "{oops").expect("write");
-        assert!(load_oauth_sessions(&d).is_empty(), "битый файл — не падение");
+        assert!(
+            load_oauth_sessions(&d).is_empty(),
+            "битый файл — не падение"
+        );
         assert!(oauth_sessions_path(&d).exists(), "битый файл не перетираем");
         let _ = std::fs::remove_dir_all(&d);
     }

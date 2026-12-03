@@ -92,8 +92,7 @@ pub fn csv_to_xlsx(
         .from_reader(text.as_bytes());
     let mut rows: Vec<Vec<String>> = Vec::new();
     for record in reader.records() {
-        let record = record
-            .map_err(|e| ExcelError::Convert(format!("разбор CSV: {e}")))?;
+        let record = record.map_err(|e| ExcelError::Convert(format!("разбор CSV: {e}")))?;
         rows.push(record.into_iter().map(str::to_string).collect());
     }
     if rows.is_empty() {

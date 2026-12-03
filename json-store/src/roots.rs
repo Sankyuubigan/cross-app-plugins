@@ -376,9 +376,10 @@ fn already_adopted(destination: &Path, legacy: &Path) -> bool {
 /// Записать метку переноса. Без неё каталог, заполненный кем-то другим,
 /// выглядел бы «уже перенесённым» — см. [`already_adopted`].
 fn write_marker(destination: &Path, legacy: &Path) {
-    if let Err(e) =
-        std::fs::write(destination.join(ADOPT_MARKER), legacy.to_string_lossy().as_bytes())
-    {
+    if let Err(e) = std::fs::write(
+        destination.join(ADOPT_MARKER),
+        legacy.to_string_lossy().as_bytes(),
+    ) {
         log::warn!(
             "[ROOT] метка переноса в {} не записана ({}) — перенос повторится при следующем запуске",
             destination.display(),
@@ -466,7 +467,10 @@ mod tests {
         // Повторный вызов обязан вернуть кэш, а не пробовать заново: если бы он
         // пробил, лестница отработала бы второй раз и дала бы тот же ответ
         // случайно, а после смены пути — разный.
-        let again = choose("test-ladder", vec![Candidate::new(dir.join("другой"), "третий")]);
+        let again = choose(
+            "test-ladder",
+            vec![Candidate::new(dir.join("другой"), "третий")],
+        );
         assert_eq!(again.path, good, "решение обязано кэшироваться по метке");
         assert_eq!(again.source, "второй");
         let _ = std::fs::remove_dir_all(&dir);
@@ -476,14 +480,20 @@ mod tests {
     fn invalidate_forces_redecision() {
         let dir = scratch("invalidate");
         let first = dir.join("first");
-        choose("test-invalidate", vec![Candidate::new(first.clone(), "первый")]);
+        choose(
+            "test-invalidate",
+            vec![Candidate::new(first.clone(), "первый")],
+        );
         assert_eq!(root("test-invalidate"), Some(first.clone()));
 
         invalidate("test-invalidate");
         assert_eq!(root("test-invalidate"), None);
 
         let second = dir.join("second");
-        let picked = choose("test-invalidate", vec![Candidate::new(second.clone(), "второй")]);
+        let picked = choose(
+            "test-invalidate",
+            vec![Candidate::new(second.clone(), "второй")],
+        );
         assert_eq!(picked.path, second);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -496,9 +506,16 @@ mod tests {
         std::fs::write(&a, b"x").unwrap();
         std::fs::write(&b, b"x").unwrap();
 
-        let picked = choose("test-allbad", vec![Candidate::new(a, "a"), Candidate::new(b, "b")]);
+        let picked = choose(
+            "test-allbad",
+            vec![Candidate::new(a, "a"), Candidate::new(b, "b")],
+        );
         assert!(!picked.writable, "ложная «доступность» недопустима");
-        assert_eq!(picked.rejected.len(), 2, "причины отказа обязаны сохраняться");
+        assert_eq!(
+            picked.rejected.len(),
+            2,
+            "причины отказа обязаны сохраняться"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -535,7 +552,10 @@ mod tests {
         let legacy = dir.join("legacy");
         std::fs::create_dir_all(&legacy).unwrap();
         let base = dir.join("base");
-        choose("test-adopt-empty", vec![Candidate::new(base.clone(), "base")]);
+        choose(
+            "test-adopt-empty",
+            vec![Candidate::new(base.clone(), "base")],
+        );
 
         let target = adopt("test-adopt-empty", &legacy, "sessions");
         assert_eq!(target, base.join("sessions"));
@@ -564,7 +584,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn stay_or_adopt_does_nothing_when_base_unchanged() {
         let dir = scratch("stay");
         let base = dir.join("appdata");
@@ -583,7 +603,10 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("app_config.json"), r#"{"ok":1}"#).unwrap();
         let base = dir.join("exe_data");
-        choose("test-move", vec![Candidate::new(base.clone(), "папка приложения")]);
+        choose(
+            "test-move",
+            vec![Candidate::new(base.clone(), "папка приложения")],
+        );
 
         let result = stay_or_adopt("test-move", &base, &legacy, "cloud-routers");
         assert_eq!(result, base.join("cloud-routers"));
@@ -591,7 +614,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-/// Регрессия 14.10: вкладки и история сессий потерялись, потому что
+    /// Регрессия 14.10: вкладки и история сессий потерялись, потому что
     /// «каталог не пуст» считался признаком «перенос уже был».
     ///
     /// `app-data` и `app-shared` в запасном режиме указывают на одну папку рядом
@@ -609,7 +632,10 @@ mod tests {
         // Каталог заполнен ЧУЖИМ потребителем — плагином, а не хостом.
         fs::create_dir_all(base.join("9router")).unwrap();
         fs::write(base.join("9router").join("server.json"), "{}").unwrap();
-        choose("test-adopt-shared", vec![Candidate::new(base.clone(), "папка приложения")]);
+        choose(
+            "test-adopt-shared",
+            vec![Candidate::new(base.clone(), "папка приложения")],
+        );
 
         adopt("test-adopt-shared", &legacy, "");
 
@@ -629,10 +655,16 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("a.json"), r#"{"v":1}"#).unwrap();
         let base = dir.join("base");
-        choose("test-adopt-marker", vec![Candidate::new(base.clone(), "base")]);
+        choose(
+            "test-adopt-marker",
+            vec![Candidate::new(base.clone(), "base")],
+        );
 
         adopt("test-adopt-marker", &legacy, "");
-        assert!(base.join(ADOPT_MARKER).is_file(), "метка обязана быть записана");
+        assert!(
+            base.join(ADOPT_MARKER).is_file(),
+            "метка обязана быть записана"
+        );
         assert!(already_adopted(&base, &legacy));
 
         // Файл появился в источнике уже ПОСЛЕ переноса — повторный запуск не
@@ -656,7 +688,10 @@ mod tests {
         let base = dir.join("base");
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("a.json"), r#"{"уже_тут":2}"#).unwrap();
-        choose("test-adopt-keep", vec![Candidate::new(base.clone(), "base")]);
+        choose(
+            "test-adopt-keep",
+            vec![Candidate::new(base.clone(), "base")],
+        );
 
         adopt("test-adopt-keep", &legacy, "");
         assert_eq!(

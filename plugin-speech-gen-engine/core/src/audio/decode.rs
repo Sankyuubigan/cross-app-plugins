@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use symphonia::core::audio::conv::IntoSample;
 use symphonia::core::audio::sample::Sample;
 use symphonia::core::audio::Audio;
-use symphonia::core::formats::FormatOptions;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::default::{get_codecs, get_probe};
@@ -11,8 +11,8 @@ use symphonia::default::{get_codecs, get_probe};
 /// Декодирует файл в Vec<f32> (планы по каналам, перемежённые: [L,R,L,R,...]).
 /// Возвращает (кол-во каналов, sample_rate, samples).
 pub fn decode_file(path: &str) -> Result<(usize, u32, Vec<f32>)> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("не удалось открыть файл: {path}"))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("не удалось открыть файл: {path}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
@@ -57,13 +57,25 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<(usize, u32, Vec<f32>)> {
 /// Общий декод потока: probe -> аудиодорожка -> декодер -> сэмплы.
 fn decode_stream(mss: MediaSourceStream, hint: Hint) -> Result<(usize, u32, Vec<f32>)> {
     let mut format = get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .context("не удалось определить формат аудио (поддерживается ogg/vorbis, wav, flac, mp3)")?;
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .context(
+            "не удалось определить формат аудио (поддерживается ogg/vorbis, wav, flac, mp3)",
+        )?;
 
     let track = format
         .tracks()
         .iter()
-        .find(|t| matches!(t.codec_params, Some(symphonia::core::codecs::CodecParameters::Audio(_))))
+        .find(|t| {
+            matches!(
+                t.codec_params,
+                Some(symphonia::core::codecs::CodecParameters::Audio(_))
+            )
+        })
         .context("в файле не найдено аудиодорожек")?;
 
     let params = match track.codec_params {
@@ -167,16 +179,21 @@ mod tests {
             let mut w = hound::WavWriter::create(&path, spec).expect("writer");
             for i in 0..n {
                 let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin();
-                w.write_sample((s * i16::MAX as f32) as i16).expect("sample");
+                w.write_sample((s * i16::MAX as f32) as i16)
+                    .expect("sample");
             }
             w.finalize().expect("finalize");
         }
 
-        let (channels, decoded_rate, samples) = decode_file(&path.to_string_lossy())
-            .expect("wav с диска должен декодироваться");
+        let (channels, decoded_rate, samples) =
+            decode_file(&path.to_string_lossy()).expect("wav с диска должен декодироваться");
         assert_eq!(channels, 1);
         assert_eq!(decoded_rate, rate);
-        assert!(samples.len() >= n, "сэмплов меньше, чем записано: {}", samples.len());
+        assert!(
+            samples.len() >= n,
+            "сэмплов меньше, чем записано: {}",
+            samples.len()
+        );
         let energy: f32 = samples.iter().map(|s| s * s).sum();
         assert!(energy > 0.0, "в аудио должна быть энергия");
 
@@ -197,11 +214,12 @@ mod tests {
                 bits_per_sample: 16,
                 sample_format: hound::SampleFormat::Int,
             };
-            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut bytes), spec)
-                .expect("writer");
+            let mut w =
+                hound::WavWriter::new(std::io::Cursor::new(&mut bytes), spec).expect("writer");
             for i in 0..n {
                 let s = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / rate as f32).sin();
-                w.write_sample((s * i16::MAX as f32) as i16).expect("sample");
+                w.write_sample((s * i16::MAX as f32) as i16)
+                    .expect("sample");
             }
             w.finalize().expect("finalize");
         }
@@ -233,7 +251,10 @@ mod tests {
             panic!("тестовый ogg не найден по пути из SPEECHLAB_TEST_OGG: {path}");
         }
         let (channels, rate, samples) = decode_file(&path).expect("декод должен успешно пройти");
-        println!("decoded: channels={channels}, rate={rate}, samples={}", samples.len());
+        println!(
+            "decoded: channels={channels}, rate={rate}, samples={}",
+            samples.len()
+        );
         assert!(channels >= 1, "каналов должно быть >= 1");
         assert!(rate > 0, "sample_rate должен быть > 0");
         assert!(!samples.is_empty(), "сэмплы не должны быть пустыми");

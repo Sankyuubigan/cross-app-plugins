@@ -120,9 +120,18 @@ mod tests {
     #[test]
     fn renderer_holds_time_and_id() {
         let r = one_line_render(180);
-        assert!(r.contains("TimeCreated"), "рендер обязан идти через TimeCreated: {r}");
-        assert!(r.contains("ProviderName"), "рендер обязан идти через ProviderName: {r}");
-        assert!(r.contains('$'), "рендер обязан использовать подстановку PS: {r}");
+        assert!(
+            r.contains("TimeCreated"),
+            "рендер обязан идти через TimeCreated: {r}"
+        );
+        assert!(
+            r.contains("ProviderName"),
+            "рендер обязан идти через ProviderName: {r}"
+        );
+        assert!(
+            r.contains('$'),
+            "рендер обязан использовать подстановку PS: {r}"
+        );
     }
 
     #[test]
@@ -145,9 +154,18 @@ mod tests {
             script.contains("-MaxEvents 50"),
             "кап чтения обязан быть в запросе: {script}"
         );
-        assert!(script.contains("WHEA"), "фильтр обязан брать WHEA: {script}");
-        assert!(script.contains("BugCheck"), "фильтр обязан брать BugCheck: {script}");
-        assert!(script.contains("stornvme"), "фильтр обязан брать диски: {script}");
+        assert!(
+            script.contains("WHEA"),
+            "фильтр обязан брать WHEA: {script}"
+        );
+        assert!(
+            script.contains("BugCheck"),
+            "фильтр обязан брать BugCheck: {script}"
+        );
+        assert!(
+            script.contains("stornvme"),
+            "фильтр обязан брать диски: {script}"
+        );
     }
 
     #[test]
@@ -155,7 +173,13 @@ mod tests {
         // Реальный запрос на CI/машине: что вернулось — честная секция
         // со статусом (пусто тоже валидно, отказ не панится).
         let sec = app_events_section();
-        assert!(!sec.body.is_empty(), "секция обязана иметь тело (пусто или причина отказа)");
-        assert!(sec.body.len() <= 400 * MAX_APP_ENTRIES, "секция не должна разрастаться до гиганта");
+        assert!(
+            !sec.body.is_empty(),
+            "секция обязана иметь тело (пусто или причина отказа)"
+        );
+        assert!(
+            sec.body.len() <= 400 * MAX_APP_ENTRIES,
+            "секция не должна разрастаться до гиганта"
+        );
     }
 }

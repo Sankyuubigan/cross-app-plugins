@@ -47,7 +47,11 @@ pub fn clone_reference_limits(backend: &str) -> Option<(f32, f32)> {
 pub fn backend_needs_ref_text(backend: &str) -> bool {
     matches!(
         backend,
-        "qwen3-tts" | "qwen3-tts-1.7b-base" | "qwen3-tts-1.7b-voicedesign" | "tada" | "tada-1b"
+        "qwen3-tts"
+            | "qwen3-tts-1.7b-base"
+            | "qwen3-tts-1.7b-voicedesign"
+            | "tada"
+            | "tada-1b"
             | "tada-3b-ml"
     )
 }
@@ -109,19 +113,11 @@ pub fn prepare_clone_reference(
                 let resampled = if rate == TARGET_RATE {
                     taken.to_vec()
                 } else {
-                    crate::audio::denoise::resample(
-                        taken,
-                        rate as usize,
-                        TARGET_RATE as usize,
-                    )
-                    .map_err(|e| format!("не удалось ресемплировать референс «{id}»: {e}"))?
+                    crate::audio::denoise::resample(taken, rate as usize, TARGET_RATE as usize)
+                        .map_err(|e| format!("не удалось ресемплировать референс «{id}»: {e}"))?
                 };
-                crate::audio::wav::write_wav(
-                    &trimmed.to_string_lossy(),
-                    &resampled,
-                    TARGET_RATE,
-                )
-                .map_err(|e| format!("не удалось записать обрезанный референс: {e}"))?;
+                crate::audio::wav::write_wav(&trimmed.to_string_lossy(), &resampled, TARGET_RATE)
+                    .map_err(|e| format!("не удалось записать обрезанный референс: {e}"))?;
                 write_meta(&meta_path, crate::voices::MAX_REF_SEC as u32, src_mtime_ns);
             }
             let ref_text = read_ref_text(&root, id);
@@ -133,7 +129,10 @@ pub fn prepare_clone_reference(
         None => (src.to_string_lossy().to_string(), read_ref_text(&root, id)),
     };
 
-    Ok(CloneRef { voice_path, ref_text })
+    Ok(CloneRef {
+        voice_path,
+        ref_text,
+    })
 }
 
 fn read_ref_text(root: &std::path::Path, voice_id: &str) -> String {
@@ -169,11 +168,7 @@ fn read_meta(path: &std::path::Path) -> Option<(u32, u64)> {
 /// Возвращает байты **обрезанного** референса голоса (такой же, какой пойдёт в
 /// клонирование, до `voices::MAX_REF_SEC`). Бэкенд по умолчанию —
 /// `cosyvoice3-tts` (тот же канонический лимит).
-pub fn voice_trimmed_audio(
-    models_dir: &str,
-    id: &str,
-    backend: &str,
-) -> Result<Vec<u8>, String> {
+pub fn voice_trimmed_audio(models_dir: &str, id: &str, backend: &str) -> Result<Vec<u8>, String> {
     let root = voices::voices_root(models_dir);
     let wav = root.join(id).join("voice.wav");
     if !wav.exists() {
@@ -185,8 +180,12 @@ pub fn voice_trimmed_audio(
         backend
     };
     let cr = prepare_clone_reference(models_dir, &wav.to_string_lossy(), id, backend)?;
-    std::fs::read(&cr.voice_path)
-        .map_err(|e| format!("не удалось прочитать обрезанный референс {}: {e}", cr.voice_path))
+    std::fs::read(&cr.voice_path).map_err(|e| {
+        format!(
+            "не удалось прочитать обрезанный референс {}: {e}",
+            cr.voice_path
+        )
+    })
 }
 
 #[cfg(test)]
@@ -196,7 +195,10 @@ mod tests {
     #[test]
     fn limits_known_backends() {
         assert_eq!(clone_reference_limits("cosyvoice3-tts"), Some((3.0, 10.0)));
-        assert_eq!(clone_reference_limits("cosyvoice3-tts-rl"), Some((3.0, 10.0)));
+        assert_eq!(
+            clone_reference_limits("cosyvoice3-tts-rl"),
+            Some((3.0, 10.0))
+        );
         assert_eq!(clone_reference_limits("f5-tts"), Some((3.0, 10.0)));
         assert_eq!(clone_reference_limits("zonos"), Some((3.0, 10.0)));
         assert_eq!(clone_reference_limits("voxcpm2-tts"), Some((3.0, 10.0)));
@@ -205,17 +207,38 @@ mod tests {
         assert_eq!(clone_reference_limits("tada"), Some((3.0, 10.0)));
         assert_eq!(clone_reference_limits("kokoro"), None);
         assert_eq!(clone_reference_limits("qwen3-tts"), Some((3.0, 10.0)));
-        assert_eq!(clone_reference_limits("qwen3-tts-1.7b-base"), Some((3.0, 10.0)));
+        assert_eq!(
+            clone_reference_limits("qwen3-tts-1.7b-base"),
+            Some((3.0, 10.0))
+        );
         assert_eq!(clone_reference_limits("unknown"), None);
     }
 
     #[test]
     fn all_clone_backends_share_10s_max() {
         let clone = [
-            "cosyvoice3-tts", "cosyvoice3-tts-rl", "f5-tts", "zonos", "voxcpm2-tts", "dots-tts",
-            "irodori-tts", "indextts", "omnivoice", "moss-tts", "moss-tts-local",
-            "confucius4-tts", "chatterbox", "chatbox", "pocket-tts", "vibevoice-1.5b", "tada",
-            "tada-1b", "tada-3b-ml", "qwen3-tts", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign",
+            "cosyvoice3-tts",
+            "cosyvoice3-tts-rl",
+            "f5-tts",
+            "zonos",
+            "voxcpm2-tts",
+            "dots-tts",
+            "irodori-tts",
+            "indextts",
+            "omnivoice",
+            "moss-tts",
+            "moss-tts-local",
+            "confucius4-tts",
+            "chatterbox",
+            "chatbox",
+            "pocket-tts",
+            "vibevoice-1.5b",
+            "tada",
+            "tada-1b",
+            "tada-3b-ml",
+            "qwen3-tts",
+            "qwen3-tts-1.7b-base",
+            "qwen3-tts-1.7b-voicedesign",
         ];
         for b in clone {
             assert_eq!(
@@ -241,8 +264,13 @@ mod tests {
         let meta = trimmed.with_extension("meta");
         fs_write_wav(&trimmed, &[0.0f32; 100], 100);
         write_meta(&meta, 8, file_mtime_ns(&src));
-        let cr = prepare_clone_reference(&models.to_string_lossy(), &src.to_string_lossy(), "тест", "qwen3-tts")
-            .expect("prepare ok");
+        let cr = prepare_clone_reference(
+            &models.to_string_lossy(),
+            &src.to_string_lossy(),
+            "тест",
+            "qwen3-tts",
+        )
+        .expect("prepare ok");
         assert_eq!(
             read_meta(&meta).map(|m| m.0),
             Some(crate::voices::MAX_REF_SEC as u32),
@@ -253,18 +281,18 @@ mod tests {
     }
 
     fn fs_write_wav(path: &std::path::Path, mono: &[f32], rate: u32) {
-        crate::audio::wav::write_wav(&path.to_string_lossy(), mono, rate)
-            .expect("write wav");
+        crate::audio::wav::write_wav(&path.to_string_lossy(), mono, rate).expect("write wav");
     }
 
     #[test]
     fn clone_cache_name_is_ascii() {
-        for id in ["Влад_без_текста", "Морган Фримен", "голос-1", "voice"] {
-            let cache = format!(
-                ".clone_cache/{}.r2.wav",
-                crate::tts::ascii_voice_name(id)
+        for id in ["Влад_без_текста", "Морган Фримен", "голос-1", "voice"]
+        {
+            let cache = format!(".clone_cache/{}.r2.wav", crate::tts::ascii_voice_name(id));
+            assert!(
+                cache.chars().all(|c| c.is_ascii()),
+                "не-ASCII в кэше: {cache}"
             );
-            assert!(cache.chars().all(|c| c.is_ascii()), "не-ASCII в кэше: {cache}");
             assert!(cache.ends_with(".r2.wav"));
         }
     }

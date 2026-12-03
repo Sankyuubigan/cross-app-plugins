@@ -29,7 +29,9 @@
 //! знать РЕАЛЬНЫЙ cache-type иначе pre-flight занижает `-ngl` до уровня
 //! vanilla llama.cpp и выгрыш KVarN в GPU-слоях не работает.
 
-use crate::engine::llm_gguf::{extract_gguf_arch, extract_u32_with_arch, extract_i64_array_with_arch};
+use crate::engine::llm_gguf::{
+    extract_gguf_arch, extract_i64_array_with_arch, extract_u32_with_arch,
+};
 use crate::engine::sources::SourceSpec;
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -90,7 +92,11 @@ pub struct VramEstimate {
 
 /// Байт-вес на элемент KV-кэша: FP16 = 2.0, q8_0 = 34/32 = 1.0625 (как в llama.cpp).
 fn kv_bytes_per_elem(quant: bool) -> f64 {
-    if quant { 34.0 / 32.0 } else { 2.0 }
+    if quant {
+        34.0 / 32.0
+    } else {
+        2.0
+    }
 }
 
 /// Спецификация KV-кванта для оценки VRAM (реальный cache-type источника).
@@ -109,7 +115,11 @@ pub struct KvQuantSpec {
 impl KvQuantSpec {
     /// Без кванта (vanilla llama.cpp / чекбокс выключен).
     pub fn fp16() -> Self {
-        Self { k_bytes: 2.0, v_bytes: 2.0, tail_tokens: 0 }
+        Self {
+            k_bytes: 2.0,
+            v_bytes: 2.0,
+            tail_tokens: 0,
+        }
     }
 
     /// Дефолтный KV-spec источника: legacy-чекбоксы → q8_0/f16, без tail.
@@ -252,7 +262,12 @@ fn kv_layout_gguf(
         // Per-layer (gemma4-style). «Глобальная» норма KV-голов — максимальное
         // значение массива; но SWA vs global определяется sliding_window_pattern,
         // а НЕ числом голов.
-        let global_kv = arr.iter().copied().max().unwrap_or(heads_kv_scalar as i64).max(1) as u32;
+        let global_kv = arr
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(heads_kv_scalar as i64)
+            .max(1) as u32;
         let has_swa_dims = key_len_swa.is_some() && value_len_swa.is_some();
         let mut global_bytes: f64 = 0.0;
         let mut swa_bytes: f64 = 0.0;
@@ -270,12 +285,19 @@ fn kv_layout_gguf(
                 None => has_swa_dims && hkv < global_kv,
             };
             let (klen, vlen) = if is_swa {
-                (key_len_swa.unwrap_or(key_len_global), value_len_swa.unwrap_or(value_len_global))
+                (
+                    key_len_swa.unwrap_or(key_len_global),
+                    value_len_swa.unwrap_or(value_len_global),
+                )
             } else {
                 (key_len_global, value_len_global)
             };
             let bytes = per(hkv, klen, vlen);
-            if is_swa { swa_bytes += bytes; } else { global_bytes += bytes; }
+            if is_swa {
+                swa_bytes += bytes;
+            } else {
+                global_bytes += bytes;
+            }
             attn += 1;
         }
         return KvLayout {
@@ -289,7 +311,8 @@ fn kv_layout_gguf(
     if let Some(iv) = interval.filter(|iv| *iv >= 1 && num_layers % iv == 0) {
         let attn_layers = num_layers / iv;
         return KvLayout {
-            global_bytes_per_token: per(heads_kv_scalar, key_len_global, value_len_global) * attn_layers as f64,
+            global_bytes_per_token: per(heads_kv_scalar, key_len_global, value_len_global)
+                * attn_layers as f64,
             swa_bytes_per_cell: 0.0,
             attn_layers,
             swa_window: None,
@@ -297,7 +320,8 @@ fn kv_layout_gguf(
     }
 
     KvLayout {
-        global_bytes_per_token: per(heads_kv_scalar, key_len_global, value_len_global) * num_layers as f64,
+        global_bytes_per_token: per(heads_kv_scalar, key_len_global, value_len_global)
+            * num_layers as f64,
         swa_bytes_per_cell: 0.0,
         attn_layers: num_layers,
         swa_window: None,
@@ -336,18 +360,31 @@ pub fn estimate_vram_with_spec(
         .unwrap_or(0.0);
 
     let arch = extract_gguf_arch(model_path);
-    let num_layers = extract_u32_with_arch(model_path, arch.as_deref(), "block_count").unwrap_or(32);
-    let embd = extract_u32_with_arch(model_path, arch.as_deref(), "embedding_length").unwrap_or(4096);
-    let heads = extract_u32_with_arch(model_path, arch.as_deref(), "attention.head_count").unwrap_or(32);
+    let num_layers =
+        extract_u32_with_arch(model_path, arch.as_deref(), "block_count").unwrap_or(32);
+    let embd =
+        extract_u32_with_arch(model_path, arch.as_deref(), "embedding_length").unwrap_or(4096);
+    let heads =
+        extract_u32_with_arch(model_path, arch.as_deref(), "attention.head_count").unwrap_or(32);
     let head_dim = embd / heads.max(1);
-    let heads_kv_scalar = extract_u32_with_arch(model_path, arch.as_deref(), "attention.head_count_kv").unwrap_or(heads);
-    let key_len = extract_u32_with_arch(model_path, arch.as_deref(), "attention.key_length").unwrap_or(head_dim);
-    let value_len = extract_u32_with_arch(model_path, arch.as_deref(), "attention.value_length").unwrap_or(head_dim);
-    let key_len_swa = extract_u32_with_arch(model_path, arch.as_deref(), "attention.key_length_swa");
-    let value_len_swa = extract_u32_with_arch(model_path, arch.as_deref(), "attention.value_length_swa");
+    let heads_kv_scalar =
+        extract_u32_with_arch(model_path, arch.as_deref(), "attention.head_count_kv")
+            .unwrap_or(heads);
+    let key_len = extract_u32_with_arch(model_path, arch.as_deref(), "attention.key_length")
+        .unwrap_or(head_dim);
+    let value_len = extract_u32_with_arch(model_path, arch.as_deref(), "attention.value_length")
+        .unwrap_or(head_dim);
+    let key_len_swa =
+        extract_u32_with_arch(model_path, arch.as_deref(), "attention.key_length_swa");
+    let value_len_swa =
+        extract_u32_with_arch(model_path, arch.as_deref(), "attention.value_length_swa");
     let interval = extract_u32_with_arch(model_path, arch.as_deref(), "full_attention_interval");
     let swa_window = extract_u32_with_arch(model_path, arch.as_deref(), "attention.sliding_window");
-    let swa_pattern = extract_i64_array_with_arch(model_path, arch.as_deref(), "attention.sliding_window_pattern");
+    let swa_pattern = extract_i64_array_with_arch(
+        model_path,
+        arch.as_deref(),
+        "attention.sliding_window_pattern",
+    );
 
     let layout = kv_layout_gguf(
         model_path,
@@ -368,8 +405,7 @@ pub fn estimate_vram_with_spec(
 
     // Precision tail: те же слои/размерности, но F16-байта (k_bytes=v_bytes=2.0).
     // Если хвоста нет или тело уже F16 — второй layout не нужен.
-    let tail_active = spec.tail_tokens > 0
-        && (spec.k_bytes != 2.0 || spec.v_bytes != 2.0);
+    let tail_active = spec.tail_tokens > 0 && (spec.k_bytes != 2.0 || spec.v_bytes != 2.0);
     let layout_f16 = if tail_active {
         Some(kv_layout_gguf(
             model_path,
@@ -456,7 +492,12 @@ pub fn vram_for_ngl(
 }
 
 /// `vram_for_ngl` с явным KV-spec (BeeLlama KVarN и др.).
-pub fn vram_for_ngl_with_spec(model_path: &str, ngl: u32, ctx_size: u32, spec: &KvQuantSpec) -> f64 {
+pub fn vram_for_ngl_with_spec(
+    model_path: &str,
+    ngl: u32,
+    ctx_size: u32,
+    spec: &KvQuantSpec,
+) -> f64 {
     let est = estimate_vram_with_spec(model_path, ctx_size, spec);
     vram_for_ngl_estimate(&est, ngl)
 }
@@ -512,7 +553,12 @@ pub fn max_fitting_ngl_estimate(est: &VramEstimate, budget_mb: f64, reserve_mb: 
 /// [`vram_for_ngl_estimate`]), поэтому frac отсчитывается от весов ЗА вычетом
 /// полного KV. Возвращает 0 = «оффлоад невозможен, всё на CPU» — это НЕ отказ
 /// запуска, а последний рычаг ступенчатого оффлоада (медленнее, но работает).
-pub fn max_fitting_ngl_safe_estimate(est: &VramEstimate, budget_mb: f64, reserve_mb: f64, safety_factor: f64) -> u32 {
+pub fn max_fitting_ngl_safe_estimate(
+    est: &VramEstimate,
+    budget_mb: f64,
+    reserve_mb: f64,
+    safety_factor: f64,
+) -> u32 {
     if est.num_layers == 0 {
         return 0;
     }
@@ -526,8 +572,7 @@ pub fn max_fitting_ngl_safe_estimate(est: &VramEstimate, budget_mb: f64, reserve
         return 0;
     }
     let frac = budget_for_weights / est.model_mb;
-    ((frac * est.num_layers as f64).floor() as i64)
-        .clamp(0, est.num_layers as i64) as u32
+    ((frac * est.num_layers as f64).floor() as i64).clamp(0, est.num_layers as i64) as u32
 }
 
 /// Полный прогноз VRAM при оффлоаде `ngl` слоёв, с теми же запасами, что и
@@ -535,12 +580,7 @@ pub fn max_fitting_ngl_safe_estimate(est: &VramEstimate, budget_mb: f64, reserve
 ///
 /// Единая формула для входной проверки и для клампа — иначе они расходятся
 /// (см. комментарий у [`max_fitting_ngl_safe_estimate`]).
-pub fn vram_for_ngl_safe(
-    est: &VramEstimate,
-    ngl: u32,
-    reserve_mb: f64,
-    safety_factor: f64,
-) -> f64 {
+pub fn vram_for_ngl_safe(est: &VramEstimate, ngl: u32, reserve_mb: f64, safety_factor: f64) -> f64 {
     vram_for_ngl_estimate(est, ngl) * safety_factor.max(1.0) + reserve_mb
 }
 
@@ -619,7 +659,12 @@ pub fn ram_for_ngl_ctx_mb(est: &VramEstimate, ngl: u32, ctx: u32, base_ctx: u32)
 ///
 /// Значение ниже 4096 означает «не влезает и на минимальном контексте» —
 /// гейт в `llm.rs` трактует это как отказ.
-pub fn max_fitting_ctx_estimate(est: &VramEstimate, ngl: u32, base_ctx: u32, ram_budget_mb: f64) -> u32 {
+pub fn max_fitting_ctx_estimate(
+    est: &VramEstimate,
+    ngl: u32,
+    base_ctx: u32,
+    ram_budget_mb: f64,
+) -> u32 {
     if base_ctx == 0 {
         return 0;
     }
@@ -685,7 +730,12 @@ pub fn vram_for_ctx_mb(est: &VramEstimate, ctx: u32, base_ctx: u32) -> f64 {
 /// результат 0 — сентинел «даже минимальный реальный контекст (256) критерий
 /// не проходит» (включая случай cells < 256, когда ctx=0 критерий формально
 /// проходит, но реального контекста нет — не отказ, а честный «нечего запускать»).
-pub fn max_fitting_ctx_vram_estimate(est: &VramEstimate, base_ctx: u32, budget_mb: f64, reserve_mb: f64) -> u32 {
+pub fn max_fitting_ctx_vram_estimate(
+    est: &VramEstimate,
+    base_ctx: u32,
+    budget_mb: f64,
+    reserve_mb: f64,
+) -> u32 {
     if base_ctx == 0 {
         return 0;
     }
@@ -833,11 +883,20 @@ mod tests {
             ceiling,
             slot
         );
-        assert!(ceiling <= window, "потолок ({}) не может превышать окно {}", ceiling, window);
+        assert!(
+            ceiling <= window,
+            "потолок ({}) не может превышать окно {}",
+            ceiling,
+            window
+        );
         // Сам шаг step-up для инцидента: потребность 20725+2048=22773 ток
         // должна подниматься тиром, влезающим в потолок.
         let step_target = next_tier(20_725 + 2_048, ceiling);
-        assert!(step_target >= 32_768, "тир step-up ({}) обязан покрыть промпт инцидента", step_target);
+        assert!(
+            step_target >= 32_768,
+            "тир step-up ({}) обязан покрыть промпт инцидента",
+            step_target
+        );
         assert!(step_target <= ceiling);
     }
 
@@ -846,20 +905,35 @@ mod tests {
         // est: веса 5000, KV 1000 (dense-only), 10 слоёв, буферы min(600,640)=600.
         let e = est(5_000.0, 1_000.0, 10);
         // (1) Всё влезает → потолок = окно.
-        assert_eq!(compute_hardware_ctx_ceiling(&e, 32_768, 10, 8_000.0, 512.0, 4_000.0), 32_768);
+        assert_eq!(
+            compute_hardware_ctx_ceiling(&e, 32_768, 10, 8_000.0, 512.0, 4_000.0),
+            32_768
+        );
         // (2) VRAM-сторона биндит: headroom = 7000−512−5000−0−600 = 888;
         // cells = 32768·888/1000 = 29094.4 → ctx 28928 (критерий 5000+883.1+600+512
         // = 6995.1 ≤ 7000; +256 → 7002.75 > 7000). RAM при полном оффлоаде не биндит.
-        assert_eq!(compute_hardware_ctx_ceiling(&e, 32_768, 10, 7_000.0, 512.0, 4_000.0), 28_928);
+        assert_eq!(
+            compute_hardware_ctx_ceiling(&e, 32_768, 10, 7_000.0, 512.0, 4_000.0),
+            28_928
+        );
         // (3) RAM-сторона биндит (ngl=0, всё в ОЗУ): headroom = 6000−512−5000 = 488;
         // frac 0.488 → ctx = 15872 (5000+484.4+512 = 5996.4 ≤ 6000; +256 → 6004.2 > 6000).
         // VRAM-бюджет 0 (GPU нет) → VRAM-сторона не ограничивает.
-        assert_eq!(compute_hardware_ctx_ceiling(&e, 32_768, 0, 0.0, 512.0, 6_000.0), 15_872);
+        assert_eq!(
+            compute_hardware_ctx_ceiling(&e, 32_768, 0, 0.0, 512.0, 6_000.0),
+            15_872
+        );
         // (4) 0-сентинел VRAM (веса+SWA+буферы+резерв не влезают ни при каком
         // ctx) → сторона не ограничивает; RAM при полном оффлоаде — только слак.
-        assert_eq!(compute_hardware_ctx_ceiling(&e, 32_768, 10, 4_000.0, 512.0, 4_000.0), 32_768);
+        assert_eq!(
+            compute_hardware_ctx_ceiling(&e, 32_768, 10, 4_000.0, 512.0, 4_000.0),
+            32_768
+        );
         // (5) min обеих сторон: VRAM даёт 28928, RAM 15872 → 15872.
-        assert_eq!(compute_hardware_ctx_ceiling(&e, 32_768, 0, 7_000.0, 512.0, 6_000.0), 15_872);
+        assert_eq!(
+            compute_hardware_ctx_ceiling(&e, 32_768, 0, 7_000.0, 512.0, 6_000.0),
+            15_872
+        );
     }
 
     #[test]
@@ -872,14 +946,26 @@ mod tests {
         // Половина слоёв: веса/2 + ПОЛНЫЙ KV + буферы (единый KV на GPU при
         // любом ngl>0 — физика llama.cpp, инцидент 19.11.2026).
         let half = vram_for_ngl_estimate(&e, 10);
-        assert!((half - (5_000.0 + 2_000.0 + 640.0)).abs() < 0.01, "half: {}", half);
+        assert!(
+            (half - (5_000.0 + 2_000.0 + 640.0)).abs() < 0.01,
+            "half: {}",
+            half
+        );
         // Один слой: веса/20 + полный KV + буферы.
         let one = vram_for_ngl_estimate(&e, 1);
-        assert!((one - (500.0 + 2_000.0 + 640.0)).abs() < 0.01, "one: {}", one);
+        assert!(
+            (one - (500.0 + 2_000.0 + 640.0)).abs() < 0.01,
+            "one: {}",
+            one
+        );
         // Больше слоёв, чем есть — кап на num_layers (полный оффлоад).
         assert_eq!(vram_for_ngl_estimate(&e, 999), full);
         // Ноль слоёв: KV и веса в ОЗУ — в VRAM только буферы.
-        assert!((vram_for_ngl_estimate(&e, 0) - 640.0).abs() < 0.01, "zero: {}", vram_for_ngl_estimate(&e, 0));
+        assert!(
+            (vram_for_ngl_estimate(&e, 0) - 640.0).abs() < 0.01,
+            "zero: {}",
+            vram_for_ngl_estimate(&e, 0)
+        );
     }
 
     #[test]
@@ -893,13 +979,19 @@ mod tests {
         // → веса·frac ≤ (10 500 − 500)/1.25 − 2000 − 640 = 5360 → floor(10.72) = 10.
         assert_eq!(max_fitting_ngl_safe_estimate(&e, 10_500.0, 500.0, 1.25), 10);
         // Фактор никогда не расширяет бюджет.
-        assert!(max_fitting_ngl_safe_estimate(&e, 10_500.0, 500.0, 1.25) <= max_fitting_ngl_estimate(&e, 10_500.0, 500.0));
+        assert!(
+            max_fitting_ngl_safe_estimate(&e, 10_500.0, 500.0, 1.25)
+                <= max_fitting_ngl_estimate(&e, 10_500.0, 500.0)
+        );
         // Резерв больше бюджета → 0 (не влезает даже минимальный оффлоад).
         assert_eq!(max_fitting_ngl_estimate(&e, 400.0, 500.0), 0);
         // Бюджет больше полного оффлоада → кап на число слоёв.
         assert_eq!(max_fitting_ngl_estimate(&e, 99_000.0, 0.0), 20);
         // Нулевое число слоёв → 0.
-        assert_eq!(max_fitting_ngl_estimate(&est(100.0, 100.0, 0), 1000.0, 0.0), 0);
+        assert_eq!(
+            max_fitting_ngl_estimate(&est(100.0, 100.0, 0), 1000.0, 0.0),
+            0
+        );
     }
 
     #[test]
@@ -907,11 +999,23 @@ mod tests {
         // Веса 10000, KV 2000, 20 слоёв. CPU-доля = (10000+2000)·(1−ngl/20)+512.
         let e = est(10_000.0, 2_000.0, 20);
         // Полный оффлоад: только хост-слак.
-        assert!((ram_for_ngl_mb(&e, 20) - 512.0).abs() < 0.01, "full: {}", ram_for_ngl_mb(&e, 20));
+        assert!(
+            (ram_for_ngl_mb(&e, 20) - 512.0).abs() < 0.01,
+            "full: {}",
+            ram_for_ngl_mb(&e, 20)
+        );
         // Ноль слоёв: всё на CPU.
-        assert!((ram_for_ngl_mb(&e, 0) - 12_512.0).abs() < 0.01, "zero: {}", ram_for_ngl_mb(&e, 0));
+        assert!(
+            (ram_for_ngl_mb(&e, 0) - 12_512.0).abs() < 0.01,
+            "zero: {}",
+            ram_for_ngl_mb(&e, 0)
+        );
         // Половина: 6000 + 512.
-        assert!((ram_for_ngl_mb(&e, 10) - 6_512.0).abs() < 0.01, "half: {}", ram_for_ngl_mb(&e, 10));
+        assert!(
+            (ram_for_ngl_mb(&e, 10) - 6_512.0).abs() < 0.01,
+            "half: {}",
+            ram_for_ngl_mb(&e, 10)
+        );
         // Больше слоёв, чем есть — кап (полный оффлоад).
         assert!((ram_for_ngl_mb(&e, 999) - 512.0).abs() < 0.01);
     }
@@ -919,7 +1023,7 @@ mod tests {
     #[test]
     fn ram_for_ngl_ctx_mb_scales_kv_linearly() {
         let e = est(10_000.0, 2_000.0, 20); // est считалась на base_ctx
-        // ngl=10, ctx = base/2: CPU = 5000 (веса) + 500 (KV) + 512.
+                                            // ngl=10, ctx = base/2: CPU = 5000 (веса) + 500 (KV) + 512.
         assert!((ram_for_ngl_ctx_mb(&e, 10, 4096, 8192) - 6_012.0).abs() < 0.01);
         // ctx ≥ base_ctx → без масштабирования (тот же след, что ram_for_ngl_mb).
         assert!((ram_for_ngl_ctx_mb(&e, 10, 8192, 8192) - ram_for_ngl_mb(&e, 10)).abs() < 0.01);
@@ -931,7 +1035,7 @@ mod tests {
     #[test]
     fn max_fitting_ctx_inverts_ram_formula() {
         let e = est(10_000.0, 2_000.0, 20); // KV 2000 на base_ctx, 20 слоёв
-        // Полный оффлоад: RAM не зависит от контекста → base_ctx целиком.
+                                            // Полный оффлоад: RAM не зависит от контекста → base_ctx целиком.
         assert_eq!(max_fitting_ctx_estimate(&e, 20, 28_672, 600.0), 28_672);
         // ngl=10, base 8192: CPU-веса 5000, KV-CPU 1000 на 8192. Бюджет 6012:
         // 5000 + 1000·r + 512 ≤ 6012 → r ≤ 0.5 → 4096.
@@ -953,10 +1057,16 @@ mod tests {
         let budget = 5_000.0;
         let ctx = max_fitting_ctx_estimate(&e, 0, base, budget);
         assert!(ctx > 0 && ctx < base, "ctx: {}", ctx);
-        assert!(ram_for_ngl_ctx_mb(&e, 0, ctx, base) <= budget,
-            "ctx {} must fit: {}", ctx, ram_for_ngl_ctx_mb(&e, 0, ctx, base));
-        assert!(ram_for_ngl_ctx_mb(&e, 0, (ctx + 256).min(base), base) > budget,
-            "ctx+256 must not fit");
+        assert!(
+            ram_for_ngl_ctx_mb(&e, 0, ctx, base) <= budget,
+            "ctx {} must fit: {}",
+            ctx,
+            ram_for_ngl_ctx_mb(&e, 0, ctx, base)
+        );
+        assert!(
+            ram_for_ngl_ctx_mb(&e, 0, (ctx + 256).min(base), base) > budget,
+            "ctx+256 must not fit"
+        );
         assert_eq!(ctx % 256, 0, "кратность PAD256");
     }
 
@@ -988,8 +1098,16 @@ mod tests {
         let bee = source_spec("beellama").expect("beellama in registry");
         // Даже legacy-флаги true → KVarN из runtime перекрывает (приоритет как в build_cmd).
         let spec = kv_spec_from_source(Some(&bee), true, true);
-        assert!((spec.k_bytes - 5.375 / 8.0).abs() < 1e-12, "k: {}", spec.k_bytes);
-        assert!((spec.v_bytes - 4.375 / 8.0).abs() < 1e-12, "v: {}", spec.v_bytes);
+        assert!(
+            (spec.k_bytes - 5.375 / 8.0).abs() < 1e-12,
+            "k: {}",
+            spec.k_bytes
+        );
+        assert!(
+            (spec.v_bytes - 4.375 / 8.0).abs() < 1e-12,
+            "v: {}",
+            spec.v_bytes
+        );
         assert_eq!(spec.tail_tokens, 1024);
 
         let gg = source_spec("ggml-org").expect("ggml-org");
@@ -1012,7 +1130,11 @@ mod tests {
         let kvarn = estimate_vram_with_spec(
             path,
             8192,
-            &KvQuantSpec { k_bytes: 5.375 / 8.0, v_bytes: 4.375 / 8.0, tail_tokens: 0 },
+            &KvQuantSpec {
+                k_bytes: 5.375 / 8.0,
+                v_bytes: 4.375 / 8.0,
+                tail_tokens: 0,
+            },
         );
         assert!(kvarn.kv_mb > 0.0 && fp16.kv_mb > 0.0);
         let ratio = kvarn.kv_mb / fp16.kv_mb;
@@ -1028,12 +1150,18 @@ mod tests {
         let with_tail = estimate_vram_with_spec(
             path,
             8192,
-            &KvQuantSpec { k_bytes: 5.375 / 8.0, v_bytes: 4.375 / 8.0, tail_tokens: 1024 },
+            &KvQuantSpec {
+                k_bytes: 5.375 / 8.0,
+                v_bytes: 4.375 / 8.0,
+                tail_tokens: 1024,
+            },
         );
         assert!(
             with_tail.kv_mb > kvarn.kv_mb && with_tail.kv_mb < fp16.kv_mb,
             "tail kv {} not in (kvarn {}, fp16 {})",
-            with_tail.kv_mb, kvarn.kv_mb, fp16.kv_mb
+            with_tail.kv_mb,
+            kvarn.kv_mb,
+            fp16.kv_mb
         );
     }
 
@@ -1044,11 +1172,22 @@ mod tests {
         let budget = 6_000.0;
         let reserve = 1_024.0;
         let safety = 1.25;
-        let ngl_fp16 = max_fitting_ngl_safe_with_spec(path, 8192, &KvQuantSpec::fp16(), budget, reserve, safety);
+        let ngl_fp16 = max_fitting_ngl_safe_with_spec(
+            path,
+            8192,
+            &KvQuantSpec::fp16(),
+            budget,
+            reserve,
+            safety,
+        );
         let ngl_kvarn = max_fitting_ngl_safe_with_spec(
             path,
             8192,
-            &KvQuantSpec { k_bytes: 5.375 / 8.0, v_bytes: 4.375 / 8.0, tail_tokens: 1024 },
+            &KvQuantSpec {
+                k_bytes: 5.375 / 8.0,
+                v_bytes: 4.375 / 8.0,
+                tail_tokens: 1024,
+            },
             budget,
             reserve,
             safety,
@@ -1130,7 +1269,11 @@ mod tests {
         );
 
         let ngl = max_fitting_ngl_safe_estimate(&e, budget, reserve, safety);
-        assert!(ngl > 0 && ngl < e.num_layers, "ngl={} вне ожидаемого диапазона", ngl);
+        assert!(
+            ngl > 0 && ngl < e.num_layers,
+            "ngl={} вне ожидаемого диапазона",
+            ngl
+        );
 
         // Выбранный оффлоад влезает…
         assert!(
@@ -1273,7 +1416,6 @@ mod tests {
         );
     }
 
-
     /// Инвариант формы: кламп — обратная функция к прогнозу, а не отдельная
     /// эвристика. Проверяется на сетке параметров, где результат известен.
     #[test]
@@ -1325,7 +1467,10 @@ mod tests {
 
         let ctx = max_fitting_ctx_vram_estimate(&e, base, free, reserve);
         // B2-числа: headroom = 7614−1024−5167−640 = 783 → cells 25056 → floor 97×256.
-        assert_eq!(ctx, 24_832, "инцидентные числа (честные константы): максимальный кратный 256 ctx");
+        assert_eq!(
+            ctx, 24_832,
+            "инцидентные числа (честные константы): максимальный кратный 256 ctx"
+        );
         assert_eq!(ctx % 256, 0);
         // Критерий выполняется; шаг +256 (pad256 не меняет) — уже нет.
         assert!(
@@ -1347,7 +1492,10 @@ mod tests {
         let e = est(5_167.0, 8_192.0, 32);
         let base = 262_144u32;
         // Полный след 13999 (5167+8192+640, буферы честные B2) + 512 < 15000.
-        assert_eq!(max_fitting_ctx_vram_estimate(&e, base, 15_000.0, 512.0), base);
+        assert_eq!(
+            max_fitting_ctx_vram_estimate(&e, base, 15_000.0, 512.0),
+            base
+        );
         // Запас ровно на границе критерия — тоже окно.
         let need = vram_for_ctx_mb(&e, base, base) + 512.0;
         assert_eq!(max_fitting_ctx_vram_estimate(&e, base, need, 512.0), base);
@@ -1374,7 +1522,10 @@ mod tests {
         let reserve = 512.0;
         // Две модели: dense-only и со SWA-частью.
         let mut e = est(4_000.0, 3_000.0, 30);
-        let e_swa = VramEstimate { kv_swa_mb: 800.0, ..e.clone() };
+        let e_swa = VramEstimate {
+            kv_swa_mb: 800.0,
+            ..e.clone()
+        };
         for (name, est) in [("dense", e.clone()), ("swa", e_swa)] {
             for budget in [5_000.0, 6_000.0, 7_000.0, 9_000.0, 12_000.0, 20_000.0] {
                 let ctx = max_fitting_ctx_vram_estimate(&est, base, budget, reserve);
@@ -1423,11 +1574,19 @@ mod tests {
         let base = 16_384u32;
         // На base: полный след (dense + swa целиком).
         let full = vram_for_ctx_mb(&e, base, base);
-        assert!((full - (4_000.0 + 3_000.0 + 640.0)).abs() < 0.01, "full: {}", full);
+        assert!(
+            (full - (4_000.0 + 3_000.0 + 640.0)).abs() < 0.01,
+            "full: {}",
+            full
+        );
         // На base/2: dense вдвое меньше, SWA целиком.
         let half = vram_for_ctx_mb(&e, 8_192, base);
         let dense_half = 2_200.0 * 8_192.0 / 16_384.0;
-        assert!((half - (4_000.0 + dense_half + 800.0 + 640.0)).abs() < 0.01, "half: {}", half);
+        assert!(
+            (half - (4_000.0 + dense_half + 800.0 + 640.0)).abs() < 0.01,
+            "half: {}",
+            half
+        );
     }
 
     // ----------------------------------------------- property P1-P4 (proptest) ---
@@ -1439,29 +1598,31 @@ mod tests {
     /// кратное 256 до 262144, бюджет, резерв).
     fn est_strategy() -> impl Strategy<Value = (VramEstimate, f64, f64, u32)> {
         (
-            100.0..50_000.0,      // model_mb
-            10.0..20_000.0,       // kv_mb
-            0.0..1.0,             // swa_frac
-            0.0..1_000.0,         // buffers_mb
-            1u32..200,            // layers
-            1u32..1024,           // window_cells (×256)
-            500u32..100_000,      // budget_raw
-            0u32..=2_048,         // reserve_raw
+            100.0..50_000.0, // model_mb
+            10.0..20_000.0,  // kv_mb
+            0.0..1.0,        // swa_frac
+            0.0..1_000.0,    // buffers_mb
+            1u32..200,       // layers
+            1u32..1024,      // window_cells (×256)
+            500u32..100_000, // budget_raw
+            0u32..=2_048,    // reserve_raw
         )
-            .prop_map(|(model, kv, swa_frac, buffers, layers, cells, budget, reserve)| {
-                let base = cells * 256;
-                let e = VramEstimate {
-                    model_mb: model,
-                    kv_per_token_mb: kv / base as f64,
-                    kv_mb: kv,
-                    kv_swa_mb: kv * swa_frac,
-                    buffers_mb: buffers,
-                    total_mb: model + kv + buffers,
-                    num_layers: layers,
-                    num_attn_layers: layers,
-                };
-                (e, budget as f64, reserve as f64, base)
-            })
+            .prop_map(
+                |(model, kv, swa_frac, buffers, layers, cells, budget, reserve)| {
+                    let base = cells * 256;
+                    let e = VramEstimate {
+                        model_mb: model,
+                        kv_per_token_mb: kv / base as f64,
+                        kv_mb: kv,
+                        kv_swa_mb: kv * swa_frac,
+                        buffers_mb: buffers,
+                        total_mb: model + kv + buffers,
+                        num_layers: layers,
+                        num_attn_layers: layers,
+                    };
+                    (e, budget as f64, reserve as f64, base)
+                },
+            )
     }
 
     proptest! {

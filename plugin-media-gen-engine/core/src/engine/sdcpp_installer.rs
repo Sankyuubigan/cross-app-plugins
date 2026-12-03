@@ -173,7 +173,9 @@ pub fn variant_note(variant: &str) -> &'static str {
         VARIANT_CPU => "Работает на любом компьютере, без видеокарты (медленно)",
         VARIANT_CUDA12 => "NVIDIA GTX 10xx и новее (драйвер CUDA 12+)",
         VARIANT_VULKAN => "Любые видеокарты: AMD, Intel, NVIDIA (через Vulkan)",
-        VARIANT_ROCM => "Только современные AMD (ROCm). На старых AMD не работает — выберите Vulkan",
+        VARIANT_ROCM => {
+            "Только современные AMD (ROCm). На старых AMD не работает — выберите Vulkan"
+        }
         _ => "",
     }
 }
@@ -218,7 +220,9 @@ pub fn variant_label(variant: &str) -> &'static str {
 
 /// Установлен ли вариант (есть sd-server.exe + метаданные).
 pub fn is_installed(dir: &Path, source: &str, variant: &str) -> bool {
-    variant_dir(dir, source, variant).join("sd-server.exe").exists()
+    variant_dir(dir, source, variant)
+        .join("sd-server.exe")
+        .exists()
         && meta_path(dir, source, variant).exists()
 }
 
@@ -231,7 +235,9 @@ pub fn installed_meta(dir: &Path, source: &str, variant: &str) -> Option<EngineM
 /// Список установленных вариантов источника.
 pub fn list_installed_variants(dir: &Path, source: &str) -> Vec<String> {
     let src = source_dir(dir, source);
-    let Ok(entries) = fs::read_dir(&src) else { return vec![] };
+    let Ok(entries) = fs::read_dir(&src) else {
+        return vec![];
+    };
     entries
         .flatten()
         .filter(|e| e.path().is_dir())
@@ -243,7 +249,9 @@ pub fn list_installed_variants(dir: &Path, source: &str) -> Vec<String> {
 /// Хоть что-то установлено (для гейта перед генерацией).
 pub fn has_any_installed(dir: &Path) -> bool {
     let backends = backends_dir(dir);
-    let Ok(src_entries) = fs::read_dir(&backends) else { return false };
+    let Ok(src_entries) = fs::read_dir(&backends) else {
+        return false;
+    };
     for src in src_entries.flatten() {
         if !src.path().is_dir() {
             continue;
@@ -287,7 +295,10 @@ pub fn ensure_vc_redist(engine_exe_dir: &Path, on_log: &dyn Fn(String)) {
             }
         }
         if copied {
-            on_log(format!("  ✓ Рантайм VC++ добавлен рядом с движком: {}", dll));
+            on_log(format!(
+                "  ✓ Рантайм VC++ добавлен рядом с движком: {}",
+                dll
+            ));
         } else {
             on_log(format!(
                 "  ⚠️ Рантайм VC++ {} не найден рядом с приложением — если его нет в System32, движок не запустится.",
@@ -342,7 +353,8 @@ async fn fetch_release_with_engine(
         .await
         .map_err(|e| format!("Ошибка запроса GitHub API: {}", e))?;
     let status = resp.status();
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
         return Err(
             "Превышен лимит запросов к GitHub API. Подождите несколько минут и повторите установку."
                 .to_string(),
@@ -370,13 +382,19 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("Ошибка чтения: {}", e))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Ошибка чтения: {}", e))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
     Ok(hex)
 }
 
@@ -384,8 +402,8 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 fn extract_all<L: Fn(String)>(zip_path: &Path, dest_dir: &Path, on_log: &L) -> Result<u32, String> {
     on_log("📦 Распаковка движка sd.cpp...".to_string());
     let data = fs::read(zip_path).map_err(|e| format!("Ошибка чтения zip: {}", e))?;
-    let mut archive = zip::ZipArchive::new(Cursor::new(data))
-        .map_err(|e| format!("Ошибка чтения zip: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("Ошибка чтения zip: {}", e))?;
 
     let mut count = 0u32;
     for i in 0..archive.len() {
@@ -433,12 +451,18 @@ fn clear_dir(dir: &Path) {
 fn find_server_dir(root: &Path) -> Option<PathBuf> {
     let mut queue: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(cur) = queue.pop() {
-        let Ok(entries) = fs::read_dir(&cur) else { continue };
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 queue.push(path);
-            } else if path.file_name().map(|n| n == "sd-server.exe").unwrap_or(false) {
+            } else if path
+                .file_name()
+                .map(|n| n == "sd-server.exe")
+                .unwrap_or(false)
+            {
                 return Some(cur);
             }
         }
@@ -452,13 +476,20 @@ fn lift_server_files(variant_root: &Path, on_log: &dyn Fn(String)) -> Result<(),
         return Ok(());
     }
     let Some(src) = find_server_dir(variant_root) else {
-        return Err("После распаковки sd-server.exe не найден — архив повреждён или изменил структуру.".to_string());
+        return Err(
+            "После распаковки sd-server.exe не найден — архив повреждён или изменил структуру."
+                .to_string(),
+        );
     };
     if src == variant_root {
         return Ok(());
     }
-    on_log(format!("📁 Архив имел вложенную структуру — поднимаю файлы из {}", src.display()));
-    let entries = fs::read_dir(&src).map_err(|e| format!("Ошибка чтения {}: {}", src.display(), e))?;
+    on_log(format!(
+        "📁 Архив имел вложенную структуру — поднимаю файлы из {}",
+        src.display()
+    ));
+    let entries =
+        fs::read_dir(&src).map_err(|e| format!("Ошибка чтения {}: {}", src.display(), e))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
@@ -524,13 +555,12 @@ fn find_asset_by_family<'a>(
             continue;
         }
         if needles.iter().any(|n| asset.name.contains(n)) {
-            let actual = variant_from_asset_name(&asset.name)
-                .unwrap_or_else(|| match family {
-                    EngineFamily::Cuda12 => VARIANT_CUDA12.to_string(),
-                    EngineFamily::Vulkan => VARIANT_VULKAN.to_string(),
-                    EngineFamily::Rocm => VARIANT_ROCM.to_string(),
-                    EngineFamily::Cpu => VARIANT_CPU.to_string(),
-                });
+            let actual = variant_from_asset_name(&asset.name).unwrap_or_else(|| match family {
+                EngineFamily::Cuda12 => VARIANT_CUDA12.to_string(),
+                EngineFamily::Vulkan => VARIANT_VULKAN.to_string(),
+                EngineFamily::Rocm => VARIANT_ROCM.to_string(),
+                EngineFamily::Cpu => VARIANT_CPU.to_string(),
+            });
             return Some((asset, actual));
         }
     }
@@ -552,7 +582,8 @@ fn find_engine_asset<'a>(
     // Фолбэк по маске: могло измениться форматирование имени
     let prefix = &spec.asset_prefix;
     if let Some(asset) = release.assets.iter().find(|a| {
-        a.name.starts_with(&format!("{}{}-bin-win-{}", prefix, tag, variant))
+        a.name
+            .starts_with(&format!("{}{}-bin-win-{}", prefix, tag, variant))
             && a.name.ends_with("-x64.zip")
             && !a.name.contains("cudart")
     }) {
@@ -760,9 +791,8 @@ async fn install_inner<L: Fn(String) + Send + Sync>(
             ));
         } else if let Some(cudart) = find_cudart_asset(&release, &spec, &actual_variant) {
             on_log(format!("⬇️ Дополнение CUDA-рантайма: {}", cudart.0.name));
-            fs::create_dir_all(&shared).map_err(|e| {
-                format!("Не удалось создать {}: {}", shared.display(), e)
-            })?;
+            fs::create_dir_all(&shared)
+                .map_err(|e| format!("Не удалось создать {}: {}", shared.display(), e))?;
             let cudart_zip = shared.join("cudart.zip");
             downloader_core::download(
                 &cudart.0.browser_download_url,
@@ -851,7 +881,12 @@ fn swap_staging_into_target(
 ) -> Result<(), String> {
     let backup = match target.file_name() {
         Some(name) => target.with_file_name(format!("{}.staging_old", name.to_string_lossy())),
-        None => return Err(format!("Не удалось определить имя папки движка: {}", target.display())),
+        None => {
+            return Err(format!(
+                "Не удалось определить имя папки движка: {}",
+                target.display()
+            ))
+        }
     };
 
     // Хвост прошлой неудачной установки не должен блокировать rename.
@@ -881,7 +916,10 @@ fn swap_staging_into_target(
 
     let _ = fs::remove_dir_all(&backup);
     if had_old {
-        on_log("🔁 Старая версия заменена новой без удаления заранее (обновление атомарно)".to_string());
+        on_log(
+            "🔁 Старая версия заменена новой без удаления заранее (обновление атомарно)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -908,13 +946,21 @@ pub async fn check_update<L: Fn(String)>(
         ));
         Ok(Some(release.tag_name))
     } else {
-        on_log(format!("Бекенд sd.cpp актуален ({}): {}", variant, meta.tag));
+        on_log(format!(
+            "Бекенд sd.cpp актуален ({}): {}",
+            variant, meta.tag
+        ));
         Ok(None)
     }
 }
 
 /// Удаление конкретного варианта бекенда.
-pub fn remove<L: Fn(String)>(dir: &Path, source: &str, variant: &str, on_log: &L) -> Result<(), String> {
+pub fn remove<L: Fn(String)>(
+    dir: &Path,
+    source: &str,
+    variant: &str,
+    on_log: &L,
+) -> Result<(), String> {
     let target = variant_dir(dir, source, variant);
     if !target.exists() {
         return Ok(());
@@ -1095,7 +1141,10 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("sd-cli.exe"), "new").unwrap();
         swap_staging_into_target(&staging, &target, &|_| {}).unwrap();
-        assert_eq!(fs::read_to_string(target.join("sd-cli.exe")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(target.join("sd-cli.exe")).unwrap(),
+            "new"
+        );
         assert!(!staging.exists(), "staging переименован в target");
         assert!(!target.with_file_name("cuda12.staging_old").exists());
 
@@ -1103,7 +1152,10 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("sd-cli.exe"), "newer").unwrap();
         swap_staging_into_target(&staging, &target, &|_| {}).unwrap();
-        assert_eq!(fs::read_to_string(target.join("sd-cli.exe")).unwrap(), "newer");
+        assert_eq!(
+            fs::read_to_string(target.join("sd-cli.exe")).unwrap(),
+            "newer"
+        );
         assert!(!staging.exists());
         assert!(!target.with_file_name("cuda12.staging_old").exists());
 

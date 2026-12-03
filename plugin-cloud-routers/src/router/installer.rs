@@ -1,4 +1,4 @@
-﻿//! Установка / обновление облачных роутеров БЕЗ системных зависимостей.
+//! Установка / обновление облачных роутеров БЕЗ системных зависимостей.
 //!
 //! Всё скачивается и распаковывается в папку `<router_dir>` (по умолчанию
 //! `APPDATA/cloud-routers/<id>` — каталог плагина, общий для всех проектов),
@@ -94,7 +94,12 @@ pub fn scratch_dir(router_dir: &Path) -> PathBuf {
 fn ensure_scratch(router_dir: &Path, router_id: RouterId) -> Result<PathBuf, String> {
     let dir = scratch_dir(router_dir);
     fs::create_dir_all(&dir).map_err(|e| {
-        format!("{}: не удалось создать папку сбора {}: {}", router_id, dir.display(), e)
+        format!(
+            "{}: не удалось создать папку сбора {}: {}",
+            router_id,
+            dir.display(),
+            e
+        )
     })?;
     // Пробник уникален: два роутера могут ставиться одновременно в разных
     // потоках одного процесса, и общий по PID файл приводил бы к тому, что
@@ -105,7 +110,12 @@ fn ensure_scratch(router_dir: &Path, router_id: RouterId) -> Result<PathBuf, Str
         .unwrap_or(0);
     let probe = dir.join(format!("probe-{}-{}.tmp", std::process::id(), unique));
     fs::write(&probe, b"probe").map_err(|e| {
-        format!("{}: папка сбора {} не принимает запись: {}", router_id, dir.display(), e)
+        format!(
+            "{}: папка сбора {} не принимает запись: {}",
+            router_id,
+            dir.display(),
+            e
+        )
     })?;
     fs::remove_file(&probe).map_err(|e| {
         format!(
@@ -359,10 +369,16 @@ pub fn install_is_complete(
 /// возвращало «обновлений нет» — то есть врало бы в обе стороны.
 pub fn latest_npm_version(client: &Client, router_id: RouterId) -> Result<String, String> {
     let pkg = router_id.npm_package().ok_or_else(|| {
-        format!("{} не публикуется в npm — проверять обновления негде", router_id)
+        format!(
+            "{} не публикуется в npm — проверять обновления негде",
+            router_id
+        )
     })?;
     let url = format!("https://registry.npmjs.org/{}/latest", pkg);
-    let resp = client.get(url).timeout(Duration::from_secs(15)).send()
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
         .map_err(|e| format!("Не удалось получить версию {}: {}", router_id, e))?;
     if !resp.status().is_success() {
         return Err(format!("npm registry: HTTP {}", resp.status()));
@@ -449,7 +465,11 @@ fn record_update_outcome(
     // прошлой неудачи — то есть враньё.
     if cfg.failed_update != before {
         if let Err(e) = crate::router::config::save_config(app, router_id, &cfg) {
-            log::warn!("{}: не удалось сохранить исход обновления: {}", router_id, e);
+            log::warn!(
+                "{}: не удалось сохранить исход обновления: {}",
+                router_id,
+                e
+            );
         }
     }
 }
@@ -461,7 +481,10 @@ fn shorten(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let skip = text.chars().count() - max;
-    format!("…{}", text.chars().skip(skip).collect::<String>().trim_start())
+    format!(
+        "…{}",
+        text.chars().skip(skip).collect::<String>().trim_start()
+    )
 }
 
 /// Установить/обновить node-роутер до конкретной версии.
@@ -489,7 +512,12 @@ fn install_version(
     // installOrUpdate с force=true) молча делала полную переустановку вместо
     // обновления: заново качала Node, сносила dist и ставила npm заново.
     if install_action(complete, force) == InstallAction::Skip {
-        progress("installed", 0, 0, &format!("{} v{} уже установлен", router_id, npm_ver));
+        progress(
+            "installed",
+            0,
+            0,
+            &format!("{} v{} уже установлен", router_id, npm_ver),
+        );
         log::info!("{} v{} уже установлен", router_id, npm_ver);
         return Ok(InstalledInfo {
             version: npm_ver,
@@ -524,7 +552,10 @@ fn install_version(
     // `force` — это кнопка «Установить заново»: она обязана пересобирать
     // всё, иначе «переустановить» молча превратится в «достроить».
     let reuse = if force {
-        log::info!("{}: переустановка по запросу — дерево не переиспользуем", router_id);
+        log::info!(
+            "{}: переустановка по запросу — дерево не переиспользуем",
+            router_id
+        );
         false
     } else {
         match staging_reusable(&staging, &npm_ver, router_id) {
@@ -550,7 +581,12 @@ fn install_version(
     let node = node_exe(dir);
     let runtime_dir = dir.join("runtime");
     if !node.exists() || !npm_runtime_intact(&runtime_dir) || force {
-        log::info!("{}: скачиваем портативный Node.js {} (npm цел: {})", router_id, node_ver, npm_runtime_intact(&runtime_dir));
+        log::info!(
+            "{}: скачиваем портативный Node.js {} (npm цел: {})",
+            router_id,
+            node_ver,
+            npm_runtime_intact(&runtime_dir)
+        );
         progress("node", 0, 0, "Скачиваем портативный Node.js...");
         let zip_bytes = download_bytes(client, &node_zip_url(&node_ver))?;
         // Node перезаписывается только когда сервер его не держит: старый
@@ -590,10 +626,18 @@ fn install_version(
             "router",
             0,
             0,
-            &format!("{} v{} уже распакован — продолжаем установку", router_id, npm_ver),
+            &format!(
+                "{} v{} уже распакован — продолжаем установку",
+                router_id, npm_ver
+            ),
         );
     } else {
-        progress("router", 0, 0, &format!("Скачиваем {} v{}...", router_id, npm_ver));
+        progress(
+            "router",
+            0,
+            0,
+            &format!("Скачиваем {} v{}...", router_id, npm_ver),
+        );
         let tgz = fetch_tgz(client, dir, &npm_ver, router_id, &progress)?;
         progress(
             "unpack",
@@ -608,9 +652,18 @@ fn install_version(
 
     if router_id.needs_npm_deps() {
         if !reuse {
-            progress("deps", 0, 0, "Устанавливаем зависимости OmniRoute (npm install)...");
+            progress(
+                "deps",
+                0,
+                0,
+                "Устанавливаем зависимости OmniRoute (npm install)...",
+            );
         }
-        let runtime_npm_cli = runtime_dir.join("node_modules").join("npm").join("bin").join("npm-cli.js");
+        let runtime_npm_cli = runtime_dir
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
         install_omniroute_deps(
             &staging,
             &node,
@@ -646,8 +699,21 @@ fn install_version(
     cfg.node_version = Some(node_ver.clone());
     crate::router::config::save_config(app, router_id, &cfg)?;
 
-    progress("done", 0, 0, &format!("✅ {} v{} установлен (Node {})", router_id, npm_ver, node_ver));
-    log::info!("✅ {} v{} установлен (Node {})", router_id, npm_ver, node_ver);
+    progress(
+        "done",
+        0,
+        0,
+        &format!(
+            "✅ {} v{} установлен (Node {})",
+            router_id, npm_ver, node_ver
+        ),
+    );
+    log::info!(
+        "✅ {} v{} установлен (Node {})",
+        router_id,
+        npm_ver,
+        node_ver
+    );
 
     Ok(InstalledInfo {
         version: npm_ver,
@@ -689,7 +755,11 @@ const CACHE_DIR_NAME: &str = ".cache";
 /// [`staging_reusable`]) — то есть по источнику, который написал автор
 /// пакета, а не мы.
 fn staging_dir_for(router_dir: &Path, version: &str) -> PathBuf {
-    router_dir.join(format!("{}{}", STAGING_PREFIX, sanitize_for_filename(version)))
+    router_dir.join(format!(
+        "{}{}",
+        STAGING_PREFIX,
+        sanitize_for_filename(version)
+    ))
 }
 
 /// Версия (или имя пакета) в имени файла: только безопасные символы.
@@ -907,7 +977,12 @@ fn write_cached_tgz(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Err(e) => {
             // Хвост не должен остаться мусором — но уже после неудачи.
             let _ = fs::remove_file(&tmp);
-            Err(format!("Перенос {} -> {}: {}", tmp.display(), path.display(), e))
+            Err(format!(
+                "Перенос {} -> {}: {}",
+                tmp.display(),
+                path.display(),
+                e
+            ))
         }
     }
 }
@@ -948,12 +1023,7 @@ fn prune_tgz_cache(router_dir: &Path, keep: &Path, router_id: RouterId) {
 /// кнопки «Остановить»: kill + sweep + верификация). Отдельного слабого пути
 /// здесь больше нет: раньше `stop_and_wait` дублировал остановку со своим
 /// таймаутом, и два пути расходились.
-fn swap_in(
-    app: &AppHandle,
-    router_id: RouterId,
-    dir: &Path,
-    staging: &Path,
-) -> Result<(), String> {
+fn swap_in(app: &AppHandle, router_id: RouterId, dir: &Path, staging: &Path) -> Result<(), String> {
     let cfg = crate::router::config::load_config(app, router_id);
     crate::router::process::stop_server(
         router_id,
@@ -1011,11 +1081,7 @@ fn swap_dirs(router_dir: &Path, staging: &Path) -> Result<(), String> {
         if let Err(e) = fs::remove_dir_all(&old) {
             // Не критично: новая версия уже на месте, мусор уберёт следующий
             // запуск (cleanup_staging).
-            log::warn!(
-                "предыдущая версия {} не удалена: {}",
-                old.display(),
-                e
-            );
+            log::warn!("предыдущая версия {} не удалена: {}", old.display(), e);
         }
     }
     Ok(())
@@ -1089,7 +1155,11 @@ fn resolve_node_version(client: &Client) -> Result<String, String> {
             if let Ok(list) = resp.json::<serde_json::Value>() {
                 if let Some(arr) = list.as_array() {
                     for entry in arr {
-                        if entry.get("lts").map(|l| !l.is_null() && l != false).unwrap_or(false) {
+                        if entry
+                            .get("lts")
+                            .map(|l| !l.is_null() && l != false)
+                            .unwrap_or(false)
+                        {
                             if let Some(v) = entry.get("version").and_then(|v| v.as_str()) {
                                 return Ok(v.trim_start_matches('v').to_string());
                             }
@@ -1100,7 +1170,10 @@ fn resolve_node_version(client: &Client) -> Result<String, String> {
             log::warn!("Node index.json распарсен неудачно — fallback на известную версию");
         }
         Ok(resp) => log::warn!("nodejs.org: HTTP {}", resp.status()),
-        Err(e) => log::warn!("nodejs.org недоступен: {} — fallback на известную версию", e),
+        Err(e) => log::warn!(
+            "nodejs.org недоступен: {} — fallback на известную версию",
+            e
+        ),
     }
     Ok("22.14.0".to_string())
 }
@@ -1126,9 +1199,15 @@ fn extract_node_zip(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out = fs::File::create(dest).map_err(|e| format!("Не создать {}: {}", dest.display(), e))?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("Распаковка node.exe: {}", e))?;
-            log::info!("✅ node.exe из {} ({} байт)", name, fs::metadata(dest).map(|m| m.len()).unwrap_or(0));
+            let mut out = fs::File::create(dest)
+                .map_err(|e| format!("Не создать {}: {}", dest.display(), e))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("Распаковка node.exe: {}", e))?;
+            log::info!(
+                "✅ node.exe из {} ({} байт)",
+                name,
+                fs::metadata(dest).map(|m| m.len()).unwrap_or(0)
+            );
         } else if lower.contains("node_modules/npm/") {
             let rel = name.splitn(2, '/').nth(1).unwrap_or("");
             if rel.is_empty() {
@@ -1136,13 +1215,16 @@ fn extract_node_zip(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
             }
             let out_path = runtime_dir.join(rel);
             if entry.is_dir() || name.ends_with('/') {
-                fs::create_dir_all(&out_path).map_err(|e| format!("Не создать папку npm: {}", e))?;
+                fs::create_dir_all(&out_path)
+                    .map_err(|e| format!("Не создать папку npm: {}", e))?;
             } else {
                 if let Some(parent) = out_path.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                let mut out = fs::File::create(&out_path).map_err(|e| format!("Не создать {}: {}", out_path.display(), e))?;
-                std::io::copy(&mut entry, &mut out).map_err(|e| format!("Распаковка npm: {}", e))?;
+                let mut out = fs::File::create(&out_path)
+                    .map_err(|e| format!("Не создать {}: {}", out_path.display(), e))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("Распаковка npm: {}", e))?;
             }
         }
     }
@@ -1198,7 +1280,12 @@ fn fetch_tgz(
             e
         );
     } else {
-        log::info!("{}: tgz v{} сохранён в кэш {}", router_id, version, cached.display());
+        log::info!(
+            "{}: tgz v{} сохранён в кэш {}",
+            router_id,
+            version,
+            cached.display()
+        );
     }
     Ok(bytes)
 }
@@ -1213,7 +1300,10 @@ fn ensure_server_script(staging: &Path, router_id: RouterId) -> Result<(), Strin
         }
         None => {
             let expected = server_script(staging, router_id);
-            Err(format!("В tgz не найден сервер бандла: {}", expected.display()))
+            Err(format!(
+                "В tgz не найден сервер бандла: {}",
+                expected.display()
+            ))
         }
     }
 }
@@ -1282,7 +1372,9 @@ fn install_omniroute_deps(
             "{}: дерево зависимостей установлено за {:.1}c ({} пакетов)",
             router_id,
             elapsed,
-            fs::read_dir(dist.join("node_modules")).map(|it| it.count()).unwrap_or(0),
+            fs::read_dir(dist.join("node_modules"))
+                .map(|it| it.count())
+                .unwrap_or(0),
         );
     }
 
@@ -1326,7 +1418,10 @@ fn run_package_postinstall(
         "postinstall",
         0,
         0,
-        &format!("{}: раскладываем нативные модули (postinstall)...", router_id),
+        &format!(
+            "{}: раскладываем нативные модули (postinstall)...",
+            router_id
+        ),
     );
     let mut cmd = package_script_command(node, dist, &script, scratch);
     #[cfg(windows)]
@@ -1420,7 +1515,10 @@ fn failure_tail(output: &std::process::Output) -> String {
     };
     let tail = if tail.chars().count() > MAX_CHARS {
         let skip = tail.chars().count() - MAX_CHARS;
-        format!("…{}", tail.chars().skip(skip).collect::<String>().trim_start())
+        format!(
+            "…{}",
+            tail.chars().skip(skip).collect::<String>().trim_start()
+        )
     } else {
         tail
     };
@@ -1430,8 +1528,9 @@ fn failure_tail(output: &std::process::Output) -> String {
 /// Символы, при которых строка перестаёт быть простым списком аргументов и
 /// требует оболочки: перенаправление, цепочки, подстановка переменных,
 /// группировка, экранирование. Наличие ЛЮБОГО из них означает `cmd`/`sh`.
-const SHELL_METACHARACTERS: &[char] =
-    &['&', '|', '<', '>', '^', '%', '!', '"', '\'', '(', ')', '{', '}', ';', '`', '\n', '\r', '\t'];
+const SHELL_METACHARACTERS: &[char] = &[
+    '&', '|', '<', '>', '^', '%', '!', '"', '\'', '(', ')', '{', '}', ';', '`', '\n', '\r', '\t',
+];
 
 /// Разобрать npm-скрипт в исполняемый файл и аргументы — **без оболочки**.
 ///
@@ -1508,7 +1607,7 @@ fn package_script_command(
             c
         }
     };
-// Скрипт пакета (`postinstall`) обязан идти на ТОМ ЖЕ node, на котором
+    // Скрипт пакета (`postinstall`) обязан идти на ТОМ ЖЕ node, на котором
     // потом запускается сервер роутера, и тем же, каким ставится `npm install`.
     // Для этого папка с нашим `node.exe` должна быть в PATH **первой**.
     //
@@ -1554,12 +1653,7 @@ fn run_captured(
     let output = match cmd.output() {
         Ok(o) => o,
         Err(e) => {
-            log::error!(
-                "{} не запустился ({}).\n{}",
-                what,
-                e,
-                report
-            );
+            log::error!("{} не запустился ({}).\n{}", what, e, report);
             return Err(format!("Не удалось запустить {}: {}", what, e));
         }
     };
@@ -1582,7 +1676,12 @@ fn run_captured(
 
 fn npm_tgz_url(version: &str, router_id: RouterId) -> String {
     let pkg = router_id.npm_package().unwrap_or_default();
-    format!("https://registry.npmjs.org/{}/-/{}-{}.tgz", pkg, pkg.replace('/', "%2F"), version)
+    format!(
+        "https://registry.npmjs.org/{}/-/{}-{}.tgz",
+        pkg,
+        pkg.replace('/', "%2F"),
+        version
+    )
 }
 
 fn extract_tgz_strip_package(tgz_bytes: &[u8], dest: &Path) -> Result<(), String> {
@@ -1610,7 +1709,8 @@ fn extract_tgz_strip_package(tgz_bytes: &[u8], dest: &Path) -> Result<(), String
         }
         let out_path = dest.join(&rel);
         if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Не создать {}: {}", parent.display(), e))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Не создать {}: {}", parent.display(), e))?;
         }
         let kind = entry.header().entry_type();
         if kind.is_symlink() {
@@ -1645,7 +1745,9 @@ fn download_bytes(_client: &Client, url: &str) -> Result<Vec<u8>, String> {
 }
 
 #[allow(dead_code)]
-fn _pathbuf(path: &str) -> PathBuf { PathBuf::from(path) }
+fn _pathbuf(path: &str) -> PathBuf {
+    PathBuf::from(path)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1703,30 +1805,72 @@ mod tests {
         let bytes = build_zip(&[
             ("node-v24.21.0-win-x64/node.exe", "MZ-node"),
             ("node-v24.21.0-win-x64/node_modules/npm/", ""),
-            ("node-v24.21.0-win-x64/node_modules/npm/bin/npm-cli.js", "// cli"),
+            (
+                "node-v24.21.0-win-x64/node_modules/npm/bin/npm-cli.js",
+                "// cli",
+            ),
             ("node-v24.21.0-win-x64/node_modules/npm/node_modules/", ""),
             // Именно эти файлы терялись из-за фильтра расширений:
-            ("node-v24.21.0-win-x64/node_modules/npm/node_modules/just-diff/index.cjs", "// cjs"),
-            ("node-v24.21.0-win-x64/node_modules/npm/node_modules/just-diff/index.mjs", "// mjs"),
-            ("node-v24.21.0-win-x64/node_modules/npm/node_modules/glob/package.json", "{}"),
+            (
+                "node-v24.21.0-win-x64/node_modules/npm/node_modules/just-diff/index.cjs",
+                "// cjs",
+            ),
+            (
+                "node-v24.21.0-win-x64/node_modules/npm/node_modules/just-diff/index.mjs",
+                "// mjs",
+            ),
+            (
+                "node-v24.21.0-win-x64/node_modules/npm/node_modules/glob/package.json",
+                "{}",
+            ),
             // Служебное содержимое Node (не npm) — распаковывать не нужно.
-            ("node-v24.21.0-win-x64/node_modules/corepack/dist/corepack.js", "// corepack"),
+            (
+                "node-v24.21.0-win-x64/node_modules/corepack/dist/corepack.js",
+                "// corepack",
+            ),
         ]);
 
         extract_node_zip(&bytes, &dest).expect("распаковать node.zip");
 
         let npm_root = tmp.path().join("runtime").join("node_modules").join("npm");
         assert!(dest.exists(), "node.exe должен быть распакован");
-        assert!(npm_root.join("bin").join("npm-cli.js").exists(), "npm-cli.js");
+        assert!(
+            npm_root.join("bin").join("npm-cli.js").exists(),
+            "npm-cli.js"
+        );
         assert_eq!(
-            fs::read_to_string(npm_root.join("node_modules").join("just-diff").join("index.cjs")).unwrap(),
+            fs::read_to_string(
+                npm_root
+                    .join("node_modules")
+                    .join("just-diff")
+                    .join("index.cjs")
+            )
+            .unwrap(),
             "// cjs",
             "вложенный .cjs обязан распаковываться (регрессия just-diff)",
         );
-        assert!(npm_root.join("node_modules").join("just-diff").join("index.mjs").exists(), ".mjs");
-        assert!(npm_root.join("node_modules").join("glob").join("package.json").exists(), ".json");
         assert!(
-            !tmp.path().join("runtime").join("node_modules").join("corepack").exists(),
+            npm_root
+                .join("node_modules")
+                .join("just-diff")
+                .join("index.mjs")
+                .exists(),
+            ".mjs"
+        );
+        assert!(
+            npm_root
+                .join("node_modules")
+                .join("glob")
+                .join("package.json")
+                .exists(),
+            ".json"
+        );
+        assert!(
+            !tmp.path()
+                .join("runtime")
+                .join("node_modules")
+                .join("corepack")
+                .exists(),
             "corepack — не npm, распаковывать нельзя",
         );
     }
@@ -1739,13 +1883,26 @@ mod tests {
         let bytes = build_zip(&[
             ("node/node.exe", "MZ"),
             ("node/node_modules/npm/lib/", ""),
-            ("node/node_modules/npm/lib/utils/read-package-json.js", "// u"),
+            (
+                "node/node_modules/npm/lib/utils/read-package-json.js",
+                "// u",
+            ),
         ]);
 
         extract_node_zip(&bytes, &dest).expect("распаковать с каталогами");
 
-        let f = tmp.path().join("runtime").join("node_modules").join("npm").join("lib").join("utils").join("read-package-json.js");
-        assert!(f.is_file(), "файл во вложенном каталоге должен существовать");
+        let f = tmp
+            .path()
+            .join("runtime")
+            .join("node_modules")
+            .join("npm")
+            .join("lib")
+            .join("utils")
+            .join("read-package-json.js");
+        assert!(
+            f.is_file(),
+            "файл во вложенном каталоге должен существовать"
+        );
     }
 
     /// РЕГРЕССИЯ: `omniroute` содержит конфликт peer-зависимостей
@@ -1778,7 +1935,10 @@ mod tests {
             "prepare:husky уронит установку без --ignore-scripts: {:?}",
             args
         );
-        assert!(args.contains(&"--legacy-peer-deps"), "ERESOLVE по peer deps");
+        assert!(
+            args.contains(&"--legacy-peer-deps"),
+            "ERESOLVE по peer deps"
+        );
         assert!(args.contains(&"--omit=dev"));
     }
 
@@ -1792,13 +1952,23 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(package_script(tmp.path(), "postinstall").as_deref(), Some("node scripts/build/postinstall.mjs"));
-        assert_eq!(package_script(tmp.path(), "prepare").as_deref(), Some("husky"));
+        assert_eq!(
+            package_script(tmp.path(), "postinstall").as_deref(),
+            Some("node scripts/build/postinstall.mjs")
+        );
+        assert_eq!(
+            package_script(tmp.path(), "prepare").as_deref(),
+            Some("husky")
+        );
         assert_eq!(package_script(tmp.path(), "preinstall"), None);
         assert_eq!(package_script(tmp.path(), "missing"), None);
 
         // Пустой скрипт = его нет.
-        fs::write(tmp.path().join("package.json"), r#"{"scripts":{"postinstall":"  "}}"#).unwrap();
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"postinstall":"  "}}"#,
+        )
+        .unwrap();
         assert_eq!(package_script(tmp.path(), "postinstall"), None);
 
         // Битый/отсутствующий package.json — не паникуем.
@@ -1834,9 +2004,16 @@ mod tests {
 
         assert!(!npm_runtime_intact(&runtime), "пустой runtime — npm нет");
 
-        let just_diff = runtime.join("node_modules").join("npm").join("node_modules").join("just-diff");
+        let just_diff = runtime
+            .join("node_modules")
+            .join("npm")
+            .join("node_modules")
+            .join("just-diff");
         fs::create_dir_all(&just_diff).unwrap();
-        assert!(!npm_runtime_intact(&runtime), "каталог без index.cjs — npm неполон");
+        assert!(
+            !npm_runtime_intact(&runtime),
+            "каталог без index.cjs — npm неполон"
+        );
 
         fs::write(just_diff.join("index.cjs"), "// cjs").unwrap();
         assert!(npm_runtime_intact(&runtime), "index.cjs есть — npm цел");
@@ -1846,37 +2023,58 @@ mod tests {
     /// переустанавливаться, а не считаться завершённой.
     #[test]
     fn install_is_complete_requires_every_signal() {
-        assert!(install_is_complete(Some("3.8.50"), "3.8.50", true, true, true));
-        assert!(!install_is_complete(Some("3.8.49"), "3.8.50", true, true, true), "версия");
-        assert!(!install_is_complete(Some("3.8.50"), "3.8.50", false, true, true), "нет node");
-        assert!(!install_is_complete(Some("3.8.50"), "3.8.50", true, false, true), "нет server.js");
-        assert!(!install_is_complete(Some("3.8.50"), "3.8.50", true, true, false), "нет зависимостей");
-        assert!(!install_is_complete(None, "3.8.50", true, true, true), "не установлен");
+        assert!(install_is_complete(
+            Some("3.8.50"),
+            "3.8.50",
+            true,
+            true,
+            true
+        ));
+        assert!(
+            !install_is_complete(Some("3.8.49"), "3.8.50", true, true, true),
+            "версия"
+        );
+        assert!(
+            !install_is_complete(Some("3.8.50"), "3.8.50", false, true, true),
+            "нет node"
+        );
+        assert!(
+            !install_is_complete(Some("3.8.50"), "3.8.50", true, false, true),
+            "нет server.js"
+        );
+        assert!(
+            !install_is_complete(Some("3.8.50"), "3.8.50", true, true, false),
+            "нет зависимостей"
+        );
+        assert!(
+            !install_is_complete(None, "3.8.50", true, true, true),
+            "не установлен"
+        );
     }
 
     /// Число мьютексов установки обязано совпадать с числом роутеров.
-///
-/// Индекс берётся из таблицы роутеров, а мьютексы — из массива, размер которого
-/// задавался литералом. Расхождение давало панику «index out of bounds» в
-/// момент установки у пользователя, а не ошибку компиляции. Тест закрывает
-/// класс ошибок целиком.
-#[test]
-fn install_locks_count_matches_router_table() {
-    assert_eq!(
-        install_locks().len(),
-        crate::spec::RouterId::ALL.len(),
-        "мьютексов установки меньше, чем роутеров: install_guard упадёт в рантайме"
-    );
-    for router in crate::spec::RouterId::ALL.iter().copied() {
-        assert!(
-            router.index() < install_locks().len(),
-            "индекс роутера {} вне массива мьютексов",
-            router.as_str()
+    ///
+    /// Индекс берётся из таблицы роутеров, а мьютексы — из массива, размер которого
+    /// задавался литералом. Расхождение давало панику «index out of bounds» в
+    /// момент установки у пользователя, а не ошибку компиляции. Тест закрывает
+    /// класс ошибок целиком.
+    #[test]
+    fn install_locks_count_matches_router_table() {
+        assert_eq!(
+            install_locks().len(),
+            crate::spec::RouterId::ALL.len(),
+            "мьютексов установки меньше, чем роутеров: install_guard упадёт в рантайме"
         );
+        for router in crate::spec::RouterId::ALL.iter().copied() {
+            assert!(
+                router.index() < install_locks().len(),
+                "индекс роутера {} вне массива мьютексов",
+                router.as_str()
+            );
+        }
     }
-}
 
-/// Мьютекс установки взаимно исключает запуск сервера: пока установка
+    /// Мьютекс установки взаимно исключает запуск сервера: пока установка
     /// держит lock, второй поток БЛОКИРУЕТСЯ — значит сервер не поднимется
     /// поверх полураспакованного dist (корень бага «Cannot find module 'next'»).
     #[test]
@@ -1907,7 +2105,7 @@ fn install_locks_count_matches_router_table() {
         worker.join().unwrap();
 
         // Другой роутер не блокируется.
-    let _gateway = install_guard(RouterId::Gateway);
+        let _gateway = install_guard(RouterId::Gateway);
     }
 
     // ───────────────────── Транзакционность обновления ─────────────────────
@@ -1931,8 +2129,14 @@ fn install_locks_count_matches_router_table() {
             drop(guard);
         }
 
-        assert!(dist.join("dist").join("server.js").exists(), "рабочая папка пропала");
-        assert_eq!(fs::read_to_string(dist.join("version.txt")).unwrap(), "1.0.0");
+        assert!(
+            dist.join("dist").join("server.js").exists(),
+            "рабочая папка пропала"
+        );
+        assert_eq!(
+            fs::read_to_string(dist.join("version.txt")).unwrap(),
+            "1.0.0"
+        );
         assert!(
             staging.exists(),
             "промежуточная папка обязана пережить отказ — иначе повтор платит за npm install заново"
@@ -1990,7 +2194,10 @@ fn install_locks_count_matches_router_table() {
             err
         );
         assert!(dist.exists(), "рабочая папка должна быть восстановлена");
-        assert_eq!(fs::read_to_string(dist.join("version.txt")).unwrap(), "1.0.0");
+        assert_eq!(
+            fs::read_to_string(dist.join("version.txt")).unwrap(),
+            "1.0.0"
+        );
     }
 
     /// Мусор от прошлых попыток убирается, рабочая `dist` — нет.
@@ -2007,7 +2214,10 @@ fn install_locks_count_matches_router_table() {
         cleanup_staging(&root, RouterId::NineRouter, None);
 
         assert!(dist.exists(), "рабочая папка неприкосновенна");
-        assert!(!staging.exists(), "staging прошлой попытки должен быть снесён");
+        assert!(
+            !staging.exists(),
+            "staging прошлой попытки должен быть снесён"
+        );
         assert!(!old.exists(), "прежняя копия должна быть снесена");
     }
 
@@ -2185,7 +2395,11 @@ fn install_locks_count_matches_router_table() {
         assert!(report.contains("argv:"), "нет argv:\n{}", report);
         assert!(report.contains("postinstall.mjs"), "нет argv:\n{}", report);
         assert!(report.contains("D:\\stage"), "нет cwd:\n{}", report);
-        assert!(report.contains("NODE_PATH="), "нет снимка окружения:\n{}", report);
+        assert!(
+            report.contains("NODE_PATH="),
+            "нет снимка окружения:\n{}",
+            report
+        );
     }
 
     /// Гейт «уже установлен»: без force работа пропускается, с force —
@@ -2209,7 +2423,11 @@ fn install_locks_count_matches_router_table() {
         let root = crate::router::test_scratch::scratch_dir("scratch");
         let scratch = ensure_scratch(&root, RouterId::NineRouter).expect("папка сбора");
         assert!(scratch.exists());
-        assert_eq!(scratch, scratch_dir(&root), "путь обязан быть детерминированным");
+        assert_eq!(
+            scratch,
+            scratch_dir(&root),
+            "путь обязан быть детерминированным"
+        );
         let probe = scratch.join("t.txt");
         fs::write(&probe, "x").unwrap();
         fs::remove_file(&probe).unwrap();
@@ -2289,7 +2507,12 @@ fn install_locks_count_matches_router_table() {
     fn package_script_command_puts_our_node_on_path() {
         let dist = crate::router::test_scratch::scratch_dir("pkg_cmd_path");
         let node = Path::new("C:/routers/9router/runtime/node.exe");
-        let cmd = package_script_command(node, &dist, "node scripts/build/postinstall.mjs", Path::new("C:/scratch"));
+        let cmd = package_script_command(
+            node,
+            &dist,
+            "node scripts/build/postinstall.mjs",
+            Path::new("C:/scratch"),
+        );
 
         let path = cmd
             .get_envs()
@@ -2342,7 +2565,8 @@ fn install_locks_count_matches_router_table() {
         // PID 0 не существует как процесс — имитация упавшего окна.
         fs::write(&path, "0").unwrap();
 
-        let lock = InstallLock::acquire(&root, RouterId::NineRouter).expect("мёртвый лок снимается");
+        let lock =
+            InstallLock::acquire(&root, RouterId::NineRouter).expect("мёртвый лок снимается");
         drop(lock);
         assert!(!path.exists(), "лок снимается при выходе");
     }
@@ -2365,12 +2589,23 @@ fn install_locks_count_matches_router_table() {
     fn failure_tail_carries_the_reason_to_the_ui() {
         let noise = "x".repeat(5000);
         let out = std::process::Output {
-            status: std::process::Command::new("cmd").arg("/c").arg("exit 1").output().unwrap().status,
+            status: std::process::Command::new("cmd")
+                .arg("/c")
+                .arg("exit 1")
+                .output()
+                .unwrap()
+                .status,
             stdout: noise.into_bytes(),
-            stderr: b"npm ERR! code E404\nnpm ERR! 404 Not Found - GET https://registry.npmjs.org/next".to_vec(),
+            stderr:
+                b"npm ERR! code E404\nnpm ERR! 404 Not Found - GET https://registry.npmjs.org/next"
+                    .to_vec(),
         };
         let tail = failure_tail(&out);
-        assert!(tail.contains("E404"), "строка ошибки обязана попасть в хвост: {}", tail);
+        assert!(
+            tail.contains("E404"),
+            "строка ошибки обязана попасть в хвост: {}",
+            tail
+        );
         assert!(
             tail.chars().count() < 1200,
             "хвост обязан быть обрезан, а не отдан целиком ({} символов)",

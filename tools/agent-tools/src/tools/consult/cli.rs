@@ -103,7 +103,12 @@ impl ConsultArgs {
 
     /// Путь к файлу состояния: явный флаг, иначе `.consult_state.json` в CWD.
     pub fn state_path(&self) -> std::path::PathBuf {
-        match self.state_file.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        match self
+            .state_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
             Some(path) => std::path::PathBuf::from(path),
             None => ConsultState::default_path(),
         }
@@ -139,7 +144,12 @@ mod tests {
     fn report_is_positional() {
         let args = parse(&["report.md"]).expect("разбор отчёта");
         assert_eq!(args.report.as_deref(), Some("report.md"));
-        assert_eq!(args.intent(), Intent::Ask { report: Some("report.md".into()) });
+        assert_eq!(
+            args.intent(),
+            Intent::Ask {
+                report: Some("report.md".into())
+            }
+        );
     }
 
     #[test]
@@ -156,7 +166,10 @@ mod tests {
 
     #[test]
     fn management_flags_pick_the_intent() {
-        assert_eq!(parse(&["--status"]).expect("status").intent(), Intent::Status);
+        assert_eq!(
+            parse(&["--status"]).expect("status").intent(),
+            Intent::Status
+        );
         assert_eq!(parse(&["--reset"]).expect("reset").intent(), Intent::Reset);
         assert_eq!(
             parse(&["--set-limit", "12"]).expect("set-limit").intent(),
@@ -191,29 +204,20 @@ mod tests {
 
         assert_eq!(args.model.as_deref(), Some("google-low-tier"));
         assert_eq!(args.base_url.as_deref(), Some("http://127.0.0.1:20128/v1"));
-        assert_eq!(
-            args.state_path(),
-            std::path::PathBuf::from("state.json")
-        );
+        assert_eq!(args.state_path(), std::path::PathBuf::from("state.json"));
     }
 
     #[test]
     fn state_path_defaults_to_cwd_file() {
         let args = parse(&[]).expect("разбор без флагов");
-        assert_eq!(
-            args.state_path(),
-            std::path::PathBuf::from(STATE_FILE_NAME)
-        );
+        assert_eq!(args.state_path(), std::path::PathBuf::from(STATE_FILE_NAME));
         assert_eq!(args.state_file_name(), STATE_FILE_NAME);
     }
 
     #[test]
     fn blank_state_file_is_ignored() {
         let args = parse(&["--state-file", "  "]).expect("разбор пустого пути");
-        assert_eq!(
-            args.state_path(),
-            std::path::PathBuf::from(STATE_FILE_NAME)
-        );
+        assert_eq!(args.state_path(), std::path::PathBuf::from(STATE_FILE_NAME));
     }
 
     #[test]

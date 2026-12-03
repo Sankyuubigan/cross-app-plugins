@@ -114,7 +114,10 @@ pub fn exclude_from_git(root: &Path) -> Result<bool, String> {
 
     let exclude = info.join("exclude");
     let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == format!("{DIR_NAME}/")) {
+    if existing
+        .lines()
+        .any(|line| line.trim() == format!("{DIR_NAME}/"))
+    {
         return Ok(false);
     }
 
@@ -356,20 +359,23 @@ fn tags_by_path(index: Option<&Index>) -> std::collections::HashMap<String, Vec<
     let mut map: std::collections::HashMap<String, Vec<Tag>> = std::collections::HashMap::new();
     if let Some(index) = index {
         for tag in &index.tags {
-            map.entry(tag.rel_path.clone()).or_default().push(tag.clone());
+            map.entry(tag.rel_path.clone())
+                .or_default()
+                .push(tag.clone());
         }
     }
     map
 }
 
 /// Чанки старого индекса, сгруппированные по файлу.
-fn chunks_by_path(
-    index: Option<&Index>,
-) -> std::collections::HashMap<String, Vec<FlatChunk>> {
-    let mut map: std::collections::HashMap<String, Vec<FlatChunk>> = std::collections::HashMap::new();
+fn chunks_by_path(index: Option<&Index>) -> std::collections::HashMap<String, Vec<FlatChunk>> {
+    let mut map: std::collections::HashMap<String, Vec<FlatChunk>> =
+        std::collections::HashMap::new();
     if let Some(index) = index {
         for chunk in &index.chunks {
-            map.entry(chunk.rel_path.clone()).or_default().push(chunk.clone());
+            map.entry(chunk.rel_path.clone())
+                .or_default()
+                .push(chunk.clone());
         }
     }
     map
@@ -404,7 +410,9 @@ mod tests {
         let root = temp_root("roundtrip");
         let index = sample_index();
         save(&root, &index).expect("сохранить");
-        let loaded = load(&root).expect("загрузить").expect("индекс обязан существовать");
+        let loaded = load(&root)
+            .expect("загрузить")
+            .expect("индекс обязан существовать");
         assert_eq!(loaded.version, index.version);
         assert_eq!(loaded.root, index.root);
         let _ = fs::remove_dir_all(&root);
@@ -442,10 +450,7 @@ mod tests {
         let root = temp_root("old_shape");
         let index = sample_index();
         let mut value = serde_json::to_value(&index).expect("в json");
-        value
-            .as_object_mut()
-            .expect("объект")
-            .remove("ignored");
+        value.as_object_mut().expect("объект").remove("ignored");
         value["version"] = serde_json::json!(FORMAT_VERSION - 1);
         fs::create_dir_all(index_dir(&root)).expect("каталог");
         fs::write(
@@ -454,7 +459,9 @@ mod tests {
         )
         .expect("записать");
         assert!(
-            load(&root).expect("старый индекс обязан читаться, а не падать").is_none(),
+            load(&root)
+                .expect("старый индекс обязан читаться, а не падать")
+                .is_none(),
             "индекс прошлой версии обязан быть отброшен по номеру версии"
         );
         let _ = fs::remove_dir_all(&root);
@@ -466,7 +473,10 @@ mod tests {
         fs::create_dir_all(index_dir(&root)).expect("каталог");
         fs::write(index_path(&root), "{ не json").expect("испорченный индекс");
         let err = load(&root).expect_err("повреждённый индекс обязан быть ошибкой");
-        assert!(err.contains("index.json"), "ошибка обязана называть файл: {err}");
+        assert!(
+            err.contains("index.json"),
+            "ошибка обязана называть файл: {err}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -482,7 +492,10 @@ mod tests {
         assert_eq!(exclude_from_git(&root).expect("повторная запись"), false);
         let after_second = fs::read_to_string(root.join(".git/info/exclude")).expect("exclude");
 
-        assert_eq!(after_first, after_second, "правило обязано дописываться один раз");
+        assert_eq!(
+            after_first, after_second,
+            "правило обязано дописываться один раз"
+        );
         assert!(after_first.contains(".codemap/"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -533,7 +546,10 @@ mod tests {
             "новый файл обязан попасть в индекс без ручного `codemap index`"
         );
         assert!(
-            healed.tags.iter().any(|t| t.rel_path == "src/second.rs" && t.name == "second"),
+            healed
+                .tags
+                .iter()
+                .any(|t| t.rel_path == "src/second.rs" && t.name == "second"),
             "символы нового файла обязаны быть в индексе"
         );
         let _ = fs::remove_dir_all(&root);
@@ -579,7 +595,10 @@ mod tests {
         let scan = scan::walk(&root).expect("обход");
         let (rebuilt, stats) = build(&root, scan).expect("пересборка");
         assert_eq!(stats.reused, 1, "неизменившийся файл обязан прийти из кеша");
-        assert_eq!(stats.parsed, 0, "перечитывать неизменившееся — значит читать впустую");
+        assert_eq!(
+            stats.parsed, 0,
+            "перечитывать неизменившееся — значит читать впустую"
+        );
         assert!(rebuilt.tags.iter().any(|t| t.name == "alpha"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -596,7 +615,11 @@ mod tests {
         fs::create_dir_all(root.join("src")).expect("каталог");
         fs::write(root.join("src/app.py"), "def main():\n    return 1\n").expect("файл");
         let first = refresh(&root).expect("первый refresh");
-        assert!(first.ignored.is_empty(), "пропусков ещё нет: {:?}", first.ignored);
+        assert!(
+            first.ignored.is_empty(),
+            "пропусков ещё нет: {:?}",
+            first.ignored
+        );
 
         // Окружение появляется после сборки индекса.
         fs::create_dir_all(root.join("myenv/lib")).expect("каталог окружения");
@@ -647,7 +670,11 @@ mod tests {
         let root = temp_root("compute_only");
         fs::create_dir_all(root.join(".git")).expect("имитация чужого репозитория");
         fs::create_dir_all(root.join("src")).expect("каталог");
-        fs::write(root.join("src/main.rs"), "pub fn main_entry() -> u32 { 0 }\n").expect("файл");
+        fs::write(
+            root.join("src/main.rs"),
+            "pub fn main_entry() -> u32 { 0 }\n",
+        )
+        .expect("файл");
 
         let index = compute_only(&root).expect("вычислить в памяти");
         assert!(
@@ -704,15 +731,16 @@ mod tests {
         assert!(file.parsed, "markdown имеет структуру — он разобран");
 
         assert!(
-            index.tags.iter().any(|t| t.rel_path == "ARCHITECTURE.md" && t.name == "Архитектура"),
+            index
+                .tags
+                .iter()
+                .any(|t| t.rel_path == "ARCHITECTURE.md" && t.name == "Архитектура"),
             "заголовок обязан стать определением: {:?}",
             index.tags
         );
         assert!(
-            index
-                .chunks
-                .iter()
-                .any(|c| c.rel_path == "ARCHITECTURE.md" && c.text.contains("не зависит от инфраструктуры")),
+            index.chunks.iter().any(|c| c.rel_path == "ARCHITECTURE.md"
+                && c.text.contains("не зависит от инфраструктуры")),
             "тело документа обязано остаться в полнотекстовом поиске: {:?}",
             index.chunks
         );

@@ -57,11 +57,18 @@ impl ServerTrace {
     }
 }
 
-fn select_diagnostic_lines(lines: Vec<&str>, error_limit: usize, recent_limit: usize) -> Vec<String> {
+fn select_diagnostic_lines(
+    lines: Vec<&str>,
+    error_limit: usize,
+    recent_limit: usize,
+) -> Vec<String> {
     let is_error = |line: &str| {
         let lower = line.to_lowercase();
-        lower.contains("error") || lower.contains("failed") || lower.contains("oom")
-            || lower.contains("exception") || lower.contains("fatal")
+        lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("oom")
+            || lower.contains("exception")
+            || lower.contains("fatal")
     };
     let mut errors = lines
         .iter()
@@ -287,7 +294,11 @@ impl StreamDiagnostics {
     }
 
     pub fn format(&self) -> String {
-        let reader = self.reader_error.as_ref().map(StreamReaderError::format).unwrap_or_else(|| "нет".to_string());
+        let reader = self
+            .reader_error
+            .as_ref()
+            .map(StreamReaderError::format)
+            .unwrap_or_else(|| "нет".to_string());
         let signals = self.signals().join(",");
         let stderr = if self.stderr_lines.is_empty() {
             "нет".to_string()
@@ -420,7 +431,9 @@ mod tests {
         };
         let typed = StreamReaderError::from_io(&error);
         assert!(
-            typed.message.contains("end of file before message length reached"),
+            typed
+                .message
+                .contains("end of file before message length reached"),
             "{}",
             typed.message
         );

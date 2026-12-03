@@ -101,8 +101,15 @@ fn budget_form_main_priority_and_total_cap() {
             "равный share по остатку бюджета"
         );
     }
-    let total: u64 = out.iter().map(|i| i.width() as u64 * i.height() as u64).sum();
-    assert!(total <= CARD_PX_BUDGET_TOTAL, "бюджет карточки нарушен: {}", total);
+    let total: u64 = out
+        .iter()
+        .map(|i| i.width() as u64 * i.height() as u64)
+        .sum();
+    assert!(
+        total <= CARD_PX_BUDGET_TOTAL,
+        "бюджет карточки нарушен: {}",
+        total
+    );
 
     // Главный-гигант: кап главного 2 Мпикс (1632×1216), мелкие не апскейлятся.
     let mut giant = vec![image::DynamicImage::new_rgb8(4000, 3000)];
@@ -118,8 +125,15 @@ fn budget_form_main_priority_and_total_cap() {
         (64, 64),
         "мелкие кадры не апскейлятся"
     );
-    let total: u64 = out.iter().map(|i| i.width() as u64 * i.height() as u64).sum();
-    assert!(total <= CARD_PX_BUDGET_TOTAL, "бюджет карточки нарушен: {}", total);
+    let total: u64 = out
+        .iter()
+        .map(|i| i.width() as u64 * i.height() as u64)
+        .sum();
+    assert!(
+        total <= CARD_PX_BUDGET_TOTAL,
+        "бюджет карточки нарушен: {}",
+        total
+    );
 }
 
 // ── Slug ──
@@ -149,14 +163,17 @@ fn save_load_roundtrip_normalizes_frames() {
     let src_dir = root.join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
     let s1 = write_source(&src_dir, "a.png", 100, 64); // → 96x64 (кратно 32)
-    // Σ > бюджета: главный-якорь (a) полными пикселями, b получает остаток
-    // (3 993 600 px) → 2720x1440 (floor-сетка, площадь ≤ доли).
+                                                       // Σ > бюджета: главный-якорь (a) полными пикселями, b получает остаток
+                                                       // (3 993 600 px) → 2720x1440 (floor-сетка, площадь ≤ доли).
     let s2 = write_source(&src_dir, "b.png", 4096, 2160); // → 2720x1440
 
-    let (card, _report) = save_refmod_card_in(&root, "test_char", "Тест Чар", "тестовое описание", &[
-        s1.clone(),
-        s2.clone(),
-    ])
+    let (card, _report) = save_refmod_card_in(
+        &root,
+        "test_char",
+        "Тест Чар",
+        "тестовое описание",
+        &[s1.clone(), s2.clone()],
+    )
     .expect("карточка сохраняется");
     assert_eq!(card.slug, "test_char");
     assert_eq!(card.name, "Тест Чар");
@@ -170,7 +187,11 @@ fn save_load_roundtrip_normalizes_frames() {
     // Кадры физически нормированы: 96x64 и 2720x1440.
     let d1 = image::image_dimensions(&loaded.frames[0]).unwrap();
     let d2 = image::image_dimensions(&loaded.frames[1]).unwrap();
-    assert_eq!((d1.0, d1.1), (96, 64), "меньше лимита — выравнивание кратно 32");
+    assert_eq!(
+        (d1.0, d1.1),
+        (96, 64),
+        "меньше лимита — выравнивание кратно 32"
+    );
     assert_eq!(
         (d2.0, d2.1),
         (2720, 1440),
@@ -193,7 +214,11 @@ fn save_overwrites_without_stale_frames() {
     save_refmod_card_in(&root, "test_char", "Два", "", &sources[..2]).expect("перезапись");
     let card = load_refmod_card_in(&root, "test_char").unwrap();
     assert_eq!(card.name, "Два");
-    assert_eq!(card.frames.len(), 2, "stale-кадры не должны пережить перезапись");
+    assert_eq!(
+        card.frames.len(),
+        2,
+        "stale-кадры не должны пережить перезапись"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -206,21 +231,37 @@ fn save_rejects_bad_inputs() {
         .map(|i| write_source(&root, &format!("m{}.png", i), 64, 64))
         .collect();
     let err = save_refmod_card_in(&root, "test_char", "N", "", &many).unwrap_err();
-    assert!(matches!(err, RefModError::Usage(ref m) if m.contains("максимум")), "{:?}", err);
+    assert!(
+        matches!(err, RefModError::Usage(ref m) if m.contains("максимум")),
+        "{:?}",
+        err
+    );
     // Пустой список источников.
     let err = save_refmod_card_in(&root, "test_char", "N", "", &[]).unwrap_err();
     assert!(matches!(err, RefModError::Usage(_)), "{:?}", err);
     // Пустое имя.
     let err = save_refmod_card_in(&root, "test_char", "  ", "", &[src.clone()]).unwrap_err();
-    assert!(matches!(err, RefModError::Usage(ref m) if m.contains("name")), "{:?}", err);
+    assert!(
+        matches!(err, RefModError::Usage(ref m) if m.contains("name")),
+        "{:?}",
+        err
+    );
     // Плохой slug.
     let err = save_refmod_card_in(&root, "Bad Slug", "N", "", &[src]).unwrap_err();
-    assert!(matches!(err, RefModError::Usage(ref m) if m.contains("slug")), "{:?}", err);
+    assert!(
+        matches!(err, RefModError::Usage(ref m) if m.contains("slug")),
+        "{:?}",
+        err
+    );
     // Нечитаемый источник.
     let broken = root.join("broken.png");
     std::fs::write(&broken, b"not a png").unwrap();
     let err = save_refmod_card_in(&root, "test_char", "N", "", &[broken]).unwrap_err();
-    assert!(matches!(err, RefModError::Io(ref m) if m.contains("кадр-источник")), "{:?}", err);
+    assert!(
+        matches!(err, RefModError::Io(ref m) if m.contains("кадр-источник")),
+        "{:?}",
+        err
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -228,7 +269,11 @@ fn save_rejects_bad_inputs() {
 fn load_missing_card_is_not_found() {
     let root = temp_root("missing");
     let err = load_refmod_card_in(&root, "nobody").unwrap_err();
-    assert!(matches!(err, RefModError::NotFound(ref m) if m.contains("nobody")), "{:?}", err);
+    assert!(
+        matches!(err, RefModError::NotFound(ref m) if m.contains("nobody")),
+        "{:?}",
+        err
+    );
     // Slug-гейт срабатывает раньше диска.
     let err = load_refmod_card_in(&root, "../evil").unwrap_err();
     assert!(matches!(err, RefModError::Usage(_)), "{:?}", err);
@@ -240,7 +285,9 @@ fn load_rejects_off_grid_and_oversized_cards() {
     let root = temp_root("corrupt");
     let src = write_source(&root, "s.png", 64, 64);
     // Карточка с кадром, стороны которого НЕ кратны 32 (подмена вручную).
-    let card = save_refmod_card_in(&root, "test_char", "N", "", &[src]).unwrap().0;
+    let card = save_refmod_card_in(&root, "test_char", "N", "", &[src])
+        .unwrap()
+        .0;
     let frame = &card.frames[0];
     image::DynamicImage::new_rgb8(50, 50)
         .save_with_format(frame, image::ImageFormat::Png)
@@ -257,7 +304,10 @@ fn load_rejects_off_grid_and_oversized_cards() {
     std::fs::create_dir_all(&frames_dir).unwrap();
     for i in 0..9 {
         image::DynamicImage::new_rgb8(32, 32)
-            .save_with_format(frames_dir.join(format!("frame_{:02}.png", i + 1)), image::ImageFormat::Png)
+            .save_with_format(
+                frames_dir.join(format!("frame_{:02}.png", i + 1)),
+                image::ImageFormat::Png,
+            )
             .unwrap();
     }
     let err = load_refmod_card_in(&root, "test_char").unwrap_err();
@@ -286,10 +336,18 @@ fn list_and_prompt_cover_cards_and_skip_broken() {
 
     let cards = list_refmod_cards_in(&root);
     let slugs: Vec<&str> = cards.iter().map(|c| c.slug.as_str()).collect();
-    assert_eq!(slugs, vec!["alpha_char", "beta_char"], "сортировка по slug, битое пропущено");
+    assert_eq!(
+        slugs,
+        vec!["alpha_char", "beta_char"],
+        "сортировка по slug, битое пропущено"
+    );
 
     let prompt = refmods_prompt_in(&root);
-    assert!(prompt.contains("alpha_char — Альфа — первый (кадров: 1)"), "{}", prompt);
+    assert!(
+        prompt.contains("alpha_char — Альфа — первый (кадров: 1)"),
+        "{}",
+        prompt
+    );
     assert!(prompt.contains("beta_char"), "{}", prompt);
 
     // Пустой каталог — честная подсказка тула.
@@ -321,7 +379,9 @@ fn engine_ref_paths_takes_all_frames() {
     let full: Vec<PathBuf> = (0..FRAMES_MAX)
         .map(|i| write_source(&src_dir, &format!("f{}.png", i), 64, 64))
         .collect();
-    let card8 = save_refmod_card_in(&root, "test_char8", "Восемь", "", &full).unwrap().0;
+    let card8 = save_refmod_card_in(&root, "test_char8", "Восемь", "", &full)
+        .unwrap()
+        .0;
     assert_eq!(engine_ref_paths(&card8).len(), FRAMES_MAX);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -335,9 +395,9 @@ fn normalize_report_tracks_resized_frames() {
     std::fs::create_dir_all(&src_dir).unwrap();
     // Оверсайз: площадь > капа главного → ужатие по бюджету площади.
     let s1 = write_source(&src_dir, "big.png", 1024, 2048); // → 992x1984
-    // Уже в сетке: в отчёт не попадает.
+                                                            // Уже в сетке: в отчёт не попадает.
     let s2 = write_source(&src_dir, "grid.png", 320, 288); // → 320x288
-    // Мелкий невыровненный: растяжение к сетке 32 (площадь растёт).
+                                                           // Мелкий невыровненный: растяжение к сетке 32 (площадь растёт).
     let s3 = write_source(&src_dir, "off_grid.png", 305, 528); // → 320x544
     let (_, report) = save_refmod_card_in(&root, "test_char", "Отчёт", "", &[s1, s2, s3])
         .expect("карточка сохраняется");
@@ -376,9 +436,7 @@ fn thumbnail_is_bounded_jpeg_data_url() {
     save_refmod_card_in(&root, "thumb_char", "Мини", "", &[s]).unwrap();
 
     let url = thumbnail_data_url_in(&root, "thumb_char").expect("миниатюра строится");
-    let (meta, b64) = url
-        .split_once(",")
-        .expect("data URL с запятой");
+    let (meta, b64) = url.split_once(",").expect("data URL с запятой");
     assert_eq!(meta, "data:image/jpeg;base64", "{}", meta);
     assert!(!b64.is_empty());
 

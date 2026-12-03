@@ -34,9 +34,7 @@ impl TrayIconHandle {
                 .to_string();
             let exe_w = crate::to_wide(&exe);
             let hicon = crate::extract_icon(&exe_w, size)?;
-            log::info!(
-                "[WINDOW_ICON] HICON для ТРЕЯ {size}x{size} извлечён из exe: {hicon:p}"
-            );
+            log::info!("[WINDOW_ICON] HICON для ТРЕЯ {size}x{size} извлечён из exe: {hicon:p}");
             Ok(Self {
                 hicon: hicon as isize,
             })

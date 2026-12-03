@@ -24,12 +24,20 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
         .into_iter()
         .flatten()
     {
-        let package = obj.get("package").cloned().unwrap_or(serde_json::Value::Null);
+        let package = obj
+            .get("package")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         let name = str_of(package.get("name"));
-        let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            continue;
+        };
         let title = clip_chars(&name, 120);
         let url = format!("https://www.npmjs.com/package/{name}");
-        let snippet = clip_chars(&http::strip_tags(&str_of(package.get("description")).unwrap_or_default()), 300);
+        let snippet = clip_chars(
+            &http::strip_tags(&str_of(package.get("description")).unwrap_or_default()),
+            300,
+        );
         push_nonempty(&mut out, title, url, snippet, "npmjs.com");
     }
     Ok(out)
@@ -47,9 +55,19 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
         let mut out = Vec::new();
-        for obj in json.get("objects").and_then(|v| v.as_array()).into_iter().flatten() {
-            let package = obj.get("package").cloned().unwrap_or(serde_json::Value::Null);
-            let Some(name) = str_of(package.get("name")).filter(|n| !n.is_empty()) else { continue };
+        for obj in json
+            .get("objects")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let package = obj
+                .get("package")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let Some(name) = str_of(package.get("name")).filter(|n| !n.is_empty()) else {
+                continue;
+            };
             out.push(SearchResult {
                 title: clip_chars(&name, 120),
                 url: format!("https://www.npmjs.com/package/{name}"),
@@ -82,7 +100,10 @@ mod tests {
         let out = parse_json(FIXTURE).expect("парсится");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].title, "uniffi-bindgen-react-native");
-        assert_eq!(out[0].url, "https://www.npmjs.com/package/uniffi-bindgen-react-native");
+        assert_eq!(
+            out[0].url,
+            "https://www.npmjs.com/package/uniffi-bindgen-react-native"
+        );
         assert_eq!(out[0].snippet, "Uniffi bindings generator for Rust");
         assert_eq!(out[0].source, "npmjs.com");
     }

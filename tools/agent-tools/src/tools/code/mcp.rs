@@ -18,7 +18,7 @@
 
 use std::io::{BufRead, Write};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::exit::Exit;
 
@@ -189,9 +189,16 @@ mod tests {
             "bash",
             "run_tests",
         ] {
-            assert!(names.contains(&expected.to_string()), "нет тула {expected}: {names:?}");
+            assert!(
+                names.contains(&expected.to_string()),
+                "нет тула {expected}: {names:?}"
+            );
         }
-        assert_eq!(names.len(), 9, "ядро выдаёт ровно девять тулов; SSOT: {names:?}");
+        assert_eq!(
+            names.len(),
+            9,
+            "ядро выдаёт ровно девять тулов; SSOT: {names:?}"
+        );
     }
 
     #[test]
@@ -203,8 +210,13 @@ mod tests {
     #[test]
     fn unknown_tool_is_reported_as_is_error_not_crash() {
         let params = json!({"name": "code_nope", "arguments": {}});
-        let value = call_tool(&params, &Cli::for_tests()).expect("неизвестный тул — результат, а не паника");
-        assert_eq!(value["isError"], json!(true), "ошибка обязана доехать до агента как isError: {value}");
+        let value = call_tool(&params, &Cli::for_tests())
+            .expect("неизвестный тул — результат, а не паника");
+        assert_eq!(
+            value["isError"],
+            json!(true),
+            "ошибка обязана доехать до агента как isError: {value}"
+        );
     }
 
     #[test]
@@ -212,7 +224,10 @@ mod tests {
         let params = json!({"name": "read_file", "arguments": {"path": "definitely/missing.txt"}});
         let value = call_tool(&params, &Cli::for_tests()).expect("вызов обязан ответить");
         let text = value["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(value["isError"] == json!(true) && !text.is_empty(), "честный текст ошибки: {value}");
+        assert!(
+            value["isError"] == json!(true) && !text.is_empty(),
+            "честный текст ошибки: {value}"
+        );
     }
 
     /// ГЕЙТ паритета: определения MCP взяты из ядра (имена/описания совпадают),
@@ -221,16 +236,30 @@ mod tests {
     fn definitions_match_core_contract() {
         let core: Vec<(String, String, Value, bool)> = code_tools::all_code_tools()
             .into_iter()
-            .map(|t| (t.name().to_string(), t.description().to_string(), t.parameters(), t.is_readonly()))
+            .map(|t| {
+                (
+                    t.name().to_string(),
+                    t.description().to_string(),
+                    t.parameters(),
+                    t.is_readonly(),
+                )
+            })
             .collect();
         let defs: Vec<String> = tool_definitions()
             .iter()
             .map(|t| t["name"].as_str().unwrap_or_default().to_string())
             .collect();
         for (name, description, schema, readonly) in core {
-            let idx = defs.iter().position(|n| n == &name).unwrap_or_else(|| panic!("тул {name} отсутствует"));
+            let idx = defs
+                .iter()
+                .position(|n| n == &name)
+                .unwrap_or_else(|| panic!("тул {name} отсутствует"));
             let def = &tool_definitions()[idx];
-            assert_eq!(def["description"], json!(description.to_string()), "описание разошлось: {name}");
+            assert_eq!(
+                def["description"],
+                json!(description.to_string()),
+                "описание разошлось: {name}"
+            );
             assert_eq!(def["inputSchema"], schema, "схема разошлась: {name}");
             let _ = readonly;
         }
@@ -239,6 +268,9 @@ mod tests {
     #[test]
     fn tool_error_display_survives_into_content() {
         let err = ToolError::Usage("проверка".to_string());
-        assert!(err.to_string().contains("проверка"), "Display честен: {err}");
+        assert!(
+            err.to_string().contains("проверка"),
+            "Display честен: {err}"
+        );
     }
 }

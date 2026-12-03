@@ -108,10 +108,18 @@ pub enum ProbeOutcome<S, E> {
     /// Поток здоров либо «не разобрались»: отдать клиенту.
     /// `prefix` уже прочитан и должен уйти первым, затем — `rest`.
     /// `reason` говорит, дождалась ли проба контента.
-    Pass { prefix: Bytes, rest: S, reason: PassReason },
+    Pass {
+        prefix: Bytes,
+        rest: S,
+        reason: PassReason,
+    },
     /// В потоке найден отказ. `prefix`/`rest` сохранены, чтобы отдать поток
     /// клиенту без изменений, если код отказа не наш (решает `proxy.rs`).
-    Error { error: StreamError, prefix: Bytes, rest: S },
+    Error {
+        error: StreamError,
+        prefix: Bytes,
+        rest: S,
+    },
     /// Поток оборвался до первого содержательного кадра: клиенту ничего не
     /// отдано, попытку можно повторить другим ключом.
     Broken(E),
@@ -144,11 +152,19 @@ where
             let frame = &buf[scanned..scanned + end];
             if let Some(error) = adapter.classify_stream_frame(frame) {
                 let prefix = Bytes::from(buf);
-                return ProbeOutcome::Error { error, prefix, rest: stream };
+                return ProbeOutcome::Error {
+                    error,
+                    prefix,
+                    rest: stream,
+                };
             }
             if adapter.frame_has_content(frame) {
                 let prefix = Bytes::from(buf);
-                return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::Content };
+                return ProbeOutcome::Pass {
+                    prefix,
+                    rest: stream,
+                    reason: PassReason::Content,
+                };
             }
             // Пинг, пустая delta, одна role — поток ещё не «ожил», смотрим дальше.
             scanned += end;
@@ -157,7 +173,11 @@ where
         // 2. Лимит объёма: дальше не читаем, отдаём что есть.
         if buf.len() >= limits.max_bytes {
             let prefix = Bytes::from(buf);
-            return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::ByteLimit };
+            return ProbeOutcome::Pass {
+                prefix,
+                rest: stream,
+                reason: PassReason::ByteLimit,
+            };
         }
 
         // 3. Ждём до абсолютного потолка. Тишина — не причина сдаваться:
@@ -167,7 +187,11 @@ where
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let prefix = Bytes::from(buf);
-            return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::HardCap };
+            return ProbeOutcome::Pass {
+                prefix,
+                rest: stream,
+                reason: PassReason::HardCap,
+            };
         }
         match tokio::time::timeout(remaining, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
@@ -180,13 +204,21 @@ where
             // только `[DONE]`): отдаём как есть.
             Ok(None) => {
                 let prefix = Bytes::from(buf);
-                return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::EndOfStream };
+                return ProbeOutcome::Pass {
+                    prefix,
+                    rest: stream,
+                    reason: PassReason::EndOfStream,
+                };
             }
             // Потолок — не ошибка: медленный провайдер не должен ломаться.
             // Причина едет наружу, чтобы случай был виден в журнале.
             Err(_) => {
                 let prefix = Bytes::from(buf);
-                return ProbeOutcome::Pass { prefix, rest: stream, reason: PassReason::HardCap };
+                return ProbeOutcome::Pass {
+                    prefix,
+                    rest: stream,
+                    reason: PassReason::HardCap,
+                };
             }
         }
     }
@@ -206,7 +238,11 @@ pub(crate) fn frame_end(buf: &[u8]) -> Option<usize> {
             continue;
         }
         // Строка `line_start..line_end`; `\r` перед `\n` — часть окончания.
-        let line_end = if i > line_start && buf[i - 1] == b'\r' { i - 1 } else { i };
+        let line_end = if i > line_start && buf[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
         if line_end == line_start {
             return Some(i + 1); // пустая строка — конец кадра
         }
@@ -265,7 +301,9 @@ mod tests {
     async fn unknown_code_is_reported_without_judgement() {
         // Код не из таблицы «занято»: проба обязана его вернуть, но решение
         // (failover или отдать как есть) принимает proxy.rs.
-        let items = vec![ok(b"data: {\"error\":{\"code\":\"weird_error\",\"message\":\"x\"}}\n\n")];
+        let items = vec![ok(
+            b"data: {\"error\":{\"code\":\"weird_error\",\"message\":\"x\"}}\n\n",
+        )];
         let outcome = probe_stream(stream_of(items), &OpenAiProtocol, ProbeLimits::default()).await;
         match outcome {
             ProbeOutcome::Error { error, .. } => {
@@ -309,12 +347,18 @@ mod tests {
         .to_vec();
         // Режем по 7 байт: границы чанков рвут и кадры, и UTF-8 — шлюз не
         // имеет права на перекодирование.
-        let items: Vec<Result<Bytes, std::io::Error>> =
-            full.chunks(7).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+        let items: Vec<Result<Bytes, std::io::Error>> = full
+            .chunks(7)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
 
         let outcome = probe_stream(stream_of(items), &OpenAiProtocol, ProbeLimits::default()).await;
         let (prefix, mut rest) = match outcome {
-            ProbeOutcome::Pass { prefix, rest, reason } => {
+            ProbeOutcome::Pass {
+                prefix,
+                rest,
+                reason,
+            } => {
                 assert_eq!(reason, PassReason::Content);
                 (prefix, rest)
             }
@@ -324,7 +368,10 @@ mod tests {
         while let Some(item) = rest.next().await {
             got.extend_from_slice(&item.expect("чанк без ошибки"));
         }
-        assert_eq!(got, full, "prefix + rest обязаны дать исходный поток байт в байт");
+        assert_eq!(
+            got, full,
+            "prefix + rest обязаны дать исходный поток байт в байт"
+        );
         assert!(
             prefix.len() < full.len(),
             "проба должна остановиться на контентном кадре, не дочитывая поток"
@@ -442,13 +489,12 @@ mod tests {
             max_bytes: 16,
             hard_cap: Duration::from_secs(60),
         };
-        let items = vec![
-            ok(b"0123456789abcdef"),
-            ok(b"tail-not-read"),
-        ];
+        let items = vec![ok(b"0123456789abcdef"), ok(b"tail-not-read")];
         let outcome = probe_stream(stream_of(items), &OpenAiProtocol, limits).await;
         match outcome {
-            ProbeOutcome::Pass { prefix, mut rest, .. } => {
+            ProbeOutcome::Pass {
+                prefix, mut rest, ..
+            } => {
                 assert_eq!(prefix.as_ref(), b"0123456789abcdef");
                 // Остаток не потерян: он уходит клиенту следом.
                 let tail = rest.next().await.expect("остаток").expect("ok");
@@ -462,7 +508,10 @@ mod tests {
     async fn broken_stream_is_reported() {
         let items = vec![
             ok(b": ping\n\n"),
-            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
         ];
         let outcome = probe_stream(stream_of(items), &OpenAiProtocol, ProbeLimits::default()).await;
         assert!(matches!(outcome, ProbeOutcome::Broken(_)));

@@ -102,10 +102,7 @@ pub fn wait_until_ready_timeout(timeout: Duration) -> bool {
 /// Вызывающий (хост) передаёт `cancel_flag` облачного запроса, чтобы кнопка
 /// «Стоп» работала, даже если обновление шлюза зависло: без этого поток спал
 /// бы на `Condvar` до 720 с и чат «не отменялся».
-pub fn wait_until_ready_cancellable(
-    timeout: Duration,
-    cancel: Option<&AtomicBool>,
-) -> WaitOutcome {
+pub fn wait_until_ready_cancellable(timeout: Duration, cancel: Option<&AtomicBool>) -> WaitOutcome {
     let started = Instant::now();
     let mut guard = UPDATING.lock().unwrap_or_else(|p| p.into_inner());
     loop {

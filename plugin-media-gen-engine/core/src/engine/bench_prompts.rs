@@ -54,13 +54,20 @@ pub(crate) fn hires_payload(steps: u32) -> serde_json::Value {
 use std::path::{Path, PathBuf};
 
 #[allow(dead_code)]
-fn read_prompts_file(path: &Path, src_name: &str, fallback: &[&str], fallback_note: &str) -> (Vec<String>, String) {
+fn read_prompts_file(
+    path: &Path,
+    src_name: &str,
+    fallback: &[&str],
+    fallback_note: &str,
+) -> (Vec<String>, String) {
     let mut from_file = Vec::new();
     if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             let arr = match v {
                 serde_json::Value::Array(a) => Some(a),
-                serde_json::Value::Object(m) => m.get("prompts").and_then(|p| p.as_array()).cloned(),
+                serde_json::Value::Object(m) => {
+                    m.get("prompts").and_then(|p| p.as_array()).cloned()
+                }
                 _ => None,
             };
             if let Some(a) = arr {
@@ -77,27 +84,50 @@ fn read_prompts_file(path: &Path, src_name: &str, fallback: &[&str], fallback_no
     }
     (
         fallback.iter().map(|s| (*s).to_string()).collect(),
-        format!("{} (в файле {} меньше 8 промптов)", fallback_note, path.display()),
+        format!(
+            "{} (в файле {} меньше 8 промптов)",
+            fallback_note,
+            path.display()
+        ),
     )
 }
 
 /// Промпты t2i-замера: из test/bench/prompts.json хоста, иначе встроенный дефолт.
 #[allow(dead_code)]
 pub(crate) fn load_prompts() -> (Vec<String>, String) {
-    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../king_orch_3/test/bench/prompts.json"));
-    read_prompts_file(&path, "test/bench/prompts.json", DEFAULT_PROMPTS, "встроенный дефолт bench_prompts.rs")
+    let path = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../king_orch_3/test/bench/prompts.json"
+    ));
+    read_prompts_file(
+        &path,
+        "test/bench/prompts.json",
+        DEFAULT_PROMPTS,
+        "встроенный дефолт bench_prompts.rs",
+    )
 }
 
 /// Промпты edit-замера: из test/bench/edit_prompts.json, иначе встроенный дефолт.
 #[allow(dead_code)]
 pub(crate) fn load_edit_prompts() -> (Vec<String>, String) {
-    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../king_orch_3/test/bench/edit_prompts.json"));
-    read_prompts_file(&path, "test/bench/edit_prompts.json", EDIT_PROMPTS, "встроенный дефолт EDIT_PROMPTS")
+    let path = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../king_orch_3/test/bench/edit_prompts.json"
+    ));
+    read_prompts_file(
+        &path,
+        "test/bench/edit_prompts.json",
+        EDIT_PROMPTS,
+        "встроенный дефолт EDIT_PROMPTS",
+    )
 }
 
 #[allow(dead_code)]
 pub(crate) fn env_dir(var: &str) -> Option<PathBuf> {
-    std::env::var(var).ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+    std::env::var(var)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -112,7 +142,10 @@ mod tests {
         assert_eq!(v["scale"], 2.0);
         assert_eq!(v["steps"], 8);
         assert_eq!(v["denoising_strength"], 0.4);
-        assert!(v.get("custom_sigmas").is_none(), "hires custom_sigmas не задаётся — дефолт сервера");
+        assert!(
+            v.get("custom_sigmas").is_none(),
+            "hires custom_sigmas не задаётся — дефолт сервера"
+        );
     }
 
     #[test]

@@ -129,11 +129,12 @@ async fn cf_json(
     if let Some(payload) = body {
         builder = builder.json(&payload);
     }
-    let response = builder
-        .timeout(HTTP_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("Не удалось обратиться к Cloudflare API: {}", crate::neterr::describe(&e)))?;
+    let response = builder.timeout(HTTP_TIMEOUT).send().await.map_err(|e| {
+        format!(
+            "Не удалось обратиться к Cloudflare API: {}",
+            crate::neterr::describe(&e)
+        )
+    })?;
     parse_envelope(response).await
 }
 
@@ -174,7 +175,14 @@ async fn select_account(
     if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(id.to_string());
     }
-    let body = cf_json(state, reqwest::Method::GET, "/accounts?per_page=5", api_token, None).await?;
+    let body = cf_json(
+        state,
+        reqwest::Method::GET,
+        "/accounts?per_page=5",
+        api_token,
+        None,
+    )
+    .await?;
     let accounts = body.as_array().ok_or_else(|| {
         "Cloudflare API: /accounts вернул не список — проверьте права токена (Workers Scripts: Edit)".to_string()
     })?;
@@ -194,7 +202,11 @@ async fn select_account(
 }
 
 /// Субдомен workers.dev аккаунта. Пустой субдомен — честный отказ.
-async fn resolve_subdomain(state: &AppState, api_token: &str, account: &str) -> Result<String, String> {
+async fn resolve_subdomain(
+    state: &AppState,
+    api_token: &str,
+    account: &str,
+) -> Result<String, String> {
     let body = cf_json(
         state,
         reqwest::Method::GET,
@@ -214,10 +226,16 @@ async fn resolve_subdomain(state: &AppState, api_token: &str, account: &str) -> 
 }
 
 /// Загрузить воркер: `PUT .../scripts/{name}` multipart (metadata + модуль).
-async fn upload_worker(state: &AppState, api_token: &str, account: &str, script: &str) -> Result<(), String> {
-    let metadata = serde_json::json!({ "main_module": MAIN_MODULE, "compatibility_date": COMPAT_DATE });
-    let meta_bytes =
-        serde_json::to_vec(&metadata).map_err(|e| format!("Не удалось собрать metadata воркера: {}", e))?;
+async fn upload_worker(
+    state: &AppState,
+    api_token: &str,
+    account: &str,
+    script: &str,
+) -> Result<(), String> {
+    let metadata =
+        serde_json::json!({ "main_module": MAIN_MODULE, "compatibility_date": COMPAT_DATE });
+    let meta_bytes = serde_json::to_vec(&metadata)
+        .map_err(|e| format!("Не удалось собрать metadata воркера: {}", e))?;
     let module_name = MAIN_MODULE.to_string();
     let form = reqwest::multipart::Form::new()
         .part(
@@ -235,13 +253,20 @@ async fn upload_worker(state: &AppState, api_token: &str, account: &str, script:
         );
     let response = state
         .http()
-        .put(format!("{CF_API_BASE}/accounts/{account}/workers/scripts/{script}"))
+        .put(format!(
+            "{CF_API_BASE}/accounts/{account}/workers/scripts/{script}"
+        ))
         .bearer_auth(api_token)
         .multipart(form)
         .timeout(HTTP_TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("Не удалось загрузить воркер в Cloudflare: {}", crate::neterr::describe(&e)))?;
+        .map_err(|e| {
+            format!(
+                "Не удалось загрузить воркер в Cloudflare: {}",
+                crate::neterr::describe(&e)
+            )
+        })?;
     parse_envelope(response).await?;
     Ok(())
 }
@@ -309,7 +334,11 @@ fn write_cf_slot(
         // CF-деплоя активным становится не-верцеловский слот, и legacy
         // чтение через `relay_url()`-фолбэк больше ничего не решает.
         c.migrate_relay_slots();
-        let slot_id = match c.relays.iter().position(|s| s.kind == RELAY_KIND_CLOUDFLARE) {
+        let slot_id = match c
+            .relays
+            .iter()
+            .position(|s| s.kind == RELAY_KIND_CLOUDFLARE)
+        {
             Some(idx) => {
                 let slot = c.relays.get_mut(idx).expect("индекс из того же вектора");
                 fill_cf_slot(slot, url, secret, account, script);
@@ -352,7 +381,9 @@ pub async fn deploy_relay_cf(
         .unwrap_or(DEFAULT_CF_SCRIPT);
     // Ограничения имени воркера CF: латиница/цифры/дефис/подчёркивание, ≤64.
     // Проверка ДО сети и ДО создания секрета — без сетевых побочных эффектов.
-    let name_ok = script.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let name_ok = script
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !name_ok || script.len() > 64 {
         return Err(format!(
             "Имя воркера «{script}» не подходит: латиница, цифры, дефис или подчёркивание, до 64 символов"
@@ -383,11 +414,15 @@ pub async fn deploy_relay_cf(
 
     let url = format!("https://{script}.{subdomain}.workers.dev");
     write_cf_slot(state, &url, &relay_secret, &account, &script)?;
-    state.events().info(format!("релей Cloudflare развёрнут на {}", url));
+    state
+        .events()
+        .info(format!("релей Cloudflare развёрнут на {}", url));
     Ok(DeployResult {
         url,
         deployment_id: None,
-        raw: format!("Cloudflare: воркер «{script}» (аккаунт {account}) включён на {subdomain}.workers.dev"),
+        raw: format!(
+            "Cloudflare: воркер «{script}» (аккаунт {account}) включён на {subdomain}.workers.dev"
+        ),
     })
 }
 
@@ -452,7 +487,9 @@ mod tests {
         let dir = std::env::temp_dir().join("cr_gw_relay_cf_notoken");
         let _ = std::fs::remove_dir_all(&dir);
         let state = AppState::new(&dir).expect("state");
-        let err = deploy_relay_cf(&state, "   ", None, None).await.expect_err("must fail");
+        let err = deploy_relay_cf(&state, "   ", None, None)
+            .await
+            .expect_err("must fail");
         assert!(err.contains("Токен Cloudflare"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

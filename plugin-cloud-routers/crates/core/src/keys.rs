@@ -584,7 +584,11 @@ fn model_cooling(
 ) -> bool {
     state
         .model_cooldown
-        .get(&(provider_id.to_string(), key_id.to_string(), model.to_string()))
+        .get(&(
+            provider_id.to_string(),
+            key_id.to_string(),
+            model.to_string(),
+        ))
         .map(|until| now < *until)
         .unwrap_or(false)
 }
@@ -592,7 +596,13 @@ fn model_cooling(
 /// Ключ доступен для конкретной модели: не спит целиком и не спит именно
 /// на этой модели. `model=None` — проверка только ключевого кулдауна
 /// (совместимость с admin-вызовами).
-fn available_for(state: &RotationState, provider_id: &str, key_id: &str, model: Option<&str>, now: Instant) -> bool {
+fn available_for(
+    state: &RotationState,
+    provider_id: &str,
+    key_id: &str,
+    model: Option<&str>,
+    now: Instant,
+) -> bool {
     if key_cooling(state, provider_id, key_id, now) {
         return false;
     }
@@ -715,7 +725,11 @@ impl KeyRotation {
             if let Some(model) = model {
                 let cooldown = kind.cooldown(retry_after);
                 state.model_cooldown.insert(
-                    (provider_id.to_string(), key_id.to_string(), model.to_string()),
+                    (
+                        provider_id.to_string(),
+                        key_id.to_string(),
+                        model.to_string(),
+                    ),
                     now + cooldown,
                 );
                 // Сессия, прибитая к упавшей модели на этом ключе, должна
@@ -810,14 +824,7 @@ impl KeyRotation {
         keys: &[crate::AccountKey],
         allowed: Option<&[String]>,
     ) -> Option<String> {
-        self.pick_key_for(
-            provider_id,
-            keys,
-            allowed,
-            None,
-            KeyMode::FillFirst,
-            None,
-        )
+        self.pick_key_for(provider_id, keys, allowed, None, KeyMode::FillFirst, None)
     }
 
     /// Выбрать ключ с учётом модели, режима и сессии.
@@ -872,13 +879,7 @@ impl KeyRotation {
                 let chosen = eligible
                     .iter()
                     .filter(|k| available_for(&state, provider_id, &k.id, model, now))
-                    .min_by_key(|k| {
-                        state
-                            .sessions
-                            .values()
-                            .filter(|b| b.key_id == k.id)
-                            .count()
-                    })?;
+                    .min_by_key(|k| state.sessions.values().filter(|b| b.key_id == k.id).count())?;
                 let key_id = chosen.id.clone();
                 prune_sessions(&mut state, now);
                 state.sessions.insert(
@@ -1551,7 +1552,10 @@ mod tests {
             None,
             Some("deepseek-chat"),
         );
-        assert!(rot.is_available("foglare", "a"), "ключ целиком не должен спать");
+        assert!(
+            rot.is_available("foglare", "a"),
+            "ключ целиком не должен спать"
+        );
         assert!(!rot.is_available_for("foglare", "a", "deepseek-chat"));
         assert!(
             rot.is_available_for("foglare", "a", "glm-4.6"),
@@ -1596,7 +1600,14 @@ mod tests {
         assert!(!rot.is_available("groq", "a"));
         assert!(!rot.is_available_for("groq", "a", "any-model"));
         assert_eq!(
-            rot.pick_key_for("groq", &keys, None, Some("any-model"), KeyMode::FillFirst, None),
+            rot.pick_key_for(
+                "groq",
+                &keys,
+                None,
+                Some("any-model"),
+                KeyMode::FillFirst,
+                None
+            ),
             None
         );
     }
@@ -1606,22 +1617,50 @@ mod tests {
         let rot = KeyRotation::new();
         let keys = vec![key("a", true), key("b", true)];
         let first = rot
-            .pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s1"))
+            .pick_key_for(
+                "google",
+                &keys,
+                None,
+                None,
+                KeyMode::EqualDistribution,
+                Some("s1"),
+            )
             .expect("ключ a");
         assert_eq!(first, "a");
         let second = rot
-            .pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s2"))
+            .pick_key_for(
+                "google",
+                &keys,
+                None,
+                None,
+                KeyMode::EqualDistribution,
+                Some("s2"),
+            )
             .expect("ключ b");
         assert_eq!(second, "b", "вторая сессия уходит на свободный ключ");
         // Ход той же сессии не меняет ключ: prompt-cache сохраняется.
         assert_eq!(
-            rot.pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s1")),
+            rot.pick_key_for(
+                "google",
+                &keys,
+                None,
+                None,
+                KeyMode::EqualDistribution,
+                Some("s1")
+            ),
             Some("a".to_string())
         );
         // Сбой ключа снимает привязку, сессия уходит на живой ключ.
         rot.mark_failure("google", "a", FailureKind::KeyRateLimit, None);
         assert_eq!(
-            rot.pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, Some("s1")),
+            rot.pick_key_for(
+                "google",
+                &keys,
+                None,
+                None,
+                KeyMode::EqualDistribution,
+                Some("s1")
+            ),
             Some("b".to_string())
         );
     }
@@ -1668,7 +1707,14 @@ mod tests {
         let keys = vec![key("a", true), key("b", true)];
         for _ in 0..3 {
             assert_eq!(
-                rot.pick_key_for("google", &keys, None, None, KeyMode::EqualDistribution, None),
+                rot.pick_key_for(
+                    "google",
+                    &keys,
+                    None,
+                    None,
+                    KeyMode::EqualDistribution,
+                    None
+                ),
                 Some("a".to_string())
             );
         }

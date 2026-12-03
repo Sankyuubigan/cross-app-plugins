@@ -319,9 +319,12 @@ mod tests {
         };
         let result = apply(&request, None, std::time::Duration::from_secs(30)).unwrap();
         assert_eq!(result["status"], "ok_without_recalc");
-        let book = umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap())
-            .unwrap();
-        assert!(book.sheet_by_name("Продажи").is_ok(), "лист не записан в файл");
+        let book =
+            umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap()).unwrap();
+        assert!(
+            book.sheet_by_name("Продажи").is_ok(),
+            "лист не записан в файл"
+        );
     }
 
     #[test]
@@ -341,14 +344,18 @@ mod tests {
             allow_issues: false,
         };
         let result = apply(&request, None, std::time::Duration::from_secs(30)).unwrap();
-        let book = umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap())
-            .unwrap();
+        let book =
+            umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap()).unwrap();
         let names: Vec<String> = book
             .sheet_collection()
             .iter()
             .map(|s| s.name().to_string())
             .collect();
-        assert_eq!(names, vec!["Бюджет".to_string()], "пустой стартовый лист не удалён: {names:?}");
+        assert_eq!(
+            names,
+            vec!["Бюджет".to_string()],
+            "пустой стартовый лист не удалён: {names:?}"
+        );
     }
 
     #[test]
@@ -366,8 +373,8 @@ mod tests {
             allow_issues: false,
         };
         let result = apply(&request, None, std::time::Duration::from_secs(30)).unwrap();
-        let book = umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap())
-            .unwrap();
+        let book =
+            umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap()).unwrap();
         let names: Vec<String> = book
             .sheet_collection()
             .iter()
@@ -392,8 +399,8 @@ mod tests {
             allow_issues: false,
         };
         let result = apply(&request, None, std::time::Duration::from_secs(30)).unwrap();
-        let book = umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap())
-            .unwrap();
+        let book =
+            umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap()).unwrap();
         let names: Vec<String> = book
             .sheet_collection()
             .iter()
@@ -419,8 +426,8 @@ mod tests {
             allow_issues: false,
         };
         let result = apply(&request, None, std::time::Duration::from_secs(30)).unwrap();
-        let book = umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap())
-            .unwrap();
+        let book =
+            umya_spreadsheet::reader::xlsx::read(result["output_path"].as_str().unwrap()).unwrap();
         let names: Vec<String> = book
             .sheet_collection()
             .iter()
@@ -445,7 +452,11 @@ mod tests {
         let pdf = unique_pdf_path(&dir, "s");
         assert!(pdf.to_string_lossy().ends_with(".pdf"), "{}", pdf.display());
         let xlsx = unique_output_path(&dir, "s");
-        assert!(xlsx.to_string_lossy().ends_with(".xlsx"), "{}", xlsx.display());
+        assert!(
+            xlsx.to_string_lossy().ends_with(".xlsx"),
+            "{}",
+            xlsx.display()
+        );
     }
 
     #[test]
@@ -626,7 +637,13 @@ mod tests {
             sheet.cell_mut("B1").set_formula("XLOOKUP(1,A:A,A:A)");
         }
         save_workbook(&book, &source).unwrap();
-        let result = audit(&source, &dir.join("tmp"), None, crate::soffice::DEFAULT_TIMEOUT).unwrap();
+        let result = audit(
+            &source,
+            &dir.join("tmp"),
+            None,
+            crate::soffice::DEFAULT_TIMEOUT,
+        )
+        .unwrap();
         assert_eq!(result["recalculated"], false);
         let issues = result["issues"].as_array().unwrap();
         assert_eq!(issues.len(), 1, "XLOOKUP пойман статикой: {issues:?}");

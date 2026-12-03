@@ -52,7 +52,11 @@ pub fn set_event_hook(hook: Option<AudioGenEventHook>) {
 }
 
 fn notify(job_id: &str, status: &str, progress: u8) {
-    let event = AudioGenEvent { job_id: job_id.to_string(), status: status.to_string(), progress };
+    let event = AudioGenEvent {
+        job_id: job_id.to_string(),
+        status: status.to_string(),
+        progress,
+    };
     if let Some(hook) = event_slot().lock().unwrap().as_ref() {
         hook(&event);
     }
@@ -150,7 +154,12 @@ pub fn submit(
 }
 
 /// Основной конвейер задачи: сервер → генерация → постобработка → файл.
-async fn run_job(id: String, req: GenerateRequest, settings: AudioGenSettings, config_dir: PathBuf) {
+async fn run_job(
+    id: String,
+    req: GenerateRequest,
+    settings: AudioGenSettings,
+    config_dir: PathBuf,
+) {
     let _permit = run_lock().lock().await;
     if CANCEL_REQUESTED.swap(false, Ordering::Relaxed) {
         finish(&id, JobStatus::Cancelled, "отменена до старта", None, None);
@@ -169,7 +178,12 @@ async fn run_job(id: String, req: GenerateRequest, settings: AudioGenSettings, c
             .iter()
             .find(|m| m.id == req.model_id)
             .cloned()
-            .ok_or_else(|| format!("модель '{}' не найдена в реестре аудио-моделей", req.model_id))?;
+            .ok_or_else(|| {
+                format!(
+                    "модель '{}' не найдена в реестре аудио-моделей",
+                    req.model_id
+                )
+            })?;
         if !crate::models::is_installed(&models_dir, &model) {
             return Err(format!(
                 "модель '{}' не установлена (нет .gguf в {})",
@@ -183,10 +197,14 @@ async fn run_job(id: String, req: GenerateRequest, settings: AudioGenSettings, c
         let installed: Vec<(crate::models::ModelInfo, PathBuf)> = registry
             .iter()
             .filter(|m| crate::models::is_installed(&models_dir, m))
-            .filter_map(|m| crate::models::weights_gguf_path(&models_dir, m).map(|p| (m.clone(), p)))
+            .filter_map(|m| {
+                crate::models::weights_gguf_path(&models_dir, m).map(|p| (m.clone(), p))
+            })
             .collect();
         if installed.is_empty() {
-            return Err("ни одна модель не установлена (см. Шаг 5 плана: веса в models_dir)".to_string());
+            return Err(
+                "ни одна модель не установлена (см. Шаг 5 плана: веса в models_dir)".to_string(),
+            );
         }
 
         set_status(&id, JobStatus::Running, 15, "конфиг сервера");
@@ -199,17 +217,30 @@ async fn run_job(id: String, req: GenerateRequest, settings: AudioGenSettings, c
         CURRENT_SERVER_PID.store(server.pid, Ordering::Relaxed);
 
         let result = async {
-            engine::wait_health(&server.base_url(), std::time::Duration::from_secs(engine::HEALTH_TIMEOUT_SECS)).await?;
+            engine::wait_health(
+                &server.base_url(),
+                std::time::Duration::from_secs(engine::HEALTH_TIMEOUT_SECS),
+            )
+            .await?;
             if CANCEL_REQUESTED.load(Ordering::Relaxed) {
                 return Err(CANCELLED_MSG.to_string());
             }
 
             set_status(&id, JobStatus::Running, 40, "генерация (нейросеть)");
-            let wav_bytes = engine::generate_wav(&server.base_url(), &req.model_id, &req.prompt, request_options(&model, &req))
-                .await?;
+            let wav_bytes = engine::generate_wav(
+                &server.base_url(),
+                &req.model_id,
+                &req.prompt,
+                request_options(&model, &req),
+            )
+            .await?;
 
             set_status(&id, JobStatus::Running, 85, "постобработка WAV");
-            let loop_secs = if req.make_loop { settings.loop_crossfade_secs } else { 0.0 };
+            let loop_secs = if req.make_loop {
+                settings.loop_crossfade_secs
+            } else {
+                0.0
+            };
             let (processed, dur) = wav::postprocess(&wav_bytes, settings.normalize, loop_secs)?;
 
             std::fs::create_dir_all(&output_dir).map_err(|e| format!("output_dir: {e}"))?;
@@ -260,7 +291,10 @@ const CANCELLED_MSG: &str = "__cancelled__";
 ///   duration_padding_sec 6 с) — для игровых SFX нужна точная длина.
 /// Дефолт длительности: SA3-дефолт 120 с расточителен для SFX → 10 с,
 /// если юзер не задал явно.
-fn request_options(model: &crate::models::ModelInfo, req: &GenerateRequest) -> serde_json::Map<String, serde_json::Value> {
+fn request_options(
+    model: &crate::models::ModelInfo,
+    req: &GenerateRequest,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut o = serde_json::Map::new();
     // Дефолт 10 с для всех семейств (SA3-дефолт 120 с расточителен для SFX).
     let duration = req.duration_secs.unwrap_or(10.0);
@@ -276,7 +310,10 @@ fn request_options(model: &crate::models::ModelInfo, req: &GenerateRequest) -> s
                 o.insert("num_inference_steps".to_string(), serde_json::json!(s));
             }
             if model.family == "stable_audio" {
-                o.insert("truncate_output_to_duration".to_string(), serde_json::json!(true));
+                o.insert(
+                    "truncate_output_to_duration".to_string(),
+                    serde_json::json!(true),
+                );
             }
         }
     }
@@ -363,7 +400,13 @@ pub fn jobs_snapshot() -> Vec<JobRecord> {
 fn sanitize_name(name: &str) -> String {
     let mut out: String = name
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     out.truncate(64);
     if out.is_empty() {
@@ -404,7 +447,10 @@ fn register_clip(
         Err(_) => Vec::new(), // файла нет (первый клип) — начинаем с пустого
     };
     clips.push(ClipEntry {
-        file: out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        file: out_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
         model_id: req.model_id.clone(),
         prompt: req.prompt.clone(),
         duration_secs: dur,

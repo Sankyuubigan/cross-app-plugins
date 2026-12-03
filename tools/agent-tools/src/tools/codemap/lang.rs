@@ -92,14 +92,20 @@ mod tests {
         assert_eq!(Lang::of_extension("md"), Lang::Markdown);
         assert_eq!(Lang::of_extension("MD"), Lang::Markdown);
         assert_eq!(Lang::of_extension("markdown"), Lang::Markdown);
-        assert!(Lang::of_extension("md").has_parser(), "у markdown есть структура — заголовки");
+        assert!(
+            Lang::of_extension("md").has_parser(),
+            "у markdown есть структура — заголовки"
+        );
     }
 
     #[test]
     fn gdscript_maps_to_its_backend() {
         assert_eq!(Lang::of_extension("gd"), Lang::GdScript);
         assert_eq!(Lang::of_extension("GD"), Lang::GdScript);
-        assert!(Lang::of_extension("gd").has_parser(), "у gdscript есть структура — объявления");
+        assert!(
+            Lang::of_extension("gd").has_parser(),
+            "у gdscript есть структура — объявления"
+        );
     }
 
     #[test]
@@ -112,7 +118,13 @@ mod tests {
 
     #[test]
     fn names_are_distinct() {
-        let all = [Lang::Rust, Lang::TsJs, Lang::Python, Lang::Markdown, Lang::Flat];
+        let all = [
+            Lang::Rust,
+            Lang::TsJs,
+            Lang::Python,
+            Lang::Markdown,
+            Lang::Flat,
+        ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 assert_ne!(a.name(), b.name(), "имена бэкендов обязаны различаться");

@@ -62,7 +62,8 @@ pub fn save(config_dir: &Path, settings: &AudioGenSettings) -> Result<(), String
         let _ = std::fs::create_dir_all(parent);
     }
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    json_store::write_atomic(&path, &text).map_err(|e| format!("не удалось сохранить настройки: {e}"))
+    json_store::write_atomic(&path, &text)
+        .map_err(|e| format!("не удалось сохранить настройки: {e}"))
 }
 
 /// Резолв папки движка: настройка или `<config_dir>/audio`.

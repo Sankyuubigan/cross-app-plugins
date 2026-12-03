@@ -153,8 +153,16 @@ fn describe_error(err: &reqwest::Error, hostname: &str) -> HttpError {
         .source()
         .map(|s| s.to_string().to_ascii_lowercase())
         .unwrap_or_default();
-    let tls_words = ["handshake", "certificate", "invalid peer certificate", "tls", "ssl"];
-    let tlsish = tls_words.iter().any(|w| source_text.contains(w) || raw_lower.contains(w));
+    let tls_words = [
+        "handshake",
+        "certificate",
+        "invalid peer certificate",
+        "tls",
+        "ssl",
+    ];
+    let tlsish = tls_words
+        .iter()
+        .any(|w| source_text.contains(w) || raw_lower.contains(w));
 
     if err.is_timeout() {
         // TS: таймаут различается по фазе — connect / TLS-рукопожатие / после TLS.
@@ -168,7 +176,9 @@ fn describe_error(err: &reqwest::Error, hostname: &str) -> HttpError {
         }
         if err.is_connect() {
             return HttpError {
-                message: format!("Таймаут соединения (TCP) с '{hostname}' — сервер не отвечает [raw: {raw}]"),
+                message: format!(
+                    "Таймаут соединения (TCP) с '{hostname}' — сервер не отвечает [raw: {raw}]"
+                ),
                 phase: Phase::Connect,
             };
         }
@@ -246,7 +256,7 @@ pub async fn request(url: &str, opts: &RequestOpts) -> Result<HttpResponse, Http
     let timeout = std::time::Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
     let max_bytes = opts.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
     let max_redirects = opts.max_redirects.unwrap_or(5);
-        let mut cookie_jar: Vec<(String, String)> = Vec::new();
+    let mut cookie_jar: Vec<(String, String)> = Vec::new();
 
     let mut current = rewrite_for_tests(url);
     let mut hop = 0usize;
@@ -260,20 +270,24 @@ pub async fn request(url: &str, opts: &RequestOpts) -> Result<HttpResponse, Http
                 })
             }
         };
-        let hostname = parsed
-            .host_str()
-            .unwrap_or_default()
-            .to_string();
+        let hostname = parsed.host_str().unwrap_or_default().to_string();
 
         let mut request = client()
             .request(
-                reqwest::Method::from_str(&method)
-                    .unwrap_or(reqwest::Method::GET),
+                reqwest::Method::from_str(&method).unwrap_or(reqwest::Method::GET),
                 current.as_str(),
             )
             .timeout(timeout)
-            .header("User-Agent", opts.user_agent.clone().unwrap_or_else(|| DEFAULT_UA.to_string()))
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header(
+                "User-Agent",
+                opts.user_agent
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_UA.to_string()),
+            )
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
             .header("Accept-Encoding", "gzip, deflate, br")
             .header("Accept-Language", "ru,en;q=0.8");
         if !cookie_jar.is_empty() {
@@ -467,7 +481,10 @@ pub fn strip_tags(input: &str) -> String {
     let tags = Regex::new(r"<[^>]+>").expect("константная регулярка");
     let text = tags.replace_all(input, " ").into_owned();
     let spaces = Regex::new(r"\s+").expect("константная регулярка");
-    spaces.replace_all(&unescape_html(&text), " ").trim().to_string()
+    spaces
+        .replace_all(&unescape_html(&text), " ")
+        .trim()
+        .to_string()
 }
 
 // ── findBalancedBlock / parseBlocksByClass ───────────────────────────────────
@@ -592,8 +609,15 @@ pub fn normalize_http_url(raw: &str, base: Option<&str>) -> Option<String> {
 const JS_COMPONENT_SET: &AsciiSet = &{
     use percent_encoding::NON_ALPHANUMERIC;
     NON_ALPHANUMERIC
-        .remove(b'-').remove(b'_').remove(b'.').remove(b'!')
-        .remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')')
 };
 
 /// Порт `encodeURIComponent(query)` для URL-интерполяции движков.
@@ -622,19 +646,21 @@ mod tests {
         // gzip: сжатие MultiGzEncoder → decode раскрывает.
         let mut gz = Vec::new();
         {
-            let mut enc =
-                flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
             enc.write_all(&plain).expect("gzip encoder");
             enc.finish().expect("gzip finish");
         }
         assert_eq!(decode_body(gz.clone(), "gzip"), plain);
-        assert_eq!(decode_body(gz.clone(), "GZIP"), plain, "заголовок может прийти в верхнем регистре");
+        assert_eq!(
+            decode_body(gz.clone(), "GZIP"),
+            plain,
+            "заголовок может прийти в верхнем регистре"
+        );
 
         // deflate: zlib-обёртка (inflateSync), не raw.
         let mut zl = Vec::new();
         {
-            let mut enc =
-                flate2::write::ZlibEncoder::new(&mut zl, flate2::Compression::default());
+            let mut enc = flate2::write::ZlibEncoder::new(&mut zl, flate2::Compression::default());
             enc.write_all(&plain).expect("zlib encoder");
             enc.finish().expect("zlib finish");
         }
@@ -643,8 +669,7 @@ mod tests {
         // brotli.
         let mut br = Vec::new();
         {
-            let mut enc =
-                brotli::CompressorWriter::new(&mut br, 4096, 9, 22);
+            let mut enc = brotli::CompressorWriter::new(&mut br, 4096, 9, 22);
             enc.write_all(&plain).expect("brotli encoder");
             enc.flush().expect("brotli flush");
         }
@@ -663,7 +688,11 @@ mod tests {
     fn unescape_html_follows_ts_replacement_order() {
         assert_eq!(unescape_html("a &amp; b"), "a & b");
         // TS: {amp} → & идёт ПЕРВЫМ шагом, поэтому итог «&lt;» → остаётся «<».
-        assert_eq!(unescape_html("&amp;lt;"), "<", "двойное разъюздирование как в TS");
+        assert_eq!(
+            unescape_html("&amp;lt;"),
+            "<",
+            "двойное разъюздирование как в TS"
+        );
         assert_eq!(unescape_html("x&#x27;y&quot;z&nbsp;…w"), "x'y\"z …w");
     }
 
@@ -676,9 +705,13 @@ mod tests {
 
     #[test]
     fn balanced_block_walks_nested_tags() {
-        let html = r#"<div class="result"><a href="u1">t</a><div class="snippet">s</div></div>tail"#;
+        let html =
+            r#"<div class="result"><a href="u1">t</a><div class="snippet">s</div></div>tail"#;
         let (start, end) = find_balanced_block(html, "div", 0).expect("блок найден");
-        assert_eq!(&html[start..end], r#"<div class="result"><a href="u1">t</a><div class="snippet">s</div></div>"#);
+        assert_eq!(
+            &html[start..end],
+            r#"<div class="result"><a href="u1">t</a><div class="snippet">s</div></div>"#
+        );
     }
 
     #[test]
@@ -730,7 +763,10 @@ mod tests {
         assert_eq!(js_encode_uri_component("a b"), "a%20b");
         assert_eq!(js_encode_uri_component("купить/перчатки"), "%D0%BA%D1%83%D0%BF%D0%B8%D1%82%D1%8C%2F%D0%BF%D0%B5%D1%80%D1%87%D0%B0%D1%82%D0%BA%D0%B8");
         // '+' в encodeURIComponent кодируется (в отличие от form-urlencoded).
-        assert_eq!(js_encode_uri_component("a+b-c.d!e~f*g'h(i)j"), "a%2Bb-c.d!e~f*g'h(i)j");
+        assert_eq!(
+            js_encode_uri_component("a+b-c.d!e~f*g'h(i)j"),
+            "a%2Bb-c.d!e~f*g'h(i)j"
+        );
     }
 
     #[test]

@@ -21,7 +21,9 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
     let mut out = Vec::new();
     // API отвечает массивом моделей на верхнем уровне.
     for model in json.as_array().into_iter().flatten() {
-        let Some(model_id) = str_of(model.get("modelId")).filter(|m| !m.is_empty()) else { continue };
+        let Some(model_id) = str_of(model.get("modelId")).filter(|m| !m.is_empty()) else {
+            continue;
+        };
         let title = clip_chars(&model_id, 120);
         let url = format!("https://huggingface.co/{model_id}");
         // Честные метаданные каталога: пайплайн/вес скачиваний/дата/теги.
@@ -59,7 +61,13 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
                 snippet.push_str(&format!("Теги: {}", short.join(", ")));
             }
         }
-        push_nonempty(&mut out, title, url, clip_chars(&snippet, 300), "huggingface.co");
+        push_nonempty(
+            &mut out,
+            title,
+            url,
+            clip_chars(&snippet, 300),
+            "huggingface.co",
+        );
     }
     Ok(out)
 }
@@ -78,13 +86,26 @@ mod tests {
         let mut out = Vec::new();
         for model in json.as_array().into_iter().flatten() {
             let model = model.as_object().expect("модель объект");
-            let Some(model_id) = model.get("modelId").and_then(|v| v.as_str()).map(str::to_string).filter(|m| !m.is_empty()) else { continue };
+            let Some(model_id) = model
+                .get("modelId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|m| !m.is_empty())
+            else {
+                continue;
+            };
             let mut meta: Vec<String> = Vec::new();
-            if let Some(tag) = model.get("pipeline_tag").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+            if let Some(tag) = model
+                .get("pipeline_tag")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.is_empty())
+            {
                 meta.push(format!("Пайплайн: {tag}"));
             }
             if let Some(d) = model.get("downloads").and_then(|v| v.as_u64()) {
-                if d > 0 { meta.push(format!("Скачивания: {d}")); }
+                if d > 0 {
+                    meta.push(format!("Скачивания: {d}"));
+                }
             }
             out.push(SearchResult {
                 title: clip_chars(&model_id, 120),
@@ -109,8 +130,14 @@ mod tests {
         let out = parse_json(FIXTURE).expect("парсится");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].title, "meta-llama/Llama-3.1-8B-Instruct");
-        assert_eq!(out[0].url, "https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct");
-        assert_eq!(out[0].snippet, "Пайплайн: text-generation · Скачивания: 5255644");
+        assert_eq!(
+            out[0].url,
+            "https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct"
+        );
+        assert_eq!(
+            out[0].snippet,
+            "Пайплайн: text-generation · Скачивания: 5255644"
+        );
         assert_eq!(out[0].source, "huggingface.co");
     }
 }

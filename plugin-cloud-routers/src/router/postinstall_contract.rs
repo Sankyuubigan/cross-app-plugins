@@ -167,12 +167,7 @@ pub fn target_contains_source(source: &Path, target: &Path) -> Result<(), String
         Ok(())
     } else {
         // Длинный список не нужен: достаточно трёх примеров и их количества.
-        let shown = lost
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let shown = lost.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
         Err(format!(
             "не перенесено {} элем. из источника (например: {})",
             lost.len(),
@@ -231,7 +226,9 @@ pub fn verify(dist: &Path) -> ContractReport {
         // нельзя: строка попадает в лог через `describe()`.
         match tree_fingerprint(&source) {
             None => {
-                report.not_applicable.push(format!("{} — нет источника", pkg));
+                report
+                    .not_applicable
+                    .push(format!("{} — нет источника", pkg));
                 continue;
             }
             Some(fp) if fp.files == 0 => {
@@ -334,7 +331,10 @@ mod tests {
                 std::fs::write(base.join("lib").join("b.js"), "bbbb").unwrap();
             }
         }
-let core = root.join("node_modules").join("playwright-core").join("lib");
+        let core = root
+            .join("node_modules")
+            .join("playwright-core")
+            .join("lib");
         std::fs::create_dir_all(&core).unwrap();
         std::fs::write(
             core.join("coreBundle.js"),
@@ -379,7 +379,11 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
         good_tree(t.path());
         std::fs::remove_file(t.path().join("dist/node_modules/sql.js/lib/b.js")).unwrap();
         let r = verify(t.path());
-        assert!(!r.holds(), "обрезанное дерево прошло проверку: {}", r.describe());
+        assert!(
+            !r.holds(),
+            "обрезанное дерево прошло проверку: {}",
+            r.describe()
+        );
         assert!(
             r.missing.iter().any(|m| m.contains("sql.js")),
             "ошибка обязана называть конкретный пакет: {:?}",
@@ -395,7 +399,11 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
         good_tree(t.path());
         std::fs::write(t.path().join("dist/node_modules/sql.js/lib/a.js"), "aa").unwrap();
         let r = verify(t.path());
-        assert!(!r.holds(), "обрезанный по содержимому файл прошёл: {}", r.describe());
+        assert!(
+            !r.holds(),
+            "обрезанный по содержимому файл прошёл: {}",
+            r.describe()
+        );
     }
 
     /// Цель может законно быть НАДМНОЖЕСТВОМ источника: `cpSync` не удаляет
@@ -405,9 +413,17 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
     fn надмножество_в_цели_не_считается_неполнотой() {
         let t = TempDir::new("superset");
         good_tree(t.path());
-        std::fs::write(t.path().join("dist/node_modules/sql.js/lib/extra.js"), "extra").unwrap();
+        std::fs::write(
+            t.path().join("dist/node_modules/sql.js/lib/extra.js"),
+            "extra",
+        )
+        .unwrap();
         let r = verify(t.path());
-        assert!(r.holds(), "лишний файл в целе объявлен неполнотой: {}", r.describe());
+        assert!(
+            r.holds(),
+            "лишний файл в целе объявлен неполнотой: {}",
+            r.describe()
+        );
     }
 
     #[test]
@@ -415,12 +431,17 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
         let t = TempDir::new("no_patch");
         good_tree(t.path());
         std::fs::write(
-            t.path().join("node_modules/playwright-core/lib/coreBundle.js"),
+            t.path()
+                .join("node_modules/playwright-core/lib/coreBundle.js"),
             "if (a) {}",
         )
         .unwrap();
         let r = verify(t.path());
-        assert!(!r.holds(), "непропатченный playwright прошёл: {}", r.describe());
+        assert!(
+            !r.holds(),
+            "непропатченный playwright прошёл: {}",
+            r.describe()
+        );
         assert!(r.missing.iter().any(|m| m.contains("playwright-core")));
     }
 
@@ -432,9 +453,7 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
         let t = TempDir::new("playwright_one_copy");
         good_tree(t.path());
         assert!(
-            !t.path()
-                .join("dist/node_modules/playwright-core")
-                .exists(),
+            !t.path().join("dist/node_modules/playwright-core").exists(),
             "предусловие теста: второй копии нет"
         );
         let r = verify(t.path());
@@ -451,7 +470,11 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
         std::fs::create_dir_all(&core).unwrap();
         std::fs::write(core.join("coreBundle.js"), "if (a) {}").unwrap();
         let r = verify(t.path());
-        assert!(!r.holds(), "частично пропатченный playwright прошёл: {}", r.describe());
+        assert!(
+            !r.holds(),
+            "частично пропатченный playwright прошёл: {}",
+            r.describe()
+        );
     }
 
     #[test]
@@ -489,6 +512,10 @@ let core = root.join("node_modules").join("playwright-core").join("lib");
         };
         let text = r.describe();
         assert!(text.contains("sql.js"), "нет имени артефакта: {}", text);
-        assert!(text.contains("@swc/helpers"), "нет списка проверенного: {}", text);
+        assert!(
+            text.contains("@swc/helpers"),
+            "нет списка проверенного: {}",
+            text
+        );
     }
 }

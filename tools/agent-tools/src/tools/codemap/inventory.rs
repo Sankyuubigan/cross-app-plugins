@@ -200,15 +200,13 @@ fn directories(index: &Index, weights: &HashMap<&str, f64>) -> Vec<Directory> {
     for file in &index.files {
         let path = parent_of(&file.rel_path);
         let rank = weights.get(file.rel_path.as_str()).copied().unwrap_or(0.0);
-        let directory = map
-            .entry(path.clone())
-            .or_insert_with(|| Directory {
-                path,
-                files: 0,
-                tokens: 0,
-                weight: 0.0,
-                ranked: Vec::new(),
-            });
+        let directory = map.entry(path.clone()).or_insert_with(|| Directory {
+            path,
+            files: 0,
+            tokens: 0,
+            weight: 0.0,
+            ranked: Vec::new(),
+        });
         directory.files += 1;
         directory.tokens += file.tokens as u64;
         directory.weight += rank;
@@ -318,7 +316,11 @@ pub fn docs_section(index: &Index, focus: &[String], budget: u32) -> String {
         let Some(doc_headings) = headings.get(doc.rel_path.as_str()) else {
             // Документ без заголовков всё равно называется: агент должен
             // знать, что он есть, даже если оглавления у него нет.
-            let line = format!("{} (~{}):\n", doc.rel_path, compact_tokens(doc.tokens as u64));
+            let line = format!(
+                "{} (~{}):\n",
+                doc.rel_path,
+                compact_tokens(doc.tokens as u64)
+            );
             let cost = tokens::estimate(&line);
             if spent + cost <= budget {
                 spent += cost;
@@ -329,7 +331,11 @@ pub fn docs_section(index: &Index, focus: &[String], budget: u32) -> String {
             continue;
         };
 
-        let mut block = format!("{} (~{}):\n", doc.rel_path, compact_tokens(doc.tokens as u64));
+        let mut block = format!(
+            "{} (~{}):\n",
+            doc.rel_path,
+            compact_tokens(doc.tokens as u64)
+        );
         for (name, line) in doc_headings.iter().take(HEADINGS_PER_DOC) {
             block.push_str(&format!("{line:>5} | {name}\n"));
         }
@@ -369,7 +375,7 @@ pub fn docs_section(index: &Index, focus: &[String], budget: u32) -> String {
 mod tests {
     use super::*;
     use crate::tools::codemap::lang::Lang;
-    use crate::tools::codemap::model::{FileEntry, IgnoredDir, IgnoreReason};
+    use crate::tools::codemap::model::{FileEntry, IgnoreReason, IgnoredDir};
     use crate::tools::codemap::rank::RankedDefinition;
 
     fn file(rel_path: &str, tokens: u32) -> FileEntry {
@@ -432,10 +438,8 @@ mod tests {
             })
             .collect();
         let weights = file_weights(&[]);
-        let ignored_cost = tokens::estimate(&format!(
-            "(игнорируется: {})\n",
-            index.ignored_summary()
-        ));
+        let ignored_cost =
+            tokens::estimate(&format!("(игнорируется: {})\n", index.ignored_summary()));
         // Бюджет ровно такой, что после резерва под сводку не остаётся ничего.
         let budget = ignored_cost + tokens::estimate(HEADER) + MIN_DIRECTORY_TOKENS - 1;
         assert_eq!(section(&index, &weights, budget), "");
@@ -473,13 +477,19 @@ mod tests {
     /// семидесяти тысяч токенов фикстур не обязан открывать инвентарь.
     #[test]
     fn directories_are_ordered_by_rank_not_by_size() {
-        let index = index(vec![file("fixtures/big.jsonl", 200_000), file("src/core.rs", 900)]);
+        let index = index(vec![
+            file("fixtures/big.jsonl", 200_000),
+            file("src/core.rs", 900),
+        ]);
         let ranked = [ranked("src/core.rs", "run", 50.0)];
         let weights = file_weights(&ranked);
         let text = section(&index, &weights, 400);
         let core_at = text.find("src").expect("src есть");
         let fixtures_at = text.find("fixtures").expect("fixtures есть");
-        assert!(core_at < fixtures_at, "важный каталог обязан идти первым: {text}");
+        assert!(
+            core_at < fixtures_at,
+            "важный каталог обязан идти первым: {text}"
+        );
     }
 
     /// Счётчик файлов пропущенного каталога не выдумывается: вместо него
@@ -489,19 +499,26 @@ mod tests {
         let index = index(vec![file("src/a.rs", 100)]);
         let text = section(&index, &file_weights(&[]), 400);
         assert!(text.contains("(игнорируется: node_modules)"), "{text}");
-        assert!(!text.contains("[") , "счётчики не выдумываются: {text}");
+        assert!(!text.contains("["), "счётчики не выдумываются: {text}");
     }
 
     #[test]
     fn budget_is_respected() {
-        let index = index((0..200).map(|i| file(&format!("dir{i}/f{i}.rs"), 5000)).collect());
+        let index = index(
+            (0..200)
+                .map(|i| file(&format!("dir{i}/f{i}.rs"), 5000))
+                .collect(),
+        );
         let text = section(&index, &file_weights(&[]), 200);
         assert!(
             tokens::estimate(&text) as f64 <= 200.0 * 1.15,
             "инвентарь обязан укладываться в выделенный бюджет: {}",
             tokens::estimate(&text)
         );
-        assert!(text.contains("ещё"), "обрезанный список обязан признать обрезку: {text}");
+        assert!(
+            text.contains("ещё"),
+            "обрезанный список обязан признать обрезку: {text}"
+        );
     }
 
     #[test]
@@ -515,7 +532,10 @@ mod tests {
         let text = section(&index, &weights, 400);
         let important_at = text.find("important.rs").expect("important.rs есть");
         let large_at = text.find("large_unused.rs").expect("large_unused.rs есть");
-        assert!(important_at < large_at, "важный файл обязан идти первым: {text}");
+        assert!(
+            important_at < large_at,
+            "важный файл обязан идти первым: {text}"
+        );
     }
 
     #[test]
@@ -557,7 +577,10 @@ mod tests {
             ],
         );
         let text = docs_section(&index, &[], 400);
-        assert!(text.starts_with(DOCS_HEADER), "заголовок секции обязателен: {text}");
+        assert!(
+            text.starts_with(DOCS_HEADER),
+            "заголовок секции обязателен: {text}"
+        );
         assert!(text.contains("docs/ARCHITECTURE.md (~3k):"), "{text}");
         assert!(text.contains("| Архитектура"), "{text}");
         assert!(text.contains("| Слой домена"), "{text}");
@@ -588,8 +611,14 @@ mod tests {
     fn docs_without_headings_are_named_but_not_invented() {
         let index = md_index(vec![md_file("README.md", 500)], vec![]);
         let text = docs_section(&index, &[], 400);
-        assert!(text.contains("README.md (~500):"), "документ обязан быть назван: {text}");
-        assert!(!text.contains("|"), "строк оглавления без заголовков не выдумывается: {text}");
+        assert!(
+            text.contains("README.md (~500):"),
+            "документ обязан быть назван: {text}"
+        );
+        assert!(
+            !text.contains("|"),
+            "строк оглавления без заголовков не выдумывается: {text}"
+        );
     }
 
     #[test]
@@ -600,7 +629,8 @@ mod tests {
         let tags: Vec<Tag> = files
             .iter()
             .flat_map(|f| {
-                (0..3).map(move |h| Tag::def(&f.rel_path, &format!("Раздел {h}"), h as u32 * 10 + 1))
+                (0..3)
+                    .map(move |h| Tag::def(&f.rel_path, &format!("Раздел {h}"), h as u32 * 10 + 1))
             })
             .collect();
         let index = md_index(files, tags);
@@ -621,7 +651,13 @@ mod tests {
     #[test]
     fn heading_list_per_document_is_capped() {
         let tags: Vec<Tag> = (0..20)
-            .map(|h| Tag::def("docs/big.md", &format!("Раздел номер {h}"), h as u32 * 5 + 1))
+            .map(|h| {
+                Tag::def(
+                    "docs/big.md",
+                    &format!("Раздел номер {h}"),
+                    h as u32 * 5 + 1,
+                )
+            })
             .collect();
         let index = md_index(vec![md_file("docs/big.md", 4000)], tags);
         let text = docs_section(&index, &[], 400);

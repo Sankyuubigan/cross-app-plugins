@@ -22,10 +22,10 @@ use std::path::PathBuf;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme, h_flex};
+use gpui_kit::component::{h_flex, ActiveTheme};
 use gpui_kit::{
-    App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString,
-    Styled, StyleRefinement, Window, div, px,
+    div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    SharedString, StyleRefinement, Styled, Window,
 };
 use log_collector_core::logger;
 
@@ -95,7 +95,9 @@ impl Styled for LogsPanel {
 
 impl RenderOnce for LogsPanel {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tail = self.tail.unwrap_or_else(|| SharedString::from(logger::read_tail(LOG_TAIL_LINES)));
+        let tail = self
+            .tail
+            .unwrap_or_else(|| SharedString::from(logger::read_tail(LOG_TAIL_LINES)));
         let path = self.path.or_else(logger::log_file_path);
         let path_text = path
             .as_ref()
@@ -105,35 +107,44 @@ impl RenderOnce for LogsPanel {
         // Кнопки (App-замыкания: Button::on_click принимает
         // Fn(&ClickEvent, &mut Window, &mut App) — listener не нужен).
         let copy_tail = tail.clone();
-        let copy = Button::new("logs_copy").label("Копировать").on_click(move |_, _, _| {
-            copy_to_clipboard(&copy_tail, "логи");
-        });
+        let copy = Button::new("logs_copy")
+            .label("Копировать")
+            .on_click(move |_, _, _| {
+                copy_to_clipboard(&copy_tail, "логи");
+            });
 
         let save_tail = tail.clone();
-        let save = Button::new("logs_save").label("Сохранить…").on_click(move |_, _, _| {
-            save_tail_to_exe_dir(&save_tail);
-        });
+        let save = Button::new("logs_save")
+            .label("Сохранить…")
+            .on_click(move |_, _, _| {
+                save_tail_to_exe_dir(&save_tail);
+            });
 
         let clear_path = path.clone();
-        let clear = Button::new("logs_clear").label("Очистить").on_click(move |_, window, _| {
-            clear_log_file(clear_path.as_deref());
-            // Перерисовка: в self-режиме панель перечитает пустой хвост.
-            window.refresh();
-        });
+        let clear = Button::new("logs_clear")
+            .label("Очистить")
+            .on_click(move |_, window, _| {
+                clear_log_file(clear_path.as_deref());
+                // Перерисовка: в self-режиме панель перечитает пустой хвост.
+                window.refresh();
+            });
 
-        let refresh = Button::new("logs_refresh").label("Обновить").on_click(move |_, window, cx| {
-            match self.on_refresh.as_ref() {
-                Some(f) => f(window, cx),
-                None => window.refresh(),
-            }
-        });
+        let refresh =
+            Button::new("logs_refresh")
+                .label("Обновить")
+                .on_click(move |_, window, cx| match self.on_refresh.as_ref() {
+                    Some(f) => f(window, cx),
+                    None => window.refresh(),
+                });
 
         // Копирование ПУТИ лог-файла (PRP 19.11.26 шаг 2): в gpui-pre текст
         // не выделяется мышью — кнопка вместо селекции.
         let copy_path_text = path_text.clone();
-        let copy_path = Button::new("logs_copy_path").label("Копировать путь").on_click(move |_, _, _| {
-            copy_to_clipboard(&copy_path_text, "путь лог-файла");
-        });
+        let copy_path = Button::new("logs_copy_path")
+            .label("Копировать путь")
+            .on_click(move |_, _, _| {
+                copy_to_clipboard(&copy_path_text, "путь лог-файла");
+            });
 
         div()
             .flex()
@@ -201,7 +212,10 @@ impl RenderOnce for LogsPanel {
 fn copy_to_clipboard(text: &str, what: &str) {
     match arboard::Clipboard::new() {
         Ok(mut clipboard) => match clipboard.set_text(text.to_string()) {
-            Ok(()) => log::info!("{what} скопированы в буфер обмена ({} симв.)", text.chars().count()),
+            Ok(()) => log::info!(
+                "{what} скопированы в буфер обмена ({} симв.)",
+                text.chars().count()
+            ),
             Err(e) => log::error!("буфер обмена недоступен: {e}"),
         },
         Err(e) => log::error!("буфер обмена недоступен: {e}"),

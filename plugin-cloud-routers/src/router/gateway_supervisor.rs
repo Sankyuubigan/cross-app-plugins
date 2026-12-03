@@ -93,7 +93,10 @@ pub struct SupervisionState {
 
 impl SupervisionState {
     pub const fn new() -> Self {
-        Self { announced_running: false, misses: 0 }
+        Self {
+            announced_running: false,
+            misses: 0,
+        }
     }
 }
 
@@ -181,10 +184,7 @@ pub fn supervision_plan(
             if next.misses >= DEAD_AFTER_MISSES {
                 next.announced_running = false;
                 next.misses = 0;
-                (
-                    next,
-                    vec![Action::AnnounceDead, Action::ClearStaleRecord],
-                )
+                (next, vec![Action::AnnounceDead, Action::ClearStaleRecord])
             } else {
                 (next, Vec::new())
             }
@@ -298,7 +298,10 @@ mod tests {
     use super::*;
 
     fn state(announced: bool, misses: u8) -> SupervisionState {
-        SupervisionState { announced_running: announced, misses }
+        SupervisionState {
+            announced_running: announced,
+            misses,
+        }
     }
 
     // --- observe() ---
@@ -319,12 +322,18 @@ mod tests {
     fn fresh_record_with_dead_port_is_starting() {
         // Внутри старт-грейса (запись написана до wait_port) — не смерть.
         assert_eq!(observe(Some(0), false), Observation::Starting);
-        assert_eq!(observe(Some(STARTUP_GRACE_SECS), false), Observation::Starting);
+        assert_eq!(
+            observe(Some(STARTUP_GRACE_SECS), false),
+            Observation::Starting
+        );
     }
 
     #[test]
     fn aged_record_with_dead_port_is_unresponsive() {
-        assert_eq!(observe(Some(STARTUP_GRACE_SECS + 1), false), Observation::Unresponsive);
+        assert_eq!(
+            observe(Some(STARTUP_GRACE_SECS + 1), false),
+            Observation::Unresponsive
+        );
     }
 
     // --- supervision_plan() ---
@@ -378,7 +387,10 @@ mod tests {
         assert!(actions.is_empty());
 
         let (after, actions) = supervision_plan(&miss1, &Observation::Unresponsive);
-        assert_eq!(actions, vec![Action::AnnounceDead, Action::ClearStaleRecord]);
+        assert_eq!(
+            actions,
+            vec![Action::AnnounceDead, Action::ClearStaleRecord]
+        );
         assert!(!after.announced_running, "после смерти «жив» сброшен");
         assert_eq!(after.misses, 0, "счётчик сброшен после объявления");
 
@@ -413,7 +425,10 @@ mod tests {
         assert!(actions.is_empty());
         s = next;
         let (_, actions) = supervision_plan(&s, &Observation::Unresponsive);
-        assert_eq!(actions, vec![Action::AnnounceDead, Action::ClearStaleRecord]);
+        assert_eq!(
+            actions,
+            vec![Action::AnnounceDead, Action::ClearStaleRecord]
+        );
     }
 
     /// Смерть без предшествующей жизни (хост стартовал, а шлюз — труп):
@@ -421,10 +436,14 @@ mod tests {
     /// не эмитится (нечего отменять).
     #[test]
     fn corpse_at_supervisor_start_is_cleaned() {
-        let (miss1, actions) = supervision_plan(&SupervisionState::new(), &Observation::Unresponsive);
+        let (miss1, actions) =
+            supervision_plan(&SupervisionState::new(), &Observation::Unresponsive);
         assert!(actions.is_empty());
         let (_, actions) = supervision_plan(&miss1, &Observation::Unresponsive);
-        assert_eq!(actions, vec![Action::AnnounceDead, Action::ClearStaleRecord]);
+        assert_eq!(
+            actions,
+            vec![Action::AnnounceDead, Action::ClearStaleRecord]
+        );
     }
 
     #[test]

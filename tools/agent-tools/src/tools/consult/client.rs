@@ -71,11 +71,7 @@ impl RouterConfig {
     ///
     /// Пустая строка из окружения считается незаданной — `ROUTER_API_KEY=""`
     /// должен означать «без ключа», а не «ключ из воздуха».
-    pub fn resolve(
-        base_url: Option<&str>,
-        model: Option<&str>,
-        api_key: Option<&str>,
-    ) -> Self {
+    pub fn resolve(base_url: Option<&str>, model: Option<&str>, api_key: Option<&str>) -> Self {
         let defaults = Self::default();
         Self {
             base_url: pick(base_url, "ROUTER_BASE_URL", defaults.base_url),
@@ -211,9 +207,11 @@ pub fn ask(config: &RouterConfig, system_prompt: &str, report: &str) -> Result<S
         });
     }
 
-    let raw = response.text().map_err(|e| ApiError::Decode(e.to_string()))?;
-    let parsed: ChatResponse =
-        serde_json::from_str(&raw).map_err(|e| ApiError::Decode(format!("{}: {}", e, first_chars(&raw))))?;
+    let raw = response
+        .text()
+        .map_err(|e| ApiError::Decode(e.to_string()))?;
+    let parsed: ChatResponse = serde_json::from_str(&raw)
+        .map_err(|e| ApiError::Decode(format!("{}: {}", e, first_chars(&raw))))?;
 
     parsed
         .choices
@@ -298,7 +296,10 @@ mod tests {
     fn blank_arguments_are_ignored() {
         let blank = RouterConfig::resolve(Some("  "), Some(""), None);
         let from_env = RouterConfig::resolve(None, None, None);
-        assert_eq!(blank, from_env, "пустая строка не должна перекрывать env/дефолт");
+        assert_eq!(
+            blank, from_env,
+            "пустая строка не должна перекрывать env/дефолт"
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! Err → log::error! (§12.1). Пути — `current_exe().parent()` (rules.md:53).
 //! Команды `<R: Runtime>`-дженерики (§4.4); логика — только в ядре.
 
-use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use tauri::{AppHandle, Runtime};
 
 use crate::engine;
@@ -21,12 +21,20 @@ fn engine_dir() -> PathBuf {
 }
 
 fn outputs_dir(session_id: &str) -> PathBuf {
-    exe_parent_dir().join("mesh_outputs").join(sanitize_session(session_id))
+    exe_parent_dir()
+        .join("mesh_outputs")
+        .join(sanitize_session(session_id))
 }
 
 fn sanitize_session(raw: &str) -> String {
     raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -157,7 +165,11 @@ pub async fn mesh_generate<R: Runtime>(
     _app: AppHandle<R>,
     args: MeshGenerateArgs,
 ) -> Result<MeshGenerateOut, String> {
-    log::info!("[mesh] generate: session={} image={}", args.session_id, args.image_path);
+    log::info!(
+        "[mesh] generate: session={} image={}",
+        args.session_id,
+        args.image_path
+    );
     let params = build_params(args)?;
     let outcome = tokio::task::spawn_blocking(move || engine::generate_mesh(&params))
         .await

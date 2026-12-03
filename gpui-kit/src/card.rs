@@ -3,11 +3,11 @@
 //! карточки НЕ вкладывать в карточки — группа полей внутри карточки верстается
 //! просто div'ами.
 
-use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{v_flex, ActiveTheme};
 use gpui_kit::{
-    AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
-    StyleRefinement, Window, div, px,
+    div, px, AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString,
+    StyleRefinement, Styled, Window,
 };
 
 /// Карточка кита: `AppCard::new().title("…").child(…)`.

@@ -65,7 +65,10 @@ struct Captured {
 
 impl Captured {
     fn path(&self) -> &str {
-        self.request_line.split_whitespace().nth(1).unwrap_or_default()
+        self.request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -323,7 +326,12 @@ fn success_prints_header_and_answer_and_spends_one_call() {
     let cli = Cli::new("success", stub.base_url.clone());
     let report = cli.write_report("report.md", "Я застрял: borrow конфликтует с push.");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(0);
     assert!(
@@ -337,7 +345,11 @@ fn success_prints_header_and_answer_and_spends_one_call() {
         "чистый ответ модели обязателен в stdout:\n{}",
         run.stdout
     );
-    assert_eq!(cli.calls(), 1, "успешный вызов тратит ровно одну единицу лимита");
+    assert_eq!(
+        cli.calls(),
+        1,
+        "успешный вызов тратит ровно одну единицу лимита"
+    );
 }
 
 #[test]
@@ -346,7 +358,12 @@ fn request_goes_to_chat_completions_with_right_auth_model_and_messages() {
     let cli = Cli::new("contract", stub.base_url.clone());
     let report = cli.write_report("report.md", "Отчёт рабочего агента");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
     run.assert_code(0);
 
     let requests = stub.requests();
@@ -382,7 +399,12 @@ fn base_url_without_v1_prefix_still_hits_chat_completions() {
     let cli = Cli::new("base_no_v1", host);
     let report = cli.write_report("report.md", "Отчёт");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
     run.assert_code(0);
 
     assert_eq!(stub.requests()[0].path(), "/v1/chat/completions");
@@ -413,7 +435,10 @@ fn report_can_be_piped_through_stdin() {
 
     run.assert_code(0);
     assert!(run.stdout.contains("Использовано вызовов: 1/5"));
-    assert_eq!(stub.requests()[0].json()["messages"][1]["content"], "Отчёт со stdin: цикл не сходится.");
+    assert_eq!(
+        stub.requests()[0].json()["messages"][1]["content"],
+        "Отчёт со stdin: цикл не сходится."
+    );
 }
 
 #[test]
@@ -424,7 +449,10 @@ fn dash_means_stdin() {
     let run = cli.run_with_stdin(&["consult", "-"], Some("Отчёт через дефис"));
 
     run.assert_code(0);
-    assert_eq!(stub.requests()[0].json()["messages"][1]["content"], "Отчёт через дефис");
+    assert_eq!(
+        stub.requests()[0].json()["messages"][1]["content"],
+        "Отчёт через дефис"
+    );
 }
 
 #[test]
@@ -433,7 +461,12 @@ fn state_file_lands_in_working_directory_by_default() {
     let cli = Cli::new("default_state", stub.base_url.clone());
     let report = cli.write_report("report.md", "Отчёт");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
     run.assert_code(0);
 
     assert!(
@@ -450,7 +483,12 @@ fn exhausted_limit_blocks_the_call_and_tells_the_agent_to_stop() {
     let report = cli.write_report("report.md", "Отчёт");
     cli.seed_state(5, 5);
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(1);
     assert!(
@@ -459,7 +497,9 @@ fn exhausted_limit_blocks_the_call_and_tells_the_agent_to_stop() {
         run.stderr
     );
     assert!(run.stderr.contains("[LIMIT_EXCEEDED]"));
-    assert!(run.stderr.contains("Лимит обращений к эксперту исчерпан (5/5)!"));
+    assert!(run
+        .stderr
+        .contains("Лимит обращений к эксперту исчерпан (5/5)!"));
     assert!(run.stderr.contains("СТРОГО ЗАПРЕЩЕНО"));
     assert!(
         run.stdout.trim().is_empty(),
@@ -477,7 +517,12 @@ fn zero_limit_blocks_every_call() {
     let report = cli.write_report("report.md", "Отчёт");
     cli.seed_state(0, 0);
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(1);
     stub.assert_no_requests();
@@ -492,7 +537,10 @@ fn missing_report_file_is_input_error() {
 
     run.assert_code(2);
     assert!(run.stderr.contains("не найден"), "stderr: {}", run.stderr);
-    assert!(!cli.state_file().exists(), "ошибка ввода не создаёт состояние");
+    assert!(
+        !cli.state_file().exists(),
+        "ошибка ввода не создаёт состояние"
+    );
     stub.assert_no_requests();
 }
 
@@ -502,7 +550,12 @@ fn empty_report_file_is_input_error() {
     let cli = Cli::new("empty", stub.base_url.clone());
     let report = cli.write_report("empty.md", "   \n\t  ");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(2);
     assert!(run.stderr.contains("пуст"), "stderr: {}", run.stderr);
@@ -529,15 +582,16 @@ fn server_error_is_network_error_and_call_is_refunded() {
     let cli = Cli::new("http_500", stub.base_url.clone());
     let report = cli.write_report("report.md", "Отчёт");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(3);
     assert!(run.stderr.contains("500"), "stderr: {}", run.stderr);
-    assert_eq!(
-        cli.calls(),
-        0,
-        "неудачный запрос не должен стоить лимита"
-    );
+    assert_eq!(cli.calls(), 0, "неудачный запрос не должен стоить лимита");
 }
 
 #[test]
@@ -549,7 +603,12 @@ fn unauthorized_from_router_is_network_error_and_call_is_refunded() {
     let cli = Cli::new("http_401", stub.base_url.clone());
     let report = cli.write_report("report.md", "Отчёт");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(3);
     assert_eq!(cli.calls(), 0);
@@ -561,7 +620,12 @@ fn unreachable_router_is_network_error_and_call_is_refunded() {
     let report = cli.write_report("report.md", "Отчёт");
 
     let started = Instant::now();
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(3);
     assert_eq!(cli.calls(), 0, "обрыв связи не должен стоить лимита");
@@ -577,7 +641,12 @@ fn malformed_answer_is_network_error_and_call_is_refunded() {
     let cli = Cli::new("bad_json", stub.base_url.clone());
     let report = cli.write_report("report.md", "Отчёт");
 
-    let run = cli.run(&["consult", "--model", TEST_MODEL, &report.display().to_string()]);
+    let run = cli.run(&[
+        "consult",
+        "--model",
+        TEST_MODEL,
+        &report.display().to_string(),
+    ]);
 
     run.assert_code(3);
     assert_eq!(cli.calls(), 0);
@@ -715,7 +784,10 @@ fn custom_state_file_isolates_counters() {
         5,
         "общий счётчик не должен тронуться при отдельном файле состояния"
     );
-    assert!(custom.is_file(), "отдельный файл состояния должен быть создан");
+    assert!(
+        custom.is_file(),
+        "отдельный файл состояния должен быть создан"
+    );
 }
 
 // ─────────────────────────────── живой шлюз (--ignored) ──────────────────────
@@ -751,7 +823,15 @@ fn codemap_no_cache_maps_a_foreign_folder_and_writes_nothing() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_agent-tools"))
         .current_dir(&dir)
-        .args(["codemap", "map", "--path", ".", "--no-cache", "--tokens", "512"])
+        .args([
+            "codemap",
+            "map",
+            "--path",
+            ".",
+            "--no-cache",
+            "--tokens",
+            "512",
+        ])
         .env_remove("ROUTER_BASE_URL")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -801,7 +881,11 @@ fn codemap_index_with_no_cache_rejects_with_honest_message() {
         .expect("запустить бинарь");
 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert_eq!(output.status.code(), Some(2), "код обязан быть ошибкой ввода: {stderr}");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "код обязан быть ошибкой ввода: {stderr}"
+    );
     assert!(
         stderr.contains("--no-cache") && stderr.contains("map"),
         "отказ обязан объяснять альтернативу (map/search/callers), {stderr}"
@@ -809,7 +893,6 @@ fn codemap_index_with_no_cache_rejects_with_honest_message() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 /// Боевая проверка: настоящий 9Router на `http://localhost:20128/v1` и настоящее
 /// combo `google-low-tier`. Требует запущенного шлюза и тратит один вызов.

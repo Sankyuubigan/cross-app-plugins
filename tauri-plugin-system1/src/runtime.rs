@@ -84,9 +84,8 @@ pub async fn ensure_downloaded() -> Result<bool, String> {
             }
             Some(false) => {
                 log::warn!("[system1] хэш ONNX Runtime не совпал, перекачиваем");
-                std::fs::remove_file(&dll).map_err(|error| {
-                    format!("не удалить старый {}: {}", dll.display(), error)
-                })?;
+                std::fs::remove_file(&dll)
+                    .map_err(|error| format!("не удалить старый {}: {}", dll.display(), error))?;
             }
             None => return Ok(false),
         }
@@ -136,13 +135,15 @@ pub async fn ensure_downloaded() -> Result<bool, String> {
                 RUNTIME_DLL_SHA256
             ));
         }
-        None => {
-            return Err("внутренняя ошибка: нет эталонного хэша для ONNX Runtime".into())
-        }
+        None => return Err("внутренняя ошибка: нет эталонного хэша для ONNX Runtime".into()),
     }
 
     let size = std::fs::metadata(&dll).map(|meta| meta.len()).unwrap_or(0);
-    log::info!("[system1] ONNX Runtime готов: {} ({} байт)", dll.display(), size);
+    log::info!(
+        "[system1] ONNX Runtime готов: {} ({} байт)",
+        dll.display(),
+        size
+    );
     Ok(true)
 }
 
@@ -164,7 +165,11 @@ fn extract_dll(zip_path: &Path, dll: &Path) -> Result<(), String> {
                 .unwrap_or(false)
         })
         .ok_or_else(|| {
-            log::error!("[system1] в архиве {} нет {}", zip_path.display(), paths::RUNTIME_DLL_NAME);
+            log::error!(
+                "[system1] в архиве {} нет {}",
+                zip_path.display(),
+                paths::RUNTIME_DLL_NAME
+            );
             format!("в архиве нет {}", paths::RUNTIME_DLL_NAME)
         })?;
 
@@ -174,7 +179,11 @@ fn extract_dll(zip_path: &Path, dll: &Path) -> Result<(), String> {
     let mut out = std::fs::File::create(dll)
         .map_err(|error| format!("не создать {}: {}", dll.display(), error))?;
     std::io::copy(&mut entry, &mut out).map_err(|error| {
-        log::error!("[system1] распаковка {} не удалась: {}", paths::RUNTIME_DLL_NAME, error);
+        log::error!(
+            "[system1] распаковка {} не удалась: {}",
+            paths::RUNTIME_DLL_NAME,
+            error
+        );
         format!("распаковка {}: {}", paths::RUNTIME_DLL_NAME, error)
     })?;
     Ok(())
@@ -272,7 +281,11 @@ mod tests {
     fn dll_sha_is_pinned() {
         // Пустой эталон = «проверять нечем», а это молчаливая дыра: скачался бы
         // любой файл и считался бы верным (core_rules.md §2.2).
-        assert_eq!(RUNTIME_DLL_SHA256.len(), 64, "sha256 должен быть 64 hex-символа");
+        assert_eq!(
+            RUNTIME_DLL_SHA256.len(),
+            64,
+            "sha256 должен быть 64 hex-символа"
+        );
         assert!(
             RUNTIME_DLL_SHA256.chars().all(|c| c.is_ascii_hexdigit()),
             "в эталонном хэше есть не-hex символы"
@@ -287,7 +300,6 @@ mod tests {
 #[cfg(test)]
 mod download_tests {
     use super::{ensure_downloaded, paths, state, RUNTIME_DLL_SHA256, RUNTIME_ZIP_NAME};
-    
 
     /// Корень данных для тест-бинарника: `current_exe()` у него — это
     /// `target/debug/deps`, а не папка приложения.
@@ -319,8 +331,7 @@ mod download_tests {
 
         let actual = crate::catalog::sha256_file(&dll).expect("посчитать sha256");
         assert_eq!(
-            actual,
-            RUNTIME_DLL_SHA256,
+            actual, RUNTIME_DLL_SHA256,
             "хэш скачанной DLL не совпал с эталонным"
         );
 
@@ -338,6 +349,10 @@ mod download_tests {
 
         // Архив после распаковки удаляется — на диске не остаётся мусора.
         let zip = paths::runtime_dir().join(RUNTIME_ZIP_NAME);
-        assert!(!zip.exists(), "zip-архив должен быть удалён: {}", zip.display());
+        assert!(
+            !zip.exists(),
+            "zip-архив должен быть удалён: {}",
+            zip.display()
+        );
     }
 }

@@ -1,4 +1,4 @@
-﻿//! Управление процессом собственного шлюза (`cloud-routers-gateway`).
+//! Управление процессом собственного шлюза (`cloud-routers-gateway`).
 //!
 //! ## Отличие от `router::process` (node-роутеры)
 //!
@@ -112,10 +112,7 @@ pub fn drain_gateway(
                     .map_err(|e| format!("шлюз: статус drain не прочитан: {}", e))?;
                 let value: serde_json::Value = serde_json::from_str(&text)
                     .map_err(|e| format!("шлюз: статус drain не разобран ({}): {}", e, text))?;
-                value
-                    .get("inflight")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize
+                value.get("inflight").and_then(|v| v.as_u64()).unwrap_or(0) as usize
             }
             Err(e) => {
                 return Err(format!(
@@ -188,22 +185,30 @@ fn try_http_shutdown(port: u16) -> bool {
     {
         Ok(c) => c,
         Err(e) => {
-            log::warn!("🛑 шлюз: HTTP-клиент остановки не собрался ({}), дальше taskkill", e);
+            log::warn!(
+                "🛑 шлюз: HTTP-клиент остановки не собрался ({}), дальше taskkill",
+                e
+            );
             return false;
         }
     };
     match client.post(&url).send() {
         Ok(resp) => {
-            log::info!("🛑 шлюз: команда самозавершения доставлена ({})", resp.status());
+            log::info!(
+                "🛑 шлюз: команда самозавершения доставлена ({})",
+                resp.status()
+            );
             true
         }
         Err(e) => {
-            log::warn!("🛑 шлюз: самозавершение не принято/не доставлено ({}), дальше taskkill", e);
+            log::warn!(
+                "🛑 шлюз: самозавершение не принято/не доставлено ({}), дальше taskkill",
+                e
+            );
             false
         }
     }
 }
-
 
 /// Флаги `CreateProcess` для лончера `cmd` (см. [`gateway_launch_args`]).
 ///
@@ -317,7 +322,11 @@ fn gateway_answers(base_url: &str) -> bool {
 }
 
 /// Запустить шлюз, если он ещё не работает. Возвращает pid (0 — уже был запущен).
-pub fn start_server(app: &AppHandle, router_id: RouterId, cfg: &RouterConfig) -> Result<u32, String> {
+pub fn start_server(
+    app: &AppHandle,
+    router_id: RouterId,
+    cfg: &RouterConfig,
+) -> Result<u32, String> {
     let port = cfg.port_or_default(router_id);
     let dir = router_dir(app, router_id);
     let data_dir = config::router_data_dir(app, router_id);
@@ -514,14 +523,18 @@ pub fn stop_server(dir: &Path, port: u16, data_dir: &Path) -> Result<(), String>
     // Первый шаг — самозавершение по HTTP: elevated-процесс всегда может
     // закрыть сам себя, политика TerminateProcess на этот путь не влияет.
     // taskkill ниже остаётся запасом на зависший/неответивший процесс.
-    if try_http_shutdown(port)
-        && crate::router::process::wait_port_closed(port, HTTP_STOP_WAIT)
-    {
+    if try_http_shutdown(port) && crate::router::process::wait_port_closed(port, HTTP_STOP_WAIT) {
         config::clear_server_record(data_dir);
-        log::info!("✅ шлюз сам завершился по HTTP-остановке (порт {} закрыт)", port);
+        log::info!(
+            "✅ шлюз сам завершился по HTTP-остановке (порт {} закрыт)",
+            port
+        );
         return Ok(());
     }
-    log::warn!("шлюз не завершился сам (pid {}), принудительное завершение", rec.pid);
+    log::warn!(
+        "шлюз не завершился сам (pid {}), принудительное завершение",
+        rec.pid
+    );
 
     let report = kill_pid_tree(rec.pid);
     if !report.succeeded {
@@ -532,7 +545,12 @@ pub fn stop_server(dir: &Path, port: u16, data_dir: &Path) -> Result<(), String>
         log::info!("✅ шлюз остановлен (порт {} закрыт)", port);
         Ok(())
     } else {
-        log::warn!("⚠️ шлюз: порт {} не закрылся за {} сек (pid {} жив)", port, crate::router::process::STOP_WAIT.as_secs(), rec.pid);
+        log::warn!(
+            "⚠️ шлюз: порт {} не закрылся за {} сек (pid {} жив)",
+            port,
+            crate::router::process::STOP_WAIT.as_secs(),
+            rec.pid
+        );
         Err(format!(
             "Шлюз не остановился за {} сек: порт {} остался открыт (pid {} жив{}). Повторите остановку или убейте процесс вручную.",
             crate::router::process::STOP_WAIT.as_secs(),
@@ -614,7 +632,11 @@ pub fn reconcile(app: &AppHandle, router_id: RouterId) {
         return;
     }
     let current = env!("CARGO_PKG_VERSION");
-    log::info!("cloud-routers: шлюз уже работает (pid {}) на порту {}", rec.pid, rec.port);
+    log::info!(
+        "cloud-routers: шлюз уже работает (pid {}) на порту {}",
+        rec.pid,
+        rec.port
+    );
     if let Some(v) = rec.version.as_deref() {
         if v != current {
             log::warn!(
@@ -642,8 +664,12 @@ mod tests {
     fn gateway_exe_name_comes_from_spec_not_hardcoded() {
         // Имя бинаря живёт в таблице роутеров. Здесь проверяем, что функция
         // реально читает оттуда, а не содержит своей копии строки.
-        let spec_exe = crate::spec::RouterId::Gateway.gateway_exe_file().expect("exe_file");
-        assert!(gateway_exe(Path::new("D")).to_string_lossy().contains(spec_exe));
+        let spec_exe = crate::spec::RouterId::Gateway
+            .gateway_exe_file()
+            .expect("exe_file");
+        assert!(gateway_exe(Path::new("D"))
+            .to_string_lossy()
+            .contains(spec_exe));
     }
 
     #[test]
@@ -651,8 +677,10 @@ mod tests {
         // Нет записи → нечего останавливать. Важно: НЕ убиваем «случайный» pid.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let data_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_norecord_{}", seq));
-        let install_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_norecord_inst_{}", seq));
+        let data_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_norecord_{}", seq));
+        let install_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_norecord_inst_{}", seq));
         let _ = std::fs::remove_dir_all(&data_dir);
         stop_server(&install_dir, 59999, &data_dir).expect("без записи — Ok"); // не должно паниковать
         assert!(!config::server_record_path(&data_dir).exists());
@@ -669,8 +697,10 @@ mod tests {
     fn refuses_to_kill_process_with_foreign_exe() {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let data_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_foreign_{}", seq));
-        let install_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_foreign_inst_{}", seq));
+        let data_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_foreign_{}", seq));
+        let install_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_foreign_inst_{}", seq));
         std::fs::create_dir_all(&data_dir).expect("mkdir");
 
         let my_pid = std::process::id();
@@ -679,15 +709,21 @@ mod tests {
         // Порт обязан быть ЗАНЯТ: сценарий теста — «порт держит чужой процесс».
         // Со свободным портом это легальная протухшая запись (см. тест
         // stale_record_with_reused_pid_and_free_port_is_cleared), а не отказ.
-        let occupant = std::net::TcpListener::bind("127.0.0.1:59998").expect("порт занят под оккупанта");
+        let occupant =
+            std::net::TcpListener::bind("127.0.0.1:59998").expect("порт занят под оккупанта");
 
         // Вызов обязан завершиться отказом, не убив тестовый процесс. Если бы
         // проверки не было, `taskkill /F /T /PID <наш pid>` оборвал бы весь прогон.
         // Отказ (а не молчаливый Ok) — чтобы кнопка показала ошибку, а не
         // «остановлено» при живом процессе.
-        let err = stop_server(&install_dir, 59998, &data_dir).expect_err("чужой pid убивать нельзя");
+        let err =
+            stop_server(&install_dir, 59998, &data_dir).expect_err("чужой pid убивать нельзя");
         drop(occupant);
-        assert!(err.contains("чужой"), "ошибка обязана называть причину: {}", err);
+        assert!(
+            err.contains("чужой"),
+            "ошибка обязана называть причину: {}",
+            err
+        );
 
         // Запись остаётся: pid жив, и снеся её, мы превратили бы живой процесс
         // в сироту — записи нет, останавливать нечем, статус врёт. Убирается она
@@ -711,8 +747,10 @@ mod tests {
     fn stale_record_with_reused_pid_and_free_port_is_cleared() {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let data_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_reusedpid_{}", seq));
-        let install_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_reusedpid_inst_{}", seq));
+        let data_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_reusedpid_{}", seq));
+        let install_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_reusedpid_inst_{}", seq));
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).expect("mkdir");
 
@@ -737,8 +775,10 @@ mod tests {
         // временный каталог приводил к взаимному удалению папок.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let data_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_deadpid_{}", seq));
-        let install_dir = crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_deadpid_inst_{}", seq));
+        let data_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_deadpid_{}", seq));
+        let install_dir =
+            crate::router::test_scratch::scratch_dir(&format!("cr_gwproc_deadpid_inst_{}", seq));
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).expect("mkdir");
         // pid 0 — заведомо несуществующий, `pid_alive` вернёт false.
@@ -770,14 +810,28 @@ mod tests {
         );
 
         assert_eq!(args[0], "/C", "лончер — cmd /C");
-        assert_eq!(args[1], "start", "процесс запускает встроенная команда start");
-        assert_eq!(args[2], "", "пустой title: иначе start съест exe как заголовок окна");
+        assert_eq!(
+            args[1], "start",
+            "процесс запускает встроенная команда start"
+        );
+        assert_eq!(
+            args[2], "",
+            "пустой title: иначе start съест exe как заголовок окна"
+        );
         assert_eq!(args[3], "/B", "без /B мигало бы окно консоли");
         assert_eq!(
             args[4], r"D:\app\gateway\cloud-routers-gateway.exe",
             "exe идёт сразу после /B"
         );
-        assert_eq!(&args[5..], ["--data-dir", r"C:\Users\u\AppData\Roaming\gateway", "--port", "20131"]);
+        assert_eq!(
+            &args[5..],
+            [
+                "--data-dir",
+                r"C:\Users\u\AppData\Roaming\gateway",
+                "--port",
+                "20131"
+            ]
+        );
     }
 
     /// Флаги лончера не должны содержать `DETACHED_PROCESS`: он не даёт

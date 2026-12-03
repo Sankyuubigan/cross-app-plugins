@@ -59,15 +59,18 @@ pub fn catalog() -> Vec<ModelEntry> {
         files: vec![
             ModelFile {
                 remote: "model.onnx".to_string(),
-                sha256: "0b095e005a4c295cae74d47b7eb6931c369d48f5b720b45278d774165798310c".to_string(),
+                sha256: "0b095e005a4c295cae74d47b7eb6931c369d48f5b720b45278d774165798310c"
+                    .to_string(),
             },
             ModelFile {
                 remote: "tokenizer/tokenizer.json".to_string(),
-                sha256: "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f".to_string(),
+                sha256: "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f"
+                    .to_string(),
             },
             ModelFile {
                 remote: "tokenizer/tokenizer_config.json".to_string(),
-                sha256: "6c6b2d8e3c84ce0e671c129cd6b374b235d6f9863042a5836358d00a89bbb5a1".to_string(),
+                sha256: "6c6b2d8e3c84ce0e671c129cd6b374b235d6f9863042a5836358d00a89bbb5a1"
+                    .to_string(),
             },
         ],
     }]
@@ -189,7 +192,11 @@ mod tests {
     fn tokenizer_lands_in_subdirectory() {
         let entry = find("laya-multilingual-onnx").expect("модель есть в каталоге");
         let path = local_path(&entry, "tokenizer/tokenizer.json");
-        assert!(path.ends_with("tokenizer/tokenizer.json"), "получено {:?}", path);
+        assert!(
+            path.ends_with("tokenizer/tokenizer.json"),
+            "получено {:?}",
+            path
+        );
     }
 
     #[test]
@@ -198,7 +205,10 @@ mod tests {
         let file = dir.join("system1_verify_probe.txt");
         std::fs::write(&file, b"x").expect("записать пробный файл");
         let checked = verify(&file, "").expect("проверка не падает");
-        assert!(checked.is_none(), "пустой хэш обязан дать None, а не true/false");
+        assert!(
+            checked.is_none(),
+            "пустой хэш обязан дать None, а не true/false"
+        );
         let _ = std::fs::remove_file(&file);
     }
 
@@ -206,7 +216,13 @@ mod tests {
     fn url_uses_pinned_revision() {
         let entry = find("laya-multilingual-onnx").expect("модель есть в каталоге");
         let url = file_url(&entry, "model.onnx");
-        assert!(url.contains(&entry.repo), "url должен содержать репозиторий");
-        assert!(url.contains(&entry.revision), "url должен содержать ревизию");
+        assert!(
+            url.contains(&entry.repo),
+            "url должен содержать репозиторий"
+        );
+        assert!(
+            url.contains(&entry.revision),
+            "url должен содержать ревизию"
+        );
     }
 }

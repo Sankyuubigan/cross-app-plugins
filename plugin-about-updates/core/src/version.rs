@@ -119,7 +119,10 @@ mod tests {
         assert_eq!(compare_versions("26.12.0", "26.12.0-rc.1"), Greater);
         // prerelease сравниваются между собой
         assert_eq!(compare_versions("26.12.0-beta.1", "26.12.0-beta.2"), Less);
-        assert_eq!(compare_versions("26.12.0-beta.10", "26.12.0-beta.9"), Greater);
+        assert_eq!(
+            compare_versions("26.12.0-beta.10", "26.12.0-beta.9"),
+            Greater
+        );
         assert_eq!(compare_versions("26.12.0-alpha", "26.12.0-beta"), Less);
         assert_eq!(compare_versions("26.12.0-1", "26.12.0-alpha"), Less);
     }

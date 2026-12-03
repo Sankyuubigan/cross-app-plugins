@@ -159,8 +159,7 @@ fn paint_region_info(hwnd: HWND) -> PaintRegion {
     if !has_region {
         return PaintRegion::Empty;
     }
-    let area =
-        (rect.right - rect.left).max(0) as u64 * (rect.bottom - rect.top).max(0) as u64;
+    let area = (rect.right - rect.left).max(0) as u64 * (rect.bottom - rect.top).max(0) as u64;
     let mut client = RECT::default();
     let client_ok = unsafe { GetClientRect(hwnd, &mut client) }.is_ok();
     if !client_ok {
@@ -222,15 +221,19 @@ impl ProbeState {
             self.paint_interval_count += 1;
             self.paint_interval_total += interval;
             self.paint_interval_max = self.paint_interval_max.max(interval);
-            self.paint_interval_min =
-                Some(self.paint_interval_min.map_or(interval, |m: Duration| m.min(interval)));
+            self.paint_interval_min = Some(
+                self.paint_interval_min
+                    .map_or(interval, |m: Duration| m.min(interval)),
+            );
         }
         self.last_paint = Some(Instant::now());
     }
 
     /// Сводка в лог (ровно один блок строк на драг) и сброс счётчиков.
     fn report_and_reset(&mut self) {
-        let Some(started) = self.drag_started else { return };
+        let Some(started) = self.drag_started else {
+            return;
+        };
         let secs = started.elapsed().as_secs_f64().max(0.001);
         let kind = if self.resize_seen {
             "перемещение/ресайз"
@@ -340,10 +343,7 @@ unsafe extern "system" fn probe_proc(
     // WM_TIMER(id=1) / WM_PAINT.
     let measure = matches!(
         (msg, wparam.0),
-        (WM_MOVE, _)
-            | (WM_MOVING, _)
-            | (WM_TIMER, SIZE_MOVE_LOOP_TIMER_ID)
-            | (WM_PAINT, _)
+        (WM_MOVE, _) | (WM_MOVING, _) | (WM_TIMER, SIZE_MOVE_LOOP_TIMER_ID) | (WM_PAINT, _)
     );
     let start = measure.then(Instant::now);
     // v2: регион обновления читаем ДО DefSubclassProc — BeginPaint gpui-pre

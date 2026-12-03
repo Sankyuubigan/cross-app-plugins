@@ -102,7 +102,12 @@ pub(crate) enum LoginStateOutcome {
 ///   уважение), 429 → [`LoginStateOutcome::RateLimited`] (лимитер не долбим),
 ///   прочий отказ — предупреждение без повторов. Новая попытка возможна не
 ///   раньше нового процесса сервера.
-pub(crate) fn enforce_login_state(app: &AppHandle, router_id: RouterId, port: u16, server_pid: u32) {
+pub(crate) fn enforce_login_state(
+    app: &AppHandle,
+    router_id: RouterId,
+    port: u16,
+    server_pid: u32,
+) {
     if !supports_login_disable(router_id) {
         return;
     }
@@ -127,7 +132,10 @@ pub(crate) fn enforce_login_state(app: &AppHandle, router_id: RouterId, port: u1
     match fetch_require_login(&client, &base) {
         Ok(false) => {
             remember_checked(key);
-            log::info!("no_login: {} — requireLogin=false, экран логина выключен", router_id);
+            log::info!(
+                "no_login: {} — requireLogin=false, экран логина выключен",
+                router_id
+            );
         }
         Ok(true) => {
             // pid запоминается до фаз: логин/PATCH — одна попытка за процесс
@@ -246,7 +254,10 @@ pub(crate) fn disable_via_default_login(
     let login_status = login_resp.status();
     if login_status == reqwest::StatusCode::UNAUTHORIZED {
         // Свой пароль — уважение к выбору пользователя (см. доки модуля).
-        log::info!("no_login: {} — 401: свой пароль, requireLogin не трогаем", router_id);
+        log::info!(
+            "no_login: {} — 401: свой пароль, requireLogin не трогаем",
+            router_id
+        );
         return Ok(LoginStateOutcome::Protected);
     }
     if login_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -353,9 +364,8 @@ mod tests {
     type Calls = Arc<Mutex<Vec<(String, String)>>>;
 
     /// Скрипт ответа: (method, path, номер вызова) → (код, Set-Cookie, тело).
-    type Script = Box<
-        dyn Fn(&str, &str, usize) -> (u16, Option<&'static str>, String) + Send + 'static,
-    >;
+    type Script =
+        Box<dyn Fn(&str, &str, usize) -> (u16, Option<&'static str>, String) + Send + 'static>;
 
     /// HTTP-стаб на 127.0.0.1:0: отдаёт скриптованные ответы и считает вызовы.
     ///
@@ -480,7 +490,9 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::SET_COOKIE,
-            "auth_token=abc.def; Path=/; HttpOnly; SameSite=Lax".parse().unwrap(),
+            "auth_token=abc.def; Path=/; HttpOnly; SameSite=Lax"
+                .parse()
+                .unwrap(),
         );
         assert_eq!(extract_auth_cookie(&headers).unwrap(), "auth_token=abc.def");
     }
@@ -494,7 +506,11 @@ mod tests {
     #[test]
     fn probe_false_flags_off() {
         let (port, calls) = spawn_stub(Box::new(|_m, _p, _i| {
-            (200, None, r#"{"requireLogin":false,"tunnelDashboardAccess":true}"#.to_string())
+            (
+                200,
+                None,
+                r#"{"requireLogin":false,"tunnelDashboardAccess":true}"#.to_string(),
+            )
         }));
         let client = blocking_client().unwrap();
         assert!(!fetch_require_login(&client, &base(port)).unwrap());
@@ -520,7 +536,8 @@ mod tests {
 
     #[test]
     fn probe_missing_field_is_error() {
-        let (port, _calls) = spawn_stub(Box::new(|_m, _p, _i| (200, None, r#"{"x":1}"#.to_string())));
+        let (port, _calls) =
+            spawn_stub(Box::new(|_m, _p, _i| (200, None, r#"{"x":1}"#.to_string())));
         let client = blocking_client().unwrap();
         assert!(fetch_require_login(&client, &base(port)).is_err());
     }
@@ -529,14 +546,14 @@ mod tests {
     fn default_password_clears_screen() {
         // PATCH считается применившимся: верификационный GET после него
         // возвращает requireLogin=false (как реальный сервер).
-        let (port, calls) = spawn_stub(Box::new(|method, path, _i| {
-            match (method, path) {
-                ("POST", "/api/auth/login") => {
-                    (200, Some("auth_token=tok.1; Path=/; HttpOnly"), "{}".to_string())
-                }
-                ("PATCH", "/api/settings") => (200, None, "{}".to_string()),
-                _ => (200, None, r#"{"requireLogin":false}"#.to_string()),
-            }
+        let (port, calls) = spawn_stub(Box::new(|method, path, _i| match (method, path) {
+            ("POST", "/api/auth/login") => (
+                200,
+                Some("auth_token=tok.1; Path=/; HttpOnly"),
+                "{}".to_string(),
+            ),
+            ("PATCH", "/api/settings") => (200, None, "{}".to_string()),
+            _ => (200, None, r#"{"requireLogin":false}"#.to_string()),
         }));
         let outcome = disable_via_default_login(RouterId::NineRouter, port);
         assert_eq!(outcome.unwrap(), LoginStateOutcome::Cleared);
@@ -546,11 +563,9 @@ mod tests {
 
     #[test]
     fn own_password_is_respected() {
-        let (port, calls) = spawn_stub(Box::new(|method, path, _i| {
-            match (method, path) {
-                ("POST", "/api/auth/login") => (401, None, "{}".to_string()),
-                _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
-            }
+        let (port, calls) = spawn_stub(Box::new(|method, path, _i| match (method, path) {
+            ("POST", "/api/auth/login") => (401, None, "{}".to_string()),
+            _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
         }));
         let outcome = disable_via_default_login(RouterId::NineRouter, port);
         assert_eq!(outcome.unwrap(), LoginStateOutcome::Protected);
@@ -559,11 +574,9 @@ mod tests {
 
     #[test]
     fn rate_limited_stops_without_patch() {
-        let (port, calls) = spawn_stub(Box::new(|method, path, _i| {
-            match (method, path) {
-                ("POST", "/api/auth/login") => (429, None, "{}".to_string()),
-                _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
-            }
+        let (port, calls) = spawn_stub(Box::new(|method, path, _i| match (method, path) {
+            ("POST", "/api/auth/login") => (429, None, "{}".to_string()),
+            _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
         }));
         let outcome = disable_via_default_login(RouterId::NineRouter, port);
         assert_eq!(outcome.unwrap(), LoginStateOutcome::RateLimited);
@@ -572,12 +585,10 @@ mod tests {
 
     #[test]
     fn verify_still_on_is_error() {
-        let (port, _calls) = spawn_stub(Box::new(|method, path, _i| {
-            match (method, path) {
-                ("POST", "/api/auth/login") => (200, Some("auth_token=tok.2"), "{}".to_string()),
-                ("PATCH", "/api/settings") => (200, None, "{}".to_string()),
-                _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
-            }
+        let (port, _calls) = spawn_stub(Box::new(|method, path, _i| match (method, path) {
+            ("POST", "/api/auth/login") => (200, Some("auth_token=tok.2"), "{}".to_string()),
+            ("PATCH", "/api/settings") => (200, None, "{}".to_string()),
+            _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
         }));
         let outcome = disable_via_default_login(RouterId::NineRouter, port);
         assert!(outcome.is_err());
@@ -585,11 +596,9 @@ mod tests {
 
     #[test]
     fn login_without_cookie_is_error() {
-        let (port, _calls) = spawn_stub(Box::new(|method, path, _i| {
-            match (method, path) {
-                ("POST", "/api/auth/login") => (200, None, "{}".to_string()),
-                _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
-            }
+        let (port, _calls) = spawn_stub(Box::new(|method, path, _i| match (method, path) {
+            ("POST", "/api/auth/login") => (200, None, "{}".to_string()),
+            _ => (200, None, r#"{"requireLogin":true}"#.to_string()),
         }));
         let outcome = disable_via_default_login(RouterId::NineRouter, port);
         assert!(outcome.is_err());

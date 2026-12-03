@@ -136,7 +136,11 @@ pub async fn download(
                 let part = super::reqwest_dl::part_path(dest);
                 let _ = std::fs::remove_file(&part);
             }
-            let status = if e == "Отменено" { "cancelled" } else { "error" };
+            let status = if e == "Отменено" {
+                "cancelled"
+            } else {
+                "error"
+            };
             task.emit_terminal(status, &e, 0, opts.expected_size.unwrap_or(0));
             Err(e)
         }
@@ -162,16 +166,11 @@ pub fn download_blocking(
     download_blocking_inner(&url, &dest, opts)
 }
 
-fn download_blocking_inner(
-    url: &str,
-    dest: &Path,
-    opts: DownloadOptions,
-) -> Result<(), String> {
+fn download_blocking_inner(url: &str, dest: &Path, opts: DownloadOptions) -> Result<(), String> {
     // Если уже внутри tokio runtime — block_in_place; иначе создаём runtime.
     match tokio::runtime::Handle::try_current() {
         Ok(_) => tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(download(url, dest, opts, None))
+            tokio::runtime::Handle::current().block_on(download(url, dest, opts, None))
         }),
         Err(_) => {
             let rt = tokio::runtime::Builder::new_multi_thread()

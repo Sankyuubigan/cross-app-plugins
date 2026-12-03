@@ -49,7 +49,10 @@ pub fn image_to_attachment(
 
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(&out_bytes);
     Ok(ChatAttachment {
-        file_name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        file_name: p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
         mime_type: mime.to_string(),
         data_base64,
         file_path: Some(path.to_string()),
@@ -88,8 +91,8 @@ pub fn video_to_frames(
         return Err(VisionError::Input(format!("видео не найдено: {video}")));
     }
     let duration = ffprobe_duration(video)?;
-    let dir = tempfile::TempDir::new()
-        .map_err(|e| VisionError::Internal(format!("TempDir: {e}")))?;
+    let dir =
+        tempfile::TempDir::new().map_err(|e| VisionError::Internal(format!("TempDir: {e}")))?;
     let dir_path = dir.path().to_path_buf();
 
     // Равномерные таймкоды: t_i = (i + 0.5) * duration / n — середины n равных
@@ -100,7 +103,9 @@ pub fn video_to_frames(
         .collect();
 
     let scale = if max_dim > 0 && !no_resize {
-        format!("scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease")
+        format!(
+            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        )
     } else {
         "null".to_string()
     };
@@ -227,9 +232,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let p = dir.path().join("real.png");
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
-        image::DynamicImage::ImageRgba8(img)
-            .save(&p)
-            .unwrap();
+        image::DynamicImage::ImageRgba8(img).save(&p).unwrap();
         let att = image_to_attachment(p.to_str().unwrap(), 1280, false).unwrap();
         assert_eq!(att.mime_type, "image/png");
         assert!(!att.data_base64.is_empty());

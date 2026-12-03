@@ -12,7 +12,10 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
         timeout_ms: Some(6000),
         ..Default::default()
     };
-    let url = format!("https://wiby.me/?q={}", http::js_encode_uri_component(query));
+    let url = format!(
+        "https://wiby.me/?q={}",
+        http::js_encode_uri_component(query)
+    );
     let res = http::request(&url, &opts).await.map_err(|e| e.message)?;
     if res.status != 200 {
         return Err(http_status_error(res.status));
@@ -25,7 +28,9 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
 
     let mut out = Vec::new();
     for block in http::parse_blocks_by_class(&res.text, "tlink") {
-        let Some(a) = a_re.captures(&block) else { continue };
+        let Some(a) = a_re.captures(&block) else {
+            continue;
+        };
         let url = http::normalize_http_url(&a[1], Some("https://wiby.me/")).unwrap_or_default();
         let title = http::strip_tags(&a[2]);
         if url.is_empty() || title.is_empty() {
@@ -56,8 +61,8 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = concat!(
-r#"<blockquote><a class="tlink" href="/pages/1">Старый сайт</a><br><p class="url">oldsite.t</p><p>Снippet старого сайта</p></blockquote>"#,
-r#"<blockquote><a class="tlink" href="https://plain.t/page">Прямая ссылка</a><p>Блок без p.url — сниппет не берётся</p></blockquote>"#
+        r#"<blockquote><a class="tlink" href="/pages/1">Старый сайт</a><br><p class="url">oldsite.t</p><p>Снippet старого сайта</p></blockquote>"#,
+        r#"<blockquote><a class="tlink" href="https://plain.t/page">Прямая ссылка</a><p>Блок без p.url — сниппет не берётся</p></blockquote>"#
     );
 
     fn parse_fixture(html: &str) -> Vec<SearchResult> {
@@ -65,15 +70,22 @@ r#"<blockquote><a class="tlink" href="https://plain.t/page">Прямая ссы�
         let next_re = Regex::new(r#"(?i)<p class="url">[\s\S]*?</p>\s*<p>([\s\S]*?)</p>"#).unwrap();
         let mut out = Vec::new();
         for block in http::parse_blocks_by_class(html, "tlink") {
-            let Some(a) = a_re.captures(&block) else { continue };
+            let Some(a) = a_re.captures(&block) else {
+                continue;
+            };
             let url = http::normalize_http_url(&a[1], Some("https://wiby.me/")).unwrap_or_default();
             let title = http::strip_tags(&a[2]);
-            if url.is_empty() || title.is_empty() { continue; }
+            if url.is_empty() || title.is_empty() {
+                continue;
+            }
             let after = match html.find(&block) {
                 Some(idx) => &html[idx + block.len()..],
                 None => continue,
             };
-            let snippet = next_re.captures(after).map(|c| clip_chars(&http::strip_tags(&c[1]), 400)).unwrap_or_default();
+            let snippet = next_re
+                .captures(after)
+                .map(|c| clip_chars(&http::strip_tags(&c[1]), 400))
+                .unwrap_or_default();
             out.push(SearchResult {
                 title: clip_chars(&title, 200),
                 url,

@@ -25,7 +25,13 @@ pub const LORA_MULTIPLIER_MAX: f32 = 2.0;
 /// Приоритет расширений при стем-коллизии (меньший индекс wins):
 /// safetensors — стандарт Civitai/HF, прочее — экзотика.
 const LORA_PREFERRED_EXT: &[&str] = &[
-    ".safetensors", ".sft", ".gguf", ".ckpt", ".pt", ".pth", ".bin",
+    ".safetensors",
+    ".sft",
+    ".gguf",
+    ".ckpt",
+    ".pt",
+    ".pth",
+    ".bin",
 ];
 
 /// Clamp multiplier на границе плагина: NaN/∞ → 0, вне 0..=2 — в вилку.
@@ -83,10 +89,7 @@ pub fn resolve_lora_names(
 /// элемент (PRP 29.10.26 D2: слайдер-лоры требуют 1.0–2.5 — `strength` на
 /// элементе приоритетнее общей). `resolve_lora_names` — обёртка над этим
 /// (единая сила на все имена). Ядро матчинга одно — здесь.
-pub fn resolve_lora_specs(
-    dir: &Path,
-    wanted: &[(String, f32)],
-) -> Result<Vec<LoraSpec>, String> {
+pub fn resolve_lora_specs(dir: &Path, wanted: &[(String, f32)]) -> Result<Vec<LoraSpec>, String> {
     resolve_lora_specs_for_base(dir, wanted, None)
 }
 
@@ -309,7 +312,6 @@ fn digits_after(bytes: &[u8], slash: usize) -> Option<usize> {
         .ok()
 }
 
-
 /// Дерево файлов репозитория LoRA на Hugging Face (SSOT каталога для UI:
 /// `tree/main?recursive=true`). Блокирующий HTTP (таймаут 30 с) — вызывать
 /// из `spawn_blocking`; парсинг/фильтрация дерева остаются на хосте.
@@ -412,11 +414,9 @@ mod tests {
     #[test]
     fn resolve_empty_list_is_noop() {
         let d = sandbox("resolve_empty");
-        assert!(
-            resolve_lora_names(&d, &[], 1.0)
-                .expect("пустой список — без ошибки")
-                .is_empty()
-        );
+        assert!(resolve_lora_names(&d, &[], 1.0)
+            .expect("пустой список — без ошибки")
+            .is_empty());
     }
 
     #[test]
@@ -445,12 +445,21 @@ mod tests {
     #[test]
     fn inject_edit_lora_prepend_respectless_of_style_stack() {
         let stack = vec![
-            LoraSpec { path: "hotShot.safetensors".to_string(), multiplier: 0.6 },
-            LoraSpec { path: "realism.safetensors".to_string(), multiplier: 1.2 },
+            LoraSpec {
+                path: "hotShot.safetensors".to_string(),
+                multiplier: 0.6,
+            },
+            LoraSpec {
+                path: "realism.safetensors".to_string(),
+                multiplier: 1.2,
+            },
         ];
         let out = inject_edit_lora(stack, "krea2_identity_edit_v2_r128.safetensors", 1.0);
         assert_eq!(out.len(), 3, "стайл-лоры не вытесняются");
-        assert_eq!(out[0].path, "krea2_identity_edit_v2_r128.safetensors", "edit-лора первая");
+        assert_eq!(
+            out[0].path, "krea2_identity_edit_v2_r128.safetensors",
+            "edit-лора первая"
+        );
         assert_eq!(out[0].multiplier, 1.0);
         assert_eq!(out[1].path, "hotShot.safetensors");
         assert_eq!(out[2].path, "realism.safetensors");
@@ -460,14 +469,11 @@ mod tests {
     /// (double-patch-ref-conditioning: слабое место патч-стека).
     #[test]
     fn inject_edit_lora_dedupe_when_user_already_declared_it() {
-        let stack = vec![
-            LoraSpec { path: "Krea2_Identity_Edit_v2_r128.safetensors".to_string(), multiplier: 0.9 },
-        ];
-        let out = inject_edit_lora(
-            stack,
-            "krea2_identity_edit_v2_r128.safetensors",
-            1.0,
-        );
+        let stack = vec![LoraSpec {
+            path: "Krea2_Identity_Edit_v2_r128.safetensors".to_string(),
+            multiplier: 0.9,
+        }];
+        let out = inject_edit_lora(stack, "krea2_identity_edit_v2_r128.safetensors", 1.0);
         assert_eq!(out.len(), 1, "повтор edit-лоры запрещён");
         assert_eq!(out[0].multiplier, 0.9, "сила юзера сохраняется");
     }
@@ -498,16 +504,19 @@ mod tests {
         let d = sandbox("specs_per_item");
         std::fs::write(d.join("slider.safetensors"), b"x").expect("стаб-файл");
         std::fs::write(d.join("realism.safetensors"), b"x").expect("стаб-файл");
-        let wanted = vec![
-            ("slider".to_string(), 1.8),
-            ("realism".to_string(), 0.75),
-        ];
+        let wanted = vec![("slider".to_string(), 1.8), ("realism".to_string(), 0.75)];
         let out = resolve_lora_specs(&d, &wanted).expect("резолв");
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].path, "slider.safetensors");
-        assert!((out[0].multiplier - 1.8).abs() < f32::EPSILON, "сила элемента 0");
+        assert!(
+            (out[0].multiplier - 1.8).abs() < f32::EPSILON,
+            "сила элемента 0"
+        );
         assert_eq!(out[1].path, "realism.safetensors");
-        assert!((out[1].multiplier - 0.75).abs() < f32::EPSILON, "сила элемента 1");
+        assert!(
+            (out[1].multiplier - 0.75).abs() < f32::EPSILON,
+            "сила элемента 1"
+        );
     }
 
     /// Легаси-обёртка (`resolve_lora_names`) — одна сила на все имена, то же ядро.
@@ -518,15 +527,12 @@ mod tests {
         std::fs::write(d.join("b.safetensors"), b"x").expect("стаб-файл");
         let via_wrapper =
             resolve_lora_names(&d, &["a".to_string(), "b".to_string()], 0.6).expect("резолв");
-        let via_specs = resolve_lora_specs(
-            &d,
-            &[
-                ("a".to_string(), 0.6),
-                ("b".to_string(), 0.6),
-            ],
-        )
-        .expect("резолв");
-        assert_eq!(via_wrapper, via_specs, "обёртка и ядро дают одинаковый результат");
+        let via_specs = resolve_lora_specs(&d, &[("a".to_string(), 0.6), ("b".to_string(), 0.6)])
+            .expect("резолв");
+        assert_eq!(
+            via_wrapper, via_specs,
+            "обёртка и ядро дают одинаковый результат"
+        );
     }
 
     /// Кламп per-item: сила элемента за границей честно сжимается на границе плагина.
@@ -555,21 +561,14 @@ mod tests {
         std::fs::create_dir_all(&krea2).expect("подпапка krea2");
         std::fs::write(krea2.join("krea_only.safetensors"), b"x").expect("стаб-файл");
 
-        let own = resolve_lora_specs_for_base(
-            &d,
-            &[("femaled".to_string(), 1.0)],
-            Some("qwen"),
-        )
-        .expect("свой стем");
+        let own = resolve_lora_specs_for_base(&d, &[("femaled".to_string(), 1.0)], Some("qwen"))
+            .expect("свой стем");
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].path, "femaled.safetensors");
 
-        let cross = resolve_lora_specs_for_base(
-            &d,
-            &[("krea_only".to_string(), 1.0)],
-            Some("qwen"),
-        )
-        .expect_err("кросс-база — честный отказ");
+        let cross =
+            resolve_lora_specs_for_base(&d, &[("krea_only".to_string(), 1.0)], Some("qwen"))
+                .expect_err("кросс-база — честный отказ");
         assert!(cross.contains("krea_only"), "имя запроса: {}", cross);
         assert!(cross.contains("femaled"), "стемы своей базы: {}", cross);
         assert!(
@@ -580,7 +579,11 @@ mod tests {
         // Отказ адресован в каталог именно этой базы (подпапка существует,
         // ошибка ссылается на неё; инструкция «перенесите в подпапку» — из
         // кейса отсутствующей подпапки, см. resolve_base_missing_subfolder).
-        assert!(cross.contains("qwen"), "каталог базы в сообщении: {}", cross);
+        assert!(
+            cross.contains("qwen"),
+            "каталог базы в сообщении: {}",
+            cross
+        );
     }
 
     /// Подпапка базы отсутствует — честный отказ с путём и инструкцией.
@@ -588,12 +591,8 @@ mod tests {
     fn resolve_base_missing_subfolder_is_honest_error() {
         let d = sandbox("resolve_base_missing");
         std::fs::write(d.join("flat.safetensors"), b"x").expect("стаб-файл");
-        let err = resolve_lora_specs_for_base(
-            &d,
-            &[("flat".to_string(), 1.0)],
-            Some("ghost_base"),
-        )
-        .expect_err("подпапки нет");
+        let err = resolve_lora_specs_for_base(&d, &[("flat".to_string(), 1.0)], Some("ghost_base"))
+            .expect_err("подпапки нет");
         assert!(err.contains("не существует"), "сообщение: {}", err);
         assert!(err.contains("ghost_base"), "имя базы в сообщении: {}", err);
         assert!(err.contains("подпапку"), "инструкция о структуре: {}", err);
@@ -646,7 +645,10 @@ mod tests {
             "minimax h3 unlocked v2 1",
         ] {
             let out = resolve_lora_names(&d, &[wanted.to_string()], 0.7).expect("нормализ-матч");
-            assert_eq!(out[0].path, "Minimax_H3_Unlocked_V2.1.safetensors", "запрос: {wanted}");
+            assert_eq!(
+                out[0].path, "Minimax_H3_Unlocked_V2.1.safetensors",
+                "запрос: {wanted}"
+            );
             assert!((out[0].multiplier - 0.7).abs() < f32::EPSILON);
         }
     }
@@ -665,8 +667,12 @@ mod tests {
         // Нормализованная коллизия (запрос «alpha v2» не совпадает точно ни с
         // одним стемом): оба файла дают "alphav2" — побеждает меньшее имя
         // файла (детерминизм независимо от порядка read_dir).
-        let out = resolve_lora_names(&d, &["alpha v2".to_string()], 1.0).expect("нормализ-коллизия");
-        assert_eq!(out[0].path, "alpha.v2.safetensors", "a.alpha... < alpha_v2... по имени");
+        let out =
+            resolve_lora_names(&d, &["alpha v2".to_string()], 1.0).expect("нормализ-коллизия");
+        assert_eq!(
+            out[0].path, "alpha.v2.safetensors",
+            "a.alpha... < alpha_v2... по имени"
+        );
     }
 
     /// Совсем чужое имя — прежний честный отказ со списком стемов
@@ -677,7 +683,11 @@ mod tests {
         std::fs::write(d.join("alpha.safetensors"), b"x").expect("стаб-файл");
         let err = resolve_lora_names(&d, &["alpha_v9".to_string()], 1.0)
             .expect_err("нормализация не матчит не-ту лору");
-        assert!(err.contains("alpha_v9") && err.contains("alpha"), "ошибка: {}", err);
+        assert!(
+            err.contains("alpha_v9") && err.contains("alpha"),
+            "ошибка: {}",
+            err
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::bench::VramSampler;
 use crate::engine::bench_ext::read_ref_b64;
 use crate::engine::bench_upscale::UPSCALE_PROMPT_DEFAULT;
-use crate::engine::image_engine::{upscale_target_dims, Img2Img, ImageEngine};
+use crate::engine::image_engine::{upscale_target_dims, ImageEngine, Img2Img};
 use crate::engine::models_catalog::{bundle_by_name, BundleFile, ImageBundleEntry, ImagePreset};
 use crate::engine::ref_size;
 
@@ -174,7 +174,8 @@ impl KreaSource {
 
 /// Прочитать рецепт источников (JSON-массив).
 pub fn load_sources(path: &Path) -> Result<Vec<KreaSource>, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("Прочитать {}: {}", path.display(), e))?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Прочитать {}: {}", path.display(), e))?;
     serde_json::from_str(&raw).map_err(|e| format!("Разобрать {}: {}", path.display(), e))
 }
 
@@ -199,18 +200,27 @@ where
     L: Fn(String),
 {
     let mut sources = load_sources(recipe_path)?;
-    std::fs::create_dir_all(src_dir).map_err(|e| format!("Создать {}: {}", src_dir.display(), e))?;
+    std::fs::create_dir_all(src_dir)
+        .map_err(|e| format!("Создать {}: {}", src_dir.display(), e))?;
     for src in sources.iter_mut() {
         let dest = src_dir.join(&src.file);
         let have = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
         if have == 0 {
-            log_cb(format!("⬇ Скачиваю {} → {}", src.commons_title, dest.display()));
+            log_cb(format!(
+                "⬇ Скачиваю {} → {}",
+                src.commons_title,
+                dest.display()
+            ));
             download_file(&src.source_url, &dest, 0)?;
         } else {
             log_cb(format!("⏭ Уже скачан: {}", dest.display()));
         }
-        let (w, h) = ref_size::dimensions_from_path(&dest)
-            .ok_or_else(|| format!("Не определить размеры {} (неизвестный формат?)", dest.display()))?;
+        let (w, h) = ref_size::dimensions_from_path(&dest).ok_or_else(|| {
+            format!(
+                "Не определить размеры {} (неизвестный формат?)",
+                dest.display()
+            )
+        })?;
         src.w = w;
         src.h = h;
         src.sha256 = sha256_file(&dest)?;
@@ -312,7 +322,11 @@ pub struct KreaLegInfo {
 
 /// Имя выхода: `K{id}_d045.png` (в папке ноги).
 pub fn krea_out_name(source_id: &str, strength: f32) -> String {
-    format!("K{}_{}.png", source_id, crate::engine::bench_upscale::denoise_tag(strength))
+    format!(
+        "K{}_{}.png",
+        source_id,
+        crate::engine::bench_upscale::denoise_tag(strength)
+    )
 }
 
 /// Прогон сравнения: спавн сервера на ногу, затем джобы по картинкам.
@@ -331,7 +345,8 @@ pub fn run_krea_compare<L>(
 where
     L: Fn(String) + Clone,
 {
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("Создать {}: {}", out_dir.display(), e))?;
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Создать {}: {}", out_dir.display(), e))?;
     let mut cells: Vec<KreaCell> = Vec::new();
     let mut leg_infos: Vec<KreaLegInfo> = Vec::new();
 
@@ -344,7 +359,8 @@ where
             (e, bundle_dir.to_path_buf())
         };
         let leg_dir = out_dir.join(&leg.id);
-        std::fs::create_dir_all(&leg_dir).map_err(|e| format!("Создать {}: {}", leg_dir.display(), e))?;
+        std::fs::create_dir_all(&leg_dir)
+            .map_err(|e| format!("Создать {}: {}", leg_dir.display(), e))?;
 
         let load_start = std::time::Instant::now();
         let engine = ImageEngine::new_with_policy(
@@ -405,7 +421,8 @@ where
                 });
                 continue;
             }
-            let (init_b64, _, _) = read_ref_b64(&src_path).map_err(|e| format!("{}: {}", src.id, e))?;
+            let (init_b64, _, _) =
+                read_ref_b64(&src_path).map_err(|e| format!("{}: {}", src.id, e))?;
             let sampler = VramSampler::start();
             log_cb(format!(
                 "🖼 {} / {}: {}x{} → {}x{}, strength {:.2}",
@@ -425,10 +442,7 @@ where
                 entry.preset.custom_sigmas.as_deref(),
                 entry.preset.scheduler.as_deref(),
                 None,
-                Some(&Img2Img {
-                    init_b64,
-                    strength,
-                }),
+                Some(&Img2Img { init_b64, strength }),
                 &[],  // loras: krea_compare — метрики без LoRA-стека
                 None, // ref_image_args: img2img и ref_images взаимоисключающие
             ) {
@@ -590,8 +604,14 @@ pub fn download_file(url: &str, dest: &Path, expect: u64) -> Result<(), String> 
             size, expect, url, last_err
         ));
     }
-    std::fs::rename(&part, dest)
-        .map_err(|e| format!("Переименовать {} → {}: {}", part.display(), dest.display(), e))?;
+    std::fs::rename(&part, dest).map_err(|e| {
+        format!(
+            "Переименовать {} → {}: {}",
+            part.display(),
+            dest.display(),
+            e
+        )
+    })?;
     Ok(())
 }
 
@@ -616,7 +636,11 @@ where
                 f.size_bytes
             ));
         }
-        log_cb(format!("⬇ Скачиваю {} ({:.2} ГБ)…", f.filename, f.size_bytes as f64 / 1e9));
+        log_cb(format!(
+            "⬇ Скачиваю {} ({:.2} ГБ)…",
+            f.filename,
+            f.size_bytes as f64 / 1e9
+        ));
         download_file(f.url, &dest, f.size_bytes)?;
         log_cb(format!("✅ Скачан: {}", dest.display()));
     }
@@ -627,7 +651,8 @@ where
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| format!("Открыть {}: {}", path.display(), e))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Открыть {}: {}", path.display(), e))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -686,8 +711,13 @@ mod tests {
         assert_eq!(KREA2_STACK[0].size_bytes, 7_216_993_376);
         assert_eq!(KREA2_STACK[1].size_bytes, 253_815_318);
         assert_eq!(KREA2_STACK[2].size_bytes, 2_497_281_664);
-        let names: std::collections::HashSet<&str> = KREA2_STACK.iter().map(|f| f.filename).collect();
-        assert_eq!(names.len(), KREA2_STACK.len(), "имена файлов стека не уникальны");
+        let names: std::collections::HashSet<&str> =
+            KREA2_STACK.iter().map(|f| f.filename).collect();
+        assert_eq!(
+            names.len(),
+            KREA2_STACK.len(),
+            "имена файлов стека не уникальны"
+        );
     }
 
     #[test]
@@ -759,7 +789,9 @@ mod integration {
 
     #[test]
     #[ignore = "Krea2 A/B-апскейл: веса ~10 ГБ + 5 картинок × 3 ноги (~40-60 мин, sd-server) — запуск по явной просьбе юзера"]
-    fn krea2_compare() {        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+    fn krea2_compare() {
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .try_init();
         let (engine_dir, bundle_dir, krea_dir, out_dir) = resolve();
         let log = |m: String| {
             println!("[krea] {}", m);
@@ -769,7 +801,11 @@ mod integration {
         ensure_krea2_weights(&krea_dir, log.clone()).expect("веса Krea2");
 
         let recipe = out_dir.join("krea_sources.json");
-        assert!(recipe.exists(), "нет рецепта источников: {}", recipe.display());
+        assert!(
+            recipe.exists(),
+            "нет рецепта источников: {}",
+            recipe.display()
+        );
         let sources = download_sources(
             &recipe,
             &out_dir.join("src"),

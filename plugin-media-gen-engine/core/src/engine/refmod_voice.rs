@@ -131,7 +131,10 @@ pub fn normalize_voice(bytes: &[u8]) -> Result<VoiceWav, RefModError> {
             }
             Err(SymphoniaError::ResetRequired) => break,
             Err(e) => {
-                return Err(RefModError::Usage(format!("refmod: чтение аудио сорвалось: {}", e)))
+                return Err(RefModError::Usage(format!(
+                    "refmod: чтение аудио сорвалось: {}",
+                    e
+                )))
             }
         };
         if packet.track_id() != track_id {
@@ -149,14 +152,16 @@ pub fn normalize_voice(bytes: &[u8]) -> Result<VoiceWav, RefModError> {
             // Битый пакет — пропускаем (сэмпл юзера не обязан быть идеальным).
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(e) => {
-                return Err(RefModError::Usage(format!("refmod: декод аудио не удался: {}", e)))
+                return Err(RefModError::Usage(format!(
+                    "refmod: декод аудио не удался: {}",
+                    e
+                )))
             }
         }
     }
     if samples_f32.is_empty() || channels == 0 || rate == 0 {
         return Err(RefModError::Usage(
-            "refmod: аудио декодировалось в тишину (0 сэмплов) — нужен сэмпл с речью."
-                .to_string(),
+            "refmod: аудио декодировалось в тишину (0 сэмплов) — нужен сэмпл с речью.".to_string(),
         ));
     }
     // Масштаб ×32768 (конвенция symphonia: PCM16 → f32 = s/32768): степень

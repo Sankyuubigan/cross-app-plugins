@@ -209,7 +209,14 @@ impl VisionRunner for LlamaCoreRunner {
             ..Default::default()
         }];
 
-        let outcome = self.run_inference(&messages, attachments, max_tokens, reasoning_budget, &cancel, log_cb);
+        let outcome = self.run_inference(
+            &messages,
+            attachments,
+            max_tokens,
+            reasoning_budget,
+            &cancel,
+            log_cb,
+        );
         // Watchdog больше не нужен — отменяем (cancel уже мог выставиться, это ок).
         cancel.store(false, Ordering::SeqCst);
         drop(watchdog);
@@ -308,7 +315,8 @@ impl LlamaCoreRunner {
 /// Ошибка ядра (String) → VisionError: таймаут-текст → Timeout (код 3), иначе Backend.
 fn map_backend_err(msg: String) -> VisionError {
     let low = msg.to_lowercase();
-    if low.contains("timeout") || low.contains("таймаут") || low.contains("не ответил") {
+    if low.contains("timeout") || low.contains("таймаут") || low.contains("не ответил")
+    {
         VisionError::Timeout(msg)
     } else {
         VisionError::Backend(msg)
@@ -387,11 +395,14 @@ mod tests {
     fn vision_model_picked_from_meta() {
         let mut cfg = EngineConfig::default();
         cfg.models = vec!["/m/a.gguf".into(), "/m/vlm.gguf".into()];
-        cfg.model_meta.insert("/m/vlm.gguf".into(), llama_engine_core::engine::ModelMeta {
-            uncen: false,
-            vision: true,
-            audio: false,
-        });
+        cfg.model_meta.insert(
+            "/m/vlm.gguf".into(),
+            llama_engine_core::engine::ModelMeta {
+                uncen: false,
+                vision: true,
+                audio: false,
+            },
+        );
         let r = resolve_paths(None, None, None, None, &cfg);
         assert_eq!(r.model.as_deref(), Some("/m/vlm.gguf"));
     }
@@ -400,11 +411,14 @@ mod tests {
     fn lfm3_model_prioritized_over_other_vision() {
         let mut cfg = EngineConfig::default();
         cfg.models = vec!["/m/other-vlm.gguf".into(), "/m/LFM3-VL-2B.gguf".into()];
-        cfg.model_meta.insert("/m/other-vlm.gguf".into(), llama_engine_core::engine::ModelMeta {
-            uncen: false,
-            vision: true,
-            audio: false,
-        });
+        cfg.model_meta.insert(
+            "/m/other-vlm.gguf".into(),
+            llama_engine_core::engine::ModelMeta {
+                uncen: false,
+                vision: true,
+                audio: false,
+            },
+        );
         let r = resolve_paths(None, None, None, None, &cfg);
         assert_eq!(r.model.as_deref(), Some("/m/LFM3-VL-2B.gguf"));
     }

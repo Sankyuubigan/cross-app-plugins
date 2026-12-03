@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, Write};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::exit::Exit;
 
@@ -67,7 +67,10 @@ fn respond(request: &Value) {
     if let Some(id) = id {
         envelope.insert("id".into(), id);
     }
-    let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     match method {
         "initialize" => {
             envelope.insert(
@@ -114,7 +117,10 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
 /// Выполнить tools/call: форма успеха — `{ content: [...] }`, форма ошибки —
 /// `{ type: "error", content: [...] }` (обе — дословно mcp_base.ts).
 fn call_tool(params: &Value) -> Value {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     if name != TOOL_NAME {
         return json!({
@@ -122,7 +128,9 @@ fn call_tool(params: &Value) -> Value {
             "content": [{ "type": "text", "text": format!("Неизвестный инструмент: {name}") }]
         });
     }
-    let opts = web_tools::SearchOpts { data_dir: super::store::data_dir() };
+    let opts = web_tools::SearchOpts {
+        data_dir: super::store::data_dir(),
+    };
     match web_tools::search_blocking(&arguments, &opts) {
         Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
         Err(err) => json!({
@@ -141,7 +149,10 @@ mod tests {
         let defs = tool_definitions();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0]["name"], TOOL_NAME);
-        assert!(!defs[0]["description"].as_str().unwrap_or_default().is_empty());
+        assert!(!defs[0]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty());
         assert_eq!(defs[0]["inputSchema"]["type"], "object");
         for key in ["query", "queries", "engines", "limit"] {
             assert!(

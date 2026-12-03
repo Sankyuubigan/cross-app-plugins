@@ -17,8 +17,8 @@ pub fn decode_opus(path: &str) -> Result<(usize, u32, Vec<f32>)> {
         .read_packet()
         .context("не удалось прочитать opus head")?
         .context("пустой ogg-файл")?;
-    let (channels, preskip) = parse_opus_head(&first.data)
-        .context("некорректный opus head (это не ogg/opus?)")?;
+    let (channels, preskip) =
+        parse_opus_head(&first.data).context("некорректный opus head (это не ogg/opus?)")?;
     let sample_rate = 48000u32; // opus всегда декодируется в 48k
 
     let ch = match channels {

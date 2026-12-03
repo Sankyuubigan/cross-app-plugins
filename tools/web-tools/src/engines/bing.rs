@@ -34,7 +34,9 @@ fn decode_b64url(b64: &str) -> Option<String> {
         .filter(|c| alphabet.contains(&(*c as u8)))
         .collect();
     let cleaned = cleaned.trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned).ok()?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cleaned)
+        .ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -48,7 +50,10 @@ fn bing_real_url(href: &str) -> String {
     else {
         return String::new();
     };
-    if u.host_str().map(|h| h.contains("bing.com")).unwrap_or(false) {
+    if u.host_str()
+        .map(|h| h.contains("bing.com"))
+        .unwrap_or(false)
+    {
         let Some(b64) = u
             .query_pairs()
             .find(|(k, _)| k == "u")
@@ -57,15 +62,15 @@ fn bing_real_url(href: &str) -> String {
             // Как в TS: до bing-редиректа без параметра u добраться нечем.
             return String::new();
         };
-        let looks_like_url =
-            |s: &str| s.starts_with("http://") || s.starts_with("https://");
+        let looks_like_url = |s: &str| s.starts_with("http://") || s.starts_with("https://");
         let decoded = b64
             .strip_prefix("a1")
             .and_then(decode_b64url)
             .filter(|d| looks_like_url(d))
             .or_else(|| decode_b64url(&b64).filter(|d| looks_like_url(d)))
             .unwrap_or_default();
-        return http::normalize_http_url(&decoded, Some("https://www.bing.com/")).unwrap_or_default();
+        return http::normalize_http_url(&decoded, Some("https://www.bing.com/"))
+            .unwrap_or_default();
     }
     http::normalize_http_url(href, Some("https://www.bing.com/")).unwrap_or_default()
 }
@@ -81,23 +86,29 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
             "https://www.bing.com/search?q={}&count=10&setlang=ru-ru",
             http::js_encode_uri_component(query)
         ),
-        &http::RequestOpts { headers: headers.clone(), timeout_ms: Some(5000), ..Default::default() },
+        &http::RequestOpts {
+            headers: headers.clone(),
+            timeout_ms: Some(5000),
+            ..Default::default()
+        },
     )
     .await
     .ok();
     let res = match first {
         Some(r) if r.status == 200 => r,
-        _ => {
-            http::request(
-                &format!(
-                    "https://cn.bing.com/search?q={}&count=10&setlang=ru-ru&ensearch=0",
-                    http::js_encode_uri_component(query)
-                ),
-                &http::RequestOpts { headers, timeout_ms: Some(5000), ..Default::default() },
-            )
-            .await
-            .map_err(|e| e.message)?
-        }
+        _ => http::request(
+            &format!(
+                "https://cn.bing.com/search?q={}&count=10&setlang=ru-ru&ensearch=0",
+                http::js_encode_uri_component(query)
+            ),
+            &http::RequestOpts {
+                headers,
+                timeout_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| e.message)?,
     };
     if res.status != 200 {
         return Err(http_status_error(res.status));
@@ -106,14 +117,17 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
         return Err("заблокирован (капча) — попробуйте позже".to_string());
     }
 
-    let h2_anchor = Regex::new(r#"(?is)<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#)
-        .expect("константная регулярка");
+    let h2_anchor =
+        Regex::new(r#"(?is)<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#)
+            .expect("константная регулярка");
     let desc_re = Regex::new(r"(?is)<p[^>]*>([\s\S]*?)</p>").expect("константная регулярка");
     let cite_re = Regex::new(r"(?is)<cite[^>]*>([\s\S]*?)</cite>").expect("константная регулярка");
 
     let mut out = Vec::new();
     for block in http::parse_blocks_by_class(&res.text, "b_algo") {
-        let Some(a) = h2_anchor.captures(&block) else { continue };
+        let Some(a) = h2_anchor.captures(&block) else {
+            continue;
+        };
         let url = bing_real_url(&a[1]);
         let title = http::strip_tags(&a[2]);
         if url.is_empty() || title.is_empty() {
@@ -143,21 +157,25 @@ mod tests {
 
     #[test]
     fn blocked_flags_two_keyword_hits_and_captcha_without_b_algo() {
-        assert!(is_bing_blocked("Access denied. Please verify you are human"));
+        assert!(is_bing_blocked(
+            "Access denied. Please verify you are human"
+        ));
         assert!(is_bing_blocked("<html>CAPTCHA page"));
         // С одним словом, но без выдачи — тоже блок (captcha без b_algo).
         // Реальная выдача со словом в контенте и b_algo — не блок.
         let real = "<li class=\"b_algo\">Обычные результаты слова «blocked» в тексте</li>";
         assert!(!is_bing_blocked(real));
         // Только одно капча-слово + есть выдача → не блок.
-        assert!(!is_bing_blocked("<li class=\"b_algo\">captcha somewhere in text</li>"));
+        assert!(!is_bing_blocked(
+            "<li class=\"b_algo\">captcha somewhere in text</li>"
+        ));
     }
 
     #[test]
     fn real_url_decodes_base64url_param_with_a1_prefix() {
         // u= закодированный base64url от "https://target.test/page".
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(b"https://target.test/page");
+        let b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"https://target.test/page");
         // Реальный Bing префиксует тело меткой «a1» — раскодируется в URL.
         assert_eq!(
             bing_real_url(&format!("https://www.bing.com/ck/a?u=a1{b64}")),
@@ -173,7 +191,10 @@ mod tests {
             "https://target.test/page"
         );
         // Мусор вместо base64 (не декодируется в URL) — пусто, блок пропускается.
-        assert_eq!(bing_real_url("https://www.bing.com/ck/a?u=verybadbase64"), "");
+        assert_eq!(
+            bing_real_url("https://www.bing.com/ck/a?u=verybadbase64"),
+            ""
+        );
         assert_eq!(bing_real_url("https://www.bing.com/ck/a?u=a1zzzzz"), "");
         // Внешняя ссылка без u — нормализуется как есть.
         assert_eq!(
@@ -192,20 +213,32 @@ mod tests {
     );
 
     fn parse_fixture(html: &str) -> Vec<SearchResult> {
-        let h2_anchor = Regex::new(r#"(?is)<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).unwrap();
+        let h2_anchor =
+            Regex::new(r#"(?is)<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#)
+                .unwrap();
         let desc_re = Regex::new(r"(?is)<p[^>]*>([\s\S]*?)</p>").unwrap();
         let cite_re = Regex::new(r"(?is)<cite[^>]*>([\s\S]*?)</cite>").unwrap();
         let mut out = Vec::new();
         for block in http::parse_blocks_by_class(html, "b_algo") {
-            let Some(a) = h2_anchor.captures(&block) else { continue };
+            let Some(a) = h2_anchor.captures(&block) else {
+                continue;
+            };
             let url = bing_real_url(&a[1]);
             let title = http::strip_tags(&a[2]);
-            if url.is_empty() || title.is_empty() { continue; }
+            if url.is_empty() || title.is_empty() {
+                continue;
+            }
             out.push(SearchResult {
                 title: clip_chars(&title, 200),
                 url,
-                snippet: desc_re.captures(&block).map(|c| clip_chars(&http::strip_tags(&c[1]), 400)).unwrap_or_default(),
-                source: cite_re.captures(&block).map(|c| clip_chars(&http::strip_tags(&c[1]), 80)).unwrap_or_default(),
+                snippet: desc_re
+                    .captures(&block)
+                    .map(|c| clip_chars(&http::strip_tags(&c[1]), 400))
+                    .unwrap_or_default(),
+                source: cite_re
+                    .captures(&block)
+                    .map(|c| clip_chars(&http::strip_tags(&c[1]), 80))
+                    .unwrap_or_default(),
             });
         }
         out
@@ -214,7 +247,10 @@ mod tests {
     #[test]
     fn fixture_skips_decoded_garbage_and_keeps_plain_results() {
         let out = parse_fixture(FIXTURE);
-        let urls: Vec<(&str, &str)> = out.iter().map(|r| (r.url.as_str(), r.title.as_str())).collect();
+        let urls: Vec<(&str, &str)> = out
+            .iter()
+            .map(|r| (r.url.as_str(), r.title.as_str()))
+            .collect();
         // Второй блок с битым base64u-редиректом отброшен, внешний url потерял
         // hash-часть нет — оба результата простые.
         assert_eq!(urls, vec![("https://example.com/one", "Первый заголовок")]);

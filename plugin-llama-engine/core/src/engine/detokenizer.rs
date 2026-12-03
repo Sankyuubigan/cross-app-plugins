@@ -10,9 +10,7 @@
 /// и безопасно возвращает остаток строки.
 pub fn compute_stream_diff<'a>(current_text: &'a str, prev_text: &str) -> &'a str {
     // Быстрый путь (99% токенов): строка выросла и начала совпадает
-    if prev_text.len() <= current_text.len()
-        && current_text.starts_with(prev_text)
-    {
+    if prev_text.len() <= current_text.len() && current_text.starts_with(prev_text) {
         return &current_text[prev_text.len()..];
     }
 
@@ -70,30 +68,30 @@ mod tests {
     fn utf8_replacement_resolved_single() {
         // U+FFFD = 3 байта (EF BF BD), "С" = 2 байта (D0 A1)
         let prev = format!("Hello {}", '\u{FFFD}'); // "Hello �" = 9 байт
-        let curr = "Hello С";                       // "Hello С" = 8 байт
-        // prev.len() (9) > curr.len() (8) → fallback
+        let curr = "Hello С"; // "Hello С" = 8 байт
+                              // prev.len() (9) > curr.len() (8) → fallback
         assert_eq!(compute_stream_diff(&curr, &prev), "С");
     }
 
     #[test]
     fn utf8_replacement_resolved_multiple() {
         let prev = format!("{}{}", '\u{FFFD}', '\u{FFFD}'); // 6 байт
-        let curr = "Си";                                     // 4 байта
+        let curr = "Си"; // 4 байта
         assert_eq!(compute_stream_diff(&curr, &prev), "Си");
     }
 
     #[test]
     fn utf8_replacement_in_middle() {
         let prev = format!("A{}B", '\u{FFFD}'); // "A�B" = 5 байт
-        let curr = "АB";                         // "АB" = 3 байта (А = 2 байта)
-        // Расхождение на позиции 0: 'A' != 'А'
+        let curr = "АB"; // "АB" = 3 байта (А = 2 байта)
+                         // Расхождение на позиции 0: 'A' != 'А'
         assert_eq!(compute_stream_diff(&curr, &prev), "АB");
     }
 
     #[test]
     fn utf8_replacement_after_valid_text() {
         let prev = format!("Привет {}", '\u{FFFD}'); // "Привет �" = 13 байт
-        let curr = "Привет С";                       // "Привет С" = 12 байт
+        let curr = "Привет С"; // "Привет С" = 12 байт
         assert_eq!(compute_stream_diff(&curr, &prev), "С");
     }
 

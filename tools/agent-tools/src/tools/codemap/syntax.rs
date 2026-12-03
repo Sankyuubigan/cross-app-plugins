@@ -22,8 +22,8 @@ use oxc_parser::Parser;
 use rustpython_parser::Parse;
 
 use super::lang::Lang;
-use super::lookup::{LookupError, extension_of, resolve};
-use super::text::{Content, LineIndex, read_content};
+use super::lookup::{extension_of, resolve, LookupError};
+use super::text::{read_content, Content, LineIndex};
 use super::ts_lang::source_type_of;
 
 /// Синтаксический вердикт одного файла.
@@ -32,10 +32,7 @@ pub enum SyntaxStatus {
     /// Файл разбирается без синтаксических ошибок.
     Valid,
     /// Есть ошибка разбора: строка (1-based) и текст первой ошибки.
-    Invalid {
-        line: u32,
-        message: String,
-    },
+    Invalid { line: u32, message: String },
     /// Проверка неприменима (`.json`, `.toml`, markdown — структура без
     /// синтаксиса). Это не «файл сломан», это «мы не обязаны про него судить».
     Unsupported,
@@ -236,8 +233,14 @@ mod tests {
         // Не «ошибка» и не «валидно»: про формат без синтаксиса мы честно
         // ничего не судим. Markdown тоже: у заголовков нет ошибок разбора,
         // и «проверен» означал бы проверку, которой не было.
-        assert_eq!(inspect("note.md", "# Заголовок\n", Lang::Markdown), SyntaxStatus::Unsupported);
-        assert_eq!(inspect("data.json", "{}", Lang::Flat), SyntaxStatus::Unsupported);
+        assert_eq!(
+            inspect("note.md", "# Заголовок\n", Lang::Markdown),
+            SyntaxStatus::Unsupported
+        );
+        assert_eq!(
+            inspect("data.json", "{}", Lang::Flat),
+            SyntaxStatus::Unsupported
+        );
     }
 
     // --- inspect_file -----------------------------------------------------------

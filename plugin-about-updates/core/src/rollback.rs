@@ -102,7 +102,9 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(
-            names.iter().any(|n| n.starts_with("app_config_") && n.ends_with(".json")),
+            names
+                .iter()
+                .any(|n| n.starts_with("app_config_") && n.ends_with(".json")),
             "конфиг скопирован с меткой: {}",
             names.join(",")
         );

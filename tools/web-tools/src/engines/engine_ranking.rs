@@ -55,7 +55,9 @@ pub fn current_default_chain_with(stats_data: &Value) -> Vec<String> {
 /// Чистая функция фильтрации (используется и тестами — без сети):
 /// DEFAULT_ORDER как есть, минус мёртвые и охлаждённые движки.
 pub fn default_chain_from(stats_data: &Value) -> Vec<String> {
-    let Some(obj) = stats_data.as_object() else { return Vec::new() };
+    let Some(obj) = stats_data.as_object() else {
+        return Vec::new();
+    };
     let now = now_ms();
     let mut chain: Vec<String> = Vec::new();
     for name in super::DEFAULT_ORDER {
@@ -113,7 +115,10 @@ pub fn demote_cjk_engines(chain: Vec<String>, queries: &[String]) -> Vec<String>
 
 /// Движок на cooldown: категория последнего сбоя + свежесть lastFailTs.
 fn on_cooldown(s: &serde_json::Map<String, Value>, now: u64) -> bool {
-    let last_fail_reason = s.get("lastFailReason").and_then(Value::as_str).unwrap_or_default();
+    let last_fail_reason = s
+        .get("lastFailReason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let category = stats::categorize_reason(last_fail_reason);
     let window = match category {
         "rate-limit" => Some(RATE_LIMIT_COOLDOWN_MS),
@@ -138,7 +143,13 @@ mod tests {
     use serde_json::json;
 
     /// Фикстура: stats-объект вида search_stats.json (формы stats.rs).
-    fn entry(calls: u64, ok: u64, last_ok: Option<u64>, last_fail_ts: u64, last_fail_reason: &str) -> Value {
+    fn entry(
+        calls: u64,
+        ok: u64,
+        last_ok: Option<u64>,
+        last_fail_ts: u64,
+        last_fail_reason: &str,
+    ) -> Value {
         json!({
             "calls": calls, "ok": ok,
             "lastOkTs": last_ok, "lastFailTs": if last_fail_ts == 0 { Value::Null } else { json!(last_fail_ts) },
@@ -157,9 +168,15 @@ mod tests {
         let mut data = json!({});
         data["спутник"] = entry(10, 10, Some(9999), 0, "");
         let chain = default_chain_from(&data);
-        assert!(!chain.contains(&"спутник".to_string()), "чужое имя не входит");
+        assert!(
+            !chain.contains(&"спутник".to_string()),
+            "чужое имя не входит"
+        );
         // Все известные движки остаются, порядок — DEFAULT_ORDER.
-        let expected: Vec<String> = super::super::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
+        let expected: Vec<String> = super::super::DEFAULT_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(names(&chain), expected);
     }
 
@@ -170,7 +187,10 @@ mod tests {
             "duckduckgo": entry(65, 41, Some(5000), 0, ""),
         });
         let chain = default_chain_from(&data);
-        assert!(!chain.contains(&"startpage".to_string()), "0 OK при 12 вызовах — мёртв");
+        assert!(
+            !chain.contains(&"startpage".to_string()),
+            "0 OK при 12 вызовах — мёртв"
+        );
         assert_eq!(chain[0], "duckduckgo");
         // Реестр растёт (адресные движки добавлены): длина цепочки —
         // ALL позиций DEFAULT_ORDER минус 1 исключённый мёртвый startpage.
@@ -199,7 +219,10 @@ mod tests {
         });
         let chain = default_chain_from(&data);
         assert!(!chain.contains(&"sogou".to_string()), "sogou на cooldown");
-        assert_eq!(chain[0], "duckduckgo", "порядок — DEFAULT_ORDER без пересортировки");
+        assert_eq!(
+            chain[0], "duckduckgo",
+            "порядок — DEFAULT_ORDER без пересортировки"
+        );
     }
 
     #[test]
@@ -209,7 +232,10 @@ mod tests {
             "csdn": entry(1, 1, Some(4000), 0, ""),
         });
         let chain = default_chain_from(&data);
-        assert!(!chain.contains(&"brave".to_string()), "brave на cooldown 10 мин");
+        assert!(
+            !chain.contains(&"brave".to_string()),
+            "brave на cooldown 10 мин"
+        );
     }
 
     #[test]
@@ -219,9 +245,15 @@ mod tests {
             "brave": entry(23, 12, Some(3000), now_ms() - 11 * 60_000, "лимит запросов (rate limit)"),
         });
         let chain = default_chain_from(&data);
-        assert!(chain.contains(&"brave".to_string()), "cooldown истёк — brave вернулся");
+        assert!(
+            chain.contains(&"brave".to_string()),
+            "cooldown истёк — brave вернулся"
+        );
         // Порядок всё равно DEFAULT_ORDER: brave на своём 4-м месте.
-        let expected_pos = super::super::DEFAULT_ORDER.iter().position(|n| *n == "brave").unwrap();
+        let expected_pos = super::super::DEFAULT_ORDER
+            .iter()
+            .position(|n| *n == "brave")
+            .unwrap();
         assert_eq!(chain[expected_pos], "brave");
     }
 
@@ -236,15 +268,25 @@ mod tests {
             "csdn": entry(8, 7, Some(4000), 0, ""),         // 0.875
         });
         let chain = default_chain_from(&data);
-        let expected: Vec<String> = super::super::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
-        assert_eq!(names(&chain), expected, "порядок DEFAULT_ORDER независимо от success rate");
+        let expected: Vec<String> = super::super::DEFAULT_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            names(&chain),
+            expected,
+            "порядок DEFAULT_ORDER независимо от success rate"
+        );
     }
 
     #[test]
     fn empty_stats_means_default_order_verbatim() {
         // Пустая статистика: порядок ровно DEFAULT_ORDER.
         let empty = json!({});
-        let expected: Vec<String> = super::super::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
+        let expected: Vec<String> = super::super::DEFAULT_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(names(&default_chain_from(&empty)), expected);
     }
 
@@ -253,7 +295,10 @@ mod tests {
         // Формат файла повреждён (не объект) → current_default_chain
         // обязан вернуть DEFAULT_ORDER (fallback).
         let chain = current_default_chain_with(&json!([1, 2, 3]));
-        let expected: Vec<String> = super::super::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
+        let expected: Vec<String> = super::super::DEFAULT_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(chain, expected);
     }
 
@@ -269,22 +314,37 @@ mod tests {
 
     #[test]
     fn cjk_engines_demoted_to_tail_for_non_cjk_queries() {
-        let chain: Vec<String> = super::super::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
+        let chain: Vec<String> = super::super::DEFAULT_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let demoted = demote_cjk_engines(chain.clone(), &["tarot card dataset".to_string()]);
         // Хвост: sogou, juejin, csdn, baidu — в их относительном порядке
         // DEFAULT_ORDER (sogou стоит раньше juejin).
-        assert_eq!(&demoted[demoted.len() - 4..], &["sogou", "juejin", "csdn", "baidu"]);
+        assert_eq!(
+            &demoted[demoted.len() - 4..],
+            &["sogou", "juejin", "csdn", "baidu"]
+        );
         // Голова — западные в порядке DEFAULT_ORDER, DDG первым.
         assert_eq!(demoted[0], "duckduckgo");
         assert_eq!(demoted[1], "wiby");
         // Китайских в голове нет.
-        assert!(!demoted[..demoted.len() - 4].iter().any(|n| CJK_PLATFORM_ENGINES.contains(&n.as_str())));
+        assert!(!demoted[..demoted.len() - 4]
+            .iter()
+            .any(|n| CJK_PLATFORM_ENGINES.contains(&n.as_str())));
     }
 
     #[test]
     fn cjk_queries_keep_default_order_untouched() {
-        let chain: Vec<String> = super::super::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
+        let chain: Vec<String> = super::super::DEFAULT_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let demoted = demote_cjk_engines(chain.clone(), &["塔罗牌 json".to_string()]);
-        assert_eq!(names(&demoted), names(&chain), "CJK-запрос — порядок без изменений");
+        assert_eq!(
+            names(&demoted),
+            names(&chain),
+            "CJK-запрос — порядок без изменений"
+        );
     }
 }

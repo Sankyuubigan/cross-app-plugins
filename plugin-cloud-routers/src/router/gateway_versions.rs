@@ -154,7 +154,11 @@ pub fn list(root: &Path, file_name: &str) -> Vec<ArchivedVersion> {
         let text = match fs::read_to_string(&meta_path) {
             Ok(text) => text,
             Err(e) => {
-                log::warn!("архив версий: пропуск {} (нет meta.json: {})", dir.display(), e);
+                log::warn!(
+                    "архив версий: пропуск {} (нет meta.json: {})",
+                    dir.display(),
+                    e
+                );
                 continue;
             }
         };
@@ -410,13 +414,20 @@ mod tests {
 
         let err = resolve(&root, "aaaa1111", FILE).expect_err("рассинхрон обязан отказать");
         assert!(err.contains("другое содержимое"), "{err}");
-        assert!(resolve(&root, "", FILE).is_err(), "пустой content_id — отказ");
+        assert!(
+            resolve(&root, "", FILE).is_err(),
+            "пустой content_id — отказ"
+        );
     }
 
     #[test]
     fn safe_component_cannot_escape_root() {
         assert_eq!(safe_component("26.11.20+abcd"), "26.11.20+abcd");
-        assert_eq!(safe_component("../evil"), "_evil", "ведущие точки срезаются: нет выхода из корня");
+        assert_eq!(
+            safe_component("../evil"),
+            "_evil",
+            "ведущие точки срезаются: нет выхода из корня"
+        );
         assert_eq!(safe_component("a/b\\c:d"), "a_b_c_d");
         assert_eq!(safe_component(".."), "unknown");
         assert_eq!(safe_component(""), "unknown");

@@ -166,10 +166,7 @@ pub fn build(state: AppState) -> Router {
         // Традиционный путь без /v1 — часть клиентов (Aider, часть плагинов
         // IDE) ходит именно так.
         .route("/chat/completions", chat)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            drain_gate,
-        ));
+        .layer(middleware::from_fn_with_state(state.clone(), drain_gate));
 
     Router::new()
         .route("/health", get(health))
@@ -219,8 +216,16 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
-            models: vec![DiscoveredModel { id: "llama-3.3-70b-versatile".into(), ..Default::default() }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: vec![DiscoveredModel {
+                id: "llama-3.3-70b-versatile".into(),
+                ..Default::default()
+            }],
             // Фикстура — «юзер отметил всё пришедшее»: иначе allowlist пуст и
             // per-provider комбо честно не строится (v5, 11.11.2026).
             visible_models: vec!["llama-3.3-70b-versatile".into()],
@@ -232,12 +237,20 @@ mod tests {
 
     async fn get_json(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
         let r = app
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("req"))
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
             .await
             .expect("response");
         let status = r.status();
         let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
-        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
     }
 
     #[tokio::test]
@@ -309,9 +322,7 @@ mod tests {
                             // вычисляемые части шаблонов, а не имена классов;
                             // сюда идут только статические идентификаторы.
                             let mut cs = tok.chars();
-                            let first = cs.next().map(|c| {
-                                c.is_ascii_alphabetic() || c == '_'
-                            });
+                            let first = cs.next().map(|c| c.is_ascii_alphabetic() || c == '_');
                             if first != Some(true) {
                                 continue;
                             }
@@ -426,9 +437,7 @@ mod tests {
                     let start = i + 1;
                     let mut j = start;
                     while j < chars.len()
-                        && (chars[j].is_ascii_alphanumeric()
-                            || chars[j] == '_'
-                            || chars[j] == '-')
+                        && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-')
                     {
                         j += 1;
                     }
@@ -531,7 +540,12 @@ mod tests {
         let dir = tmp("dash");
         let app = build(AppState::new(&dir).expect("state"));
         let r = app
-            .oneshot(Request::builder().uri("/dashboard").body(Body::empty()).expect("req"))
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
             .await
             .expect("response");
         assert_eq!(r.status(), StatusCode::OK);
@@ -539,11 +553,20 @@ mod tests {
             r.headers().get(header::CONTENT_TYPE).expect("ct"),
             "text/html; charset=utf-8"
         );
-        assert_eq!(r.headers().get(header::CACHE_CONTROL).expect("cc"), "no-store");
+        assert_eq!(
+            r.headers().get(header::CACHE_CONTROL).expect("cc"),
+            "no-store"
+        );
         let body = to_bytes(r.into_body(), usize::MAX).await.expect("body");
         let html = String::from_utf8_lossy(&body);
-        assert!(html.contains("<!DOCTYPE html>"), "дашборд должен быть полноценной страницей");
-        assert!(html.contains("app.js"), "дашборд должен подключать свой скрипт");
+        assert!(
+            html.contains("<!DOCTYPE html>"),
+            "дашборд должен быть полноценной страницей"
+        );
+        assert!(
+            html.contains("app.js"),
+            "дашборд должен подключать свой скрипт"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -564,11 +587,20 @@ mod tests {
         ] {
             let r = app
                 .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("req"))
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
                 .await
                 .expect("response");
             assert_eq!(r.status(), StatusCode::OK, "{uri}");
-            assert_eq!(r.headers().get(header::CONTENT_TYPE).expect("ct"), ct, "{uri}");
+            assert_eq!(
+                r.headers().get(header::CONTENT_TYPE).expect("ct"),
+                ct,
+                "{uri}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -631,7 +663,9 @@ mod tests {
             "preflight должен проходить: {}",
             r.status()
         );
-        assert!(r.headers().contains_key(header::ACCESS_CONTROL_ALLOW_METHODS));
+        assert!(r
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_METHODS));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

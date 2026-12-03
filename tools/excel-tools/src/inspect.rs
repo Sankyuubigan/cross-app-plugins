@@ -11,11 +11,7 @@ pub fn structure(path: &std::path::Path) -> Result<Value, ExcelError> {
     check_editable(path)?;
     let book = umya_spreadsheet::reader::xlsx::read(path)
         .map_err(|e| ExcelError::Read(format!("{} — {}", path.display(), e)))?;
-    let sheets: Vec<Value> = book
-        .sheet_collection()
-        .iter()
-        .map(sheet_summary)
-        .collect();
+    let sheets: Vec<Value> = book.sheet_collection().iter().map(sheet_summary).collect();
     let total_cells: u64 = sheets
         .iter()
         .filter_map(|s| s.get("used_cells").and_then(|v| v.as_u64()))
@@ -31,11 +27,7 @@ pub fn structure(path: &std::path::Path) -> Result<Value, ExcelError> {
 
 fn sheet_summary(sheet: &umya_spreadsheet::structs::Worksheet) -> Value {
     let (max_col, max_row) = sheet.highest_column_and_row();
-    let merged: Vec<String> = sheet
-        .merge_cells()
-        .iter()
-        .map(|r| r.range())
-        .collect();
+    let merged: Vec<String> = sheet.merge_cells().iter().map(|r| r.range()).collect();
     let charts = sheet.chart_collection().len();
     let auto_filter = sheet
         .auto_filter()
@@ -188,11 +180,7 @@ mod tests {
 
     fn structure_of(book: &Workbook) -> Value {
         // Внутренний проход той же логики (без файла).
-        let sheets: Vec<Value> = book
-            .sheet_collection()
-            .iter()
-            .map(sheet_summary)
-            .collect();
+        let sheets: Vec<Value> = book.sheet_collection().iter().map(sheet_summary).collect();
         json!({
             "sheet_count": sheets.len(),
             "sheets": sheets,

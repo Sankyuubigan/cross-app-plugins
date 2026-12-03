@@ -6,6 +6,6 @@
 pub use ffmpeg_core::{installer, pipe, probe, runner};
 
 pub use ffmpeg_core::{
-    ensure_ffmpeg, ffmpeg_dir, ffmpeg_exe, ffprobe_exe, is_installed, tool_version,
-    DEFAULT_RUN_TIMEOUT, FFMPEG_DIR_NAME, FfmpegPipe, RunOutput, probe_json, run_tool,
+    ensure_ffmpeg, ffmpeg_dir, ffmpeg_exe, ffprobe_exe, is_installed, probe_json, run_tool,
+    tool_version, FfmpegPipe, RunOutput, DEFAULT_RUN_TIMEOUT, FFMPEG_DIR_NAME,
 };

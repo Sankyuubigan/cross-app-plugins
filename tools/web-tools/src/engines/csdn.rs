@@ -11,7 +11,10 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
     );
     let opts = http::RequestOpts {
         headers: vec![
-            ("User-Agent".into(), "Apifox/1.0.0 (https://apifox.com)".into()),
+            (
+                "User-Agent".into(),
+                "Apifox/1.0.0 (https://apifox.com)".into(),
+            ),
             ("Host".into(), "so.csdn.net".into()),
             ("Accept".into(), "application/json".into()),
         ],
@@ -26,7 +29,12 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
         serde_json::from_str(&res.text).map_err(|_| "невалидный JSON".to_string())?;
 
     let mut out = Vec::new();
-    for r in json.get("result_vos").and_then(|d| d.as_array()).into_iter().flatten() {
+    for r in json
+        .get("result_vos")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+    {
         let title = http::strip_tags(&str_field(r, "title"));
         let url2 = crate::engines::clean_tracking_url(
             &http::normalize_http_url(&str_field(r, "url_location"), Some("https://so.csdn.net/"))
@@ -41,7 +49,11 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
             snippet: clip_chars(&http::strip_tags(&str_field(r, "digest")), 400),
             source: {
                 let nick = str_field(r, "nickname");
-                if nick.is_empty() { "csdn.net".into() } else { nick }
+                if nick.is_empty() {
+                    "csdn.net".into()
+                } else {
+                    nick
+                }
             },
         });
     }
@@ -49,7 +61,10 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
 }
 
 fn str_field(v: &serde_json::Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -57,21 +72,37 @@ mod tests {
     use super::*;
 
     fn parse_json(text: &str) -> Result<Vec<SearchResult>, String> {
-        let json: serde_json::Value = serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
+        let json: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
         let mut out = Vec::new();
-        for r in json.get("result_vos").and_then(|d| d.as_array()).into_iter().flatten() {
+        for r in json
+            .get("result_vos")
+            .and_then(|d| d.as_array())
+            .into_iter()
+            .flatten()
+        {
             let title = http::strip_tags(&str_field(r, "title"));
             let url2 = crate::engines::clean_tracking_url(
-                &http::normalize_http_url(&str_field(r, "url_location"), Some("https://so.csdn.net/")).unwrap_or_default(),
+                &http::normalize_http_url(
+                    &str_field(r, "url_location"),
+                    Some("https://so.csdn.net/"),
+                )
+                .unwrap_or_default(),
             );
-            if title.is_empty() || url2.is_empty() { continue; }
+            if title.is_empty() || url2.is_empty() {
+                continue;
+            }
             out.push(SearchResult {
                 title: clip_chars(&title, 200),
                 url: url2,
                 snippet: clip_chars(&http::strip_tags(&str_field(r, "digest")), 400),
                 source: {
                     let nick = str_field(r, "nickname");
-                    if nick.is_empty() { "csdn.net".into() } else { nick }
+                    if nick.is_empty() {
+                        "csdn.net".into()
+                    } else {
+                        nick
+                    }
                 },
             });
         }

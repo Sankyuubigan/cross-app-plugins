@@ -51,8 +51,8 @@ pub fn verify_installer_file(path: &Path, signature: &str, pubkey: &str) -> Resu
     let pk_text = unwrap_base64_layer(pubkey)?;
     let signature =
         Signature::decode(&sig_text).map_err(|e| format!("подпись не разобрана: {}", e))?;
-    let public_key = PublicKey::decode(&pk_text)
-        .map_err(|e| format!("публичный ключ не разобран: {}", e))?;
+    let public_key =
+        PublicKey::decode(&pk_text).map_err(|e| format!("публичный ключ не разобран: {}", e))?;
 
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("установщик {} не открыт: {}", path.display(), e))?;
@@ -111,7 +111,10 @@ mod tests {
             TEST_SIG_PLAIN.trim()
         );
         let wrapped = base64::engine::general_purpose::STANDARD.encode(TEST_SIG_PLAIN);
-        assert_eq!(unwrap_base64_layer(&wrapped).unwrap(), TEST_SIG_PLAIN.trim());
+        assert_eq!(
+            unwrap_base64_layer(&wrapped).unwrap(),
+            TEST_SIG_PLAIN.trim()
+        );
         assert!(unwrap_base64_layer("не base64 и не minisign !!!").is_err());
     }
 
@@ -119,8 +122,7 @@ mod tests {
     #[test]
     fn verifies_streaming_from_file() {
         let path = temp_file(b"test");
-        verify_installer_file(&path, TEST_SIG_PLAIN, TEST_PUBKEY_TEXT)
-            .expect("подпись верна");
+        verify_installer_file(&path, TEST_SIG_PLAIN, TEST_PUBKEY_TEXT).expect("подпись верна");
 
         let bad = temp_file(b"Test");
         assert!(verify_installer_file(&bad, TEST_SIG_PLAIN, TEST_PUBKEY_TEXT).is_err());

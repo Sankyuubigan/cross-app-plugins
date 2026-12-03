@@ -8,9 +8,9 @@ use super::{http_status_error, SearchResult, UA_136};
 
 /// Порт `sogouExpandUrl`: у ссылки может лежать целевой URL в url/u/link.
 fn sogou_expand_url(href: &str) -> String {
-    let Ok(u) = url::Url::parse(href).or_else(|_| {
-        url::Url::parse("https://www.sogou.com/").and_then(|base| base.join(href))
-    }) else {
+    let Ok(u) = url::Url::parse(href)
+        .or_else(|_| url::Url::parse("https://www.sogou.com/").and_then(|base| base.join(href)))
+    else {
         return String::new();
     };
     for key in ["url", "u", "link"] {
@@ -63,9 +63,11 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
         return Err("заблокирован (челлендж)".to_string());
     }
 
-    let a_re = Regex::new(r#"(?i)<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).expect("константная регулярка");
-    let desc_re = Regex::new(r#"(?i)class="[^"]*(?:str_info|ft|text-layout|fz-mid)[^"]*"[^>]*>([\s\S]*?)<"#)
+    let a_re = Regex::new(r#"(?i)<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#)
         .expect("константная регулярка");
+    let desc_re =
+        Regex::new(r#"(?i)class="[^"]*(?:str_info|ft|text-layout|fz-mid)[^"]*"[^>]*>([\s\S]*?)<"#)
+            .expect("константная регулярка");
     let desc_p_re = Regex::new(r"(?i)<p[^>]*>([\s\S]*?)</p>").expect("константная регулярка");
     let cite_re = Regex::new(r#"(?i)class="[^"]*(?:citeurl|g|url)[^"]*"[^>]*>([\s\S]*?)<"#)
         .expect("константная регулярка");
@@ -74,7 +76,9 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
     // Два контейнера результатов: vrwrap и rb (как в TS, порядок сохранён).
     for cls in ["vrwrap", "rb"] {
         for block in http::parse_blocks_by_class(&res.text, cls) {
-            let Some(a) = a_re.captures(&block) else { continue };
+            let Some(a) = a_re.captures(&block) else {
+                continue;
+            };
             let url = sogou_expand_url(&a[1]);
             let title = http::strip_tags(&a[2]);
             if url.is_empty() || title.is_empty() {
@@ -128,24 +132,38 @@ mod tests {
 
     fn parse_fixture(html: &str) -> Vec<SearchResult> {
         let a_re = Regex::new(r#"(?i)<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).unwrap();
-        let desc_re = Regex::new(r#"(?i)class="[^"]*(?:str_info|ft|text-layout|fz-mid)[^"]*"[^>]*>([\s\S]*?)<"#).unwrap();
+        let desc_re = Regex::new(
+            r#"(?i)class="[^"]*(?:str_info|ft|text-layout|fz-mid)[^"]*"[^>]*>([\s\S]*?)<"#,
+        )
+        .unwrap();
         let desc_p_re = Regex::new(r"(?i)<p[^>]*>([\s\S]*?)</p>").unwrap();
-        let cite_re = Regex::new(r#"(?i)class="[^"]*(?:citeurl|g|url)[^"]*"[^>]*>([\s\S]*?)<"#).unwrap();
+        let cite_re =
+            Regex::new(r#"(?i)class="[^"]*(?:citeurl|g|url)[^"]*"[^>]*>([\s\S]*?)<"#).unwrap();
         let mut out = Vec::new();
         for cls in ["vrwrap", "rb"] {
             for block in http::parse_blocks_by_class(html, cls) {
-                let Some(a) = a_re.captures(&block) else { continue };
+                let Some(a) = a_re.captures(&block) else {
+                    continue;
+                };
                 let url = sogou_expand_url(&a[1]);
                 let title = http::strip_tags(&a[2]);
-                if url.is_empty() || title.is_empty() { continue; }
-                let snippet = desc_re.captures(&block).map(|c| http::strip_tags(&c[1]))
+                if url.is_empty() || title.is_empty() {
+                    continue;
+                }
+                let snippet = desc_re
+                    .captures(&block)
+                    .map(|c| http::strip_tags(&c[1]))
                     .or_else(|| desc_p_re.captures(&block).map(|c| http::strip_tags(&c[1])))
-                    .map(|s| clip_chars(&s, 400)).unwrap_or_default();
+                    .map(|s| clip_chars(&s, 400))
+                    .unwrap_or_default();
                 out.push(SearchResult {
                     title: clip_chars(&title, 200),
                     url,
                     snippet,
-                    source: cite_re.captures(&block).map(|c| clip_chars(&http::strip_tags(&c[1]), 80)).unwrap_or_default(),
+                    source: cite_re
+                        .captures(&block)
+                        .map(|c| clip_chars(&http::strip_tags(&c[1]), 80))
+                        .unwrap_or_default(),
                 });
             }
         }

@@ -91,7 +91,11 @@ mod tests {
 
     #[test]
     fn usage_share_survives_zero_cpus() {
-        assert_eq!(usage_share(50.0, 0), 50.0, "делить на 0 нельзя — 0 ядер = сырой usage");
+        assert_eq!(
+            usage_share(50.0, 0),
+            50.0,
+            "делить на 0 нельзя — 0 ядер = сырой usage"
+        );
         assert_eq!(usage_share(200.0, 4), 50.0, "200% на 4 ядрах = 50% машины");
     }
 
@@ -106,10 +110,22 @@ mod tests {
         // категориях и каждый ряд называет процесс и PID.
         let sys = sysinfo::System::new_all();
         let section = processes_section(&sys);
-        assert!(section.body.contains("Лидеры по ЦП"), "нет заголовка ЦП:\n{}", section.body);
-        assert!(section.body.contains("Лидеры по ОЗУ"), "нет заголовка ОЗУ:\n{}", section.body);
+        assert!(
+            section.body.contains("Лидеры по ЦП"),
+            "нет заголовка ЦП:\n{}",
+            section.body
+        );
+        assert!(
+            section.body.contains("Лидеры по ОЗУ"),
+            "нет заголовка ОЗУ:\n{}",
+            section.body
+        );
         // Хотя бы одна строка с PID (при реальной системе процессы есть всегда).
-        assert!(section.body.contains("(PID "), "нет ни одного процесса:\n{}", section.body);
+        assert!(
+            section.body.contains("(PID "),
+            "нет ни одного процесса:\n{}",
+            section.body
+        );
         assert!(
             section.body.len() < 4_096,
             "секция обязана быть компактной ({} байт)",

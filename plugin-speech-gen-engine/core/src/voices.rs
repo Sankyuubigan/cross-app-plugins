@@ -251,7 +251,10 @@ pub fn add_voice(
         serde_json::to_string_pretty(&manifest).unwrap_or_default(),
     );
 
-    crate::log::app_log(&format!("[voices] голос «{name}» сохранён ({})", folder.display()));
+    crate::log::app_log(&format!(
+        "[voices] голос «{name}» сохранён ({})",
+        folder.display()
+    ));
     Ok(VoiceInfo {
         id,
         name: name.to_string(),
@@ -459,10 +462,18 @@ mod tests {
             f.write_all(b"RIFF....WAVE").unwrap();
         }
         let res = resolve_voice_for_server(&models.to_string_lossy(), &outside.to_string_lossy());
-        assert!(res.is_ok(), "resolve не должен падать на существующем файле");
+        assert!(
+            res.is_ok(),
+            "resolve не должен падать на существующем файле"
+        );
         let vr = voices_root(&models.to_string_lossy());
-        let entries: Vec<_> = std::fs::read_dir(&vr).map(|r| r.flatten().collect()).unwrap_or_default();
-        assert!(entries.is_empty(), "resolve_voice_for_server не должен копировать файлы в хранилище");
+        let entries: Vec<_> = std::fs::read_dir(&vr)
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            entries.is_empty(),
+            "resolve_voice_for_server не должен копировать файлы в хранилище"
+        );
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&models);
     }

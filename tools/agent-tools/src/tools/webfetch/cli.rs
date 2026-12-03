@@ -91,17 +91,22 @@ pub(crate) fn run_to_exit(args: &[String]) -> Exit {
         headers: Vec::new(),
         body: None,
         timeout_ms: Some(opts.timeout_ms),
-        max_bytes: Some(opts.max_chars.saturating_mul(4).clamp(64 * 1024, 8 * 1024 * 1024)),
+        max_bytes: Some(
+            opts.max_chars
+                .saturating_mul(4)
+                .clamp(64 * 1024, 8 * 1024 * 1024),
+        ),
         max_redirects: Some(5),
         user_agent: None,
     };
-    let response = match web_tools::runtime().block_on(web_tools::http::request(&opts.url, &request_opts)) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("{}", err.message);
-            return Exit::Network;
-        }
-    };
+    let response =
+        match web_tools::runtime().block_on(web_tools::http::request(&opts.url, &request_opts)) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("{}", err.message);
+                return Exit::Network;
+            }
+        };
     if !(200..300).contains(&response.status) {
         eprintln!("HTTP {}: {}", response.status, opts.url);
         return Exit::Network;

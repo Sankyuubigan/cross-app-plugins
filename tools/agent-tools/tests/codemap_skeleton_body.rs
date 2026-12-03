@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 
 /// Каталог фикстур.
 fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test").join("fixtures")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test")
+        .join("fixtures")
 }
 
 /// Запустить бинарь в каталоге фикстур.
@@ -43,7 +45,9 @@ fn mcp_call(request: &str) -> serde_json::Value {
         .expect("запустить MCP-режим");
     {
         let stdin = child.stdin.as_mut().expect("stdin открыт");
-        stdin.write_all(request.as_bytes()).expect("записать запрос");
+        stdin
+            .write_all(request.as_bytes())
+            .expect("записать запрос");
         stdin.write_all(b"\n").expect("перевод строки");
     }
     drop(child.stdin.take());
@@ -94,7 +98,10 @@ fn ts_skeleton_lists_imports_and_signatures_with_true_lines() {
 fn python_skeleton_lists_imports_and_signatures_with_true_lines() {
     let (code, stdout, stderr) = run(&["codemap", "skeleton", "sample.py"]);
     assert_eq!(code, Some(0), "stderr: {stderr}");
-    assert!(stdout.contains("from os import path"), "импорт виден: {stdout}");
+    assert!(
+        stdout.contains("from os import path"),
+        "импорт виден: {stdout}"
+    );
     assert!(
         stdout.contains("    4 | def greet(name):"),
         "функция на четвёртой строке: {stdout}"
@@ -125,7 +132,10 @@ fn rust_body_returns_the_exact_function_body() {
 fn python_body_returns_the_exact_function_body() {
     let (code, stdout, stderr) = run(&["codemap", "body", "sample.py", "greet"]);
     assert_eq!(code, Some(0), "stderr: {stderr}");
-    assert!(stdout.contains("def greet(name):"), "объявление на месте: {stdout}");
+    assert!(
+        stdout.contains("def greet(name):"),
+        "объявление на месте: {stdout}"
+    );
     assert!(
         stdout.contains("return f\"hi {name}\""),
         "тело функции на месте: {stdout}"
@@ -135,7 +145,11 @@ fn python_body_returns_the_exact_function_body() {
 #[test]
 fn missing_symbol_is_an_input_error_with_code_two() {
     let (code, stdout, stderr) = run(&["codemap", "body", "sample.rs", "нет_такого"]);
-    assert_eq!(code, Some(2), "ненайденный символ — ошибка запроса: {stderr}");
+    assert_eq!(
+        code,
+        Some(2),
+        "ненайденный символ — ошибка запроса: {stderr}"
+    );
     assert!(
         stdout.is_empty(),
         "пустой успех вместо ошибки недопустим: {stdout}"
@@ -149,7 +163,11 @@ fn missing_symbol_is_an_input_error_with_code_two() {
 #[test]
 fn missing_file_is_an_input_error_with_code_two() {
     let (code, stdout, stderr) = run(&["codemap", "skeleton", "нет-такого.rs"]);
-    assert_eq!(code, Some(2), "отсутствующий файл — ошибка запроса: {stderr}");
+    assert_eq!(
+        code,
+        Some(2),
+        "отсутствующий файл — ошибка запроса: {stderr}"
+    );
     assert!(stdout.is_empty(), "пустой успех недопустим: {stdout}");
 }
 
@@ -160,7 +178,9 @@ fn mcp_skeleton_and_body_answer_the_same_way_as_the_cli() {
     let skeleton = mcp_call(
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"codemap_get_skeleton","arguments":{"file":"sample.rs"}}}"#,
     );
-    let text = skeleton["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let text = skeleton["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
     assert!(
         text.contains("pub struct Service {"),
         "MCP-скилет совпадает с CLI: {text}"
@@ -169,7 +189,9 @@ fn mcp_skeleton_and_body_answer_the_same_way_as_the_cli() {
     let body = mcp_call(
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codemap_get_body","arguments":{"file":"sample.rs","symbol":"entry"}}}"#,
     );
-    let text = body["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
     assert!(
         text.contains("Service { field: 0 }.run(1)"),
         "MCP-тело совпадает с CLI: {text}"
@@ -182,18 +204,25 @@ fn mcp_missing_symbol_is_an_error_not_an_empty_success() {
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"codemap_get_body","arguments":{"file":"sample.rs","symbol":"нет_такого"}}}"#,
     );
     assert_eq!(answer["result"]["isError"], serde_json::json!(true));
-    let text = answer["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
     assert!(text.contains("не найден"), "причина названа: {text}");
 }
 
 #[test]
 fn mcp_tool_list_exposes_the_new_tools() {
     let answer = mcp_call(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
-    let tools = answer["result"]["tools"].as_array().expect("tools — массив");
+    let tools = answer["result"]["tools"]
+        .as_array()
+        .expect("tools — массив");
     let names: Vec<String> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap_or_default().to_string())
         .collect();
-    assert!(names.contains(&"codemap_get_skeleton".to_string()), "{names:?}");
+    assert!(
+        names.contains(&"codemap_get_skeleton".to_string()),
+        "{names:?}"
+    );
     assert!(names.contains(&"codemap_get_body".to_string()), "{names:?}");
 }

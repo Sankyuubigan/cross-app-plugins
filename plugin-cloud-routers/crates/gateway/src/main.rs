@@ -57,7 +57,9 @@ fn parse_args() -> Result<Args, String> {
                 data_dir = Some(PathBuf::from(v));
             }
             "--port" => {
-                let v = args.next().ok_or_else(|| "--port требует значения".to_string())?;
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--port требует значения".to_string())?;
                 port_override = Some(
                     v.parse::<u16>()
                         .map_err(|_| format!("--port «{}» не число", v))?,
@@ -285,7 +287,10 @@ mod tests {
     fn port_override_is_optional() {
         // Штатный вызов от плагина может не передавать порт: тогда берётся
         // значение из конфига, и это единственный источник правды.
-        let args = Args { data_dir: PathBuf::from("/tmp/cr"), port_override: None };
+        let args = Args {
+            data_dir: PathBuf::from("/tmp/cr"),
+            port_override: None,
+        };
         assert_eq!(args.port_override, None);
     }
 
@@ -295,7 +300,10 @@ mod tests {
         // в конфиге записан другой.
         let mut config = cloud_routers_core::GatewayConfig::default();
         config.port = 20131;
-        let args = Args { data_dir: PathBuf::from("/tmp/cr"), port_override: Some(20999) };
+        let args = Args {
+            data_dir: PathBuf::from("/tmp/cr"),
+            port_override: Some(20999),
+        };
         if let Some(p) = args.port_override {
             config.port = p;
         }

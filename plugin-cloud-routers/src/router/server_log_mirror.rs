@@ -177,7 +177,9 @@ mod tests {
             Some(log::Level::Warn)
         );
         assert_eq!(
-            classify_line("[18:02:13] ⚠️ [FALLBACK] ⇄ ACC:vbvbbvbv UNAVAILABLE (502) → NEXT ACCOUNT"),
+            classify_line(
+                "[18:02:13] ⚠️ [FALLBACK] ⇄ ACC:vbvbbvbv UNAVAILABLE (502) → NEXT ACCOUNT"
+            ),
             Some(log::Level::Warn)
         );
         assert_eq!(
@@ -192,8 +194,14 @@ mod tests {
             classify_line("[18:02:13] ℹ️ [COMBO] Trying model 2/3: gemini/gemini-3.7-flash"),
             Some(log::Level::Info)
         );
-        assert_eq!(classify_line("[modelCatalog] 5513 models, 25 providers, 309.3KB"), None);
-        assert_eq!(classify_line("[18:00:27] ℹ️ [CHAT] Combo \"google-high-tier\" with 3 models"), None);
+        assert_eq!(
+            classify_line("[modelCatalog] 5513 models, 25 providers, 309.3KB"),
+            None
+        );
+        assert_eq!(
+            classify_line("[18:00:27] ℹ️ [CHAT] Combo \"google-high-tier\" with 3 models"),
+            None
+        );
     }
 
     /// Полные строки зеркалятся, неполный хвост ждёт следующего тика
@@ -203,14 +211,20 @@ mod tests {
         let chunk = b"first line\nsecond line\npartial tail without newli";
         let (pos, lines) = tail_plan(100, chunk);
         assert_eq!(pos, 100 + b"first line\nsecond line\n".len() as u64);
-        assert_eq!(lines, vec!["first line".to_string(), "second line".to_string()]);
+        assert_eq!(
+            lines,
+            vec!["first line".to_string(), "second line".to_string()]
+        );
 
         // Файл дописан: чтение с позиции вернёт непоглощённый хвост + прирост.
         let mut combined = chunk[(pos - 100) as usize..].to_vec();
         combined.extend_from_slice(b"ne and more\n");
         let (pos2, lines2) = tail_plan(pos, &combined);
         assert_eq!(pos2, pos + combined.len() as u64);
-        assert_eq!(lines2, vec!["partial tail without newline and more".to_string()]);
+        assert_eq!(
+            lines2,
+            vec!["partial tail without newline and more".to_string()]
+        );
     }
 
     /// Прирост без перевода строки и пустой прирост — позиция не двигается.

@@ -47,7 +47,10 @@ fn engine_dir(app: &AppHandle) -> PathBuf {
         }
     }
     let exe_dir = match std::env::current_exe() {
-        Ok(p) => p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
+        Ok(p) => p
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
         Err(_) => app
             .path()
             .executable_dir()
@@ -85,7 +88,10 @@ fn ensure_migrated(app: &AppHandle) {
     }
     let moved = llamacpp_installer::migrate_sources_layout(&dir);
     if moved > 0 {
-        log::info!("Миграция движка: плоский формат → source-level ({} вариантов)", moved);
+        log::info!(
+            "Миграция движка: плоский формат → source-level ({} вариантов)",
+            moved
+        );
     }
 }
 
@@ -113,10 +119,14 @@ pub async fn set_engine_source(app: AppHandle, source: String) -> Result<EngineS
         // через install_llamacpp (юзер жмёт «Установить» в UI).
         log::info!(
             "Источник «{}» выбран; вариант «{}» ещё не установлен.",
-            source, variant
+            source,
+            variant
         );
     } else {
-        log::info!("⚙️ Источник движка: {} (уже установлен — переключение мгновенное).", source);
+        log::info!(
+            "⚙️ Источник движка: {} (уже установлен — переключение мгновенное).",
+            source
+        );
     }
     Ok(get_engine_status_blocking(app))
 }
@@ -379,11 +389,8 @@ pub async fn auto_download_default_model(app: AppHandle, save_path: String) -> R
     std::fs::create_dir_all(parent_dir)
         .map_err(|e| format!("Не удалось создать директорию: {}", e))?;
 
-    engine::downloader::download_model(
-        default_entry.download_url.clone(),
-        save_path.clone(),
-    )
-    .await?;
+    engine::downloader::download_model(default_entry.download_url.clone(), save_path.clone())
+        .await?;
 
     let mut mmproj_saved: Option<String> = None;
     if let Some(mmp_url) = &default_entry.mmproj_url {
@@ -513,8 +520,7 @@ pub fn add_model(
     path: String,
     flags: Option<engine::ModelMeta>,
 ) -> Result<AddModelOutcome, String> {
-    let meta = std::fs::metadata(&path)
-        .map_err(|e| format!("Файл модели не найден: {}", e))?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Файл модели не найден: {}", e))?;
     if meta.len() < 1024 * 1024 {
         return Err(format!(
             "Файл слишком маленький ({} байт) — это не GGUF-модель",
@@ -673,7 +679,9 @@ pub fn get_model_capabilities(app: AppHandle, model_path: String) -> ModelCapabi
 /// Возвращает актуальные возможности (vision/audio/uncen) для ВСЕХ
 /// установленных моделей из каталога и наличия mmproj.
 #[tauri::command]
-pub fn get_all_capabilities(app: AppHandle) -> std::collections::HashMap<String, ModelCapabilities> {
+pub fn get_all_capabilities(
+    app: AppHandle,
+) -> std::collections::HashMap<String, ModelCapabilities> {
     use std::collections::HashMap;
     let catalog = engine::load_catalog(&app);
     let cfg = engine::load_config(&app);
@@ -744,11 +752,8 @@ pub fn estimate_prompt_memory(
     const CTX_RESERVE: u32 = 128;
     let effective_ctx = (prompt_tokens + max_gen + CTX_RESERVE).min(context_size);
     let spec = crate::engine::vram_estimate::current_kv_spec(kv_quant_keys, kv_quant_values);
-    let est = crate::engine::vram_estimate::estimate_vram_with_spec(
-        &model_path,
-        effective_ctx,
-        &spec,
-    );
+    let est =
+        crate::engine::vram_estimate::estimate_vram_with_spec(&model_path, effective_ctx, &spec);
     let (used_mb, total_mb) = match nvml_wrapper::Nvml::init() {
         Ok(nvml) => match nvml.device_by_index(0).and_then(|d| d.memory_info()) {
             Ok(mem) => (

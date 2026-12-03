@@ -6,12 +6,12 @@
 #![windows_subsystem = "windows"]
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
 use gpui_kit::{
-    App, AppContext as _, Context, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Window, application, div, init, open_window, px,
+    application, div, init, open_window, px, App, AppContext as _, Context, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window,
 };
-use my_gpui_kit::{LegacyWebViewHost, setup_theme, ThemeMode};
+use my_gpui_kit::{setup_theme, LegacyWebViewHost, ThemeMode};
 
 struct WebviewDemo {
     host: LegacyWebViewHost,
@@ -21,9 +21,12 @@ struct WebviewDemo {
 impl WebviewDemo {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         setup_theme(ThemeMode::Dark, cx);
-        let host = LegacyWebViewHost::build("https://example.com", window, cx)
-            .expect("webview не создан");
-        Self { host, modal_open: false }
+        let host =
+            LegacyWebViewHost::build("https://example.com", window, cx).expect("webview не создан");
+        Self {
+            host,
+            modal_open: false,
+        }
     }
 }
 
@@ -34,22 +37,24 @@ impl Render for WebviewDemo {
             .size_full()
             .child(
                 h_flex().gap_2().p_2().child(
-                    Button::new("open_modal").label(if self.modal_open {
-                        "Закрыть модалку (show)"
-                    } else {
-                        "Открыть модалку (hide)"
-                    }).on_click(cx.listener(|this: &mut Self, _, _, cx| {
-                        if this.modal_open {
-                            this.host.show(cx);
-                            this.modal_open = false;
+                    Button::new("open_modal")
+                        .label(if self.modal_open {
+                            "Закрыть модалку (show)"
                         } else {
-                            // Airspace Rule: нативный HWND рисуется ПОВЕРХ GPUI —
-                            // модалку открываем только со спрятанным webview.
-                            this.host.hide(cx);
-                            this.modal_open = true;
-                        }
-                        cx.notify();
-                    })),
+                            "Открыть модалку (hide)"
+                        })
+                        .on_click(cx.listener(|this: &mut Self, _, _, cx| {
+                            if this.modal_open {
+                                this.host.show(cx);
+                                this.modal_open = false;
+                            } else {
+                                // Airspace Rule: нативный HWND рисуется ПОВЕРХ GPUI —
+                                // модалку открываем только со спрятанным webview.
+                                this.host.hide(cx);
+                                this.modal_open = true;
+                            }
+                            cx.notify();
+                        })),
                 ),
             )
             .child(div().flex().flex_1().child(self.host.webview.clone()));

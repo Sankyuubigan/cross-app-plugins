@@ -13,12 +13,7 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
         http::js_encode_uri_component(query),
         std::cmp::min(limit, 20),
     );
-    let json = fetch_json(
-        &url,
-        &[("Accept", "application/json")],
-        6000,
-    )
-    .await?;
+    let json = fetch_json(&url, &[("Accept", "application/json")], 6000).await?;
 
     let mut out = Vec::new();
     for crate_obj in json
@@ -27,11 +22,17 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
         .into_iter()
         .flatten()
     {
-        let Some(id) = str_of(crate_obj.get("id")).filter(|i| !i.is_empty()) else { continue };
-        let title = clip_chars(&str_of(crate_obj.get("name")).unwrap_or_else(|| id.clone()), 80);
+        let Some(id) = str_of(crate_obj.get("id")).filter(|i| !i.is_empty()) else {
+            continue;
+        };
+        let title = clip_chars(
+            &str_of(crate_obj.get("name")).unwrap_or_else(|| id.clone()),
+            80,
+        );
         let url = format!("https://crates.io/crates/{id}");
         // Честные метаданные: описание; при его отсутствии — репозиторий.
-        let mut snippet = http::strip_tags(&str_of(crate_obj.get("description")).unwrap_or_default());
+        let mut snippet =
+            http::strip_tags(&str_of(crate_obj.get("description")).unwrap_or_default());
         if snippet.is_empty() {
             snippet = str_of(crate_obj.get("repository")).unwrap_or_default();
         }
@@ -58,15 +59,45 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "невалидный JSON".to_string())?;
         let mut out = Vec::new();
-        for crate_obj in json.get("crates").and_then(|v| v.as_array()).into_iter().flatten() {
-            let Some(id) = crate_obj.get("id").and_then(|v| v.as_str()).map(str::to_string).filter(|i| !i.is_empty()) else { continue };
-            let title = crate_obj.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
-            let mut snippet = crate_obj.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        for crate_obj in json
+            .get("crates")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = crate_obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|i| !i.is_empty())
+            else {
+                continue;
+            };
+            let title = crate_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let mut snippet = crate_obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if snippet.is_empty() {
-                snippet = crate_obj.get("repository").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                snippet = crate_obj
+                    .get("repository")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
             }
-            if let Some(ver) = crate_obj.get("default_version").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
-                if !snippet.is_empty() { snippet.push_str(" — версия "); }
+            if let Some(ver) = crate_obj
+                .get("default_version")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                if !snippet.is_empty() {
+                    snippet.push_str(" — версия ");
+                }
                 snippet.push_str(ver);
             }
             out.push(SearchResult {

@@ -48,7 +48,11 @@ pub fn cpu_section(sys: &System) -> Section {
     let mut lines = Vec::new();
     if let Some(cpu) = cpus.first() {
         let brand = cpu.brand().trim();
-        let brand_out = if brand.is_empty() { "<не определена>" } else { brand };
+        let brand_out = if brand.is_empty() {
+            "<не определена>"
+        } else {
+            brand
+        };
         lines.push(format!(
             "Модель: {brand_out} | лог. ядер: {} | частота: {} МГц",
             cpus.len(),
@@ -59,7 +63,8 @@ pub fn cpu_section(sys: &System) -> Section {
                 lines.push(
                     "[ЗАМЕТКА] Процессор Intel 13/14 поколения: серия известна нестабильностью \
                      (Vmin Shift) на деградировавших экземплярах под пиковыми нагрузками. \
-                     Мероприятия: свежий BIOS/микрокод, дефолтные профили питания и ОЗУ.".to_string(),
+                     Мероприятия: свежий BIOS/микрокод, дефолтные профили питания и ОЗУ."
+                        .to_string(),
                 );
             }
         }
@@ -100,7 +105,9 @@ pub fn memory_section(sys: &System) -> Section {
         Ok(config_lines) => lines.extend(config_lines),
         Err(reason) => {
             // Отказ чтения реестра не глотается: причина видна в отчёте.
-            lines.push(format!("Конфигурация подкачки (реестр): не удалось: {reason}"));
+            lines.push(format!(
+                "Конфигурация подкачки (реестр): не удалось: {reason}"
+            ));
         }
     }
 
@@ -125,7 +132,7 @@ fn read_paging_files_config() -> Result<Vec<String>, String> {
 
     if entries.is_empty() {
         return Ok(vec![
-            "[!] Конфигурация подкачки: PagingFiles ПУСТ — отключён вручную.".to_string()
+            "[!] Конфигурация подкачки: PagingFiles ПУСТ — отключён вручную.".to_string(),
         ]);
     }
     Ok(entries
@@ -191,9 +198,21 @@ mod tests {
         // обязательные строки обязаны присутствовать при любой машине.
         let sys = System::new_all();
         let section = memory_section(&sys);
-        assert!(section.body.contains("ОЗУ всего"), "нет ОЗУ:\n{}", section.body);
-        assert!(section.body.contains("Своп"), "нет свопа:\n{}", section.body);
-        assert!(section.body.contains("Процессов запущено"), "нет числа процессов:\n{}", section.body);
+        assert!(
+            section.body.contains("ОЗУ всего"),
+            "нет ОЗУ:\n{}",
+            section.body
+        );
+        assert!(
+            section.body.contains("Своп"),
+            "нет свопа:\n{}",
+            section.body
+        );
+        assert!(
+            section.body.contains("Процессов запущено"),
+            "нет числа процессов:\n{}",
+            section.body
+        );
     }
 
     #[test]
@@ -202,7 +221,8 @@ mod tests {
         let section = cpu_section(&sys);
         assert!(
             section.body.contains("Модель:"),
-            "секция ЦП обязана начинаться с модели:\n{}", section.body
+            "секция ЦП обязана начинаться с модели:\n{}",
+            section.body
         );
     }
 }

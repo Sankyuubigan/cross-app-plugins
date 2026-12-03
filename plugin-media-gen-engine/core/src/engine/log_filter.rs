@@ -58,9 +58,7 @@ mod tests {
 
     #[test]
     fn progress_bars_and_tensor_loader_are_noise() {
-        assert!(is_noise_line(
-            "|####     |  10/10 - 973.84MB/s\u{1b}[K"
-        ));
+        assert!(is_noise_line("|####     |  10/10 - 973.84MB/s\u{1b}[K"));
         assert!(is_noise_line("|###       |  33/551 - 929.82MB/s[K"));
         assert!(is_noise_line(
             "loading tensors completed, taking 0.21s (read: 0.04s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.01s) --- model_loader.cpp:1427"

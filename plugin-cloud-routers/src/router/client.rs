@@ -14,8 +14,8 @@
 //! - **отмена**: `cancel_flag` опрашивается каждые 250 мс (`tokio::select!`),
 //!   кнопка «Стоп» рвёт запрос → `Cancelled` с маркером `[cloud_cancelled]`;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -104,7 +104,10 @@ where
 {
     match tokio::runtime::Handle::try_current() {
         Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
-        Err(_) => match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Err(_) => match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
             Ok(rt) => rt.block_on(fut),
             Err(e) => Err(CloudStreamError::Http {
                 message: format!("Не удалось создать tokio-рантайм: {e}"),
@@ -122,13 +125,14 @@ fn build_chat_client(
         .connect_timeout(Duration::from_secs(connect_secs))
         .read_timeout(Duration::from_secs(idle_secs))
         .build()
-        .map_err(|e| CloudStreamError::Http { message: format!("HTTP-клиент: {e}") })
+        .map_err(|e| CloudStreamError::Http {
+            message: format!("HTTP-клиент: {e}"),
+        })
 }
 
 /// Ждать отмену: фьючерс, который завершается сразу как flag станет true.
 async fn cancel_watcher(flag: &Arc<AtomicBool>) {
-    let mut interval =
-        tokio::time::interval(Duration::from_millis(CANCEL_POLL_INTERVAL_MS));
+    let mut interval = tokio::time::interval(Duration::from_millis(CANCEL_POLL_INTERVAL_MS));
     interval.tick().await; // первый тик мгновенный
     loop {
         interval.tick().await;
@@ -144,9 +148,10 @@ fn map_send_result(
 ) -> Result<reqwest::Response, CloudStreamError> {
     match r {
         Ok(resp) => Ok(resp),
-        Err(e) if e.is_timeout() => {
-            Err(CloudStreamError::TimedOut { idle_secs, phase: "headers" })
-        }
+        Err(e) if e.is_timeout() => Err(CloudStreamError::TimedOut {
+            idle_secs,
+            phase: "headers",
+        }),
         Err(e) => Err(CloudStreamError::Http {
             message: format!("9router /v1/chat/completions: {e}"),
         }),
@@ -228,7 +233,10 @@ async fn stream_engine(
                 return classify_sse_result(result, scan);
             }
             Err(e) if e.is_timeout() => {
-                return Err(CloudStreamError::TimedOut { idle_secs, phase: "body" });
+                return Err(CloudStreamError::TimedOut {
+                    idle_secs,
+                    phase: "body",
+                });
             }
             Err(e) => {
                 return Err(CloudStreamError::Http {
@@ -312,7 +320,11 @@ pub fn chat_completion_stream(
         }
     })
     .map_err(|e| e.to_string())?;
-    Ok(if full.is_empty() { result.content } else { full })
+    Ok(if full.is_empty() {
+        result.content
+    } else {
+        full
+    })
 }
 
 /// Стриминговый чат прежней сигнатуры: возвращает собранный результат.
@@ -345,9 +357,7 @@ pub fn chat_completion_nonstream(
     if let Some(f) = cancel.as_ref() {
         if f.load(Ordering::SeqCst) {
             log::info!("chat_completion_nonstream: запрос отменён до отправки");
-            return Err(
-                CloudStreamError::Cancelled { phase: "headers" }.to_string()
-            );
+            return Err(CloudStreamError::Cancelled { phase: "headers" }.to_string());
         }
     }
     let base = base_url.to_string();
@@ -407,8 +417,10 @@ async fn async_engine_nonstream(
             }
         }
     }
-    let v: serde_json::Value = serde_json::from_slice(&buf)
-        .map_err(|e| CloudStreamError::Http { message: format!("Bad JSON ответа: {e}") })?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&buf).map_err(|e| CloudStreamError::Http {
+            message: format!("Bad JSON ответа: {e}"),
+        })?;
     // 200 с телом-ошибкой (роутеры сообщают о квоте/рейт-лимите таким видом):
     // молча выкидывать запрещено — честная классификация вместо
     // «не содержит choices[0].message.content».
@@ -417,10 +429,12 @@ async fn async_engine_nonstream(
             .get("message")
             .and_then(|m| m.as_str())
             .map(str::to_string)
-            .unwrap_or_else(||
+            .unwrap_or_else(|| {
                 serde_json::to_string(err).unwrap_or_else(|_| "<неудобочитаемая ошибка>".into())
-            );
-        log::error!("chat_completion_nonstream: HTTP {status}, тело вернуло error-объект: {message}");
+            });
+        log::error!(
+            "chat_completion_nonstream: HTTP {status}, тело вернуло error-объект: {message}"
+        );
         return Err(CloudStreamError::Http {
             message: format!(
                 "Облако вернуло ошибку (HTTP {status}): {message} {CLOUD_ERROR_FRAME_MARKER}"
@@ -430,10 +444,8 @@ async fn async_engine_nonstream(
     v.pointer("/choices/0/message/content")
         .and_then(|c| c.as_str())
         .map(str::to_string)
-        .ok_or_else(|| {
-            CloudStreamError::Http {
-                message: "Ответ 9router не содержит choices[0].message.content".into(),
-            }
+        .ok_or_else(|| CloudStreamError::Http {
+            message: "Ответ 9router не содержит choices[0].message.content".into(),
         })
 }
 
@@ -451,9 +463,8 @@ pub(crate) fn classify_sse_result(
     if let Some((raw_frame, message)) = scan.error_frame {
         return Err(CloudStreamError::InStreamError { raw_frame, message });
     }
-    let has_payload = !result.content.is_empty()
-        || !result.reasoning.is_empty()
-        || !result.tool_calls.is_empty();
+    let has_payload =
+        !result.content.is_empty() || !result.reasoning.is_empty() || !result.tool_calls.is_empty();
     if !has_payload {
         if let Some(raw_frame) = scan.unparseable {
             return Err(CloudStreamError::UnparseableFrame { raw_frame });
@@ -466,7 +477,9 @@ pub(crate) fn classify_sse_result(
                 "SSE 200: пустой успех — {} кадр(ов) без дельт, finish_reason отсутствует",
                 scan.frames
             );
-            return Err(CloudStreamError::EmptySuccess { frames: scan.frames });
+            return Err(CloudStreamError::EmptySuccess {
+                frames: scan.frames,
+            });
         }
         // finish_reason назван (content_filter/length/…): провайдер формально
         // объяснил отсутствие контента. Ok остаётся возможным, но телеметрия
@@ -511,7 +524,10 @@ mod engine_tests {
             "коннект ({CHAT_CONNECT_TIMEOUT_SECS}с) обязан быть короче тишины ({}c)",
             CHAT_IDLE_READ_TIMEOUT_SECS
         );
-        assert!(CHAT_CONNECT_TIMEOUT_SECS >= 5, "слишком быстрый коннект — рано подлый отказ");
+        assert!(
+            CHAT_CONNECT_TIMEOUT_SECS >= 5,
+            "слишком быстрый коннект — рано подлый отказ"
+        );
         assert!(
             CHAT_IDLE_READ_TIMEOUT_SECS >= 360,
             "порог тишины {}с слишком мал для живых очередей",
@@ -652,9 +668,8 @@ mod engine_tests {
             let _ = stream.flush();
             for _ in 0..30 {
                 std::thread::sleep(Duration::from_millis(400));
-                let _ = stream.write_all(
-                    b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
-                );
+                let _ =
+                    stream.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
                 let _ = stream.flush();
             }
         });

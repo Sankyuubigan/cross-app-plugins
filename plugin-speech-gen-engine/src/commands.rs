@@ -3,14 +3,12 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::clone;
+use crate::dialog_settings::DialogSettings;
 use crate::download;
 use crate::log;
-use crate::dialog_settings::DialogSettings;
 use crate::stt_settings::SttSettings;
 use crate::tts;
-use crate::tts_settings::{
-    load as load_tts_settings, save as save_tts_settings, TtsSettings,
-};
+use crate::tts_settings::{load as load_tts_settings, save as save_tts_settings, TtsSettings};
 use crate::voices;
 use crate::PluginState;
 
@@ -96,10 +94,7 @@ pub async fn tts_speak<R: Runtime>(
             log::app_log(&format!("ТТС ОШИБКА: {e}"));
             return Err(e);
         }
-        clone_source = Some((
-            voice_input.to_string(),
-            tts::ascii_voice_name(voice_input),
-        ));
+        clone_source = Some((voice_input.to_string(), tts::ascii_voice_name(voice_input)));
     } else if !voice_input.is_empty() {
         let wav = voices::voices_root(&settings.models_dir)
             .join(&voice_input)
@@ -171,16 +166,11 @@ pub async fn tts_speak<R: Runtime>(
 
     let startup_voice = if use_clone {
         let (src, id) = clone_source.clone().unwrap();
-        let cr = clone::prepare_clone_reference(
-            &settings.models_dir,
-            &src,
-            &id,
-            &backend,
-        )
-        .map_err(|e| {
-            log::app_log(&format!("ТТС ОШИБКА: {e}"));
-            e
-        })?;
+        let cr = clone::prepare_clone_reference(&settings.models_dir, &src, &id, &backend)
+            .map_err(|e| {
+                log::app_log(&format!("ТТС ОШИБКА: {e}"));
+                e
+            })?;
         clone_ref_text = cr.ref_text;
         cr.voice_path
     } else if (voice_type == "ggupack" || voice_type == "clone" || voice_type == "clone_named")
@@ -218,7 +208,13 @@ pub async fn tts_speak<R: Runtime>(
     log::app_log("ТТС: подготовка движка CrispASR...");
     state
         .tts
-        .ensure(&engine_exe_str, &backend, &s.models_dir, &preset, &startup_voice)
+        .ensure(
+            &engine_exe_str,
+            &backend,
+            &s.models_dir,
+            &preset,
+            &startup_voice,
+        )
         .await
         .map_err(|e| {
             log::app_log(&format!("ТТС ОШИБКА: {e}"));
@@ -254,8 +250,8 @@ pub async fn tts_speak<R: Runtime>(
             .as_ref()
             .map(|(s, id)| (s.clone(), id.clone()))
             .unwrap_or_default();
-        let cr = clone::prepare_clone_reference(&s.models_dir, &src, &id, &backend)
-            .map_err(|e| {
+        let cr =
+            clone::prepare_clone_reference(&s.models_dir, &src, &id, &backend).map_err(|e| {
                 log::app_log(&format!("ТТС ОШИБКА: {e}"));
                 e
             })?;
@@ -302,7 +298,17 @@ pub async fn tts_speak<R: Runtime>(
     let synth_start = Instant::now();
     let (wav, timing) = state
         .tts
-        .speak(&text, &server_voice, &body_instruct, &clone_ref_text, speed, clone, &language, "", None)
+        .speak(
+            &text,
+            &server_voice,
+            &body_instruct,
+            &clone_ref_text,
+            speed,
+            clone,
+            &language,
+            "",
+            None,
+        )
         .await
         .map_err(|e| {
             log::app_log(&format!("ТТС ОШИБКА: {e}"));
@@ -367,8 +373,7 @@ pub async fn tts_unload<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 pub async fn tts_save_mp3(path: String, data: Vec<u8>) -> Result<(), String> {
     let mp3 = crate::audio::mp3::encode_wav_to_mp3_default(&data)
         .map_err(|e| format!("не удалось сжать озвучку в MP3: {e:#}"))?;
-    std::fs::write(&path, &mp3)
-        .map_err(|e| format!("не удалось сохранить MP3 в {path}: {e}"))?;
+    std::fs::write(&path, &mp3).map_err(|e| format!("не удалось сохранить MP3 в {path}: {e}"))?;
     Ok(())
 }
 
@@ -394,8 +399,11 @@ pub async fn tts_download_engine<R: Runtime>(
     // Оверрайд `default_engine_dir` из конфига хоста — фасадная забота (Шаг 4e:
     // ядро знает только exe-дефолт). Пустой dest от фронта резолвим здесь.
     let dest = if dest.trim().is_empty() {
-        crate::engine_dir_override()
-            .unwrap_or_else(|| download::default_engine_dir().to_string_lossy().into_owned())
+        crate::engine_dir_override().unwrap_or_else(|| {
+            download::default_engine_dir()
+                .to_string_lossy()
+                .into_owned()
+        })
     } else {
         dest
     };
@@ -419,11 +427,16 @@ pub async fn tts_download_model<R: Runtime>(
     preset: String,
     dest: String,
 ) -> Result<Value, String> {
-    log::app_log(&format!("ТТС: скачивание GGUF модели ({preset}) в {dest}..."));
+    log::app_log(&format!(
+        "ТТС: скачивание GGUF модели ({preset}) в {dest}..."
+    ));
     // Оверрайд `default_models_dir` из конфига хоста — фасадная забота (Шаг 4e).
     let dest = if dest.trim().is_empty() {
-        crate::models_dir_override()
-            .unwrap_or_else(|| download::default_models_dir().to_string_lossy().into_owned())
+        crate::models_dir_override().unwrap_or_else(|| {
+            download::default_models_dir()
+                .to_string_lossy()
+                .into_owned()
+        })
     } else {
         dest
     };
@@ -458,7 +471,6 @@ pub async fn tts_list_voices(models_dir: String) -> Vec<voices::VoiceInfo> {
 
 #[tauri::command]
 pub async fn tts_add_voice(
-
     models_dir: String,
     name: String,
     src_audio: String,
@@ -485,7 +497,6 @@ pub async fn tts_delete_voice(models_dir: String, id: String) -> Result<(), Stri
 
 #[tauri::command]
 pub async fn tts_update_voice(
-
     models_dir: String,
     id: String,
     name: String,
@@ -602,7 +613,9 @@ pub async fn tts_delete_engine<R: Runtime>(
         std::path::PathBuf::from(dest)
     };
     let engine_dir = engine_dir.to_string_lossy().to_string();
-    log::app_log(&format!("ТТС: удаление движка «{backend_id}» из {engine_dir}..."));
+    log::app_log(&format!(
+        "ТТС: удаление движка «{backend_id}» из {engine_dir}..."
+    ));
 
     // Освобождаем файл движка: TTS и STT поднимают один и тот же crispasr.exe.
     {
@@ -645,10 +658,7 @@ pub async fn stt_get_settings() -> SttSettings {
 }
 
 #[tauri::command]
-pub async fn stt_save_settings(
-
-    settings: SttSettings,
-) -> Result<(), String> {
+pub async fn stt_save_settings(settings: SttSettings) -> Result<(), String> {
     settings.save()?;
     log::app_log(&format!(
         "[stt] горячая клавиша сохранена: {} (code {})",
@@ -661,7 +671,10 @@ pub async fn stt_save_settings(
 pub async fn stt_start<R: Runtime>(app: AppHandle<R>) -> Result<u16, String> {
     let state = app.state::<PluginState>();
     let settings = SttSettings::load();
-    let ws_port = state.stt.ensure(&crate::config_dir(&app), &settings).await?;
+    let ws_port = state
+        .stt
+        .ensure(&crate::config_dir(&app), &settings)
+        .await?;
     Ok(ws_port)
 }
 
@@ -699,10 +712,7 @@ pub async fn dialog_get_settings() -> DialogSettings {
 }
 
 #[tauri::command]
-pub async fn dialog_save_settings(
-
-    settings: DialogSettings,
-) -> Result<(), String> {
+pub async fn dialog_save_settings(settings: DialogSettings) -> Result<(), String> {
     settings.save()?;
     log::app_log("[dialog] настройки сохранены");
     Ok(())
@@ -716,8 +726,7 @@ pub async fn dialog_download_engine<R: Runtime>(
     dest_dir: String,
 ) -> Result<String, String> {
     let dir = if dest_dir.trim().is_empty() {
-        crate::download::engine_base(&crate::tts_settings::load(&app).engine_dir)
-            .join("speechcpp")
+        crate::download::engine_base(&crate::tts_settings::load(&app).engine_dir).join("speechcpp")
     } else {
         std::path::PathBuf::from(&dest_dir)
     };
@@ -731,10 +740,7 @@ pub async fn dialog_download_engine<R: Runtime>(
 /// `dest_dir` (пусто = дефолт хоста). Никакого кэша speech.cpp: движку потом
 /// передаётся путь к этому файлу (`speech serve <path.gguf>`).
 #[tauri::command]
-pub async fn dialog_download_model(
-    model: String,
-    dest_dir: String,
-) -> Result<String, String> {
+pub async fn dialog_download_model(model: String, dest_dir: String) -> Result<String, String> {
     let dir = if dest_dir.trim().is_empty() {
         crate::dialog_models_dir_override()
             .map(std::path::PathBuf::from)
@@ -791,7 +797,10 @@ pub async fn dialog_start<R: Runtime>(app: AppHandle<R>) -> Result<u16, String> 
             settings.models_dir = dir;
         }
     }
-    state.dialog.ensure(&crate::config_dir(&app), &settings).await
+    state
+        .dialog
+        .ensure(&crate::config_dir(&app), &settings)
+        .await
 }
 
 #[tauri::command]
@@ -812,4 +821,3 @@ pub async fn dialog_status<R: Runtime>(app: AppHandle<R>) -> Result<String, Stri
     }
     .to_string())
 }
-

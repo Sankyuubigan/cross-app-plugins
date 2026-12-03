@@ -42,7 +42,7 @@
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cloud_routers_core::config::{
-    GatewayConfig, ProviderConfig, RelaySlot, RELAY_KIND_PROXY, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5,
+    GatewayConfig, ProviderConfig, RelaySlot, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5, RELAY_KIND_PROXY,
 };
 
 /// Префикс пути релея, под которым живёт Edge-воркер.
@@ -101,7 +101,11 @@ pub enum Route {
     Direct { url: String },
     /// Через воркер-релей (Vercel/Cloudflare): запрос уходит на релей, цель —
     /// абсолютным URL в заголовке `x-target-url`.
-    Relay { url: String, target_url: String, token: Option<String> },
+    Relay {
+        url: String,
+        target_url: String,
+        token: Option<String>,
+    },
     /// Через сетевой прокси: URL остаётся прямым, но соединение идёт через
     /// прокси-сервер (SOCKS5/HTTP). Проксируется только трафик к провайдерам.
     Proxied { url: String, proxy: ProxySpec },
@@ -183,12 +187,16 @@ pub fn provider_relay_slot<'a>(
             provider.id
         ));
     };
-    config.relays.iter().find(|s| s.id == slot_id).ok_or_else(|| {
-        format!(
+    config
+        .relays
+        .iter()
+        .find(|s| s.id == slot_id)
+        .ok_or_else(|| {
+            format!(
             "Провайдер «{}» привязан к релею «{slot_id}», но такого слота нет в конфиге (удалён?)",
             provider.id
         )
-    })
+        })
 }
 
 /// Токен релея для привязки провайдера: секрет ЕГО слота, пустой — `None`.
@@ -218,9 +226,16 @@ pub fn relay_route_token(
 /// а не молча идём напрямую. Причина: пользователь привязал релей, потому что
 /// прямой доступ заблокирован; молчаливый прямой запрос выглядел бы
 /// как «релей сломался» и побудил бы его чинить не то.
-pub fn relay_route_base(provider: &ProviderConfig, config: &GatewayConfig) -> Result<String, String> {
+pub fn relay_route_base(
+    provider: &ProviderConfig,
+    config: &GatewayConfig,
+) -> Result<String, String> {
     let slot = provider_relay_slot(provider, config)?;
-    match slot.url.as_deref().and_then(cloud_routers_core::config::relay_base_url) {
+    match slot
+        .url
+        .as_deref()
+        .and_then(cloud_routers_core::config::relay_base_url)
+    {
         Some(base) => Ok(base),
         None => {
             let described = slot
@@ -247,7 +262,11 @@ pub fn relay_route_base(provider: &ProviderConfig, config: &GatewayConfig) -> Re
 /// `broken_proxy_slot_is_a_hard_error_not_silent_direct`).
 pub fn proxy_spec_from_slot(slot: &RelaySlot) -> Result<ProxySpec, String> {
     let mut missing: Vec<&str> = Vec::new();
-    let host = slot.host.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    let host = slot
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
     if host.is_none() {
         missing.push("хост");
     }
@@ -314,7 +333,11 @@ pub fn resolve_route(
     config: &GatewayConfig,
     upstream_path: &str,
 ) -> Result<Route, String> {
-    let direct = format!("{}{}", cloud_routers_core::config::trim_base_url(&provider.base_url), upstream_path);
+    let direct = format!(
+        "{}{}",
+        cloud_routers_core::config::trim_base_url(&provider.base_url),
+        upstream_path
+    );
     if provider.relay_id.is_none() {
         return Ok(Route::Direct { url: direct });
     }
@@ -345,7 +368,10 @@ pub fn is_forwardable(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     // Явные запреты. `authorization` и `x-api-key` — локальные секреты IDE,
     // их нельзя передавать провайдеру ни при каких условиях.
-    if matches!(lower.as_str(), "authorization" | "x-api-key" | "cookie" | "host" | "content-length") {
+    if matches!(
+        lower.as_str(),
+        "authorization" | "x-api-key" | "cookie" | "host" | "content-length"
+    ) {
         return false;
     }
     if FORWARD_EXACT.contains(&lower.as_str()) {
@@ -383,7 +409,9 @@ pub fn auth_header(api_key: &str) -> HeaderValue {
 pub fn apply_route_headers(route: &Route, headers: &mut HeaderMap) {
     match route {
         Route::Direct { .. } | Route::Proxied { .. } => {}
-        Route::Relay { target_url, token, .. } => {
+        Route::Relay {
+            target_url, token, ..
+        } => {
             if let Ok(v) = HeaderValue::from_str(target_url) {
                 headers.insert(HeaderName::from_static(HDR_TARGET_URL), v);
             }
@@ -418,7 +446,12 @@ mod tests {
             name: "Groq".into(),
             base_url: base.into(),
             relay_id: relay_id.map(|s| s.to_string()),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         }
     }
@@ -434,7 +467,10 @@ mod tests {
     }
 
     fn config_with_slots(slots: &[RelaySlot]) -> GatewayConfig {
-        GatewayConfig { relays: slots.to_vec(), ..Default::default() }
+        GatewayConfig {
+            relays: slots.to_vec(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -443,7 +479,9 @@ mod tests {
         let r = resolve_route(&p, &config_with_slots(&[]), CHAT_COMPLETIONS_PATH).expect("route");
         assert_eq!(
             r,
-            Route::Direct { url: "https://api.groq.com/openai/v1/chat/completions".into() }
+            Route::Direct {
+                url: "https://api.groq.com/openai/v1/chat/completions".into()
+            }
         );
         assert!(!r.is_relay());
     }
@@ -454,12 +492,23 @@ mod tests {
         // без конвенции версионных баз снова дала бы двойной /v1; target_url —
         // полный URL, собранный здесь, а не в воркере.
         let p = provider("https://api.groq.com/openai/v1", Some("vercel"));
-        let cfg = config_with_slots(&[slot("vercel", Some("https://relay.vercel.app/"), Some("secret"))]);
+        let cfg = config_with_slots(&[slot(
+            "vercel",
+            Some("https://relay.vercel.app/"),
+            Some("secret"),
+        )]);
         let r = resolve_route(&p, &cfg, CHAT_COMPLETIONS_PATH).expect("route");
         match &r {
-            Route::Relay { url, target_url, token } => {
+            Route::Relay {
+                url,
+                target_url,
+                token,
+            } => {
                 assert_eq!(url, "https://relay.vercel.app/api/gateway/chat/completions");
-                assert_eq!(target_url, "https://api.groq.com/openai/v1/chat/completions");
+                assert_eq!(
+                    target_url,
+                    "https://api.groq.com/openai/v1/chat/completions"
+                );
                 assert_eq!(token.as_deref(), Some("secret"));
             }
             other => panic!("ожидался Relay, получен {:?}", other),
@@ -472,17 +521,24 @@ mod tests {
         // Пользователь привязал релей из-за блокировки. Молчаливый прямой запрос
         // выглядел бы как «релей сломался».
         let p = provider("https://api.groq.com/openai/v1", Some("vercel"));
-        let err = resolve_route(&p, &config_with_slots(&[slot("vercel", None, None)]), CHAT_COMPLETIONS_PATH)
-            .expect_err("must fail");
+        let err = resolve_route(
+            &p,
+            &config_with_slots(&[slot("vercel", None, None)]),
+            CHAT_COMPLETIONS_PATH,
+        )
+        .expect_err("must fail");
         assert!(err.contains("URL релея не задан"), "{err}");
     }
 
     #[test]
     fn relay_blank_url_counts_as_missing() {
         let p = provider("https://api.groq.com/openai/v1", Some("vercel"));
-        assert!(
-            resolve_route(&p, &config_with_slots(&[slot("vercel", Some("   "), None)]), CHAT_COMPLETIONS_PATH).is_err()
-        );
+        assert!(resolve_route(
+            &p,
+            &config_with_slots(&[slot("vercel", Some("   "), None)]),
+            CHAT_COMPLETIONS_PATH
+        )
+        .is_err());
     }
 
     #[test]
@@ -555,7 +611,8 @@ mod tests {
         s.proxy_type = Some(PROXY_TYPE_HTTP.into());
         s.host = Some("proxy.local".into());
         s.port = Some(3128);
-        let route = resolve_route(&p, &config_with_slots(&[s]), CHAT_COMPLETIONS_PATH).expect("route");
+        let route =
+            resolve_route(&p, &config_with_slots(&[s]), CHAT_COMPLETIONS_PATH).expect("route");
         let mut h = HeaderMap::new();
         apply_route_headers(&route, &mut h);
         assert!(h.get(HDR_TARGET_URL).is_none());
@@ -604,19 +661,35 @@ mod tests {
     #[test]
     fn relay_route_headers_carry_target_and_token() {
         let p = provider("https://api.groq.com/openai/v1", Some("vercel"));
-        let cfg = config_with_slots(&[slot("vercel", Some("https://relay.vercel.app"), Some("s3cret"))]);
+        let cfg = config_with_slots(&[slot(
+            "vercel",
+            Some("https://relay.vercel.app"),
+            Some("s3cret"),
+        )]);
         let route = resolve_route(&p, &cfg, CHAT_COMPLETIONS_PATH).expect("route");
         let mut h = HeaderMap::new();
         apply_route_headers(&route, &mut h);
-        assert_eq!(h.get(HDR_TARGET_URL).expect("target").to_str().expect("str"),
-            "https://api.groq.com/openai/v1/chat/completions");
-        assert_eq!(h.get(HDR_RELAY_TOKEN).expect("token").to_str().expect("str"), "s3cret");
+        assert_eq!(
+            h.get(HDR_TARGET_URL)
+                .expect("target")
+                .to_str()
+                .expect("str"),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            h.get(HDR_RELAY_TOKEN)
+                .expect("token")
+                .to_str()
+                .expect("str"),
+            "s3cret"
+        );
     }
 
     #[test]
     fn direct_route_adds_no_relay_headers() {
         let p = provider("https://api.groq.com/openai/v1", None);
-        let route = resolve_route(&p, &config_with_slots(&[]), CHAT_COMPLETIONS_PATH).expect("route");
+        let route =
+            resolve_route(&p, &config_with_slots(&[]), CHAT_COMPLETIONS_PATH).expect("route");
         let mut h = HeaderMap::new();
         apply_route_headers(&route, &mut h);
         assert!(h.get(HDR_TARGET_URL).is_none());
@@ -657,7 +730,13 @@ mod tests {
             ("content-length", "123"),
         ]);
         let out = forward_headers(&src);
-        for forbidden in ["authorization", "x-api-key", "cookie", "host", "content-length"] {
+        for forbidden in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "host",
+            "content-length",
+        ] {
             assert!(!out.contains_key(forbidden), "{} утек в апстрим", forbidden);
         }
         assert!(out.is_empty());
@@ -703,7 +782,8 @@ mod tests {
 
     #[test]
     fn rewrite_body_accepts_missing_stream_flag() {
-        let mut body: serde_json::Value = serde_json::from_str(r#"{"model":"groq/m1"}"#).expect("json");
+        let mut body: serde_json::Value =
+            serde_json::from_str(r#"{"model":"groq/m1"}"#).expect("json");
         rewrite_body(&mut body, "m1").expect("rewrite");
         assert_eq!(body["model"], "m1");
     }
@@ -718,7 +798,10 @@ mod tests {
 
     #[test]
     fn auth_header_uses_bearer_scheme_and_trims() {
-        assert_eq!(auth_header("  gsk-1  ").to_str().expect("str"), "Bearer gsk-1");
+        assert_eq!(
+            auth_header("  gsk-1  ").to_str().expect("str"),
+            "Bearer gsk-1"
+        );
     }
 
     #[test]
@@ -733,7 +816,9 @@ mod tests {
 
     #[test]
     fn describe_direct_says_directly() {
-        let r = Route::Direct { url: "https://api.groq.com/openai/v1/chat/completions".into() };
+        let r = Route::Direct {
+            url: "https://api.groq.com/openai/v1/chat/completions".into(),
+        };
         assert_eq!(r.describe(None), "напрямую");
     }
 
@@ -769,6 +854,9 @@ mod tests {
                 password: None,
             },
         };
-        assert_eq!(r.describe(Some("px")), "через прокси socks5://127.0.0.1:1080");
+        assert_eq!(
+            r.describe(Some("px")),
+            "через прокси socks5://127.0.0.1:1080"
+        );
     }
 }

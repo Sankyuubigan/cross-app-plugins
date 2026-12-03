@@ -49,11 +49,23 @@ pub struct Dumper {
 
 impl Dumper {
     pub fn new(data_dir: &Path) -> Self {
-        Self { root: data_dir.join("logs"), io: Mutex::new(()), warned: AtomicBool::new(false) }
+        Self {
+            root: data_dir.join("logs"),
+            io: Mutex::new(()),
+            warned: AtomicBool::new(false),
+        }
     }
 
     /// Запись запроса клиента→провайдер. Один раз на запрос, до ретраев.
-    pub fn request(&self, model: &str, provider: &str, key: &str, url: &str, stream: bool, body: &[u8]) {
+    pub fn request(
+        &self,
+        model: &str,
+        provider: &str,
+        key: &str,
+        url: &str,
+        stream: bool,
+        body: &[u8],
+    ) {
         let total = body.len() as u64;
         self.append(json_record(
             now_ms(),
@@ -102,7 +114,14 @@ impl Dumper {
     }
 
     /// Ответа не было: транспортная ошибка до/внутри апстрима.
-    pub fn transport_error(&self, model: &str, provider: &str, key: &str, reason: &str, dur_ms: u64) {
+    pub fn transport_error(
+        &self,
+        model: &str,
+        provider: &str,
+        key: &str,
+        reason: &str,
+        dur_ms: u64,
+    ) {
         self.append(json_record(
             now_ms(),
             "resp",
@@ -239,7 +258,10 @@ where
 {
     type Item = S::Item;
 
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
@@ -371,7 +393,10 @@ mod tests {
 
     #[test]
     fn strip_query_removes_secret_param() {
-        assert_eq!(strip_query("https://host/v1/chat?key=SECRET&x=1"), "https://host/v1/chat");
+        assert_eq!(
+            strip_query("https://host/v1/chat?key=SECRET&x=1"),
+            "https://host/v1/chat"
+        );
         assert_eq!(strip_query("https://host/v1/chat"), "https://host/v1/chat");
     }
 
@@ -384,7 +409,14 @@ mod tests {
     #[test]
     fn request_and_response_lands_as_jsonl_pair() {
         let (dir, dumper) = tmp_root("pair");
-        dumper.request("m", "p", "k", "https://host/v1/chat?api_key=SECRET", false, br#"{"q":1}"#);
+        dumper.request(
+            "m",
+            "p",
+            "k",
+            "https://host/v1/chat?api_key=SECRET",
+            false,
+            br#"{"q":1}"#,
+        );
         dumper.response("m", "p", "k", 200, 42, false, br#"{"a":2}"#, 6, true);
         let files: Vec<PathBuf> = std::fs::read_dir(dir.join("logs"))
             .expect("logs")
@@ -392,11 +424,16 @@ mod tests {
             .collect();
         assert_eq!(files.len(), 1, "один файл дня");
         let text = std::fs::read_to_string(&files[0]).expect("read");
-        let lines: Vec<serde_json::Value> =
-            text.lines().map(|l| serde_json::from_str(l).expect("jsonl")).collect();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("jsonl"))
+            .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["dir"], "req");
-        assert_eq!(lines[0]["url"], "https://host/v1/chat", "query с секретом не пишется");
+        assert_eq!(
+            lines[0]["url"], "https://host/v1/chat",
+            "query с секретом не пишется"
+        );
         assert_eq!(lines[0]["body"], "{\"q\":1}");
         assert_eq!(lines[0]["status"], serde_json::Value::Null);
         assert_eq!(lines[1]["dir"], "resp");
@@ -411,12 +448,28 @@ mod tests {
         // Секрет передаётся в заголовке, а заголовки не дампятся вовсе; даже
         // если провайдер кладёт его в URL — strip_query срезает query.
         let (dir, dumper) = tmp_root("secret");
-        dumper.request("m", "p", "k1", "https://host/v1/chat?api_key=sk-TOPSECRET", false, b"{}");
+        dumper.request(
+            "m",
+            "p",
+            "k1",
+            "https://host/v1/chat?api_key=sk-TOPSECRET",
+            false,
+            b"{}",
+        );
         dumper.transport_error("m", "p", "k1", "connection refused", 5);
-        let text = std::fs::read_to_string(dir.join("logs").read_dir().expect("logs").next().expect("f").expect("p").path())
-            .expect("read");
+        let text = std::fs::read_to_string(
+            dir.join("logs")
+                .read_dir()
+                .expect("logs")
+                .next()
+                .expect("f")
+                .expect("p")
+                .path(),
+        )
+        .expect("read");
         assert!(!text.contains("sk-TOPSECRET"), "секрет утёк: {text}");
-        let err: serde_json::Value = serde_json::from_str(text.lines().nth(1).expect("line")).expect("jsonl");
+        let err: serde_json::Value =
+            serde_json::from_str(text.lines().nth(1).expect("line")).expect("jsonl");
         assert_eq!(err["status"], 0, "транспортная ошибка — статус 0");
         assert_eq!(err["body"], "connection refused");
         let _ = std::fs::remove_dir_all(&dir);
@@ -440,9 +493,18 @@ mod tests {
             "part4",
             "старший контент вытеснен: .5 теперь содержит старую .4"
         );
-        assert_eq!(std::fs::read_to_string(part_path(&day, 1)).expect("p1"), "current");
-        assert_eq!(std::fs::read_to_string(part_path(&day, 2)).expect("p2"), "part1");
-        assert_eq!(std::fs::read_to_string(part_path(&day, 5)).expect("p5"), "part4");
+        assert_eq!(
+            std::fs::read_to_string(part_path(&day, 1)).expect("p1"),
+            "current"
+        );
+        assert_eq!(
+            std::fs::read_to_string(part_path(&day, 2)).expect("p2"),
+            "part1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(part_path(&day, 5)).expect("p5"),
+            "part4"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

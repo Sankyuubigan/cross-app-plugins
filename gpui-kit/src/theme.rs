@@ -6,7 +6,7 @@
 //! semantic-токены, смена font_family пере-резолвит шрифты окна).
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, SharedString, px};
+use gpui_kit::{px, App, SharedString};
 
 use crate::palette;
 

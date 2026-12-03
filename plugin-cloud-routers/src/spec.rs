@@ -97,7 +97,9 @@ pub const ROUTERS: &[RouterSpec] = &[
         label: "Gateway",
         dir_name: "gateway",
         default_port: 20131,
-        kind: RouterKind::NativeGateway { exe_file: "cloud-routers-gateway" },
+        kind: RouterKind::NativeGateway {
+            exe_file: "cloud-routers-gateway",
+        },
     },
 ];
 
@@ -257,15 +259,30 @@ mod tests {
         let mut dirs: Vec<&str> = Vec::new();
         let mut ports: Vec<u16> = Vec::new();
         for (i, router) in RouterId::ALL.iter().enumerate() {
-            assert_eq!(router.index(), i, "index() обязан совпадать с позицией в ALL");
+            assert_eq!(
+                router.index(),
+                i,
+                "index() обязан совпадать с позицией в ALL"
+            );
             let spec = router.spec();
-            assert_eq!(spec, &ROUTERS[i], "spec() обязан смотреть в ту же строку таблицы");
+            assert_eq!(
+                spec, &ROUTERS[i],
+                "spec() обязан смотреть в ту же строку таблицы"
+            );
             assert!(!spec.id.is_empty(), "пустой id роутера");
             assert!(!spec.label.is_empty(), "у «{}» пустая подпись", spec.id);
             assert!(spec.default_port > 0, "у «{}» нулевой порт", spec.id);
             assert!(!ids.contains(&spec.id), "дубликат id: {}", spec.id);
-            assert!(!dirs.contains(&spec.dir_name), "дубликат папки: {}", spec.dir_name);
-            assert!(!ports.contains(&spec.default_port), "дубликат порта: {}", spec.default_port);
+            assert!(
+                !dirs.contains(&spec.dir_name),
+                "дубликат папки: {}",
+                spec.dir_name
+            );
+            assert!(
+                !ports.contains(&spec.default_port),
+                "дубликат порта: {}",
+                spec.default_port
+            );
             ids.push(spec.id);
             dirs.push(spec.dir_name);
             ports.push(spec.default_port);
@@ -288,8 +305,16 @@ mod tests {
     #[test]
     fn node_routers_keep_their_npm_metadata() {
         for router in RouterId::ALL.iter().copied().filter(|r| r.is_node_bundle()) {
-            assert!(router.npm_package().is_some(), "у {} нет npm-пакета", router);
-            assert!(router.server_script_relative().is_some(), "у {} нет точки входа", router);
+            assert!(
+                router.npm_package().is_some(),
+                "у {} нет npm-пакета",
+                router
+            );
+            assert!(
+                router.server_script_relative().is_some(),
+                "у {} нет точки входа",
+                router
+            );
             assert!(router.gateway_exe_file().is_none());
         }
     }
@@ -301,7 +326,10 @@ mod tests {
         // от похода по несуществующему адресу.
         assert_eq!(RouterId::Gateway.npm_package(), None);
         assert_eq!(RouterId::Gateway.server_script_relative(), None);
-        assert_eq!(RouterId::Gateway.gateway_exe_file(), Some("cloud-routers-gateway"));
+        assert_eq!(
+            RouterId::Gateway.gateway_exe_file(),
+            Some("cloud-routers-gateway")
+        );
         assert!(!RouterId::Gateway.needs_npm_deps());
     }
 
@@ -320,7 +348,10 @@ mod tests {
     #[test]
     fn from_str_roundtrips_for_every_router() {
         for router in RouterId::ALL {
-            assert_eq!(router.as_str().parse::<RouterId>().expect("roundtrip"), *router);
+            assert_eq!(
+                router.as_str().parse::<RouterId>().expect("roundtrip"),
+                *router
+            );
             assert_eq!(router.to_string(), router.as_str());
         }
     }

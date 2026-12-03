@@ -109,7 +109,9 @@ impl FfmpegPipe {
     /// Записать порцию входных данных в stdin процесса.
     /// Блокирующий вызов: допустимо из выделенного потока-писца, не из async.
     pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
-        self.stdin_mut()?.write_all(data).map_err(|e| format!("ffmpeg: запись в stdin: {e}"))
+        self.stdin_mut()?
+            .write_all(data)
+            .map_err(|e| format!("ffmpeg: запись в stdin: {e}"))
     }
 
     /// Блокирующее чтение порции вывода (до buf.len()); Ok(0) = EOF.
@@ -118,12 +120,15 @@ impl FfmpegPipe {
             .stdout
             .as_mut()
             .ok_or_else(|| "ffmpeg: stdout уже разобран".to_string())?;
-        out.read(buf).map_err(|e| format!("ffmpeg: чтение stdout: {e}"))
+        out.read(buf)
+            .map_err(|e| format!("ffmpeg: чтение stdout: {e}"))
     }
 
     /// Завершён ли процесс (неблокирующе).
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
-        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+        self.child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
     }
 
     /// Хвост stderr как строка (для сообщения об ошибке).
@@ -193,7 +198,8 @@ impl PipeStdout {
             .inner
             .as_mut()
             .ok_or_else(|| "ffmpeg: stdout уже разобран".to_string())?;
-        out.read(buf).map_err(|e| format!("ffmpeg: чтение stdout: {e}"))
+        out.read(buf)
+            .map_err(|e| format!("ffmpeg: чтение stdout: {e}"))
     }
 }
 
@@ -207,7 +213,9 @@ pub struct PipeGuard {
 impl PipeGuard {
     /// Завершён ли процесс (неблокирующе).
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
-        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+        self.child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
     }
 
     /// Жёсткое гашение: kill + wait + join потока stderr.

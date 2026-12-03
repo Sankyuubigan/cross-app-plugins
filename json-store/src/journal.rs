@@ -102,10 +102,16 @@ fn verify(raw: &[u8]) -> Result<&str, &'static str> {
     let header = std::str::from_utf8(&raw[..newline]).map_err(|_| "заголовок не UTF-8")?;
     let mut parts = header.split('\t');
     let crc = parts.next().ok_or("нет контрольной суммы")?;
-    let length: usize = parts.next().ok_or("нет длины")?.parse().map_err(|_| "длина не число")?;
+    let length: usize = parts
+        .next()
+        .ok_or("нет длины")?
+        .parse()
+        .map_err(|_| "длина не число")?;
 
     let start = newline + 1;
-    let end = start.checked_add(length).ok_or("длина кадра переполняет файл")?;
+    let end = start
+        .checked_add(length)
+        .ok_or("длина кадра переполняет файл")?;
     if end != raw.len() {
         return Err("длина кадра не совпадает — запись оборвана");
     }
@@ -276,8 +282,12 @@ mod tests {
         let journal = journal_path(&path).unwrap();
         // Кадр объявлен длиннее, чем записано, — запись оборвалась.
         let payload = r#"{"a":1}"#;
-        let mut frame = format!("{:08x}\t{}\n", crc32(payload.as_bytes()), payload.len() + 10)
-            .into_bytes();
+        let mut frame = format!(
+            "{:08x}\t{}\n",
+            crc32(payload.as_bytes()),
+            payload.len() + 10
+        )
+        .into_bytes();
         frame.extend_from_slice(payload.as_bytes());
         fs::write(&journal, frame).unwrap();
 

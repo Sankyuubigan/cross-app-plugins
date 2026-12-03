@@ -82,11 +82,7 @@ pub fn tags(rel_path: &str, source: &str, lang: Lang) -> Result<Vec<Tag>, String
         // а это ровно те ссылки, из которых строится граф.
         if defines_here(flags) {
             let def_span = scoping.symbol_span(symbol_id);
-            out.push(Tag::def(
-                rel_path,
-                &name,
-                lines.line_of(def_span.start),
-            ));
+            out.push(Tag::def(rel_path, &name, lines.line_of(def_span.start)));
         }
 
         let mut has_any = false;
@@ -155,7 +151,10 @@ pub fn tags(rel_path: &str, source: &str, lang: Lang) -> Result<Vec<Tag>, String
 /// источника обязан определяться одинаково, а не второй таблицей.
 pub(crate) fn source_type_of(lang: Lang, rel_path: &str) -> Result<SourceType, String> {
     if lang != Lang::TsJs {
-        return Err(format!("{rel_path}: ожидался TS/JS, получен {}", lang.name()));
+        return Err(format!(
+            "{rel_path}: ожидался TS/JS, получен {}",
+            lang.name()
+        ));
     }
     let extension = rel_path
         .rsplit_once('.')
@@ -276,9 +275,17 @@ export const beta = 7;
     fn resolves_declarations_and_calls() {
         let tags = parse_ts();
         assert_eq!(def_line(&tags, "Service"), 3);
-        assert_eq!(def_line(&tags, "run"), 4, "метод класса — отдельное определение");
+        assert_eq!(
+            def_line(&tags, "run"),
+            4,
+            "метод класса — отдельное определение"
+        );
         assert_eq!(def_line(&tags, "alpha"), 11);
-        assert_eq!(def_line(&tags, "beta"), 16, "module-level const обязан попасть в карту");
+        assert_eq!(
+            def_line(&tags, "beta"),
+            16,
+            "module-level const обязан попасть в карту"
+        );
         assert_eq!(def_line(&tags, "doubled"), 12, "блочный let сохраняется");
 
         // Метод не в таблице символов, ссылка на него добирается по имени —
@@ -309,7 +316,9 @@ export const beta = 7;
         // `input` и `x` — параметры функций: в графе у них нет смыслового веса.
         for parameter in ["input", "x"] {
             assert!(
-                !tags.iter().any(|t| t.kind == TagKind::Def && t.name == parameter),
+                !tags
+                    .iter()
+                    .any(|t| t.kind == TagKind::Def && t.name == parameter),
                 "параметр {parameter} не должен попадать в определения"
             );
         }
@@ -326,7 +335,10 @@ export const beta = 7;
     fn wrong_backend_is_an_error_not_a_silent_empty_result() {
         let err = tags("probe.ts", SOURCE, Lang::Rust)
             .expect_err("TS-файл не должен приниматься Rust-бэкендом");
-        assert!(err.contains("probe.ts"), "ошибка обязана называть файл: {err}");
+        assert!(
+            err.contains("probe.ts"),
+            "ошибка обязана называть файл: {err}"
+        );
     }
 
     /// Синтаксическая ошибка не фатальна: файл обязан дойти до индекса, а
@@ -349,9 +361,13 @@ export const beta = 7;
     fn imported_binding_is_not_a_definition() {
         let tags = parse_ts();
         assert!(
-            !tags.iter().any(|t| t.kind == TagKind::Def && t.name == "helper"),
+            !tags
+                .iter()
+                .any(|t| t.kind == TagKind::Def && t.name == "helper"),
             "импортное имя обязано быть ссылкой, а не определением: {:?}",
-            tags.iter().filter(|t| t.name == "helper").collect::<Vec<_>>()
+            tags.iter()
+                .filter(|t| t.name == "helper")
+                .collect::<Vec<_>>()
         );
     }
 
@@ -361,7 +377,8 @@ export const beta = 7;
     fn imported_name_is_still_referenced() {
         let tags = parse_ts();
         assert!(
-            tags.iter().any(|t| t.kind == TagKind::Ref && t.name == "helper"),
+            tags.iter()
+                .any(|t| t.kind == TagKind::Ref && t.name == "helper"),
             "импорт обязан остаться упоминанием, иначе пропадёт ребро графа"
         );
     }
@@ -374,7 +391,9 @@ export const beta = 7;
         let tags = tags("fields.ts", source, Lang::TsJs).expect("фикстура обязана разбираться");
         for field in ["sessionId", "history"] {
             assert!(
-                !tags.iter().any(|t| t.kind == TagKind::Def && t.name == field),
+                !tags
+                    .iter()
+                    .any(|t| t.kind == TagKind::Def && t.name == field),
                 "поле {field} не должно попадать в определения"
             );
         }
@@ -388,10 +407,13 @@ export const beta = 7;
     /// флага в графе у него нет, а в карте он занимал место так же.
     #[test]
     fn type_only_import_is_not_a_definition() {
-        let source = "import type { Payload } from \"./types\";\n\nexport function alpha(): void {}\n";
+        let source =
+            "import type { Payload } from \"./types\";\n\nexport function alpha(): void {}\n";
         let tags = tags("types.ts", source, Lang::TsJs).expect("фикстура обязана разбираться");
         assert!(
-            !tags.iter().any(|t| t.kind == TagKind::Def && t.name == "Payload"),
+            !tags
+                .iter()
+                .any(|t| t.kind == TagKind::Def && t.name == "Payload"),
             "тип-импорт не должен быть определением"
         );
         assert_eq!(def_line(&tags, "alpha"), 3);

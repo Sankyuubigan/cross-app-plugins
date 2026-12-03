@@ -22,9 +22,7 @@ static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::n
 
 /// Возвращает путь к mmproj для модели, скачивая его при необходимости.
 /// Порядок: конфиг → автодетект в папке модели → каталог + докачка.
-pub async fn ensure_mmproj_for_model(
-    model_path: &str,
-) -> Result<Option<String>, String> {
+pub async fn ensure_mmproj_for_model(model_path: &str) -> Result<Option<String>, String> {
     // Быстрый путь: путь уже в конфиге и файл существует.
     let cfg = load_config();
     if let Some(p) = cfg.mmproj_files.get(model_path) {
@@ -76,13 +74,15 @@ pub async fn ensure_mmproj_for_model(
             let mmp_path_str = mmp_path.to_string_lossy().to_string();
             if mmp_path.exists() {
                 let mut cfg = load_config();
-                cfg.mmproj_files.insert(model_path.to_string(), mmp_path_str.clone());
+                cfg.mmproj_files
+                    .insert(model_path.to_string(), mmp_path_str.clone());
                 save_config(&cfg)?;
                 return Ok(Some(mmp_path_str));
             }
             download_model(url.clone(), mmp_path_str.clone()).await?;
             let mut cfg = load_config();
-            cfg.mmproj_files.insert(model_path.to_string(), mmp_path_str.clone());
+            cfg.mmproj_files
+                .insert(model_path.to_string(), mmp_path_str.clone());
             save_config(&cfg)?;
             return Ok(Some(mmp_path_str));
         }

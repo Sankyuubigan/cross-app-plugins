@@ -75,9 +75,7 @@ pub fn install(window: &crate::Window) {
     // сообщения окна.
     let ok = unsafe { SetWindowSubclass(hwnd, Some(fix_proc), SUBCLASS_ID, 0) };
     if ok.as_bool() {
-        log::info!(
-            "drag-fix: timeBeginPeriod(1) + глушение перерисовок при драге — установлен"
-        );
+        log::info!("drag-fix: timeBeginPeriod(1) + глушение перерисовок при драге — установлен");
     } else {
         log::error!(
             "drag-fix: SetWindowSubclass не удался: {}",

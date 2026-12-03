@@ -34,7 +34,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// (hyper и co. на WARN+ — их диагностика сбоев сети не теряется).
 fn http_client() -> Option<&'static reqwest::Client> {
     HTTP_SHARE
-        .get_or_init(|| reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().ok())
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .build()
+                .ok()
+        })
         .as_ref()
 }
 
@@ -269,7 +274,12 @@ fn cap(s: &str, max: usize) -> String {
 /// любого лимита (errorMessage ≤5000, errorType ≤100, stackTrace ≤10000,
 /// platform ≤30, osName ≤30, osVersion ≤100, appVersion ≤50, sdkVersion ≤40,
 /// sessionId ≤100) → 400 на весь отчёт — поэтому все строки усекаются.
-fn error_body(report: &ErrorReport, cfg: &ReportingConfig, app_version: &str, session_id: &str) -> Value {
+fn error_body(
+    report: &ErrorReport,
+    cfg: &ReportingConfig,
+    app_version: &str,
+    session_id: &str,
+) -> Value {
     json!({
         "errorMessage": cap(&report.message, 5000),
         "errorType": cap(&report.error_type, 100),
@@ -356,7 +366,12 @@ mod tests {
     /// (GAP: дашборд не мог фильтровать по версии/ОС и связать с сессией).
     #[test]
     fn error_body_contains_context_fields() {
-        let body = error_body(&synthetic_report(), &synthetic_cfg(), "26.10.14", "sess-123");
+        let body = error_body(
+            &synthetic_report(),
+            &synthetic_cfg(),
+            "26.10.14",
+            "sess-123",
+        );
         assert_eq!(body["appVersion"], "26.10.14");
         assert_eq!(body["sessionId"], "sess-123");
         assert_eq!(body["osName"], std::env::consts::OS);
@@ -365,8 +380,14 @@ mod tests {
         assert_eq!(body["kind"], "handled");
         assert_eq!(body["project"], "synthetic-project");
         let sdk = body["sdkVersion"].as_str().expect("sdkVersion строка");
-        assert!(sdk.starts_with("plugin-log-collector@"), "неожиданный sdkVersion: {sdk}");
-        assert!(sdk.chars().count() <= 40, "sdkVersion длиннее лимита ErrorBody");
+        assert!(
+            sdk.starts_with("plugin-log-collector@"),
+            "неожиданный sdkVersion: {sdk}"
+        );
+        assert!(
+            sdk.chars().count() <= 40,
+            "sdkVersion длиннее лимита ErrorBody"
+        );
         let os_version = body["osVersion"].as_str().expect("osVersion строка");
         assert!(os_version.chars().count() <= 100);
     }
@@ -486,8 +507,15 @@ mod tests {
 
         // Попытка 3: кап достигнут — очередь очищена, счётчик сброшен.
         block_on(try_flush_with(&client, &url, "A-EU-test"));
-        assert!(lock(queue()).is_empty(), "после капа очередь обязана очиститься");
-        assert_eq!(SEND_FAILURES.load(Ordering::SeqCst), 0, "счётчик обязан сброситься");
+        assert!(
+            lock(queue()).is_empty(),
+            "после капа очередь обязана очиститься"
+        );
+        assert_eq!(
+            SEND_FAILURES.load(Ordering::SeqCst),
+            0,
+            "счётчик обязан сброситься"
+        );
     }
 
     /// Пустая очередь — ни одной попытки отправки, счётчик не растёт.
@@ -504,7 +532,11 @@ mod tests {
         lock(queue()).clear();
         SEND_FAILURES.store(0, Ordering::SeqCst);
         block_on(try_flush_with(&client, &url, "A-EU-test"));
-        assert_eq!(SEND_FAILURES.load(Ordering::SeqCst), 0, "попыток быть не должно");
+        assert_eq!(
+            SEND_FAILURES.load(Ordering::SeqCst),
+            0,
+            "попыток быть не должно"
+        );
     }
 
     /// Успешный ответ сервера сбрасывает счётчик неудач.
@@ -538,6 +570,10 @@ mod tests {
         lock(queue()).push_back(build_event("test_event", None));
         block_on(try_flush_with(&client, &url, "A-EU-test"));
         assert!(lock(queue()).is_empty(), "батч ушёл — очередь пуста");
-        assert_eq!(SEND_FAILURES.load(Ordering::SeqCst), 0, "успех обязан сбросить счётчик");
+        assert_eq!(
+            SEND_FAILURES.load(Ordering::SeqCst),
+            0,
+            "успех обязан сбросить счётчик"
+        );
     }
 }

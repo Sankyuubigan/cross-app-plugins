@@ -22,7 +22,9 @@ mod tests {
         let stamp = now();
         assert_eq!(stamp.len(), 19, "неверный формат метки: {stamp}");
         assert!(
-            stamp.as_bytes()[4] == b'-' && stamp.as_bytes()[7] == b'-' && stamp.as_bytes()[13] == b':',
+            stamp.as_bytes()[4] == b'-'
+                && stamp.as_bytes()[7] == b'-'
+                && stamp.as_bytes()[13] == b':',
             "неверный формат метки: {stamp}"
         );
     }

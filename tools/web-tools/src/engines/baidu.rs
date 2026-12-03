@@ -30,14 +30,21 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
     }
 
     let h3_re = Regex::new(r"(?is)<h3[^>]*>([\s\S]*?)</h3>").expect("константная регулярка");
-    let a_re = Regex::new(r#"(?i)<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).expect("константная регулярка");
-    let desc_re = Regex::new(r#"(?i)class="[^"]*(?:c-span-last|c-color-text|cos-row)[^"]*"[^>]*>([\s\S]*?)<"#)
+    let a_re = Regex::new(r#"(?i)<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#)
         .expect("константная регулярка");
+    let desc_re = Regex::new(
+        r#"(?i)class="[^"]*(?:c-span-last|c-color-text|cos-row)[^"]*"[^>]*>([\s\S]*?)<"#,
+    )
+    .expect("константная регулярка");
 
     let mut out = Vec::new();
     for m in h3_re.captures_iter(&res.text) {
-        let Some(a) = a_re.captures(&m[1]) else { continue };
-        let Some(url) = http::normalize_http_url(&a[1], Some("https://www.baidu.com/")) else { continue };
+        let Some(a) = a_re.captures(&m[1]) else {
+            continue;
+        };
+        let Some(url) = http::normalize_http_url(&a[1], Some("https://www.baidu.com/")) else {
+            continue;
+        };
         let title = http::strip_tags(&a[2]);
         if url.is_empty() || title.is_empty() {
             continue;
@@ -72,19 +79,31 @@ mod tests {
     fn parse_fixture(html: &str) -> Vec<SearchResult> {
         let h3_re = Regex::new(r"(?is)<h3[^>]*>([\s\S]*?)</h3>").unwrap();
         let a_re = Regex::new(r#"(?i)<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).unwrap();
-        let desc_re = Regex::new(r#"(?i)class="[^"]*(?:c-span-last|c-color-text|cos-row)[^"]*"[^>]*>([\s\S]*?)<"#).unwrap();
+        let desc_re = Regex::new(
+            r#"(?i)class="[^"]*(?:c-span-last|c-color-text|cos-row)[^"]*"[^>]*>([\s\S]*?)<"#,
+        )
+        .unwrap();
         let mut out = Vec::new();
         for m in h3_re.captures_iter(html) {
             let start = m.get(0).expect("captures 0").start();
-            let Some(a) = a_re.captures(&m[1]) else { continue };
-            let Some(url) = http::normalize_http_url(&a[1], Some("https://www.baidu.com/")) else { continue };
+            let Some(a) = a_re.captures(&m[1]) else {
+                continue;
+            };
+            let Some(url) = http::normalize_http_url(&a[1], Some("https://www.baidu.com/")) else {
+                continue;
+            };
             let title = http::strip_tags(&a[2]);
-            if url.is_empty() || title.is_empty() { continue; }
+            if url.is_empty() || title.is_empty() {
+                continue;
+            }
             let after = &html[start..];
             out.push(SearchResult {
                 title: clip_chars(&title, 200),
                 url,
-                snippet: desc_re.captures(after).map(|c| clip_chars(&http::strip_tags(&c[1]), 400)).unwrap_or_default(),
+                snippet: desc_re
+                    .captures(after)
+                    .map(|c| clip_chars(&http::strip_tags(&c[1]), 400))
+                    .unwrap_or_default(),
                 source: "baidu.com".into(),
             });
         }

@@ -59,7 +59,10 @@ impl Drop for EngineHandle {
 /// 1. `pref == "cuda"|"cpu"` — только он; `pref == "auto"` — cuda, затем cpu.
 /// 2. Раскладки: `<engine_dir>/<backend>/audiocpp_server.exe` и плоская
 ///    `<engine_dir>/audiocpp_server.exe` (если бэкенд один).
-pub fn resolve_server_exe(engine_dir: &Path, backend_pref: &str) -> Result<(PathBuf, String), String> {
+pub fn resolve_server_exe(
+    engine_dir: &Path,
+    backend_pref: &str,
+) -> Result<(PathBuf, String), String> {
     let order: &[&str] = match backend_pref {
         "cuda" => &["cuda"],
         "cpu" => &["cpu"],
@@ -74,7 +77,11 @@ pub fn resolve_server_exe(engine_dir: &Path, backend_pref: &str) -> Result<(Path
     let flat = engine_dir.join("audiocpp_server.exe");
     if flat.exists() {
         // Плоская раскладка: считаем бэкенд по настройке (auto → cpu как консервативный).
-        let backend = if backend_pref == "cuda" { "cuda" } else { "cpu" };
+        let backend = if backend_pref == "cuda" {
+            "cuda"
+        } else {
+            "cpu"
+        };
         return Ok((flat, backend.to_string()));
     }
     Err(format!(
@@ -87,7 +94,9 @@ pub fn resolve_server_exe(engine_dir: &Path, backend_pref: &str) -> Result<(Path
 
 /// Свободный TCP-порт на loopback (bind :0 → посмотреть номер → отпустить).
 pub fn pick_free_port() -> std::io::Result<u16> {
-    std::net::TcpListener::bind((SERVER_HOST, 0))?.local_addr().map(|a| a.port())
+    std::net::TcpListener::bind((SERVER_HOST, 0))?
+        .local_addr()
+        .map(|a| a.port())
 }
 
 /// Сгенерировать конфиг сервера (server.json) для запуска.
@@ -151,12 +160,22 @@ pub fn spawn_server(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0_0800_0000);
     }
-    let child = cmd.spawn().map_err(|e| format!("не удалось запустить {}: {e}", exe.display()))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("не удалось запустить {}: {e}", exe.display()))?;
     let pid = child.id();
     engine_proc_util::register_engine_pid(pid);
     engine_proc_util::assign_child_to_kill_job(&child);
-    log::info!("audio.cpp сервер запущен: {} (backend {backend}, pid {pid}, port {port})", exe.display());
-    Ok(EngineHandle { child, pid, port, backend: backend.to_string() })
+    log::info!(
+        "audio.cpp сервер запущен: {} (backend {backend}, pid {pid}, port {port})",
+        exe.display()
+    );
+    Ok(EngineHandle {
+        child,
+        pid,
+        port,
+        backend: backend.to_string(),
+    })
 }
 
 /// Ждать `GET /health` до готовности (поллинг TCP + HTTP-проверка).
@@ -165,7 +184,10 @@ pub async fn wait_health(base_url: &str, timeout: Duration) -> Result<(), String
     let client = reqwest::Client::new();
     loop {
         if Instant::now() > deadline {
-            return Err(format!("сервер не ответил на /health за {} с", timeout.as_secs()));
+            return Err(format!(
+                "сервер не ответил на /health за {} с",
+                timeout.as_secs()
+            ));
         }
         // Сначала ждём, пока порт вообще откроется (дёшево, без HTTP).
         let host = base_url.trim_start_matches("http://");
@@ -219,7 +241,10 @@ pub async fn generate_wav(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = resp.bytes().await.map_err(|e| format!("тело ответа не прочитано: {e}"))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("тело ответа не прочитано: {e}"))?;
 
     if !status.is_success() {
         let snippet = String::from_utf8_lossy(&bytes[..bytes.len().min(400)]);

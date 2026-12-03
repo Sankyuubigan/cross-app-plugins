@@ -89,7 +89,11 @@ impl SseReducer {
         self.result.tool_calls = self
             .tool_calls
             .into_values()
-            .map(|(id, name, arguments)| CloudToolCall { id, name, arguments })
+            .map(|(id, name, arguments)| CloudToolCall {
+                id,
+                name,
+                arguments,
+            })
             .filter(|call| !call.name.is_empty())
             .collect();
         self.scan.done_seen = self.done;
@@ -184,7 +188,9 @@ impl SseReducer {
                 if let Some(name) = item.pointer("/function/name").and_then(|v| v.as_str()) {
                     entry.1.push_str(name);
                 }
-                if let Some(arguments) = item.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                if let Some(arguments) =
+                    item.pointer("/function/arguments").and_then(|v| v.as_str())
+                {
                     entry.2.push_str(arguments);
                 }
             }
@@ -206,10 +212,10 @@ pub(crate) fn accumulate_sse_body(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::client_error::{
         CLOUD_EMPTY_STREAM_MARKER, CLOUD_ERROR_FRAME_MARKER, CLOUD_UNPARSEABLE_FRAME_MARKER,
     };
+    use super::*;
 
     fn no_delta(delta: StreamDelta) {
         let _ = delta;
@@ -255,7 +261,8 @@ mod tests {
     /// message из error-объекта и машиночитаемый маркер.
     #[test]
     fn sse_error_frame_is_classified_as_in_stream_error() {
-        let body = "data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":429}}\n\n\
+        let body =
+            "data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":429}}\n\n\
                     data: [DONE]\n\n";
         let (result, scan) = accumulate(body);
         assert_eq!(scan.frames, 0, "error-кадр не должен считаться обычным");
@@ -265,10 +272,16 @@ mod tests {
         match err {
             Err(e) => {
                 let text = e.to_string();
-                assert!(text.contains("You exceeded your current quota"), "текст: {text}");
+                assert!(
+                    text.contains("You exceeded your current quota"),
+                    "текст: {text}"
+                );
                 assert!(text.contains(CLOUD_ERROR_FRAME_MARKER), "текст: {text}");
                 assert!(
-                    matches!(e, super::super::client_error::CloudStreamError::InStreamError { .. }),
+                    matches!(
+                        e,
+                        super::super::client_error::CloudStreamError::InStreamError { .. }
+                    ),
                     "рен: {e:?}"
                 );
             }
@@ -291,7 +304,10 @@ mod tests {
             Err(e) => {
                 let text = e.to_string();
                 assert!(text.contains("сломанный"), "текст: {text}");
-                assert!(text.contains(CLOUD_UNPARSEABLE_FRAME_MARKER), "текст: {text}");
+                assert!(
+                    text.contains(CLOUD_UNPARSEABLE_FRAME_MARKER),
+                    "текст: {text}"
+                );
             }
             Ok(_) => panic!("неразборчивый кадр обязан запретить Ok при пустом результате"),
         }
@@ -308,8 +324,7 @@ mod tests {
         let mut reducer = SseReducer::new();
         // Часть 1: строка кадра обрывается посреди JSON, разрыв — первый
         // байт буквы «и» (0xD0 0xB8) улетает в следующий чанк.
-        let mut head: Vec<u8> =
-            "data: {\"choices\":[{\"delta\":{\"content\":\"пр".into();
+        let mut head: Vec<u8> = "data: {\"choices\":[{\"delta\":{\"content\":\"пр".into();
         head.push(0xD0);
         // Часть 2 не начинается на границе строки — дозапись между чанками.
         let mut mid: Vec<u8> = vec![0xB8];
@@ -319,20 +334,35 @@ mod tests {
         reducer.feed(&head, &mut |d| deltas.push(d));
         let emitted_after_head = deltas.len();
         reducer.feed(&mid, &mut |d| deltas.push(d));
-        assert_eq!(emitted_after_head, 0, "первая дельта не может выйти до полного кадра");
-        assert_eq!(deltas.len(), 1, "после дозаписки кадр завершается ровно одной дельтой");
+        assert_eq!(
+            emitted_after_head, 0,
+            "первая дельта не может выйти до полного кадра"
+        );
+        assert_eq!(
+            deltas.len(),
+            1,
+            "после дозаписки кадр завершается ровно одной дельтой"
+        );
         reducer.feed(rest, &mut |d| deltas.push(d));
         let (result, scan) = reducer.finish(&mut |d| deltas.push(d));
         assert_eq!(result.content, "привет");
         assert_eq!(result.finish_reason, "stop");
-        assert_eq!(deltas.iter().map(|d| d.content.clone()).collect::<Vec<_>>().join(""), "привет");
+        assert_eq!(
+            deltas
+                .iter()
+                .map(|d| d.content.clone())
+                .collect::<Vec<_>>()
+                .join(""),
+            "привет"
+        );
         assert!(scan.unparseable.is_none());
     }
 
     /// Кадры после `[DONE]` игнорируются (анти-двойной-счёт).
     #[test]
     fn frames_after_done_are_ignored() {
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ок\"},\"finish_reason\":\"stop\"}]}\n\n\
+        let body =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ок\"},\"finish_reason\":\"stop\"}]}\n\n\
                     data: [DONE]\n\n\
                     data: {\"choices\":[{\"delta\":{\"content\":\"лишние\"}}]}\n\n";
         let (result, scan) = accumulate(body);
@@ -366,7 +396,10 @@ mod tests {
                     data: {\"choices\":[{\"delta\":{\"content\":\"ок\"},\"finish_reason\":\"stop\"}]}\n\n";
         let (result, scan) = accumulate(body);
         assert_eq!(result.content, "ок");
-        assert!(scan.unparseable.is_some(), "кадр обязан остаться в диагностике");
+        assert!(
+            scan.unparseable.is_some(),
+            "кадр обязан остаться в диагностике"
+        );
         assert!(super::super::client::classify_sse_result(result, scan).is_ok());
     }
 
@@ -376,7 +409,11 @@ mod tests {
         for body in ["data: [DONE]\n\n", ""] {
             let (result, scan) = accumulate(body);
             assert_eq!(scan.frames, 0);
-            assert!(scan.done_seen == !body.is_empty(), "done_seen: {}", scan.done_seen);
+            assert!(
+                scan.done_seen == !body.is_empty(),
+                "done_seen: {}",
+                scan.done_seen
+            );
             match super::super::client::classify_sse_result(result, scan) {
                 Err(e) => {
                     assert!(
@@ -440,7 +477,8 @@ mod tests {
     #[test]
     fn ok_requires_payload_or_finish_reason() {
         // finish_reason есть, контента нет → Ok разрешён (провайдер назвал причину).
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}\n\n";
+        let body =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}\n\n";
         let (result, scan) = accumulate(body);
         assert!(
             super::super::client::classify_sse_result(result, scan).is_ok(),

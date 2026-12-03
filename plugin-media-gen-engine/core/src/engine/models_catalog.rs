@@ -68,12 +68,24 @@ pub struct ImagePreset {
     pub native_sigma_preset: Option<String>,
 }
 
-fn default_cfg_scale() -> f32 { 6.0 }
-fn default_sampler() -> String { "euler".to_string() }
-fn default_width() -> u32 { 1024 }
-fn default_height() -> u32 { 1024 }
-fn default_steps() -> u32 { 28 }
-fn default_seed() -> i64 { -1 }
+fn default_cfg_scale() -> f32 {
+    6.0
+}
+fn default_sampler() -> String {
+    "euler".to_string()
+}
+fn default_width() -> u32 {
+    1024
+}
+fn default_height() -> u32 {
+    1024
+}
+fn default_steps() -> u32 {
+    28
+}
+fn default_seed() -> i64 {
+    -1
+}
 
 impl Default for ImagePreset {
     fn default() -> Self {
@@ -204,9 +216,7 @@ pub struct RefEditContract {
 /// внутренняя несостыковка режима (fields missing у EditLora / сила вне
 /// вилки): её ловит `validate_image_entry` при загрузке каталога, но здесь
 /// она повторно проверяется (defense-in-depth для ручных entries).
-pub fn ref_edit_contract(
-    entry: &ImageBundleEntry,
-) -> Result<Option<RefEditContract>, String> {
+pub fn ref_edit_contract(entry: &ImageBundleEntry) -> Result<Option<RefEditContract>, String> {
     match entry.ref_edit_mode {
         // Нет поля — ref-edit не поддержан (fail-closed, осознанный дизайн).
         // Но сиротские поля (лора/пресет без mode) — дефект записи каталога:
@@ -494,19 +504,45 @@ pub struct VideoPreset {
     pub refine: Option<VideoRefinePreset>,
 }
 
-fn v_steps_draft() -> u32 { 3 }
-fn v_steps_draft_nolora() -> u32 { 6 }
-fn v_fps() -> u32 { 24 }
-fn v_max_seconds() -> u32 { 15 }
-fn v_cfg_scale() -> f32 { 1.0 }
-fn v_sampler() -> String { "euler".to_string() }
-fn v_seed() -> i64 { -1 }
-fn v_width() -> u32 { 864 }
-fn v_height() -> u32 { 480 }
-fn v_turbo_sampler() -> String { "lcm".to_string() }
-fn v_turbo_scheduler() -> String { "simple".to_string() }
-fn v_turbo_flow_shift() -> f32 { 12.0 }
-fn v_turbo_lora_multiplier() -> f32 { 1.0 }
+fn v_steps_draft() -> u32 {
+    3
+}
+fn v_steps_draft_nolora() -> u32 {
+    6
+}
+fn v_fps() -> u32 {
+    24
+}
+fn v_max_seconds() -> u32 {
+    15
+}
+fn v_cfg_scale() -> f32 {
+    1.0
+}
+fn v_sampler() -> String {
+    "euler".to_string()
+}
+fn v_seed() -> i64 {
+    -1
+}
+fn v_width() -> u32 {
+    864
+}
+fn v_height() -> u32 {
+    480
+}
+fn v_turbo_sampler() -> String {
+    "lcm".to_string()
+}
+fn v_turbo_scheduler() -> String {
+    "simple".to_string()
+}
+fn v_turbo_flow_shift() -> f32 {
+    12.0
+}
+fn v_turbo_lora_multiplier() -> f32 {
+    1.0
+}
 
 impl Default for VideoPreset {
     fn default() -> Self {
@@ -636,10 +672,14 @@ pub fn validate_video_entry(entry: &VideoBundleEntry) -> Result<(), String> {
     // не имеет смысла. Эти базовые проверки идут ДО карты режим→файл:
     // сначала синтаксис entry.modes, потом покрытие файлами.
     if entry.modes.is_empty() {
-        return Err("пустой modes — список поддерживаемых режимов vid_gen обязан быть объявлен".to_string());
+        return Err(
+            "пустой modes — список поддерживаемых режимов vid_gen обязан быть объявлен".to_string(),
+        );
     }
     if !entry.modes.iter().any(|m| m == "t2va") {
-        return Err("modes не содержит «t2va» — видео-бандл обязан поддерживать text→video".to_string());
+        return Err(
+            "modes не содержит «t2va» — видео-бандл обязан поддерживать text→video".to_string(),
+        );
     }
     for m in &entry.modes {
         if !VIDEO_VALID_MODES.contains(&m.as_str()) {
@@ -655,19 +695,31 @@ pub fn validate_video_entry(entry: &VideoBundleEntry) -> Result<(), String> {
         return Err("steps_draft = 0".to_string());
     }
     if entry.preset.steps_draft_nolora < entry.preset.steps_draft {
-        return Err("steps_draft_nolora меньше steps_draft (fallback обязан быть не быстрее)".to_string());
+        return Err(
+            "steps_draft_nolora меньше steps_draft (fallback обязан быть не быстрее)".to_string(),
+        );
     }
     if entry.preset.fps == 0 {
         return Err("fps = 0".to_string());
     }
     if entry.preset.max_seconds < 1 || entry.preset.max_seconds > 60 {
-        return Err(format!("max_seconds = {} вне диапазона 1..=60", entry.preset.max_seconds));
+        return Err(format!(
+            "max_seconds = {} вне диапазона 1..=60",
+            entry.preset.max_seconds
+        ));
     }
     if entry.preset.cfg_scale <= 0.0 {
         return Err("cfg_scale <= 0".to_string());
     }
-    if entry.preset.width == 0 || entry.preset.height == 0 || entry.preset.width % 32 != 0 || entry.preset.height % 32 != 0 {
-        return Err(format!("размер {}x{} не кратен 32", entry.preset.width, entry.preset.height));
+    if entry.preset.width == 0
+        || entry.preset.height == 0
+        || entry.preset.width % 32 != 0
+        || entry.preset.height % 32 != 0
+    {
+        return Err(format!(
+            "размер {}x{} не кратен 32",
+            entry.preset.width, entry.preset.height
+        ));
     }
     if entry.preset.sampler.trim().is_empty() {
         return Err("пустой sampler".to_string());
@@ -695,7 +747,8 @@ pub fn validate_video_entry(entry: &VideoBundleEntry) -> Result<(), String> {
     // шедулер непусты (shift уже проверен выше). Иначе draft-ветка ушла бы в
     // несуществующую операционную точку DMAD.
     if entry.files.iter().any(|f| f.role == "lora_draft")
-        && (entry.preset.turbo_sampler.trim().is_empty() || entry.preset.turbo_scheduler.trim().is_empty())
+        && (entry.preset.turbo_sampler.trim().is_empty()
+            || entry.preset.turbo_scheduler.trim().is_empty())
     {
         return Err(
             "в бандле есть роль lora_draft, но turbo_sampler/turbo_scheduler пусты — \
@@ -706,7 +759,11 @@ pub fn validate_video_entry(entry: &VideoBundleEntry) -> Result<(), String> {
     // Рефайн-пресет: числа — только из замера (бенч E, 05.11.26); broken-запись
     // не должна молча пройти (иначе тул построит невалидный CLI-вызов).
     if let Some(refine) = &entry.preset.refine {
-        if refine.width == 0 || refine.height == 0 || refine.width % 32 != 0 || refine.height % 32 != 0 {
+        if refine.width == 0
+            || refine.height == 0
+            || refine.width % 32 != 0
+            || refine.height % 32 != 0
+        {
             return Err(format!(
                 "preset.refine: размер {}x{} не кратен 32 (грид движка)",
                 refine.width, refine.height
@@ -715,7 +772,10 @@ pub fn validate_video_entry(entry: &VideoBundleEntry) -> Result<(), String> {
         if refine.steps == 0 {
             return Err("preset.refine: steps = 0".to_string());
         }
-        if !(refine.denoising_strength.is_finite() && refine.denoising_strength > 0.0 && refine.denoising_strength <= 1.0) {
+        if !(refine.denoising_strength.is_finite()
+            && refine.denoising_strength > 0.0
+            && refine.denoising_strength <= 1.0)
+        {
             return Err(format!(
                 "preset.refine: denoising_strength = {} вне диапазона (0, 1]",
                 refine.denoising_strength
@@ -941,12 +1001,17 @@ pub fn resolve_placement<'a>(
 /// Встроенный каталог видео-бандлов. Битая запись НЕ молчит: пропускается
 /// с log::error («сломанный граф не должен выглядеть рабочим»).
 pub fn load_video_catalog() -> Vec<VideoBundleEntry> {
-    let parsed: Vec<VideoBundleEntry> = serde_json::from_str(EMBEDDED_VIDEO_CATALOG).unwrap_or_default();
+    let parsed: Vec<VideoBundleEntry> =
+        serde_json::from_str(EMBEDDED_VIDEO_CATALOG).unwrap_or_default();
     parsed
         .into_iter()
         .filter(|e| {
             if let Err(msg) = validate_video_entry(e) {
-                log::error!("[VIDEO] Бандл «{}» в каталоге невалиден: {} — пропущен", e.name, msg);
+                log::error!(
+                    "[VIDEO] Бандл «{}» в каталоге невалиден: {} — пропущен",
+                    e.name,
+                    msg
+                );
                 false
             } else {
                 true
@@ -967,7 +1032,10 @@ pub fn video_bundle_by_name(name: &str) -> Option<VideoBundleEntry> {
 
 /// Суммарный размер файлов видео-бандла в байтах.
 pub fn video_bundle_disk_bytes(entry: &VideoBundleEntry) -> u64 {
-    video_entry_files(entry).iter().map(|f| f.size_bytes.unwrap_or(0)).sum()
+    video_entry_files(entry)
+        .iter()
+        .map(|f| f.size_bytes.unwrap_or(0))
+        .sum()
 }
 
 fn video_entry_files(entry: &VideoBundleEntry) -> &[BundleFile] {
@@ -1008,12 +1076,20 @@ mod tests {
         assert_eq!(def.name, "qwen-image-2.1-turbo-unsloth-q5_ks");
         // Полный функционал (правило юзера): у КАЖДОГО набора редактирование —
         // значит в бандле роли mmproj и llm обязаны присутствовать.
-        assert_eq!(def.files.len(), 4, "бандл = 4 файла, got {}", def.files.len());
+        assert_eq!(
+            def.files.len(),
+            4,
+            "бандл = 4 файла, got {}",
+            def.files.len()
+        );
         let roles: Vec<&str> = def.files.iter().map(|f| f.role.as_str()).collect();
         for r in ["diffusion", "vae", "llm", "mmproj"] {
             assert!(roles.contains(&r), "нет роли {}", r);
         }
-        assert!((def.preset.cfg_scale - 1.0).abs() < f32::EPSILON, "Turbo: CFG 1.0");
+        assert!(
+            (def.preset.cfg_scale - 1.0).abs() < f32::EPSILON,
+            "Turbo: CFG 1.0"
+        );
         assert_eq!(def.preset.sampler, "euler");
         assert_eq!(def.preset.steps, 8, "официальный Turbo = 8 шагов");
         assert_eq!(def.preset.width % 32, 0);
@@ -1062,7 +1138,11 @@ mod tests {
             assert!(roles.contains(&"llm"));
             assert!(roles.contains(&"vae"));
             // Правило юзера 19.10.2026: НЕТ наборов без редактирования — mmproj у всех.
-            assert!(roles.contains(&"mmproj"), "edit-функция обязательна: mmproj в наборе {}", name);
+            assert!(
+                roles.contains(&"mmproj"),
+                "edit-функция обязательна: mmproj в наборе {}",
+                name
+            );
             assert_eq!(e.files.len(), 4, "полный набор = 4 файла у {}", name);
             for f in &e.files {
                 // Роль-агностичный минимум: VAE ≥ 100 МБ, mmproj ≥ 300 МБ
@@ -1084,10 +1164,16 @@ mod tests {
         let unsloth = find("qwen-image-2.1-turbo-unsloth-q5_ks");
         let s = unsloth.preset.custom_sigmas.as_ref().unwrap();
         assert_eq!(s.len(), 9, "официальный Turbo = 9 сигм (8 шагов + 0.0)");
-        assert!((s[s.len() - 1]).abs() < 1e-6, "последняя сигма обязана быть 0.0");
+        assert!(
+            (s[s.len() - 1]).abs() < 1e-6,
+            "последняя сигма обязана быть 0.0"
+        );
         // Дефолт после удаления base (вердикт юзера 19.10.2026): unsloth Turbo.
         let def = default_bundle_entry().expect("дефолт");
-        assert_eq!(def.name, "qwen-image-2.1-turbo-unsloth-q5_ks", "дефолт — unsloth Turbo");
+        assert_eq!(
+            def.name, "qwen-image-2.1-turbo-unsloth-q5_ks",
+            "дефолт — unsloth Turbo"
+        );
     }
 
     /// Контракт стеков Krea2: TE/Vae/mmproj из Qwen3-VL-4B, официал-сигма 1.0
@@ -1103,8 +1189,8 @@ mod tests {
                 .clone()
         };
         let sigmas: [f32; 9] = [
-            1.0, 0.95672375, 0.90453076, 0.8403488, 0.75951093, 0.6545668, 0.5128441,
-            0.31090105, 0.0,
+            1.0, 0.95672375, 0.90453076, 0.8403488, 0.75951093, 0.6545668, 0.5128441, 0.31090105,
+            0.0,
         ];
         for (name, diffusion_file) in [
             ("krea2-turbo-q4km", "Krea-2-Turbo-Q4_K_M.gguf"),
@@ -1120,7 +1206,10 @@ mod tests {
             };
             assert_eq!(file("diffusion").filename, diffusion_file);
             assert_eq!(file("llm").filename, "Qwen3VL-4B-Instruct-Q4_K_M.gguf");
-            assert_eq!(file("mmproj").filename, "mmproj-Qwen3VL-4B-Instruct-F16.gguf");
+            assert_eq!(
+                file("mmproj").filename,
+                "mmproj-Qwen3VL-4B-Instruct-F16.gguf"
+            );
             assert_eq!(file("vae").filename, "wan_2.1_vae.safetensors");
             // Компакт-контракт krea_compare.rs: mu=1.15, 9 сигм, last = 0.0.
             assert_eq!(e.preset.steps, 8);
@@ -1352,17 +1441,26 @@ mod tests {
         );
         e.ref_edit_lora = None;
         e.ref_edit_preset = Some("krea2_edit".to_string());
-        assert!(validate_image_entry(&e).unwrap_err().contains("ref_edit_mode"));
+        assert!(validate_image_entry(&e)
+            .unwrap_err()
+            .contains("ref_edit_mode"));
         e.ref_edit_preset = None;
-        assert!(validate_image_entry(&e).is_ok(), "без mode и без полей — легитимный legacy-бандл");
+        assert!(
+            validate_image_entry(&e).is_ok(),
+            "без mode и без полей — легитимный legacy-бандл"
+        );
 
         // edit_lora без лоры / без пресета — отказ с именами полей.
         e.ref_edit_mode = Some(RefEditMode::EditLora);
         e.ref_edit_lora = None;
-        assert!(validate_image_entry(&e).unwrap_err().contains("ref_edit_lora"));
+        assert!(validate_image_entry(&e)
+            .unwrap_err()
+            .contains("ref_edit_lora"));
         e.ref_edit_lora = Some("krea2_identity_edit_v2_r128".to_string());
         e.ref_edit_preset = None;
-        assert!(validate_image_entry(&e).unwrap_err().contains("ref_edit_preset"));
+        assert!(validate_image_entry(&e)
+            .unwrap_err()
+            .contains("ref_edit_preset"));
         e.ref_edit_preset = Some("krea2_edit".to_string());
         assert!(validate_image_entry(&e).is_ok());
 
@@ -1370,12 +1468,16 @@ mod tests {
         let mut bad = e.clone();
         bad.ref_edit_lora_strength = 2.5;
         assert!(
-            validate_image_entry(&bad).unwrap_err().contains("ref_edit_lora_strength"),
+            validate_image_entry(&bad)
+                .unwrap_err()
+                .contains("ref_edit_lora_strength"),
             "сила edit-лоры требует вилки"
         );
         let mut bad = e;
         bad.ref_edit_lora_strength = 0.0;
-        assert!(validate_image_entry(&bad).unwrap_err().contains("ref_edit_lora_strength"));
+        assert!(validate_image_entry(&bad)
+            .unwrap_err()
+            .contains("ref_edit_lora_strength"));
 
         // Native-бандл с лорой-заделом юзера — валиден (юзер вправе дополнить стек).
         let mut native = bundle_by_name("qwen-image-2.1-turbo-unsloth-q5_ks").unwrap();
@@ -1420,16 +1522,36 @@ mod video_tests {
     fn video_buttons_follow_prp_numbers() {
         let catalog = load_video_catalog();
         for e in &catalog {
-            assert_eq!(e.preset.steps_draft, 6, "draft с Turbo-LoRA = 6 шагов euler (X8b 06.11.26) у {}", e.name);
-            assert_eq!(e.preset.steps_draft_nolora, 6, "fallback без LoRA = 6 шагов у {}", e.name);
+            assert_eq!(
+                e.preset.steps_draft, 6,
+                "draft с Turbo-LoRA = 6 шагов euler (X8b 06.11.26) у {}",
+                e.name
+            );
+            assert_eq!(
+                e.preset.steps_draft_nolora, 6,
+                "fallback без LoRA = 6 шагов у {}",
+                e.name
+            );
             assert_eq!(e.preset.fps, 24);
-            assert_eq!(e.preset.max_seconds, 15, "ролики рекомендуют ≤15 сек у {}", e.name);
-            assert!((e.preset.cfg_scale - 1.0).abs() < f32::EPSILON, "H3 дефолт cfg 1.0 у {}", e.name);
+            assert_eq!(
+                e.preset.max_seconds, 15,
+                "ролики рекомендуют ≤15 сек у {}",
+                e.name
+            );
+            assert!(
+                (e.preset.cfg_scale - 1.0).abs() < f32::EPSILON,
+                "H3 дефолт cfg 1.0 у {}",
+                e.name
+            );
             assert_eq!(e.preset.sampler, "euler");
             assert_eq!(e.preset.width % 32, 0);
             assert_eq!(e.preset.height % 32, 0);
             // SSOT: H3 без model-args (икс ключей нет) — и не должно быть.
-            assert!(e.model_args.is_none(), "{}: model_args не должен быть", e.name);
+            assert!(
+                e.model_args.is_none(),
+                "{}: model_args не должен быть",
+                e.name
+            );
         }
     }
 
@@ -1441,11 +1563,31 @@ mod video_tests {
         assert!(!catalog.is_empty(), "каталог не должен быть пуст");
         for e in &catalog {
             let roles: Vec<&str> = e.files.iter().map(|f| f.role.as_str()).collect();
-            assert!(roles.contains(&"lora_draft"), "нет роли lora_draft у {}", e.name);
-            assert_eq!(e.preset.turbo_sampler, "euler", "драфт-точка: euler (X8b) у {}", e.name);
-            assert_eq!(e.preset.turbo_scheduler, "beta", "драфт-точка: beta (X8b) у {}", e.name);
-            assert!((e.preset.turbo_flow_shift - 12.0).abs() < f32::EPSILON, "турбо shift 12.0 у {}", e.name);
-            assert!((e.preset.turbo_lora_multiplier - 0.8).abs() < f32::EPSILON, "вес turbo-лоры 0.8 (X8b) у {}", e.name);
+            assert!(
+                roles.contains(&"lora_draft"),
+                "нет роли lora_draft у {}",
+                e.name
+            );
+            assert_eq!(
+                e.preset.turbo_sampler, "euler",
+                "драфт-точка: euler (X8b) у {}",
+                e.name
+            );
+            assert_eq!(
+                e.preset.turbo_scheduler, "beta",
+                "драфт-точка: beta (X8b) у {}",
+                e.name
+            );
+            assert!(
+                (e.preset.turbo_flow_shift - 12.0).abs() < f32::EPSILON,
+                "турбо shift 12.0 у {}",
+                e.name
+            );
+            assert!(
+                (e.preset.turbo_lora_multiplier - 0.8).abs() < f32::EPSILON,
+                "вес turbo-лоры 0.8 (X8b) у {}",
+                e.name
+            );
             // Полный прогон валидатора — запись с lora_draft обязана проходить.
             validate_video_entry(e).unwrap_or_else(|err| panic!("{}: {}", e.name, err));
         }
@@ -1461,13 +1603,21 @@ mod video_tests {
         let mut bad = base.clone();
         bad.preset.turbo_flow_shift = 0.0;
         let msg = validate_video_entry(&bad).unwrap_err();
-        assert!(msg.contains("flow_shift"), "валидатор должен называть flow_shift, got: {}", msg);
+        assert!(
+            msg.contains("flow_shift"),
+            "валидатор должен называть flow_shift, got: {}",
+            msg
+        );
         // Без lora_draft — тоже отказ: неположительный shift запрещён всегда.
         let mut bad_no_lora = base.clone();
         bad_no_lora.files.retain(|f| f.role != "lora_draft");
         bad_no_lora.preset.turbo_flow_shift = 0.0;
         let msg2 = validate_video_entry(&bad_no_lora).unwrap_err();
-        assert!(msg2.contains("flow_shift"), "запрет 0.0 действует всегда, got: {}", msg2);
+        assert!(
+            msg2.contains("flow_shift"),
+            "запрет 0.0 действует всегда, got: {}",
+            msg2
+        );
         // lora_draft без описания турбо-сэмплера — отказ (точка неполна).
         let mut bad_empty_turbo = base;
         bad_empty_turbo.preset.turbo_sampler = "  ".to_string();
@@ -1510,12 +1660,32 @@ mod video_tests {
         fn diffusions(e: &VideoBundleEntry) -> Vec<&BundleFile> {
             e.files.iter().filter(|f| f.role == "diffusion").collect()
         }
-        assert_eq!(diffusions(&q4km).len(), 2, "uni-q4k несёт fl2va + ref2va diffusion");
-        assert!(diffusions(&q4km).iter().any(|f| f.filename == "minimax_h3_fl2va_pruned-Q4_K.gguf" && f.size_bytes == Some(11420663904)));
-        assert!(diffusions(&q4km).iter().any(|f| f.filename == "minimax_h3_ref2va_pruned-Q4_K.gguf" && f.size_bytes == Some(11381096544)));
-        assert_eq!(diffusions(&uni).len(), 2, "uni-бандл несёт fl2va + ref2va diffusion");
-        assert!(diffusions(&uni).iter().any(|f| f.filename == "minimax_h3_fl2va_pruned-Q3_K.gguf" && f.size_bytes == Some(8759328864)));
-        assert!(diffusions(&uni).iter().any(|f| f.filename == "minimax_h3_ref2va_pruned-Q3_K.gguf" && f.size_bytes == Some(8716105824)));
+        assert_eq!(
+            diffusions(&q4km).len(),
+            2,
+            "uni-q4k несёт fl2va + ref2va diffusion"
+        );
+        assert!(diffusions(&q4km)
+            .iter()
+            .any(|f| f.filename == "minimax_h3_fl2va_pruned-Q4_K.gguf"
+                && f.size_bytes == Some(11420663904)));
+        assert!(diffusions(&q4km)
+            .iter()
+            .any(|f| f.filename == "minimax_h3_ref2va_pruned-Q4_K.gguf"
+                && f.size_bytes == Some(11381096544)));
+        assert_eq!(
+            diffusions(&uni).len(),
+            2,
+            "uni-бандл несёт fl2va + ref2va diffusion"
+        );
+        assert!(diffusions(&uni)
+            .iter()
+            .any(|f| f.filename == "minimax_h3_fl2va_pruned-Q3_K.gguf"
+                && f.size_bytes == Some(8759328864)));
+        assert!(diffusions(&uni)
+            .iter()
+            .any(|f| f.filename == "minimax_h3_ref2va_pruned-Q3_K.gguf"
+                && f.size_bytes == Some(8716105824)));
         for e in [&q4km, &uni] {
             assert_eq!(diff(e, "llm").size_bytes, Some(13102161024));
             assert_eq!(diff(e, "vae").size_bytes, Some(5207808496));
@@ -1528,8 +1698,14 @@ mod video_tests {
             assert_eq!(up.size_bytes, Some(690592992));
         }
         // Суммарный размер на диск — по тем же точным байтам.
-        assert!(video_bundle_disk_bytes(&q4km) > 42_000_000_000, "uni-q4k ≈ 43.8 ГБ (два diffusion + апскейлер)");
-        assert!(video_bundle_disk_bytes(&uni) > 37_000_000_000, "uni ≈ 38.5 ГБ (два diffusion + апскейлер)");
+        assert!(
+            video_bundle_disk_bytes(&q4km) > 42_000_000_000,
+            "uni-q4k ≈ 43.8 ГБ (два diffusion + апскейлер)"
+        );
+        assert!(
+            video_bundle_disk_bytes(&uni) > 37_000_000_000,
+            "uni ≈ 38.5 ГБ (два diffusion + апскейлер)"
+        );
     }
 
     /// Рефайн-пресет (05.11.26): оба бандла объявляют `preset.refine`
@@ -1547,16 +1723,24 @@ mod video_tests {
                 .as_ref()
                 .unwrap_or_else(|| panic!("{}: нет preset.refine", e.name));
             assert_eq!(
-                refine.width, e.preset.width * 4 / 3,
-                "изотропный ×4/3 к драфту у {}", e.name
+                refine.width,
+                e.preset.width * 4 / 3,
+                "изотропный ×4/3 к драфту у {}",
+                e.name
             );
             assert_eq!(
-                refine.height, e.preset.height * 4 / 3,
-                "изотропный ×4/3 к драфту у {}", e.name
+                refine.height,
+                e.preset.height * 4 / 3,
+                "изотропный ×4/3 к драфту у {}",
+                e.name
             );
             assert_eq!(refine.width % 64, 0, "обе стороны кратны 64 у {}", e.name);
             assert_eq!(refine.height % 64, 0, "обе стороны кратны 64 у {}", e.name);
-            assert_eq!(refine.steps, 6, "второй проход euler 6 s0.4 на 1152×640 (X10b) у {}", e.name);
+            assert_eq!(
+                refine.steps, 6,
+                "второй проход euler 6 s0.4 на 1152×640 (X10b) у {}",
+                e.name
+            );
             assert!(
                 (refine.denoising_strength - 0.4).abs() < f32::EPSILON,
                 "s0.4 бенч-кейса E у {}",
@@ -1616,7 +1800,11 @@ mod video_tests {
         let mut bad = video_bundle_by_name("minimax_h3_uni-q3k").expect("бандл");
         bad.files.retain(|f| f.role != "diffusion");
         let msg = validate_video_entry(&bad).unwrap_err().to_string();
-        assert!(msg.contains("diffusion"), "валидатор должен называть роль, got: {}", msg);
+        assert!(
+            msg.contains("diffusion"),
+            "валидатор должен называть роль, got: {}",
+            msg
+        );
         // steps_draft > steps_draft_nolora — логическое противоречие.
         let mut bad2 = bad;
         bad2.files.push(BundleFile {
@@ -1630,7 +1818,11 @@ mod video_tests {
         bad2.preset.steps_draft = 10;
         bad2.preset.steps_draft_nolora = 6;
         let msg2 = validate_video_entry(&bad2).unwrap_err().to_string();
-        assert!(msg2.contains("fallback"), "fallback-инвариант должен проверяться, got: {}", msg2);
+        assert!(
+            msg2.contains("fallback"),
+            "fallback-инвариант должен проверяться, got: {}",
+            msg2
+        );
     }
 
     /// modes — декларативный гейт режимов тула (Шаг 3, 27.10.26): пустой
@@ -1672,11 +1864,15 @@ mod video_tests {
         // Битые modes — честный отказ валидатора.
         let mut bad = video_bundle_by_name("minimax_h3_uni-q3k").expect("бандл");
         bad.modes.clear();
-        assert!(validate_video_entry(&bad).unwrap_err().contains("пустой modes"));
+        assert!(validate_video_entry(&bad)
+            .unwrap_err()
+            .contains("пустой modes"));
         bad.modes = vec!["i2va".to_string()];
         assert!(validate_video_entry(&bad).unwrap_err().contains("t2va"));
         bad.modes = vec!["t2va".to_string(), "hypervideo".to_string()];
-        assert!(validate_video_entry(&bad).unwrap_err().contains("hypervideo"));
+        assert!(validate_video_entry(&bad)
+            .unwrap_err()
+            .contains("hypervideo"));
     }
 
     /// Карта «режим → diffusion-файл» uni-бандлов (30.10.26): resolve по всем
@@ -1687,19 +1883,35 @@ mod video_tests {
         // Оба uni-бандла: t2va-пересечение → is_default (fl2va-файл),
         // i2va/fl2va → fl2va-файл, ref2va → ref2va-файл.
         for (name, fl2va_file, ref2va_file) in [
-            ("minimax_h3_uni-q4k", "minimax_h3_fl2va_pruned-Q4_K.gguf", "minimax_h3_ref2va_pruned-Q4_K.gguf"),
-            ("minimax_h3_uni-q3k", "minimax_h3_fl2va_pruned-Q3_K.gguf", "minimax_h3_ref2va_pruned-Q3_K.gguf"),
+            (
+                "minimax_h3_uni-q4k",
+                "minimax_h3_fl2va_pruned-Q4_K.gguf",
+                "minimax_h3_ref2va_pruned-Q4_K.gguf",
+            ),
+            (
+                "minimax_h3_uni-q3k",
+                "minimax_h3_fl2va_pruned-Q3_K.gguf",
+                "minimax_h3_ref2va_pruned-Q3_K.gguf",
+            ),
         ] {
             let uni = video_bundle_by_name(name).unwrap_or_else(|| panic!("{} в каталоге", name));
             let fl2va = resolve_diffusion_file(&uni, "t2va").expect("t2va");
-            assert_eq!(fl2va.filename, fl2va_file, "{}: t2va на пересечении → is_default файл", name);
+            assert_eq!(
+                fl2va.filename, fl2va_file,
+                "{}: t2va на пересечении → is_default файл",
+                name
+            );
             assert!(fl2va.is_default);
             for m in ["i2va", "fl2va"] {
                 let f = resolve_diffusion_file(&uni, m).expect(m);
                 assert_eq!(f.filename, fl2va_file, "{}: {} → fl2va-файл", name, m);
             }
             let ref_f = resolve_diffusion_file(&uni, "ref2va").expect("ref2va");
-            assert_eq!(ref_f.filename, ref2va_file, "{}: ref2va → ref2va-файл", name);
+            assert_eq!(
+                ref_f.filename, ref2va_file,
+                "{}: ref2va → ref2va-файл",
+                name
+            );
             assert!(!ref_f.is_default);
         }
 
@@ -1715,9 +1927,15 @@ mod video_tests {
             modes: Vec::new(),
             is_default: false,
         });
-        assert!(validate_video_entry(&legacy).is_ok(), "одиночка без modes — легаси, валидна");
+        assert!(
+            validate_video_entry(&legacy).is_ok(),
+            "одиночка без modes — легаси, валидна"
+        );
         assert!(resolve_diffusion_file(&legacy, "t2va").is_ok());
-        assert!(resolve_diffusion_file(&legacy, "ref2va").is_ok(), "одиночный файл без modes — гейт тула, не resolve");
+        assert!(
+            resolve_diffusion_file(&legacy, "ref2va").is_ok(),
+            "одиночный файл без modes — гейт тула, не resolve"
+        );
 
         // Битые карты — честный отказ валидатора.
         let uni = video_bundle_by_name("minimax_h3_uni-q3k").expect("uni-бандл в каталоге");
@@ -1735,7 +1953,11 @@ mod video_tests {
         assert!(msg.contains("не объявил modes"), "got: {}", msg);
         // 2) ни у одного нет is_default — tie-break недетерминирован.
         let mut no_default = uni.clone();
-        for f in no_default.files.iter_mut().filter(|f| f.role == "diffusion") {
+        for f in no_default
+            .files
+            .iter_mut()
+            .filter(|f| f.role == "diffusion")
+        {
             f.is_default = false;
         }
         let msg2 = validate_video_entry(&no_default).unwrap_err();
@@ -1753,7 +1975,11 @@ mod video_tests {
             f.modes = vec!["t2va".to_string()];
         }
         let msg4 = validate_video_entry(&mismatch).unwrap_err();
-        assert!(msg4.contains("не совпадающие с modes бандла"), "got: {}", msg4);
+        assert!(
+            msg4.contains("не совпадающие с modes бандла"),
+            "got: {}",
+            msg4
+        );
     }
 
     // ─────────── placement-лестница (адаптивное размещение, 29.10.26) ───────────
@@ -1774,21 +2000,29 @@ mod video_tests {
         // Пустые флаги варианта — отказ.
         let mut bad = base.clone();
         bad.placement = vec![mk("all_disk", "   ", 3.2)];
-        assert!(validate_video_entry(&bad).unwrap_err().contains("spawn_flags"));
+        assert!(validate_video_entry(&bad)
+            .unwrap_err()
+            .contains("spawn_flags"));
         // Нулевой/отрицательный порог — отказ (порог только из замера).
         let mut bad2 = base.clone();
         bad2.placement = vec![mk("all_disk", "--params-backend te=disk", 0.0)];
-        assert!(validate_video_entry(&bad2).unwrap_err().contains("ram_min_gb"));
+        assert!(validate_video_entry(&bad2)
+            .unwrap_err()
+            .contains("ram_min_gb"));
         let mut bad3 = base.clone();
         bad3.placement = vec![mk("all_disk", "--params-backend te=disk", -1.0)];
-        assert!(validate_video_entry(&bad3).unwrap_err().contains("ram_min_gb"));
+        assert!(validate_video_entry(&bad3)
+            .unwrap_err()
+            .contains("ram_min_gb"));
         // Дубликат политики — отказ (выбор неоднозначен).
         let mut bad4 = base.clone();
         bad4.placement = vec![
             mk("all_disk", "--params-backend te=disk", 3.2),
             mk("all_disk", "--params-backend te=disk", 5.0),
         ];
-        assert!(validate_video_entry(&bad4).unwrap_err().contains("дублируется"));
+        assert!(validate_video_entry(&bad4)
+            .unwrap_err()
+            .contains("дублируется"));
         // Пустой policy — отказ.
         let mut bad5 = base;
         bad5.placement = vec![mk("  ", "--params-backend te=disk", 3.2)];
@@ -1818,15 +2052,37 @@ mod video_tests {
             .iter()
             .find(|v| v.policy == "all_disk")
             .expect("all_disk в лестнице");
-        assert!((te.ram_min_gb - 16.0).abs() < f32::EPSILON, "te_disk 16.0, got {}", te.ram_min_gb);
-        assert!((all.ram_min_gb - 3.2).abs() < f32::EPSILON, "all_disk 3.2, got {}", all.ram_min_gb);
+        assert!(
+            (te.ram_min_gb - 16.0).abs() < f32::EPSILON,
+            "te_disk 16.0, got {}",
+            te.ram_min_gb
+        );
+        assert!(
+            (all.ram_min_gb - 3.2).abs() < f32::EPSILON,
+            "all_disk 3.2, got {}",
+            all.ram_min_gb
+        );
         for v in [te, all] {
-            assert!(v.spawn_flags.contains("--params-backend"), "{}: disk-флаги", v.policy);
-            assert!(v.spawn_flags.contains("--max-vram -2"), "{}: резерв VRAM -2", v.policy);
+            assert!(
+                v.spawn_flags.contains("--params-backend"),
+                "{}: disk-флаги",
+                v.policy
+            );
+            assert!(
+                v.spawn_flags.contains("--max-vram -2"),
+                "{}: резерв VRAM -2",
+                v.policy
+            );
             assert!(v.spawn_flags.contains("--rng cpu"), "{}: rng cpu", v.policy);
         }
-        assert!(te.spawn_flags.contains("diffusion=cpu"), "te_disk держит diffusion не на disk");
-        assert!(all.spawn_flags.contains("diffusion=disk"), "all_disk стримит diffusion");
+        assert!(
+            te.spawn_flags.contains("diffusion=cpu"),
+            "te_disk держит diffusion не на disk"
+        );
+        assert!(
+            all.spawn_flags.contains("diffusion=disk"),
+            "all_disk стримит diffusion"
+        );
         // Легаси-поля q4km выведены из боя: политика теперь только в лестнице
         // (SSOT — один источник политики на бандл).
         assert!(
@@ -1838,9 +2094,15 @@ mod video_tests {
             .iter()
             .find(|e| e.name == "minimax_h3_uni-q3k")
             .expect("uni в каталоге");
-        assert!(uni.placement.is_empty(), "uni: без своего замера лестницы нет");
         assert!(
-            uni.spawn_flags.as_deref().unwrap_or_default().contains("--offload-to-cpu"),
+            uni.placement.is_empty(),
+            "uni: без своего замера лестницы нет"
+        );
+        assert!(
+            uni.spawn_flags
+                .as_deref()
+                .unwrap_or_default()
+                .contains("--offload-to-cpu"),
             "uni: легаси offload сохранён"
         );
     }
@@ -1870,7 +2132,11 @@ mod video_tests {
                 ]
             })),
         ]);
-        assert_eq!(cat.len(), 2, "согласное разделение файла не выбрасывает бандлы");
+        assert_eq!(
+            cat.len(),
+            2,
+            "согласное разделение файла не выбрасывает бандлы"
+        );
         assert_eq!(cat[0].name, "a");
         assert_eq!(cat[1].name, "b");
     }
@@ -1924,7 +2190,11 @@ mod video_tests {
     #[test]
     fn embedded_catalog_satisfies_pool_filename_invariant() {
         let cat = load_image_catalog();
-        assert_eq!(cat.len(), 6, "все 6 бандлов боевого каталога обязаны грузиться без пропусков");
+        assert_eq!(
+            cat.len(),
+            6,
+            "все 6 бандлов боевого каталога обязаны грузиться без пропусков"
+        );
         let names: std::collections::HashSet<&str> = cat.iter().map(|e| e.name.as_str()).collect();
         for expected in [
             "qwen-image-2.1-turbo-unsloth-q5_ks",
@@ -1934,7 +2204,11 @@ mod video_tests {
             "flux3-klein-adq4k",
             "minimax_h3_image-q4km",
         ] {
-            assert!(names.contains(expected), "в каталоге нет бандла {}", expected);
+            assert!(
+                names.contains(expected),
+                "в каталоге нет бандла {}",
+                expected
+            );
         }
         // Общие файлы делятся честно: ровно два владельца на каждую общую роль.
         for shared in [

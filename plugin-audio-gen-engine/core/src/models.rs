@@ -72,15 +72,13 @@ pub fn is_installed(models_dir: &Path, model: &ModelInfo) -> bool {
         models_dir.join(&model.weights_dir)
     };
     match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("gguf"))
-                    .unwrap_or(false)
-            }),
+        Ok(entries) => entries.filter_map(|e| e.ok()).any(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false)
+        }),
         Err(_) => false,
     }
 }
@@ -124,7 +122,11 @@ mod tests {
             assert!(!m.license.is_empty(), "у {} пустая лицензия", m.id);
             assert!(m.sample_rate > 0);
             assert!(!m.family.is_empty(), "у {} пустое семейство", m.id);
-            assert!(!m.weights_dir.is_empty(), "у {} пустая пакетная папка", m.id);
+            assert!(
+                !m.weights_dir.is_empty(),
+                "у {} пустая пакетная папка",
+                m.id
+            );
         }
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"sa3-medium"));

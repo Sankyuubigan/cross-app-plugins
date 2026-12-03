@@ -254,7 +254,11 @@ GAMMA = gamma
     #[test]
     fn collects_name_and_attribute_references() {
         let tags = parse();
-        assert_eq!(ref_lines(&tags, "alpha"), vec![7], "вызов alpha(value) — строка 7");
+        assert_eq!(
+            ref_lines(&tags, "alpha"),
+            vec![7],
+            "вызов alpha(value) — строка 7"
+        );
         assert!(
             ref_lines(&tags, "run").contains(&11),
             "вызов .run(1) должен дать ссылку на метод, {:?}",
@@ -287,7 +291,7 @@ GAMMA = gamma
         assert!(tags.is_empty());
     }
 
-/// Р2: импорт в Python — упоминание, а не определение. Псевдонимы лежат в
+    /// Р2: импорт в Python — упоминание, а не определение. Псевдонимы лежат в
     /// `Alias`, обход выражений их не видит, и без отдельного прохода граф не
     /// знал бы ни об одной кросс-модульной зависимости.
     ///
@@ -299,11 +303,14 @@ GAMMA = gamma
         let tags = tags("probe_imports.py", source).expect("фикстура обязана разбираться");
         for name in ["make_case", "build_case", "path", "numpy"] {
             assert!(
-                !tags.iter().any(|t| t.kind == TagKind::Def && t.name == name),
+                !tags
+                    .iter()
+                    .any(|t| t.kind == TagKind::Def && t.name == name),
                 "импорт {name} не должен быть определением"
             );
             assert!(
-                tags.iter().any(|t| t.kind == TagKind::Ref && t.name == name),
+                tags.iter()
+                    .any(|t| t.kind == TagKind::Ref && t.name == name),
                 "импорт {name} обязан дать ссылку"
             );
         }

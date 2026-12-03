@@ -1,4 +1,4 @@
-﻿//! Установка собственного бинаря шлюза (`RouterKind::NativeGateway`).
+//! Установка собственного бинаря шлюза (`RouterKind::NativeGateway`).
 //!
 //! ## Почему это отдельный модуль, а не флаг в `installer.rs`
 //!
@@ -241,7 +241,10 @@ pub fn probe_version(exe: &Path) -> Result<String, String> {
 /// бамп версии хоста не должен зажигать бейдж, если код шлюза не менялся.
 /// Версия без `+` (legacy 0.1.9) целиком считается идентификатором.
 pub fn content_id(version: &str) -> &str {
-    version.rsplit_once('+').map(|(_, hash)| hash).unwrap_or(version)
+    version
+        .rsplit_once('+')
+        .map(|(_, hash)| hash)
+        .unwrap_or(version)
 }
 
 /// Единственный признак обновления — РАЗЛИЧИЕ СОДЕРЖИМОГО (хэша исходников),
@@ -329,8 +332,13 @@ pub(crate) fn swap_binary(
     dest: &Path,
     file_name: &str,
 ) -> Result<Option<PathBuf>, String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("Не удалось создать папку установки {}: {}", dir.display(), e))?;
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "Не удалось создать папку установки {}: {}",
+            dir.display(),
+            e
+        )
+    })?;
     let staged = dir.join(format!("{}.part", file_name));
     fs::copy(source, &staged).map_err(|e| {
         format!(
@@ -441,7 +449,11 @@ fn archive_outgoing(
             let removed =
                 gateway_versions::prune(&root, file_name, gateway_versions::KEEP_VERSIONS);
             if removed > 0 {
-                log::info!("{}: архив версий сокращён на {} записей", router_id, removed);
+                log::info!(
+                    "{}: архив версий сокращён на {} записей",
+                    router_id,
+                    removed
+                );
             }
             if let Err(e) = fs::remove_file(backup) {
                 log::warn!(
@@ -471,14 +483,19 @@ fn backup_data_before_rollback(data_dir: &Path) -> Result<PathBuf, String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let dir = data_dir.join("rollback_backup").join(ts.to_string());
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Не удалось создать {}: {}", dir.display(), e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать {}: {}", dir.display(), e))?;
     for name in ["gateway.json", "oauth_sessions.json"] {
         let src = data_dir.join(name);
         if src.is_file() {
             let dst = dir.join(name);
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("Не удалось скопировать {} -> {}: {}", src.display(), dst.display(), e))?;
+            fs::copy(&src, &dst).map_err(|e| {
+                format!(
+                    "Не удалось скопировать {} -> {}: {}",
+                    src.display(),
+                    dst.display(),
+                    e
+                )
+            })?;
         }
     }
     Ok(dir)
@@ -612,7 +629,12 @@ pub fn install(
                         0,
                         &format!("{} v{} уже установлен", router_id, version),
                     );
-                    log::info!("{} v{} уже установлен ({})", router_id, version, dest.display());
+                    log::info!(
+                        "{} v{} уже установлен ({})",
+                        router_id,
+                        version,
+                        dest.display()
+                    );
                     let mut cfg = config::load_config(app, router_id);
                     if cfg.installed_version.as_deref() != Some(version.as_str()) {
                         cfg.installed_version = Some(version.clone());
@@ -656,9 +678,19 @@ pub fn install(
     let was_running = drain_and_stop(&dir, &data_dir, port, &progress)?;
 
     let installed = (|| -> Result<InstalledInfo, String> {
-        progress("binary", 0, 0, &format!("Ищем собранный бинарь {}...", exe_file));
+        progress(
+            "binary",
+            0,
+            0,
+            &format!("Ищем собранный бинарь {}...", exe_file),
+        );
         let source = find_source(exe_file)?;
-        log::info!("{}: копируем {} -> {}", router_id, source.display(), dest.display());
+        log::info!(
+            "{}: копируем {} -> {}",
+            router_id,
+            source.display(),
+            dest.display()
+        );
 
         let backup = swap_binary(&dir, &source, &dest, &file_name)?;
         if let Some(backup) = backup.as_ref() {
@@ -686,8 +718,18 @@ pub fn install(
         }
 
         let version = probe_version(&dest)?;
-        progress("done", 0, 0, &format!("✅ {} v{} установлен", router_id, version));
-        log::info!("✅ {} v{} установлен ({})", router_id, version, dest.display());
+        progress(
+            "done",
+            0,
+            0,
+            &format!("✅ {} v{} установлен", router_id, version),
+        );
+        log::info!(
+            "✅ {} v{} установлен ({})",
+            router_id,
+            version,
+            dest.display()
+        );
 
         let mut cfg = cfg_now;
         cfg.installed_version = Some(version.clone());
@@ -717,9 +759,8 @@ pub fn install(
                 return match restore_last_good(app, router_id, &dir, &dest, &file_name, &bak) {
                     Ok(old_version) => {
                         let cfg_rb = config::load_config(app, router_id);
-                        match crate::router::gateway_process::start_server(
-                            app, router_id, &cfg_rb,
-                        ) {
+                        match crate::router::gateway_process::start_server(app, router_id, &cfg_rb)
+                        {
                             Ok(_) => {
                                 progress(
                                     "done",
@@ -758,7 +799,10 @@ pub fn install(
             "done",
             0,
             0,
-            &format!("✅ {} v{} установлен и перезапущен", router_id, info.version),
+            &format!(
+                "✅ {} v{} установлен и перезапущен",
+                router_id, info.version
+            ),
         );
     }
 
@@ -885,10 +929,7 @@ pub fn rollback(
         None
     };
     if outgoing_version.as_deref().map(content_id) == Some(requested) {
-        return Err(format!(
-            "Версия с содержимым {} уже установлена",
-            requested
-        ));
+        return Err(format!("Версия с содержимым {} уже установлена", requested));
     }
 
     match backup_data_before_rollback(&data_dir) {
@@ -991,9 +1032,8 @@ pub fn rollback(
                 return match restore_last_good(app, router_id, &dir, &dest, &file_name, &bak) {
                     Ok(restored) => {
                         let cfg_rb = config::load_config(app, router_id);
-                        match crate::router::gateway_process::start_server(
-                            app, router_id, &cfg_rb,
-                        ) {
+                        match crate::router::gateway_process::start_server(app, router_id, &cfg_rb)
+                        {
                             Ok(_) => {
                                 progress(
                                     "done",
@@ -1032,7 +1072,10 @@ pub fn rollback(
             "done",
             0,
             0,
-            &format!("✅ {} откатан на v{} и перезапущен", router_id, info.version),
+            &format!(
+                "✅ {} откатан на v{} и перезапущен",
+                router_id, info.version
+            ),
         );
     }
 
@@ -1113,9 +1156,21 @@ mod tests {
     #[test]
     fn source_candidates_include_workspace_target_dirs() {
         let cands = source_candidates("cloud-routers-gateway");
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace");
-        assert!(cands.contains(&workspace.join("target").join("release").join("cloud-routers-gateway.exe")));
-        assert!(cands.contains(&workspace.join("target").join("debug").join("cloud-routers-gateway.exe")));
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace");
+        assert!(cands.contains(
+            &workspace
+                .join("target")
+                .join("release")
+                .join("cloud-routers-gateway.exe")
+        ));
+        assert!(cands.contains(
+            &workspace
+                .join("target")
+                .join("debug")
+                .join("cloud-routers-gateway.exe")
+        ));
     }
 
     #[test]
@@ -1192,11 +1247,20 @@ jobs = 12
         // Legacy-версия без хэша отличается от любой версии с хэшем.
         assert!(binary_differs("26.11.20+d3d13a12", Some("0.1.9")));
         // Другой хэш — код шлюза изменился, обновление нужно.
-        assert!(binary_differs("26.11.21+aaaaaaaa", Some("26.11.20+bbbbbbbb")));
+        assert!(binary_differs(
+            "26.11.21+aaaaaaaa",
+            Some("26.11.20+bbbbbbbb")
+        ));
         // Тот же хэш, другая дата хоста — код не менялся, шума нет.
-        assert!(!binary_differs("26.11.21+d3d13a12", Some("26.11.20+d3d13a12")));
+        assert!(!binary_differs(
+            "26.11.21+d3d13a12",
+            Some("26.11.20+d3d13a12")
+        ));
         // Полное совпадение — актуально.
-        assert!(!binary_differs("26.11.20+d3d13a12", Some("26.11.20+d3d13a12")));
+        assert!(!binary_differs(
+            "26.11.20+d3d13a12",
+            Some("26.11.20+d3d13a12")
+        ));
         // Legacy-сравнение без `+` остаётся строгим.
         assert!(!binary_differs("0.1.9", Some("0.1.9")));
         assert!(binary_differs("0.1.9", Some("0.1.8")));
@@ -1213,7 +1277,9 @@ jobs = 12
     #[test]
     fn probe_version_parses_real_gateway_binary() {
         let Ok(source) = find_source("cloud-routers-gateway") else {
-            eprintln!("skip: cloud-routers-gateway не собран — `cargo build -p cloud-routers-gateway`");
+            eprintln!(
+                "skip: cloud-routers-gateway не собран — `cargo build -p cloud-routers-gateway`"
+            );
             return;
         };
         let version = probe_version(&source).expect("настоящий бинарь обязан печатать свою версию");
@@ -1241,7 +1307,11 @@ jobs = 12
 
         let backup = swap_binary(&dir, &source, &dest, "cloud-routers-gateway.exe")
             .expect("swap обязан пройти");
-        assert_eq!(fs::read(&dest).unwrap(), b"new-content", "на месте новый бинарь");
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"new-content",
+            "на месте новый бинарь"
+        );
         let backup = backup.expect("прежний файл сохраняется как .old");
         assert_eq!(fs::read(&backup).unwrap(), b"old-content");
         assert!(
@@ -1260,7 +1330,10 @@ jobs = 12
 
         let backup = swap_binary(&dir, &source, &dest, "cloud-routers-gateway.exe").expect("swap");
         assert_eq!(fs::read(&dest).unwrap(), b"new-content");
-        assert!(backup.is_none(), "уходящего файла не было — архивировать нечего");
+        assert!(
+            backup.is_none(),
+            "уходящего файла не было — архивировать нечего"
+        );
     }
 
     #[test]
@@ -1284,7 +1357,10 @@ jobs = 12
         let listed = gateway_versions::list(&root, "cloud-routers-gateway.exe");
         assert_eq!(listed.len(), 1, "уходящая версия стала записью архива");
         assert_eq!(listed[0].meta.version, "26.11.20+aaaabbbb");
-        assert!(!backup.exists(), "после успешного архива .old больше не нужен");
+        assert!(
+            !backup.exists(),
+            "после успешного архива .old больше не нужен"
+        );
     }
 
     #[test]
@@ -1346,18 +1422,18 @@ jobs = 12
             "install",
         )
         .expect("архив реального бинаря");
-        let archived = gateway_versions::resolve(
-            &root,
-            content_id(&version),
-            "cloud-routers-gateway.exe",
-        )
-        .expect("resolve по хэшу реального бинаря");
+        let archived =
+            gateway_versions::resolve(&root, content_id(&version), "cloud-routers-gateway.exe")
+                .expect("resolve по хэшу реального бинаря");
 
         let install = tmp.path().join("install");
         let dest = install.join("cloud-routers-gateway.exe");
         let backup = swap_binary(&install, &archived, &dest, "cloud-routers-gateway.exe")
             .expect("подмена реального бинаря");
-        assert!(backup.is_none(), "в пустой sandbox-папке уходящего файла нет");
+        assert!(
+            backup.is_none(),
+            "в пустой sandbox-папке уходящего файла нет"
+        );
         assert_eq!(
             probe_version(&dest).expect("проба после подмены"),
             version,

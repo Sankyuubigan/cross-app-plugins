@@ -9,9 +9,11 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use crate::engine::config::ModelParams;
 use super::llm::LlamaEngine;
-use super::llm_types::{ChatAttachment, LlmMessage, GenerationResult, GrammarSpec, PromptFormat, build_base_grammar};
+use super::llm_types::{
+    build_base_grammar, ChatAttachment, GenerationResult, GrammarSpec, LlmMessage, PromptFormat,
+};
+use crate::engine::config::ModelParams;
 
 impl LlamaEngine {
     pub fn generate_chat_multimodal<F, L>(
@@ -27,7 +29,10 @@ impl LlamaEngine {
         progress_cb: F,
         log_cb: L,
     ) -> Result<GenerationResult, String>
-    where F: FnMut(f32, &str), L: Fn(String) {
+    where
+        F: FnMut(f32, &str),
+        L: Fn(String),
+    {
         let actual_format = PromptFormat::detect_from_gguf(&self.model_path);
         log_cb(format!(
             "🎯 Рендер промпта (мультимодальный): chat template из GGUF (движок llama.cpp, jinja), формат {:?}",
@@ -43,7 +48,12 @@ impl LlamaEngine {
         let stop_words = super::llm::merged_stop_words(&words);
 
         let pending = self.take_pending_grammar();
-        let grammar = pending.or_else(|| build_base_grammar(&actual_format).map(|gbnf| GrammarSpec { gbnf: Some(gbnf), json_schema: None }));
+        let grammar = pending.or_else(|| {
+            build_base_grammar(&actual_format).map(|gbnf| GrammarSpec {
+                gbnf: Some(gbnf),
+                json_schema: None,
+            })
+        });
 
         let tools = self.take_pending_tools();
 

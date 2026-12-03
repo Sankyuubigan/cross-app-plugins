@@ -30,7 +30,13 @@ const EPSILON: f64 = 1e-9;
 /// Список намеренно короткий: ложное понижение настоящего кода хуже, чем
 /// оставшийся в карте чужой файл. «gen» и подобные слишком общие имена сюда
 /// не попали именно поэтому.
-const VENDOR_DIRS: &[&str] = &["vendor", "vendored", "third_party", "thirdparty", "external"];
+const VENDOR_DIRS: &[&str] = &[
+    "vendor",
+    "vendored",
+    "third_party",
+    "thirdparty",
+    "external",
+];
 
 /// На сколько множится ранг vendored-пути.
 ///
@@ -61,7 +67,8 @@ pub fn is_vendor_path(rel_path: &str) -> bool {
     if file_name.ends_with(".d.ts") {
         return true;
     }
-    path.split('/').any(|component| VENDOR_DIRS.contains(&component))
+    path.split('/')
+        .any(|component| VENDOR_DIRS.contains(&component))
 }
 
 /// Подходит ли путь хоть под один шаблон исключения.
@@ -152,8 +159,7 @@ pub fn pagerank(graph: &Graph) -> HashMap<String, f64> {
                     }
                 }
             }
-            next[i] = base * (1.0 - DAMPING)
-                + DAMPING * (incoming + dangling * base + personal[i]);
+            next[i] = base * (1.0 - DAMPING) + DAMPING * (incoming + dangling * base + personal[i]);
         }
 
         let delta: f64 = next.iter().zip(&ranks).map(|(a, b)| (a - b).abs()).sum();
@@ -214,7 +220,11 @@ pub fn rank_definitions(graph: &Graph, tags: &[Tag]) -> Vec<RankedDefinition> {
 /// внутренними упоминаниями возглавлял карту, оттесняя реальное ядро проекта.
 /// Кросс-файловый интерес — единственный, который карта и обещает показывать;
 /// «файл интересен самому себе» интересом не считается.
-pub fn rank_definitions_opts(graph: &Graph, tags: &[Tag], opts: &RankOptions) -> Vec<RankedDefinition> {
+pub fn rank_definitions_opts(
+    graph: &Graph,
+    tags: &[Tag],
+    opts: &RankOptions,
+) -> Vec<RankedDefinition> {
     // Даунвейт vendored-кода применяется к рангу файла после PageRank: множитель
     // сохраняет порядок между обычными файлами и лишь сдвигает vendored вниз.
     // Важно, что это делается на копии: сам PageRank обязан оставаться
@@ -297,7 +307,9 @@ pub fn rank_definitions_opts(graph: &Graph, tags: &[Tag], opts: &RankOptions) ->
                 continue;
             }
             for (name, _count) in names {
-                let Some(places) = defined_at.get(name) else { continue };
+                let Some(places) = defined_at.get(name) else {
+                    continue;
+                };
                 if !places.contains_key(*definer) {
                     continue;
                 }
@@ -387,7 +399,10 @@ mod tests {
         // теряла бы смысл. Сумма нормируется на единицу.
         let (graph, _) = sample();
         let total: f64 = pagerank(&graph).values().sum();
-        assert!((total - 1.0).abs() < 1e-6, "сумма рангов обязана быть 1, получено {total}");
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "сумма рангов обязана быть 1, получено {total}"
+        );
     }
 
     #[test]
@@ -456,7 +471,10 @@ mod tests {
         let graph = graph::build(&tags, &[], &[]);
         let ranks = pagerank(&graph);
         let total: f64 = ranks.values().sum();
-        assert!((total - 1.0).abs() < 1e-6, "рекурсия обязана сходиться, сумма {total}");
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "рекурсия обязана сходиться, сумма {total}"
+        );
     }
 
     /// ГЕЙТ 3: два прогона на одном дереве обязаны дать один порядок.
@@ -477,7 +495,10 @@ mod tests {
         let graph = graph::build(&tags, &[], &[]);
         let first = rank_definitions(&graph, &tags);
         let second = rank_definitions(&graph, &tags);
-        assert_eq!(first, second, "порядок определений обязан совпадать между прогонами");
+        assert_eq!(
+            first, second,
+            "порядок определений обязан совпадать между прогонами"
+        );
     }
 
     /// Определение, к которому ведёт ребро из другого файла, обязано попасть
@@ -491,15 +512,12 @@ mod tests {
             .map(|d| format!("{}:{}", d.rel_path, d.name))
             .collect();
         assert!(!ranked.is_empty(), "определения обязаны ранжироваться");
-        let core = ranked
-            .iter()
-            .find(|d| d.name == "core")
-            .unwrap_or_else(|| {
-                panic!(
-                    "core есть в графе, но не в ранжировании: ranked={names:?} edges={:?}",
-                    graph.edges
-                )
-            });
+        let core = ranked.iter().find(|d| d.name == "core").unwrap_or_else(|| {
+            panic!(
+                "core есть в графе, но не в ранжировании: ranked={names:?} edges={:?}",
+                graph.edges
+            )
+        });
         assert!(core.rank > 0.0, "у core обязан быть положительный ранг");
 
         // Ранг течёт ПО рёбрам, то есть к тому, от чего зависят. Значит выше
@@ -520,7 +538,10 @@ mod tests {
         assert!(
             ranked.windows(2).all(|w| w[0].rank >= w[1].rank),
             "список обязан идти по убыванию: {:?}",
-            ranked.iter().map(|d| (&d.rel_path, &d.name)).collect::<Vec<_>>()
+            ranked
+                .iter()
+                .map(|d| (&d.rel_path, &d.name))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -558,7 +579,10 @@ mod tests {
             .iter()
             .find(|d| d.name == "core_entry_function")
             .expect("определение с внешней ссылкой обязано ранжироваться");
-        assert!(core.rank > 0.0, "у core обязан быть положительный ранг: {core:?}");
+        assert!(
+            core.rank > 0.0,
+            "у core обязан быть положительный ранг: {core:?}"
+        );
     }
 
     /// Vendored-файл, на который реально ссылаются, остаётся в карте — но ниже
@@ -606,7 +630,10 @@ mod tests {
             reference("app.rs", "vendor_symbol_long"),
         ];
         let graph = graph::build(&tags, &[], &[]);
-        let opts = RankOptions { boost_vendor: true, exclude: Vec::new() };
+        let opts = RankOptions {
+            boost_vendor: true,
+            exclude: Vec::new(),
+        };
         let ranked = rank_definitions_opts(&graph, &tags, &opts);
         let plain = ranked
             .iter()
@@ -656,7 +683,13 @@ mod tests {
         assert!(is_vendor_path("third_party/lib.c"));
         assert!(is_vendor_path("types/astronomy.d.ts"));
         assert!(!is_vendor_path("src/main.rs"));
-        assert!(!is_vendor_path("src/vendor.rs"), "имя ФАЙЛА не признак каталога");
-        assert!(!is_vendor_path("src/vendors/lib.rs"), "признак — точное имя каталога");
+        assert!(
+            !is_vendor_path("src/vendor.rs"),
+            "имя ФАЙЛА не признак каталога"
+        );
+        assert!(
+            !is_vendor_path("src/vendors/lib.rs"),
+            "признак — точное имя каталога"
+        );
     }
 }

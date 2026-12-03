@@ -22,7 +22,10 @@ impl AndroidPathLayout {
     /// Каталоги — факты из Tauri API (filesDir/cacheDir), не вычисления.
     /// Каталоги создаются хостом до конструирования.
     pub fn new(data_dir: PathBuf, cache_dir: PathBuf) -> Self {
-        Self { data_dir, cache_dir }
+        Self {
+            data_dir,
+            cache_dir,
+        }
     }
 }
 
@@ -56,7 +59,11 @@ impl PathLayout for AndroidPathLayout {
     /// запуске хост распаковывает `assets/agents/**` и `sampling_presets.json`
     /// сюда; версия в имени гарантирует, что разные версии не смешиваются.
     fn bundled_data_dir(&self) -> Option<PathBuf> {
-        Some(self.data_dir.join("bundled").join(env!("CARGO_PKG_VERSION")))
+        Some(
+            self.data_dir
+                .join("bundled")
+                .join(env!("CARGO_PKG_VERSION")),
+        )
     }
 
     fn mode(&self) -> LayoutMode {

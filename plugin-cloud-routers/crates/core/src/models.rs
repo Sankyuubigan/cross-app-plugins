@@ -142,7 +142,11 @@ pub fn list_all_combos(cfg: &GatewayConfig) -> Vec<ComboInfo> {
         out.push(ComboInfo {
             name: c.name.clone(),
             kind: "llm".to_string(),
-            models: c.members.iter().map(|m| combo_id(&m.provider_id, &m.model_id)).collect(),
+            models: c
+                .members
+                .iter()
+                .map(|m| combo_id(&m.provider_id, &m.model_id))
+                .collect(),
         });
     }
     out.extend(list_combos(&cfg.providers));
@@ -184,8 +188,8 @@ pub fn openai_models_list(cfg: &GatewayConfig, created: u64) -> serde_json::Valu
 /// бессмысленный ответ: вызывающий код должен сообщить пользователю, что
 /// провайдер вернул 0 моделей, а не молча записать пустой список.
 pub fn parse_models_response(body: &str) -> Result<Vec<DiscoveredModel>, String> {
-    let root: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| format!("Ответ /models не является JSON: {}", e))?;
+    let root: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Ответ /models не является JSON: {}", e))?;
     let arr = root
         .get("data")
         .and_then(|d| d.as_array())
@@ -203,7 +207,10 @@ pub fn parse_models_response(body: &str) -> Result<Vec<DiscoveredModel>, String>
         seen.push(id.to_string());
         out.push(DiscoveredModel {
             id: id.to_string(),
-            object: item.get("object").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            object: item
+                .get("object")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
             created: item.get("created").and_then(|v| v.as_u64()),
         });
     }
@@ -225,8 +232,19 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
             is_enabled: true,
             relay_id: None,
-            keys: vec![AccountKey { id: "k1".into(), key: "sk-1".into(), is_active: true, name: None }],
-            models: models.iter().map(|m| DiscoveredModel { id: m.to_string(), ..Default::default() }).collect(),
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "sk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: models
+                .iter()
+                .map(|m| DiscoveredModel {
+                    id: m.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
             visible_models: models.iter().map(|m| m.to_string()).collect(),
             ..Default::default()
         }
@@ -235,7 +253,10 @@ mod tests {
     #[test]
     fn split_combo_uses_first_slash_only() {
         // Модель сама содержит слэш — он обязан остаться в модели.
-        assert_eq!(split_combo("groq/llama-3.3-70b"), Some(("groq", "llama-3.3-70b")));
+        assert_eq!(
+            split_combo("groq/llama-3.3-70b"),
+            Some(("groq", "llama-3.3-70b"))
+        );
         assert_eq!(
             split_combo("together/meta-llama/Llama-3.3-70B-Instruct"),
             Some(("together", "meta-llama/Llama-3.3-70B-Instruct"))
@@ -252,7 +273,10 @@ mod tests {
 
     #[test]
     fn combo_id_is_inverse_of_split_combo() {
-        for (p, m) in [("groq", "llama-3.3-70b"), ("together", "meta-llama/Llama-3.3-70B")] {
+        for (p, m) in [
+            ("groq", "llama-3.3-70b"),
+            ("together", "meta-llama/Llama-3.3-70B"),
+        ] {
             let id = combo_id(p, m);
             assert_eq!(split_combo(&id), Some((p, m)), "{id}");
         }
@@ -325,7 +349,11 @@ mod tests {
         let ps = vec![provider("groq", &["m1", "m2"])];
         let combos = list_combos(&ps);
         assert_eq!(combos[0].name, "groq/m1");
-        assert_eq!(combos[0].models, vec!["m1".to_string()], "только своя модель, не каталог");
+        assert_eq!(
+            combos[0].models,
+            vec!["m1".to_string()],
+            "только своя модель, не каталог"
+        );
         assert_eq!(combos[1].name, "groq/m2");
         assert_eq!(combos[1].models, vec!["m2".to_string()]);
     }
@@ -365,8 +393,15 @@ mod tests {
         let mut p = provider("groq", &["m1"]);
         p.visible_models = vec!["m1".into(), "m2".into()];
         let combos = list_combos(&[p.clone()]);
-        assert_eq!(combos.len(), 1, "m2 отмечен, но его нет у апстрима — записи нет");
-        p.models = vec![DiscoveredModel { id: "m2".into(), ..Default::default() }];
+        assert_eq!(
+            combos.len(),
+            1,
+            "m2 отмечен, но его нет у апстрима — записи нет"
+        );
+        p.models = vec![DiscoveredModel {
+            id: "m2".into(),
+            ..Default::default()
+        }];
         let combos = list_combos(&[p]);
         assert_eq!(
             combos.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
@@ -393,7 +428,11 @@ mod tests {
             }],
         });
         let combos = list_all_combos(&cfg);
-        assert_eq!(combos.len(), 1, "per-provider комбо не отмечено, связка осталась");
+        assert_eq!(
+            combos.len(),
+            1,
+            "per-provider комбо не отмечено, связка осталась"
+        );
         assert_eq!(combos[0].name, "fast");
     }
 
@@ -405,8 +444,16 @@ mod tests {
         cfg.combos.push(crate::config::ComboConfig {
             name: "fast".into(),
             members: vec![
-                crate::config::ComboMember { provider_id: "deep".into(), model_id: "d1".into(), key_ids: None },
-                crate::config::ComboMember { provider_id: "groq".into(), model_id: "m1".into(), key_ids: None },
+                crate::config::ComboMember {
+                    provider_id: "deep".into(),
+                    model_id: "d1".into(),
+                    key_ids: None,
+                },
+                crate::config::ComboMember {
+                    provider_id: "groq".into(),
+                    model_id: "m1".into(),
+                    key_ids: None,
+                },
             ],
         });
         let combos = list_all_combos(&cfg);
@@ -438,7 +485,11 @@ mod tests {
             }],
         });
         let combos = list_all_combos(&cfg);
-        assert_eq!(combos.len(), 1, "выключенный провайдер скрывает per-provider комбо, но не пользовательскую связку");
+        assert_eq!(
+            combos.len(),
+            1,
+            "выключенный провайдер скрывает per-provider комбо, но не пользовательскую связку"
+        );
         assert_eq!(combos[0].name, "fast");
     }
 
@@ -454,8 +505,14 @@ mod tests {
             }],
         });
         assert!(resolve_user_combo(&cfg, "fast").is_some());
-        assert!(resolve_user_combo(&cfg, "fastest").is_none(), "префикс не совпадает");
-        assert!(resolve_user_combo(&cfg, "groq/m1").is_none(), "per-provider id не имя связки");
+        assert!(
+            resolve_user_combo(&cfg, "fastest").is_none(),
+            "префикс не совпадает"
+        );
+        assert!(
+            resolve_user_combo(&cfg, "groq/m1").is_none(),
+            "per-provider id не имя связки"
+        );
     }
 
     #[test]
@@ -514,7 +571,10 @@ mod tests {
             {"id":"m1"},{"object":"model"},{"id":""},{"id":"m1"},{"id":"  m2  "}
         ]}"#;
         let models = parse_models_response(body).expect("parse");
-        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m1", "m2"]);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
     }
 
     #[test]
@@ -528,5 +588,4 @@ mod tests {
         let models = parse_models_response(r#"{"data":[]}"#).expect("parse");
         assert!(models.is_empty());
     }
-
 }

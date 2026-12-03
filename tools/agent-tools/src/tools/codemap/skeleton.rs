@@ -77,10 +77,8 @@ pub fn entry() -> u32 {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let dir = std::env::temp_dir().join(format!(
-            "codemap_skeleton_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("codemap_skeleton_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("каталог");
         let path = dir.join("sample.rs");
         std::fs::write(&path, source).expect("фикстура");
@@ -93,17 +91,32 @@ pub fn entry() -> u32 {
     fn skeleton_lists_imports_and_signatures_with_lines() {
         let text = skeleton(&view(SOURCE));
         assert!(text.contains("use std::fmt;"), "импорт виден: {text}");
-        assert!(text.contains("pub struct Service {"), "структура видна: {text}");
-        assert!(text.contains("pub fn entry() -> u32 {"), "функция видна: {text}");
-        assert!(text.contains("pub fn run(&self, input: u32) -> u32 {"), "метод виден: {text}");
+        assert!(
+            text.contains("pub struct Service {"),
+            "структура видна: {text}"
+        );
+        assert!(
+            text.contains("pub fn entry() -> u32 {"),
+            "функция видна: {text}"
+        );
+        assert!(
+            text.contains("pub fn run(&self, input: u32) -> u32 {"),
+            "метод виден: {text}"
+        );
     }
 
     #[test]
     fn skeleton_numbers_lines_like_the_map_does() {
         let text = skeleton(&view(SOURCE));
         // `use std::fmt;` — первая строка файла, `pub struct Service` — третья.
-        assert!(text.contains("    1 | use std::fmt;"), "номер строки импорта: {text}");
-        assert!(text.contains("    3 | pub struct Service {"), "номер строки структуры: {text}");
+        assert!(
+            text.contains("    1 | use std::fmt;"),
+            "номер строки импорта: {text}"
+        );
+        assert!(
+            text.contains("    3 | pub struct Service {"),
+            "номер строки структуры: {text}"
+        );
     }
 
     #[test]
@@ -118,7 +131,13 @@ pub fn entry() -> u32 {
     #[test]
     fn file_without_imports_says_so_instead_of_leaving_an_empty_section() {
         let text = skeleton(&view("pub fn only() {}\n"));
-        assert!(text.contains("(импортов не найдено)"), "пустой раздел честен: {text}");
-        assert!(text.contains("pub fn only() {}"), "определение на месте: {text}");
+        assert!(
+            text.contains("(импортов не найдено)"),
+            "пустой раздел честен: {text}"
+        );
+        assert!(
+            text.contains("pub fn only() {}"),
+            "определение на месте: {text}"
+        );
     }
 }

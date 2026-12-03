@@ -86,7 +86,10 @@ pub fn validate(
 pub fn generate_mesh(p: &GenerateMeshParams) -> Result<MeshGenOutcome, String> {
     validate(p.resolution, p.bg_removal.as_deref(), p.faces.as_deref())?;
     if !p.image_path.is_file() {
-        return Err(format!("изображение не найдено: {}", p.image_path.display()));
+        return Err(format!(
+            "изображение не найдено: {}",
+            p.image_path.display()
+        ));
     }
 
     let paths = engine_paths(&p.engine_dir, p.quant);
@@ -122,8 +125,16 @@ pub fn generate_mesh(p: &GenerateMeshParams) -> Result<MeshGenOutcome, String> {
     let glb = post_generate(&engine.base_url(), &p.image_path, &fields, GEN_TIMEOUT)?;
     let glb_path = save_glb_sequenced(&p.out_dir, &glb)?;
     let duration = started.elapsed();
-    log::info!("[mesh] готово за {duration:?}: {} ({} байт)", glb_path.display(), glb.len());
-    Ok(MeshGenOutcome { glb_path, port: engine.port(), duration })
+    log::info!(
+        "[mesh] готово за {duration:?}: {} ({} байт)",
+        glb_path.display(),
+        glb.len()
+    );
+    Ok(MeshGenOutcome {
+        glb_path,
+        port: engine.port(),
+        duration,
+    })
 }
 
 #[cfg(test)]
@@ -151,8 +162,12 @@ mod tests {
 
     #[test]
     fn validate_rejects_faces_below_server_minimum() {
-        assert!(validate(512, None, Some("999")).unwrap_err().contains("минимум 1000"));
-        assert!(validate(512, None, Some("abc")).unwrap_err().contains("'auto'"));
+        assert!(validate(512, None, Some("999"))
+            .unwrap_err()
+            .contains("минимум 1000"));
+        assert!(validate(512, None, Some("abc"))
+            .unwrap_err()
+            .contains("'auto'"));
         validate(512, None, Some("1000")).unwrap();
     }
 }

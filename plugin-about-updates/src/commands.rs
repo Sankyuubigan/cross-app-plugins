@@ -35,7 +35,10 @@ pub async fn install_release<R: Runtime>(
     download_url: String,
     version: String,
 ) -> Result<(), String> {
-    log::info!("[about-updates] откат: запрос на установку {}", download_url);
+    log::info!(
+        "[about-updates] откат: запрос на установку {}",
+        download_url
+    );
 
     // 1. Бэкап данных перед понижением версии. Для отката это обязательно:
     //    после даунгрейда старая версия может не прочитать конфиг/сессии новее.

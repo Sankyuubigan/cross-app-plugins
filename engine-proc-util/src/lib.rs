@@ -44,7 +44,10 @@ pub fn kill_pid_tree(pid: u32) {
     let mut kill = std::process::Command::new("taskkill");
     kill.args(["/F", "/T", "/PID", &pid.to_string()]);
     // Без CREATE_NO_WINDOW taskkill мелькает чёрным консольным окном.
-    { use std::os::windows::process::CommandExt; kill.creation_flags(0x0800_0000); }
+    {
+        use std::os::windows::process::CommandExt;
+        kill.creation_flags(0x0800_0000);
+    }
     let _ = kill.output();
 }
 
@@ -69,8 +72,12 @@ pub fn kill_pid_tree(pid: u32) {
 /// активировал бы pkill-заглушку на мобилке.
 #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
 pub fn kill_pid_tree(pid: u32) {
-    let _ = std::process::Command::new("pkill").args(["-P", &pid.to_string()]).output();
-    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
+    let _ = std::process::Command::new("pkill")
+        .args(["-P", &pid.to_string()])
+        .output();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .output();
 }
 
 /// Убить непосредственного ребёнка вместе со всем его деревом и ДОЖИДАТЬСЯ
@@ -137,7 +144,12 @@ mod kill_job {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct IoCounters {
-        read: u64, write: u64, other: u64, read_ops: u64, write_ops: u64, other_ops: u64,
+        read: u64,
+        write: u64,
+        other: u64,
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
     }
 
     #[repr(C)]

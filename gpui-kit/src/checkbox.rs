@@ -13,11 +13,11 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::{ActiveTheme, h_flex};
+use gpui_kit::component::{h_flex, ActiveTheme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    div, px, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 /// Контрастный чекбокс: `Checkbox::new(id).checked(b).on_click(|new, w, cx| …)`.
@@ -32,7 +32,12 @@ pub struct Checkbox {
 
 impl Checkbox {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), checked: false, label: None, on_click: None }
+        Self {
+            id: id.into(),
+            checked: false,
+            label: None,
+            on_click: None,
+        }
     }
 
     pub fn checked(mut self, checked: bool) -> Self {
@@ -48,7 +53,10 @@ impl Checkbox {
     /// Обработчик клика; получает ЗАПРОШЕННОЕ состояние (¬текущее). Контролируемый
     /// компонент: владелец пишет значение и зовёт `cx.notify()`.
     pub fn on_click(self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        Self { on_click: Some(Rc::new(handler)), ..self }
+        Self {
+            on_click: Some(Rc::new(handler)),
+            ..self
+        }
     }
 }
 

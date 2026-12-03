@@ -44,7 +44,10 @@ fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
 /// Честность (core §2.2): ни один отказ не глотается — ретрансу политику
 /// ведёт вызывающий код, здесь только факт.
 pub fn run_powershell(script: &str, timeout: Duration) -> Result<String, String> {
-    log::debug!("diag: powershell: {} символов скрипта", script.chars().count());
+    log::debug!(
+        "diag: powershell: {} символов скрипта",
+        script.chars().count()
+    );
 
     let mut child = Command::new("powershell")
         .args([
@@ -91,11 +94,14 @@ pub fn run_powershell(script: &str, timeout: Duration) -> Result<String, String>
     let stderr = stderr_reader.join().unwrap_or_default();
 
     match exit_status {
-        Some(status) if status.success() => Ok(String::from_utf8_lossy(&stdout)
-            .trim_end()
-            .to_string()),
+        Some(status) if status.success() => {
+            Ok(String::from_utf8_lossy(&stdout).trim_end().to_string())
+        }
         Some(status) => {
-            let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+            let code = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into());
             let reason = String::from_utf8_lossy(&stderr).trim().to_string();
             Err(format!("powershell завершился с кодом {code}: {reason}"))
         }
@@ -147,7 +153,10 @@ mod tests {
         match err {
             Ok(_) => panic!("несуществующая команда обязана дать ошибку, а не пустой успех"),
             Err(msg) => {
-                assert!(msg.contains("powershell"), "причина обязана называть источник: {msg}");
+                assert!(
+                    msg.contains("powershell"),
+                    "причина обязана называть источник: {msg}"
+                );
             }
         }
     }

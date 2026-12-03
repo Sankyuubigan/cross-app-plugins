@@ -57,7 +57,7 @@ USAGE:
 kmd-generate, прогоняет численный гейт probe_hand_path.gd (тип --type), первый
 PASS ставит в Graphics/Animations/neuro_soma/<clip>/ (+prompt.txt). Ретаргет и
 тесты НЕ запускает — печатает next steps (мусор не доезжает до игры молча)."
-    .to_string()
+        .to_string()
 }
 
 /// Разбор argv после `anim`. Ok(args) | Err(справка) — справка печатается
@@ -88,7 +88,9 @@ pub fn parse(args: &[String]) -> Result<AnimArgs, String> {
         let flag = args[i].as_str();
         let value = |i: &mut usize| -> Result<String, String> {
             *i += 1;
-            args.get(*i).cloned().ok_or_else(|| format!("нет значения для {}", args[*i - 1]))
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("нет значения для {}", args[*i - 1]))
         };
         match flag {
             "--name" => {
@@ -115,7 +117,11 @@ pub fn parse(args: &[String]) -> Result<AnimArgs, String> {
     if !name_set {
         return Err("обязателен --name <clip>".into());
     }
-    if !a.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !a
+        .name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         return Err("--name: только латиница, цифры и _ (имя становится каталогами)".into());
     }
     match a.gate_type.as_str() {
@@ -181,13 +187,21 @@ mod tests {
             let res = parse(&argv(&["--name", "clip", "--prompt", "x", "--type", gate]));
             assert!(res.is_ok(), "гейт '{}' обязан парситься", gate);
         }
-        assert!(parse(&argv(&["--name", "clip", "--prompt", "x", "--type", "kick"])).is_err());
+        assert!(parse(&argv(&[
+            "--name", "clip", "--prompt", "x", "--type", "kick"
+        ]))
+        .is_err());
     }
 
     #[test]
     fn parse_rejects_conflicting_prompts() {
         let res = parse(&argv(&[
-            "--name", "clip", "--prompt", "x", "--prompt-file", "p.txt",
+            "--name",
+            "clip",
+            "--prompt",
+            "x",
+            "--prompt-file",
+            "p.txt",
         ]));
         assert!(res.is_err());
     }

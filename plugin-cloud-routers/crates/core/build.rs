@@ -20,7 +20,9 @@ const HASHED_FILES: [&str; 3] = [
 ];
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
@@ -53,11 +55,19 @@ fn hash_sources(root: &Path) -> String {
         }
     };
     for p in &files {
-        let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
         feed(rel.as_bytes());
         match fs::read(p) {
             Ok(bytes) => feed(&bytes),
-            Err(e) => panic!("cloud-routers-core version: не прочитан исходник {}: {}", p.display(), e),
+            Err(e) => panic!(
+                "cloud-routers-core version: не прочитан исходник {}: {}",
+                p.display(),
+                e
+            ),
         }
     }
     format!("{:016x}", h)[..8].to_string()
@@ -65,7 +75,8 @@ fn hash_sources(root: &Path) -> String {
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent().and_then(Path::parent)
+        .parent()
+        .and_then(Path::parent)
         .expect("plugin-cloud-routers root")
         .to_path_buf();
     let hash = hash_sources(&root);

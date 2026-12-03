@@ -196,8 +196,8 @@ impl ImageEngine {
     {
         let source = "leejet";
         let variant = sdcpp_installer::resolve_variant(variant_pref);
-        let mut server_exe = sdcpp_installer::variant_dir(engine_dir, source, &variant)
-            .join("sd-server.exe");
+        let mut server_exe =
+            sdcpp_installer::variant_dir(engine_dir, source, &variant).join("sd-server.exe");
         if !server_exe.exists() {
             // legacy root fallback
             let legacy = engine_dir.join("sd-server.exe");
@@ -334,7 +334,12 @@ impl ImageEngine {
         // один раз». Ключ задаёт КАТАЛОГ бандла (per-bundle `model_args`): для
         // стеков Krea2 qwen-ключ не посылается — у krea2 нет собственного
         // парсера model-args, ключ молча игнорировался бы.
-        match entry.model_args.as_deref().map(str::trim).filter(|arg| !arg.is_empty()) {
+        match entry
+            .model_args
+            .as_deref()
+            .map(str::trim)
+            .filter(|arg| !arg.is_empty())
+        {
             Some(model_args) => {
                 log_cb(format!("⚙ model-args: {}", model_args));
                 cmd.args(["--model-args", model_args]);
@@ -357,7 +362,9 @@ impl ImageEngine {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить sd-server: {}", e))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить sd-server: {}", e))?;
         register_engine_pid(child.id());
         assign_child_to_kill_job(&child);
 
@@ -368,8 +375,18 @@ impl ImageEngine {
         // (auto-fit plan, compute buffer / число сегментов, префикс-кэш, время
         // сэмплирования); stderr содержит только ggml/CUDA. Если слушать лишь
         // stderr, в логе остаются 4 строки и диагностировать пайплайн нечем.
-        pipe_log(child.stdout.take(), "sd-server", true, Some(Arc::clone(&tail)));
-        pipe_log(child.stderr.take(), "sd-server", false, Some(Arc::clone(&tail)));
+        pipe_log(
+            child.stdout.take(),
+            "sd-server",
+            true,
+            Some(Arc::clone(&tail)),
+        );
+        pipe_log(
+            child.stderr.take(),
+            "sd-server",
+            false,
+            Some(Arc::clone(&tail)),
+        );
 
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -395,7 +412,11 @@ impl ImageEngine {
         log_cb("⏳ Загрузка бандла в sd-server…".to_string());
         let start = Instant::now();
         loop {
-            match self.client.get(format!("{}/sdcpp/v1/capabilities", self.base_url)).send() {
+            match self
+                .client
+                .get(format!("{}/sdcpp/v1/capabilities", self.base_url))
+                .send()
+            {
                 Ok(resp) if resp.status().is_success() => {
                     log_cb("✅ sd-server готов.".to_string());
                     return Ok(());
@@ -445,7 +466,10 @@ impl ImageEngine {
         let w = round32(width);
         let h = round32(height);
         if w != width || h != height {
-            log_cb(format!("ℹ️ Размер скорректирован до кратного 32: {}x{} → {}x{}.", width, height, w, h));
+            log_cb(format!(
+                "ℹ️ Размер скорректирован до кратного 32: {}x{} → {}x{}.",
+                width, height, w, h
+            ));
         }
         // Сигма-профиль: контракт sd.cpp SamplePlan::resolve —
         // total_steps = custom_sigmas_count - 1, массив кончается 0.0.
@@ -506,7 +530,8 @@ impl ImageEngine {
         if let Some(i2i) = img2img {
             if !ref_images_b64.is_empty() {
                 return Err(
-                    "img2img и ref_images взаимоисключающие режимы — одновременно задавать нельзя.".to_string(),
+                    "img2img и ref_images взаимоисключающие режимы — одновременно задавать нельзя."
+                        .to_string(),
                 );
             }
             body["init_image"] = serde_json::json!(i2i.init_b64);
@@ -518,15 +543,14 @@ impl ImageEngine {
         // is_high_noise: false — та же сериализация, что у видео-ветки
         // (build_payload); высокошумная (Wan MoE) лора — вне этого плана.
         if !loras.is_empty() {
-            body["lora"] = serde_json::json!(
-                loras.iter()
-                    .map(|l| serde_json::json!({
-                        "path": l.path,
-                        "multiplier": l.multiplier.clamp(0.0, LORA_MULTIPLIER_MAX),
-                        "is_high_noise": false,
-                    }))
-                    .collect::<Vec<_>>()
-            );
+            body["lora"] = serde_json::json!(loras
+                .iter()
+                .map(|l| serde_json::json!({
+                    "path": l.path,
+                    "multiplier": l.multiplier.clamp(0.0, LORA_MULTIPLIER_MAX),
+                    "is_high_noise": false,
+                }))
+                .collect::<Vec<_>>());
             let stack: Vec<String> = loras
                 .iter()
                 .map(|l| format!("{}×{:.2}", l.path, l.multiplier))
@@ -540,8 +564,12 @@ impl ImageEngine {
             effective_steps,
             cfg_scale,
             ref_images_b64.len(),
-            img2img.map(|i| format!(", init_image в {}x{}, strength {:.2}", w, h, i.strength)).unwrap_or_default(),
-            ref_image_args.map(|r| format!(", ref_image_args «{}»", r.trim())).unwrap_or_default()
+            img2img
+                .map(|i| format!(", init_image в {}x{}, strength {:.2}", w, h, i.strength))
+                .unwrap_or_default(),
+            ref_image_args
+                .map(|r| format!(", ref_image_args «{}»", r.trim()))
+                .unwrap_or_default()
         ));
         let t0 = Instant::now();
 
@@ -591,7 +619,10 @@ impl ImageEngine {
         loop {
             if let Some(flag) = &cancel_flag {
                 if flag.load(Ordering::SeqCst) {
-                    let _ = self.client.post(format!("{}/sdcpp/v1/jobs/{}/cancel", self.base_url, job_id)).send();
+                    let _ = self
+                        .client
+                        .post(format!("{}/sdcpp/v1/jobs/{}/cancel", self.base_url, job_id))
+                        .send();
                     return Err("CANCELLED".to_string());
                 }
             }
@@ -627,17 +658,26 @@ impl ImageEngine {
                     return Ok(b64);
                 }
                 "failed" => {
-                    let msg = st.error.map(|e| e.message.unwrap_or_default()).unwrap_or_default();
+                    let msg = st
+                        .error
+                        .map(|e| e.message.unwrap_or_default())
+                        .unwrap_or_default();
                     return Err(format!("Генерация не удалась: {}", msg));
                 }
                 "cancelled" => return Err("CANCELLED".to_string()),
                 _ => {}
             }
             if start.elapsed() > GEN_TIMEOUT {
-                let _ = self.client.post(format!("{}/sdcpp/v1/jobs/{}/cancel", self.base_url, job_id)).send();
+                let _ = self
+                    .client
+                    .post(format!("{}/sdcpp/v1/jobs/{}/cancel", self.base_url, job_id))
+                    .send();
                 return Err("Таймаут генерации (30 мин) — job отменён.".to_string());
             }
-            log_cb(format!("⏳ Генерация… {:.0} сек", start.elapsed().as_secs()));
+            log_cb(format!(
+                "⏳ Генерация… {:.0} сек",
+                start.elapsed().as_secs()
+            ));
             std::thread::sleep(POLL_INTERVAL);
         }
     }
@@ -706,7 +746,10 @@ pub const UPSCALE_STRENGTH_DEFAULT: f32 = 0.45;
 /// encode/decodebrask 4096² тайлам и вовсе не проверен). round32 сохраняется.
 pub fn upscale_target_dims(width: u32, height: u32) -> (u32, u32) {
     const MAX_SIDE: u32 = 2048;
-    (round32(((width * 2).min(MAX_SIDE)).max(32)), round32(((height * 2).min(MAX_SIDE)).max(32)))
+    (
+        round32(((width * 2).min(MAX_SIDE)).max(32)),
+        round32(((height * 2).min(MAX_SIDE)).max(32)),
+    )
 }
 
 impl Drop for ImageEngine {
@@ -737,8 +780,7 @@ fn pipe_log<R>(
     tag: &str,
     scan_lora: bool,
     tail: Option<Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
-)
-where
+) where
     R: std::io::Read + Send + 'static,
 {
     let Some(stream) = stream else { return };
@@ -828,7 +870,11 @@ where
         bundle_dir,
         entry,
         variant_pref,
-        crate::engine::preflight::ImageRequestProfile { width, height, edit_mode: false },
+        crate::engine::preflight::ImageRequestProfile {
+            width,
+            height,
+            edit_mode: false,
+        },
         log_cb.clone(),
     )?;
     engine.generate(
@@ -952,9 +998,11 @@ where
     let _guard = crate::engine::gen_guard::MediaGenGuard::acquire()?;
     let mut refs_b64 = Vec::with_capacity(ref_paths.len());
     for p in ref_paths {
-        let mut f = std::fs::File::open(p).map_err(|e| format!("Не найден референс {}: {}", p, e))?;
+        let mut f =
+            std::fs::File::open(p).map_err(|e| format!("Не найден референс {}: {}", p, e))?;
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| format!("Ошибка чтения {}: {}", p, e))?;
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("Ошибка чтения {}: {}", p, e))?;
         use base64::Engine;
         refs_b64.push(base64::engine::general_purpose::STANDARD.encode(&buf));
     }
@@ -1032,7 +1080,8 @@ where
     let mut f = std::fs::File::open(source_path)
         .map_err(|e| format!("Не найден исходник апскейла {}: {}", source_path, e))?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).map_err(|e| format!("Ошибка чтения {}: {}", source_path, e))?;
+    f.read_to_end(&mut buf)
+        .map_err(|e| format!("Ошибка чтения {}: {}", source_path, e))?;
     use base64::Engine;
     let init_b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
     let dims = ref_size::dimensions_from_path(Path::new(source_path))
@@ -1051,7 +1100,11 @@ where
         variant_pref,
         // img2img-профиль апскейла: цель ×2 (потолок 2048) — workspace больше
         // базового замера (Баг C).
-        crate::engine::preflight::ImageRequestProfile { width: w, height: h, edit_mode: true },
+        crate::engine::preflight::ImageRequestProfile {
+            width: w,
+            height: h,
+            edit_mode: true,
+        },
         log_cb.clone(),
     )?;
     engine.generate(
@@ -1088,8 +1141,16 @@ mod tests {
         // форма fast-fail краша ggml (инцидент E5 0xC0000409).
         let msg = server_crash_message(Some(-1073741510), tail);
         assert!(msg.contains("-1073741510"), "exit-код обязателен: {}", msg);
-        assert!(msg.contains(crate::engine::ENGINE_LOG_REASON), "маркер причины обязателен: {}", msg);
-        assert!(msg.contains("CUDA error: out of memory"), "хвост лога обязателен: {}", msg);
+        assert!(
+            msg.contains(crate::engine::ENGINE_LOG_REASON),
+            "маркер причины обязателен: {}",
+            msg
+        );
+        assert!(
+            msg.contains("CUDA error: out of memory"),
+            "хвост лога обязателен: {}",
+            msg
+        );
     }
 
     /// truncate_tail не рвёт посреди UTF-8 и ограничивает длину.
@@ -1097,7 +1158,11 @@ mod tests {
     fn truncate_tail_bounds_and_keeps_utf8() {
         let long = "а".repeat(2000);
         let cut = truncate_tail(&long, 100);
-        assert!(cut.chars().count() <= 100, "ограничение длины: {}", cut.chars().count());
+        assert!(
+            cut.chars().count() <= 100,
+            "ограничение длины: {}",
+            cut.chars().count()
+        );
         assert!(cut.chars().all(|c| c == 'а'), "валидный UTF-8 без мусора");
         // Короткий текст проходит без изменений.
         assert_eq!(truncate_tail("ok", 100), "ok");
@@ -1131,11 +1196,17 @@ mod tests {
     // ───────────── SSOT-планировщик ref-edit (F4 29.10.26) ─────────────
 
     /// Пустой entry-test helper: главное в контракте — mode/лора/preset/база.
-    fn synthetic_entry(mode: Option<crate::engine::models_catalog::RefEditMode>, base: Option<&str>) -> ImageBundleEntry {
+    fn synthetic_entry(
+        mode: Option<crate::engine::models_catalog::RefEditMode>,
+        base: Option<&str>,
+    ) -> ImageBundleEntry {
         // mode=None — реалистичный «legacy-бандл»: ни mode, ни полей.
         let (lora, preset) = match mode {
             None => (None, None),
-            Some(_) => (Some("synthetic_edit".to_string()), Some("synthetic_preset".to_string())),
+            Some(_) => (
+                Some("synthetic_edit".to_string()),
+                Some("synthetic_preset".to_string()),
+            ),
         };
         ImageBundleEntry {
             name: "synthetic".to_string(),
@@ -1172,8 +1243,16 @@ mod tests {
         let plan = plan_ref_edit(&e, Path::new("whatever"), Vec::new()).expect("план");
         match plan {
             RefEditPlan::Unsupported { reason } => {
-                assert!(reason.contains("synthetic"), "причина называет бандл: {}", reason);
-                assert!(reason.contains("ref_edit-контракта"), "причина называет контракт: {}", reason);
+                assert!(
+                    reason.contains("synthetic"),
+                    "причина называет бандл: {}",
+                    reason
+                );
+                assert!(
+                    reason.contains("ref_edit-контракта"),
+                    "причина называет контракт: {}",
+                    reason
+                );
             }
             RefEditPlan::Ready { .. } => panic!("без mode ref-edit обязан быть недоступен"),
         }
@@ -1183,10 +1262,19 @@ mod tests {
     /// (сервер сам выберет свой preset).
     #[test]
     fn plan_ref_edit_native_passes_user_stack() {
-        let e = synthetic_entry(Some(crate::engine::models_catalog::RefEditMode::Native), None);
-        let user = vec![LoraSpec { path: "style.safetensors".to_string(), multiplier: 0.7 }];
+        let e = synthetic_entry(
+            Some(crate::engine::models_catalog::RefEditMode::Native),
+            None,
+        );
+        let user = vec![LoraSpec {
+            path: "style.safetensors".to_string(),
+            multiplier: 0.7,
+        }];
         match plan_ref_edit(&e, Path::new("whatever"), user).expect("план") {
-            RefEditPlan::Ready { loras, ref_image_args } => {
+            RefEditPlan::Ready {
+                loras,
+                ref_image_args,
+            } => {
                 assert_eq!(loras.len(), 1, "native не добавляет лор");
                 assert_eq!(loras[0].path, "style.safetensors");
                 assert!(ref_image_args.is_none(), "native: preset выбирает сервер");
@@ -1208,16 +1296,27 @@ mod tests {
             Some(crate::engine::models_catalog::RefEditMode::EditLora),
             Some("krea2"),
         );
-        let user = vec![LoraSpec { path: "style.safetensors".to_string(), multiplier: 0.5 }];
+        let user = vec![LoraSpec {
+            path: "style.safetensors".to_string(),
+            multiplier: 0.5,
+        }];
         match plan_ref_edit(&e, &root, user).expect("план") {
-            RefEditPlan::Ready { loras, ref_image_args } => {
+            RefEditPlan::Ready {
+                loras,
+                ref_image_args,
+            } => {
                 assert_eq!(ref_image_args.as_deref(), Some("preset=synthetic_preset"));
                 assert_eq!(loras.len(), 2);
-                assert_eq!(loras[0].path, "synthetic_edit.safetensors", "edit-лора первая");
+                assert_eq!(
+                    loras[0].path, "synthetic_edit.safetensors",
+                    "edit-лора первая"
+                );
                 assert_eq!(loras[0].multiplier, 1.0);
                 assert_eq!(loras[1].path, "style.safetensors");
             }
-            RefEditPlan::Unsupported { reason } => panic!("edit_lora обязан быть Ready: {}", reason),
+            RefEditPlan::Unsupported { reason } => {
+                panic!("edit_lora обязан быть Ready: {}", reason)
+            }
         }
     }
 

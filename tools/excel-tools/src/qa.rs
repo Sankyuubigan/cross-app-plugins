@@ -22,10 +22,29 @@ pub const EXCEL_ERROR_VALUES: [&str; 7] = [
 /// Правило методологии: только совместимый набор (VLOOKUP, INDEX+MATCH,
 /// SUMIF(S), SUMPRODUCT...).
 pub const FORBIDDEN_FUNCTIONS: &[&str] = &[
-    "XLOOKUP", "FILTER", "UNIQUE", "SORT", "SORTBY", "LET", "LAMBDA",
-    "RANDARRAY", "SEQUENCE", "BYROW", "BYCOL", "MAP", "REDUCE", "SCAN",
-    "MAKEARRAY", "TEXTSPLIT", "VSTACK", "HSTACK", "TOCOL", "TOROW",
-    "REGEXEXTRACT", "REGEXMATCH", "REGEXREPLACE",
+    "XLOOKUP",
+    "FILTER",
+    "UNIQUE",
+    "SORT",
+    "SORTBY",
+    "LET",
+    "LAMBDA",
+    "RANDARRAY",
+    "SEQUENCE",
+    "BYROW",
+    "BYCOL",
+    "MAP",
+    "REDUCE",
+    "SCAN",
+    "MAKEARRAY",
+    "TEXTSPLIT",
+    "VSTACK",
+    "HSTACK",
+    "TOCOL",
+    "TOROW",
+    "REGEXEXTRACT",
+    "REGEXMATCH",
+    "REGEXREPLACE",
 ];
 
 /// Одна находка аудита.

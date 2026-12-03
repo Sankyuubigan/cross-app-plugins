@@ -98,7 +98,9 @@ fn mcp_roundtrip(dir: &Path, requests: &[&str]) -> Vec<serde_json::Value> {
     {
         let stdin = child.stdin.as_mut().expect("stdin открыт");
         for request in requests {
-            stdin.write_all(request.as_bytes()).expect("записать запрос");
+            stdin
+                .write_all(request.as_bytes())
+                .expect("записать запрос");
             stdin.write_all(b"\n").expect("записать перевод строки");
         }
     }
@@ -246,8 +248,14 @@ fn mcp_initialize_reports_protocol_and_server() {
     );
 
     let answer = response(&responses, 1);
-    assert_eq!(answer["result"]["protocolVersion"], serde_json::json!("2024-11-05"));
-    assert_eq!(answer["result"]["serverInfo"]["name"], serde_json::json!("code-mcp"));
+    assert_eq!(
+        answer["result"]["protocolVersion"],
+        serde_json::json!("2024-11-05")
+    );
+    assert_eq!(
+        answer["result"]["serverInfo"]["name"],
+        serde_json::json!("code-mcp")
+    );
 }
 
 #[test]
@@ -283,7 +291,8 @@ fn mcp_tools_list_exposes_the_core_tools_with_schemas() {
     }
     for tool in tools {
         assert_eq!(
-            tool["inputSchema"]["type"], serde_json::json!("object"),
+            tool["inputSchema"]["type"],
+            serde_json::json!("object"),
             "схема тула {} — объект",
             tool["name"]
         );
@@ -310,8 +319,13 @@ fn mcp_call_returns_content_and_is_error_for_a_miss() {
     );
 
     let ok = response(&responses, 1);
-    let text = ok["result"]["content"][0]["text"].as_str().unwrap_or_default();
-    assert!(text.contains("строка"), "прочитанное содержимое доехало: {text}");
+    let text = ok["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("строка"),
+        "прочитанное содержимое доехало: {text}"
+    );
     assert!(
         ok["result"].get("isError").is_none(),
         "успешный вызов не помечается ошибкой: {ok}"
@@ -319,7 +333,9 @@ fn mcp_call_returns_content_and_is_error_for_a_miss() {
 
     let missing = response(&responses, 2);
     assert_eq!(missing["result"]["isError"], serde_json::json!(true));
-    let reason = missing["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let reason = missing["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
     assert!(
         reason.contains("Не найдено") || reason.contains("не удается найти"),
         "причина промаха названа: {reason}"

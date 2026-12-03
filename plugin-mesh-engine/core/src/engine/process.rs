@@ -61,7 +61,10 @@ impl MeshEngine {
     /// Спавн + ожидание /health. При любой ошибке процесс убивается (Drop).
     pub fn spawn(cfg: &SpawnConfig) -> Result<Self, String> {
         let port = pick_free_port().ok_or_else(|| {
-            format!("нет свободного порта в диапазоне {PORT_MIN}–{}/TCP", PORT_MIN + PORT_RANGE - 1)
+            format!(
+                "нет свободного порта в диапазоне {PORT_MIN}–{}/TCP",
+                PORT_MIN + PORT_RANGE - 1
+            )
         })?;
 
         let mut cmd = Command::new(cfg.exe);

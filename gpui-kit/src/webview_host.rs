@@ -56,7 +56,11 @@ impl LegacyWebViewHost {
 
     /// Нативная тема webview (тёмная/светлая рамка и скроллбары).
     pub fn set_native_theme<C: AppContext>(&self, dark: bool, cx: &C) {
-        let theme = if dark { wry::Theme::Dark } else { wry::Theme::Light };
+        let theme = if dark {
+            wry::Theme::Dark
+        } else {
+            wry::Theme::Light
+        };
         cx.read_entity(&self.webview, |w, _| {
             if let Err(err) = w.set_theme(theme) {
                 log::error!("webview: нативная тема не применена: {err:#}");

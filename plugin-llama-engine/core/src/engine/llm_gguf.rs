@@ -17,8 +17,9 @@ const GGUF_HEADER_BYTES: usize = 5 * 1024 * 1024;
 ///
 /// Ключ кэша — не только путь, но и отпечаток (mtime + длина): если файл модели
 /// заменён на месте, кэш инвалидируется и метаданные перечитываются.
-static HEADER_CACHE: OnceLock<Mutex<HashMap<String, ((std::time::SystemTime, u64), Arc<Vec<u8>>)>>> =
-    OnceLock::new();
+static HEADER_CACHE: OnceLock<
+    Mutex<HashMap<String, ((std::time::SystemTime, u64), Arc<Vec<u8>>)>>,
+> = OnceLock::new();
 
 fn read_gguf_header(path: &str) -> Option<Arc<Vec<u8>>> {
     let meta = std::fs::metadata(path).ok()?;
@@ -37,7 +38,9 @@ fn read_gguf_header(path: &str) -> Option<Arc<Vec<u8>>> {
     let mut buffer = vec![0; GGUF_HEADER_BYTES];
     let bytes_read = file.read(&mut buffer).ok()?;
     let data = &buffer[..bytes_read];
-    if data.len() < 24 || &data[0..4] != b"GGUF" { return None; }
+    if data.len() < 24 || &data[0..4] != b"GGUF" {
+        return None;
+    }
     let data = Arc::new(data.to_vec());
 
     if let Ok(mut map) = cache.lock() {
@@ -53,21 +56,29 @@ fn skip_gguf_value(data: &[u8], mut offset: usize, val_type: u32) -> Option<usiz
         4 | 5 | 6 => Some(offset + 4),
         10 | 11 | 12 => Some(offset + 8),
         8 => {
-            if offset + 8 > data.len() { return None; }
-            let len = u64::from_le_bytes(data[offset..offset+8].try_into().unwrap()) as usize;
+            if offset + 8 > data.len() {
+                return None;
+            }
+            let len = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()) as usize;
             Some(offset + 8 + len)
-        },
+        }
         9 => {
-            if offset + 4 > data.len() { return None; }
-            let arr_type = u32::from_le_bytes(data[offset..offset+4].try_into().unwrap());
+            if offset + 4 > data.len() {
+                return None;
+            }
+            let arr_type = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
             offset += 4;
-            if offset + 8 > data.len() { return None; }
-            let arr_len = u64::from_le_bytes(data[offset..offset+8].try_into().unwrap()) as usize;
+            if offset + 8 > data.len() {
+                return None;
+            }
+            let arr_len = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()) as usize;
             offset += 8;
-            for _ in 0..arr_len { offset = skip_gguf_value(data, offset, arr_type)?; }
+            for _ in 0..arr_len {
+                offset = skip_gguf_value(data, offset, arr_type)?;
+            }
             Some(offset)
-        },
-        _ => None
+        }
+        _ => None,
     }
 }
 
@@ -88,41 +99,61 @@ fn find_gguf_value(path: &str, target_key: &str, expected_type: u32) -> Option<V
     let kv_count = u64::from_le_bytes(data[16..24].try_into().unwrap());
     let mut offset = 24;
     for _ in 0..kv_count {
-        if offset + 8 > data.len() { break; }
-        let key_len = u64::from_le_bytes(data[offset..offset+8].try_into().unwrap()) as usize;
+        if offset + 8 > data.len() {
+            break;
+        }
+        let key_len = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()) as usize;
         offset += 8;
-        if offset + key_len > data.len() { break; }
-        let key = String::from_utf8_lossy(&data[offset..offset+key_len]);
+        if offset + key_len > data.len() {
+            break;
+        }
+        let key = String::from_utf8_lossy(&data[offset..offset + key_len]);
         offset += key_len;
-        if offset + 4 > data.len() { break; }
-        let val_type = u32::from_le_bytes(data[offset..offset+4].try_into().unwrap());
+        if offset + 4 > data.len() {
+            break;
+        }
+        let val_type = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         offset += 4;
 
         if key == target_key && (val_type == expected_type || expected_type == 9) {
             match val_type {
                 4 | 6 => {
-                    if offset + 4 > data.len() { break; }
-                    return Some(data[offset..offset+4].to_vec());
-                },
+                    if offset + 4 > data.len() {
+                        break;
+                    }
+                    return Some(data[offset..offset + 4].to_vec());
+                }
                 8 => {
-                    if offset + 8 > data.len() { break; }
-                    let val_len = u64::from_le_bytes(data[offset..offset+8].try_into().unwrap()) as usize;
+                    if offset + 8 > data.len() {
+                        break;
+                    }
+                    let val_len =
+                        u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()) as usize;
                     offset += 8;
-                    if offset + val_len > data.len() { break; }
-                    return Some(data[offset..offset+val_len].to_vec());
-                },
+                    if offset + val_len > data.len() {
+                        break;
+                    }
+                    return Some(data[offset..offset + val_len].to_vec());
+                }
                 9 => {
                     // Массив: возвращаем сырые байты (тип элемента + длина + элементы) —
                     // парсинг в extract_i64_array_from_gguf. Едем только по размеру
                     // элементов, чтобы не читать (и не скипать) их здесь повторно.
-                    if offset + 12 > data.len() { break; }
-                    let elem_type = u32::from_le_bytes(data[offset..offset+4].try_into().unwrap());
-                    let count = u64::from_le_bytes(data[offset+4..offset+12].try_into().unwrap()) as usize;
+                    if offset + 12 > data.len() {
+                        break;
+                    }
+                    let elem_type =
+                        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+                    let count =
+                        u64::from_le_bytes(data[offset + 4..offset + 12].try_into().unwrap())
+                            as usize;
                     let elem_size = gguf_scalar_size(elem_type)?;
                     let total = 12 + count.checked_mul(elem_size)?;
-                    if offset + total > data.len() { break; }
-                    return Some(data[offset..offset+total].to_vec());
-                },
+                    if offset + total > data.len() {
+                        break;
+                    }
+                    return Some(data[offset..offset + total].to_vec());
+                }
                 _ => return None,
             }
         } else {
@@ -138,23 +169,65 @@ fn find_gguf_value(path: &str, target_key: &str, expected_type: u32) -> Option<V
 /// (u32 head_count_kv и т.п.) часто скалярен: ищем ровно массив (тип 9).
 pub fn extract_i64_array_from_gguf(path: &str, target_key: &str) -> Option<Vec<i64>> {
     let data = find_gguf_value(path, target_key, 9)?;
-    if data.len() < 12 { return None; }
+    if data.len() < 12 {
+        return None;
+    }
     let elem_type = u32::from_le_bytes(data[0..4].try_into().unwrap());
     let count = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
     let mut out = Vec::with_capacity(count);
     let mut o = 12;
     for _ in 0..count {
         let v: i64 = match elem_type {
-            0 => { let b = data.get(o)?; o += 1; *b as i64 },                 // uint8
-            1 => { let b = data.get(o)?; o += 1; *b as i8 as i64 },           // int8
-            2 => { let b = data.get(o..o+2)?.try_into().ok()?; o += 2; u16::from_le_bytes(b) as i64 },
-            3 => { let b = data.get(o..o+2)?.try_into().ok()?; o += 2; i16::from_le_bytes(b) as i64 },
-            4 => { let b = data.get(o..o+4)?.try_into().ok()?; o += 4; u32::from_le_bytes(b) as i64 },
-            5 => { let b = data.get(o..o+4)?.try_into().ok()?; o += 4; i32::from_le_bytes(b) as i64 },
-            6 => { let b = data.get(o..o+4)?.try_into().ok()?; o += 4; f32::from_le_bytes(b) as i64 },
-            7 => { let b = data.get(o)?; o += 1; (*b != 0) as i64 },          // bool
-            10 => { let b = data.get(o..o+8)?.try_into().ok()?; o += 8; u64::from_le_bytes(b) as i64 },
-            11 | 12 => { let b = data.get(o..o+8)?.try_into().ok()?; o += 8; i64::from_le_bytes(b) },
+            0 => {
+                let b = data.get(o)?;
+                o += 1;
+                *b as i64
+            } // uint8
+            1 => {
+                let b = data.get(o)?;
+                o += 1;
+                *b as i8 as i64
+            } // int8
+            2 => {
+                let b = data.get(o..o + 2)?.try_into().ok()?;
+                o += 2;
+                u16::from_le_bytes(b) as i64
+            }
+            3 => {
+                let b = data.get(o..o + 2)?.try_into().ok()?;
+                o += 2;
+                i16::from_le_bytes(b) as i64
+            }
+            4 => {
+                let b = data.get(o..o + 4)?.try_into().ok()?;
+                o += 4;
+                u32::from_le_bytes(b) as i64
+            }
+            5 => {
+                let b = data.get(o..o + 4)?.try_into().ok()?;
+                o += 4;
+                i32::from_le_bytes(b) as i64
+            }
+            6 => {
+                let b = data.get(o..o + 4)?.try_into().ok()?;
+                o += 4;
+                f32::from_le_bytes(b) as i64
+            }
+            7 => {
+                let b = data.get(o)?;
+                o += 1;
+                (*b != 0) as i64
+            } // bool
+            10 => {
+                let b = data.get(o..o + 8)?.try_into().ok()?;
+                o += 8;
+                u64::from_le_bytes(b) as i64
+            }
+            11 | 12 => {
+                let b = data.get(o..o + 8)?.try_into().ok()?;
+                o += 8;
+                i64::from_le_bytes(b)
+            }
             _ => return None,
         };
         out.push(v);
@@ -164,7 +237,11 @@ pub fn extract_i64_array_from_gguf(path: &str, target_key: &str) -> Option<Vec<i
 
 /// Читает i64-массив GGUF с учётом префикса архитектуры (`<arch>.<suffix>`,
 /// затем legacy `llama.<suffix>`). Скалярный ключ (обычная GQA-модель) → None.
-pub fn extract_i64_array_with_arch(path: &str, arch: Option<&str>, suffix: &str) -> Option<Vec<i64>> {
+pub fn extract_i64_array_with_arch(
+    path: &str,
+    arch: Option<&str>,
+    suffix: &str,
+) -> Option<Vec<i64>> {
     if let Some(arch) = arch.filter(|a| !a.is_empty()) {
         if let Some(v) = extract_i64_array_from_gguf(path, &format!("{}.{}", arch, suffix)) {
             return Some(v);
@@ -178,11 +255,15 @@ pub fn extract_string_from_gguf(path: &str, target_key: &str) -> Option<String> 
 }
 
 pub fn extract_f32_from_gguf(path: &str, target_key: &str) -> Option<f32> {
-    Some(f32::from_le_bytes(find_gguf_value(path, target_key, 6)?.try_into().unwrap()))
+    Some(f32::from_le_bytes(
+        find_gguf_value(path, target_key, 6)?.try_into().unwrap(),
+    ))
 }
 
 pub fn extract_u32_from_gguf(path: &str, target_key: &str) -> Option<u32> {
-    Some(u32::from_le_bytes(find_gguf_value(path, target_key, 4)?.try_into().unwrap()))
+    Some(u32::from_le_bytes(
+        find_gguf_value(path, target_key, 4)?.try_into().unwrap(),
+    ))
 }
 
 /// Архитектура модели из метаданных GGUF (`general.architecture`).
@@ -236,7 +317,11 @@ struct GgufReader<'a> {
 
 impl<'a> GgufReader<'a> {
     fn new(file: &'a mut BufReader<std::fs::File>, file_size: u64) -> Self {
-        Self { file, file_size, offset: 0 }
+        Self {
+            file,
+            file_size,
+            offset: 0,
+        }
     }
 
     fn need(&mut self, n: u64) -> Result<(), String> {
@@ -248,7 +333,9 @@ impl<'a> GgufReader<'a> {
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
         self.need(buf.len() as u64)?;
-        self.file.read_exact(buf).map_err(|e| format!("Не удалось прочитать GGUF-файл: {}", e))?;
+        self.file
+            .read_exact(buf)
+            .map_err(|e| format!("Не удалось прочитать GGUF-файл: {}", e))?;
         self.offset += buf.len() as u64;
         Ok(())
     }
@@ -276,12 +363,30 @@ impl<'a> GgufReader<'a> {
     /// Пропуск скалярного значения GGUF (без хранения).
     fn skip_scalar(&mut self, val_type: u32) -> Result<(), String> {
         match val_type {
-            0 | 1 | 7 => { let mut b = [0u8; 1]; self.read_exact(&mut b) } // uint8/int8/bool
-            2 | 3 => { let mut b = [0u8; 2]; self.read_exact(&mut b) }     // uint16/int16
-            4 | 5 | 6 => { let mut b = [0u8; 4]; self.read_exact(&mut b) } // uint32/int32/float32
-            8 => { let _ = self.read_string()?; Ok(()) }                    // string
-            10 | 11 | 12 => { let mut b = [0u8; 8]; self.read_exact(&mut b) } // uint64/int64/float64
-            _ => Err(format!("GGUF-файл повреждён: неизвестный тип значения метаданных {}", val_type)),
+            0 | 1 | 7 => {
+                let mut b = [0u8; 1];
+                self.read_exact(&mut b)
+            } // uint8/int8/bool
+            2 | 3 => {
+                let mut b = [0u8; 2];
+                self.read_exact(&mut b)
+            } // uint16/int16
+            4 | 5 | 6 => {
+                let mut b = [0u8; 4];
+                self.read_exact(&mut b)
+            } // uint32/int32/float32
+            8 => {
+                let _ = self.read_string()?;
+                Ok(())
+            } // string
+            10 | 11 | 12 => {
+                let mut b = [0u8; 8];
+                self.read_exact(&mut b)
+            } // uint64/int64/float64
+            _ => Err(format!(
+                "GGUF-файл повреждён: неизвестный тип значения метаданных {}",
+                val_type
+            )),
         }
     }
 
@@ -309,7 +414,10 @@ fn read_kv_value(reader: &mut GgufReader, val_type: u32) -> Result<Option<KvVal>
     match val_type {
         4 => Ok(Some(KvVal::U32(reader.read_u32()?))),
         8 => Ok(Some(KvVal::Str(reader.read_string()?))),
-        _ => { reader.skip_value(val_type)?; Ok(None) }
+        _ => {
+            reader.skip_value(val_type)?;
+            Ok(None)
+        }
     }
 }
 
@@ -317,7 +425,9 @@ fn read_kv_value(reader: &mut GgufReader, val_type: u32) -> Result<Option<KvVal>
 fn parse_blk_index(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("blk.")?;
     let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if num.is_empty() { return None; }
+    if num.is_empty() {
+        return None;
+    }
     num.parse().ok()
 }
 
@@ -369,10 +479,15 @@ fn ggml_type_layout(t: u32) -> Option<(u64, u64)> {
 }
 
 fn align_up(offset: u64, alignment: u64) -> Result<u64, String> {
-    if alignment == 0 { return Ok(offset); }
+    if alignment == 0 {
+        return Ok(offset);
+    }
     let rem = offset % alignment;
-    if rem == 0 { return Ok(offset); }
-    offset.checked_add(alignment - rem)
+    if rem == 0 {
+        return Ok(offset);
+    }
+    offset
+        .checked_add(alignment - rem)
         .ok_or_else(|| "GGUF-файл повреждён: переполнение выравнивания.".to_string())
 }
 
@@ -399,7 +514,10 @@ fn read_header(p: &mut GgufReader) -> Result<(u64, u64), String> {
     }
     let version = p.read_u32()?;
     if !(1..=3).contains(&version) {
-        return Err(format!("GGUF-файл имеет неподдерживаемую версию {} (поддерживаются 1-3).", version));
+        return Err(format!(
+            "GGUF-файл имеет неподдерживаемую версию {} (поддерживаются 1-3).",
+            version
+        ));
     }
     let tensor_count = p.read_u64()?;
     let kv_count = p.read_u64()?;
@@ -432,7 +550,8 @@ fn read_metadata(
                 ("general.architecture", KvVal::Str(s)) => architecture = Some(s),
                 ("general.alignment", KvVal::U32(a)) if a > 0 => alignment = a as u64,
                 (k, KvVal::U32(v)) => {
-                    let arch_dependent = k.ends_with(".block_count") || k.ends_with(".context_length");
+                    let arch_dependent =
+                        k.ends_with(".block_count") || k.ends_with(".context_length");
                     match &architecture {
                         Some(arch) => match k {
                             _ if k == format!("{arch}.block_count") => block_count = Some(v),
@@ -468,7 +587,9 @@ fn read_metadata(
 /// выравнивается только начало секции данных.
 fn read_tensor_infos(p: &mut GgufReader, tensor_count: u64) -> Result<TensorSection, String> {
     let info_start = p.offset;
-    p.file.seek(SeekFrom::Start(info_start)).map_err(|e| format!("Не удалось прочитать GGUF-файл: {}", e))?;
+    p.file
+        .seek(SeekFrom::Start(info_start))
+        .map_err(|e| format!("Не удалось прочитать GGUF-файл: {}", e))?;
     p.offset = info_start;
 
     let mut section = TensorSection {
@@ -481,33 +602,58 @@ fn read_tensor_infos(p: &mut GgufReader, tensor_count: u64) -> Result<TensorSect
     for _ in 0..tensor_count {
         let name = p.read_string()?;
         if !seen.insert(name.clone()) {
-            return Err(format!("Заголовок GGUF повреждён: дубликат тензора «{}».", name));
+            return Err(format!(
+                "Заголовок GGUF повреждён: дубликат тензора «{}».",
+                name
+            ));
         }
-        if name == "token_embd.weight" { section.has_token_embd = true; }
-        if let Some(idx) = parse_blk_index(&name) { section.blk_indices.insert(idx); }
+        if name == "token_embd.weight" {
+            section.has_token_embd = true;
+        }
+        if let Some(idx) = parse_blk_index(&name) {
+            section.blk_indices.insert(idx);
+        }
 
         let n_dims = p.read_u32()?;
         if !(1..=4).contains(&n_dims) {
-            return Err(format!("Заголовок GGUF повреждён: тензор «{}» имеет недопустимое число измерений ({}).", name, n_dims));
+            return Err(format!(
+                "Заголовок GGUF повреждён: тензор «{}» имеет недопустимое число измерений ({}).",
+                name, n_dims
+            ));
         }
         let mut ne: u64 = 1;
         for _ in 0..n_dims {
             // По спецификации GGUF каждое измерение хранится как uint64 (8 байт).
             let d = p.read_u64()? as u64;
             if d == 0 {
-                return Err(format!("Заголовок GGUF повреждён: тензор «{}» имеет нулевое измерение.", name));
+                return Err(format!(
+                    "Заголовок GGUF повреждён: тензор «{}» имеет нулевое измерение.",
+                    name
+                ));
             }
-            ne = ne.checked_mul(d)
-                .ok_or_else(|| format!("Заголовок GGUF повреждён: переполнение размеров тензора «{}».", name))?;
+            ne = ne.checked_mul(d).ok_or_else(|| {
+                format!(
+                    "Заголовок GGUF повреждён: переполнение размеров тензора «{}».",
+                    name
+                )
+            })?;
         }
         let ggml_type = p.read_u32()?;
         let offset = p.read_u64()?;
 
         let nbytes = ggml_type_layout(ggml_type)
-            .map(|(size, block)| ne.checked_add(block - 1).map(|v| v / block).and_then(|v| v.checked_mul(size)))
+            .map(|(size, block)| {
+                ne.checked_add(block - 1)
+                    .map(|v| v / block)
+                    .and_then(|v| v.checked_mul(size))
+            })
             .flatten();
 
-        section.metas.push(TensorMeta { name, offset, nbytes });
+        section.metas.push(TensorMeta {
+            name,
+            offset,
+            nbytes,
+        });
     }
     Ok(section)
 }
@@ -596,7 +742,9 @@ pub fn validate_gguf_detailed(path: &str) -> Result<Vec<String>, String> {
     }
 
     if !section.has_token_embd {
-        return Err("Файл модели повреждён: не найден обязательный тензор token_embd.weight.".to_string());
+        return Err(
+            "Файл модели повреждён: не найден обязательный тензор token_embd.weight.".to_string(),
+        );
     }
 
     let info_end = p.offset;
@@ -619,71 +767,117 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    struct TempFile { path: PathBuf }
+    struct TempFile {
+        path: PathBuf,
+    }
 
     impl TempFile {
         fn new(name: &str, bytes: &[u8]) -> Self {
-            let path = std::env::temp_dir().join(format!("ko_gguf_test_{}_{}.bin", std::process::id(), name));
+            let path = std::env::temp_dir().join(format!(
+                "ko_gguf_test_{}_{}.bin",
+                std::process::id(),
+                name
+            ));
             let _ = std::fs::remove_file(&path);
             std::fs::write(&path, bytes).expect("запись temp-файла GGUF");
             TempFile { path }
         }
         fn truncate(&self, len: u64) {
-            let f = std::fs::OpenOptions::new().write(true).open(&self.path).expect("открыть temp-файл");
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .expect("открыть temp-файл");
             f.set_len(len).expect("урезать temp-файл");
         }
     }
 
     impl Drop for TempFile {
-        fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
-    struct Buf { v: Vec<u8> }
+    struct Buf {
+        v: Vec<u8>,
+    }
 
     impl Buf {
-        fn new() -> Self { Buf { v: Vec::new() } }
-        fn u32(&mut self, x: u32) { self.v.extend_from_slice(&x.to_le_bytes()); }
-        fn u64(&mut self, x: u64) { self.v.extend_from_slice(&x.to_le_bytes()); }
-        fn string(&mut self, s: &str) { self.u64(s.len() as u64); self.v.extend_from_slice(s.as_bytes()); }
+        fn new() -> Self {
+            Buf { v: Vec::new() }
+        }
+        fn u32(&mut self, x: u32) {
+            self.v.extend_from_slice(&x.to_le_bytes());
+        }
+        fn u64(&mut self, x: u64) {
+            self.v.extend_from_slice(&x.to_le_bytes());
+        }
+        fn string(&mut self, s: &str) {
+            self.u64(s.len() as u64);
+            self.v.extend_from_slice(s.as_bytes());
+        }
     }
 
     fn kv_u32(key: &str, val: u32) -> Vec<u8> {
         let mut b = Buf::new();
-        b.string(key); b.u32(4); b.u32(val);
+        b.string(key);
+        b.u32(4);
+        b.u32(val);
         b.v
     }
 
     fn kv_i64_array(key: &str, vals: &[i64]) -> Vec<u8> {
         let mut b = Buf::new();
         b.string(key);
-        b.u32(9);          // GGUF_TYPE_ARRAY
-        b.u32(12);         // элемент массива: INT64
+        b.u32(9); // GGUF_TYPE_ARRAY
+        b.u32(12); // элемент массива: INT64
         b.u64(vals.len() as u64);
-        for v in vals { b.v.extend_from_slice(&v.to_le_bytes()); }
+        for v in vals {
+            b.v.extend_from_slice(&v.to_le_bytes());
+        }
         b.v
     }
 
     fn kv_bool_array(key: &str, vals: &[i64]) -> Vec<u8> {
         let mut b = Buf::new();
         b.string(key);
-        b.u32(9);          // GGUF_TYPE_ARRAY
-        b.u32(7);          // элемент массива: BOOL
+        b.u32(9); // GGUF_TYPE_ARRAY
+        b.u32(7); // элемент массива: BOOL
         b.u64(vals.len() as u64);
-        for v in vals { b.v.push(if *v != 0 { 1 } else { 0 }); }
+        for v in vals {
+            b.v.push(if *v != 0 { 1 } else { 0 });
+        }
         b.v
     }
 
     fn kv_string(key: &str, val: &str) -> Vec<u8> {
         let mut b = Buf::new();
-        b.string(key); b.u32(8); b.string(val);
+        b.string(key);
+        b.u32(8);
+        b.string(val);
         b.v
     }
 
-    fn align(v: u64, a: u64) -> u64 { if a == 0 { v } else { (v + a - 1) / a * a } }
+    fn align(v: u64, a: u64) -> u64 {
+        if a == 0 {
+            v
+        } else {
+            (v + a - 1) / a * a
+        }
+    }
 
-    struct TensorSpec { name: &'static str, offset: u64, nbytes: u64 }
+    struct TensorSpec {
+        name: &'static str,
+        offset: u64,
+        nbytes: u64,
+    }
 
-    fn ts(name: &'static str, offset: u64) -> TensorSpec { TensorSpec { name, offset, nbytes: 16 } }
+    fn ts(name: &'static str, offset: u64) -> TensorSpec {
+        TensorSpec {
+            name,
+            offset,
+            nbytes: 16,
+        }
+    }
 
     /// Минимальный валидный GGUF: F32-тензоры по 4 элемента, arch "testarch".
     /// `data_extra` — сколько лишних байт данных дописать в конец.
@@ -693,12 +887,19 @@ mod tests {
 
     /// GGUF с произвольным `arch` и дополнительными KV-парами (`extra_kv`).
     /// База: `general.architecture`, `<arch>.block_count`, `general.alignment`.
-    fn build_gguf_with(arch: &str, extra_kv: &[Vec<u8>], declared_blocks: u32, tensors: &[TensorSpec]) -> Vec<u8> {
+    fn build_gguf_with(
+        arch: &str,
+        extra_kv: &[Vec<u8>],
+        declared_blocks: u32,
+        tensors: &[TensorSpec],
+    ) -> Vec<u8> {
         let mut kv = Vec::new();
         kv.extend_from_slice(&kv_string("general.architecture", arch));
         kv.extend_from_slice(&kv_u32(&format!("{}.block_count", arch), declared_blocks));
         kv.extend_from_slice(&kv_u32("general.alignment", 32));
-        for e in extra_kv { kv.extend_from_slice(e); }
+        for e in extra_kv {
+            kv.extend_from_slice(e);
+        }
 
         let mut header = Buf::new();
         header.v.extend_from_slice(b"GGUF");
@@ -714,15 +915,19 @@ mod tests {
         for t in tensors {
             let mut b = Buf::new();
             b.string(t.name);
-            b.u32(1);   // n_dims
-            b.u64(4);   // 4 элемента (u64 по спецификации)
-            b.u32(0);   // F32
+            b.u32(1); // n_dims
+            b.u64(4); // 4 элемента (u64 по спецификации)
+            b.u32(0); // F32
             b.u64(t.offset);
             info.extend_from_slice(&b.v);
         }
         // Выравнивается только начало секции данных.
         let data_start = align(info_start + info.len() as u64, 32);
-        let data_len = tensors.iter().map(|t| t.offset + t.nbytes).max().unwrap_or(0) as usize;
+        let data_len = tensors
+            .iter()
+            .map(|t| t.offset + t.nbytes)
+            .max()
+            .unwrap_or(0) as usize;
 
         let mut out = header.v;
         out.extend_from_slice(&info);
@@ -731,7 +936,11 @@ mod tests {
     }
 
     fn valid_tensors() -> Vec<TensorSpec> {
-        vec![ts("blk.0.attn_norm.weight", 0), ts("blk.1.attn_norm.weight", 16), ts("token_embd.weight", 32)]
+        vec![
+            ts("blk.0.attn_norm.weight", 0),
+            ts("blk.1.attn_norm.weight", 16),
+            ts("token_embd.weight", 32),
+        ]
     }
 
     #[test]
@@ -748,10 +957,19 @@ mod tests {
         // их не различить, поэтому mismatch — предупреждение, вердикт за
         // llama.cpp.
         let file = TempFile::new("mismatch", &build_gguf(3, &valid_tensors()));
-        let warnings = validate_gguf_detailed(file.path.to_str().unwrap()).expect("mismatch не фатален");
+        let warnings =
+            validate_gguf_detailed(file.path.to_str().unwrap()).expect("mismatch не фатален");
         assert_eq!(warnings.len(), 1, "warnings: {:?}", warnings);
-        assert!(warnings[0].contains("объявляет 3 слоёв"), "warning: {}", warnings[0]);
-        assert!(warnings[0].contains("2 блоков тензоров"), "warning: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("объявляет 3 слоёв"),
+            "warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("2 блоков тензоров"),
+            "warning: {}",
+            warnings[0]
+        );
         assert!(
             !warnings[0].contains("повреждён"),
             "warning не должен называть файл повреждённым: {}",
@@ -765,7 +983,10 @@ mod tests {
     fn block_count_mismatch_with_real_defect_still_fails() {
         // Предупреждение о block_count не должно маскировать объективные
         // дефекты: нет token_embd.weight → по-прежнему Err.
-        let tensors = vec![ts("blk.0.attn_norm.weight", 0), ts("blk.1.attn_norm.weight", 16)];
+        let tensors = vec![
+            ts("blk.0.attn_norm.weight", 0),
+            ts("blk.1.attn_norm.weight", 16),
+        ];
         let file = TempFile::new("mismatch_no_embd", &build_gguf(3, &tensors));
         let err = validate_gguf_detailed(file.path.to_str().unwrap()).unwrap_err();
         assert!(err.contains("token_embd.weight"), "ошибка: {}", err);
@@ -773,7 +994,10 @@ mod tests {
 
     #[test]
     fn missing_token_embd_fails() {
-        let tensors = vec![ts("blk.0.attn_norm.weight", 0), ts("blk.1.attn_norm.weight", 16)];
+        let tensors = vec![
+            ts("blk.0.attn_norm.weight", 0),
+            ts("blk.1.attn_norm.weight", 16),
+        ];
         let file = TempFile::new("no_embd", &build_gguf(2, &tensors));
         let err = validate_gguf(file.path.to_str().unwrap()).unwrap_err();
         assert!(err.contains("token_embd.weight"), "ошибка: {}", err);
@@ -804,7 +1028,10 @@ mod tests {
 
     #[test]
     fn not_gguf_fails() {
-        let file = TempFile::new("not_gguf", b"This is definitely not a GGUF model file, just plain text. 0123456789");
+        let file = TempFile::new(
+            "not_gguf",
+            b"This is definitely not a GGUF model file, just plain text. 0123456789",
+        );
         let err = validate_gguf(file.path.to_str().unwrap()).unwrap_err();
         assert!(err.contains("не является GGUF-моделью"), "ошибка: {}", err);
     }
@@ -827,13 +1054,31 @@ mod tests {
 
         assert_eq!(extract_gguf_arch(p).as_deref(), Some("qwen35"));
         let arch = extract_gguf_arch(p);
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "block_count"), Some(64));
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "attention.head_count"), Some(24));
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "attention.head_count_kv"), Some(4));
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "attention.key_length"), Some(256));
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "full_attention_interval"), Some(4));
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "block_count"),
+            Some(64)
+        );
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "attention.head_count"),
+            Some(24)
+        );
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "attention.head_count_kv"),
+            Some(4)
+        );
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "attention.key_length"),
+            Some(256)
+        );
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "full_attention_interval"),
+            Some(4)
+        );
         // Ключа нет ни под префиксом, ни под llama.* → None (не дефолт).
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "attention.scale"), None);
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "attention.scale"),
+            None
+        );
     }
 
     #[test]
@@ -847,7 +1092,10 @@ mod tests {
         assert_eq!(extract_gguf_arch(p).as_deref(), Some("gemma3"));
         let arch = extract_gguf_arch(p);
         // <arch>.embedding_length отсутствует → берём llama.embedding_length.
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "embedding_length"), Some(4096));
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "embedding_length"),
+            Some(4096)
+        );
     }
 
     #[test]
@@ -879,12 +1127,26 @@ mod tests {
 
         let arch = extract_gguf_arch(p);
         assert_eq!(arch.as_deref(), Some("gemma4"));
-        let arr = extract_i64_array_with_arch(p, arch.as_deref(), "attention.head_count_kv").unwrap();
-        assert_eq!(arr.len(), 48, "массив должен содержать 48 значений (по слою)");
-        assert!(arr[..40].iter().all(|&v| v == 8), "первые 40 (SWA): {arr:?}");
-        assert!(arr[40..].iter().all(|&v| v == 1), "последние 8 (dense): {arr:?}");
+        let arr =
+            extract_i64_array_with_arch(p, arch.as_deref(), "attention.head_count_kv").unwrap();
+        assert_eq!(
+            arr.len(),
+            48,
+            "массив должен содержать 48 значений (по слою)"
+        );
+        assert!(
+            arr[..40].iter().all(|&v| v == 8),
+            "первые 40 (SWA): {arr:?}"
+        );
+        assert!(
+            arr[40..].iter().all(|&v| v == 1),
+            "последние 8 (dense): {arr:?}"
+        );
         // Скалярный extract_u32_with_arch НЕ должен находить массив (None, а не дефолт).
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "attention.head_count_kv"), None);
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "attention.head_count_kv"),
+            None
+        );
     }
 
     #[test]
@@ -895,7 +1157,8 @@ mod tests {
         let p = file.path.to_str().unwrap();
 
         let arch = extract_gguf_arch(p);
-        let arr = extract_i64_array_with_arch(p, arch.as_deref(), "attention.head_count_kv").unwrap();
+        let arr =
+            extract_i64_array_with_arch(p, arch.as_deref(), "attention.head_count_kv").unwrap();
         assert_eq!(arr, vec![4, 4, 1]);
     }
 
@@ -908,9 +1171,15 @@ mod tests {
         let p = file.path.to_str().unwrap();
 
         let arch = extract_gguf_arch(p);
-        assert_eq!(extract_i64_array_with_arch(p, arch.as_deref(), "attention.head_count_kv"), None);
+        assert_eq!(
+            extract_i64_array_with_arch(p, arch.as_deref(), "attention.head_count_kv"),
+            None
+        );
         // Зато скаляр читается как раньше.
-        assert_eq!(extract_u32_with_arch(p, arch.as_deref(), "attention.head_count_kv"), Some(4));
+        assert_eq!(
+            extract_u32_with_arch(p, arch.as_deref(), "attention.head_count_kv"),
+            Some(4)
+        );
     }
 
     // ── Интеграция: estimate_vram читает arch-ключи и KV считает по GQA/hybrid ──
@@ -933,7 +1202,11 @@ mod tests {
 
         let est = crate::engine::vram_estimate::estimate_vram(p, 24576, false, false);
         // KV = 16 · 24576 · 4 · (256+256)·2 байт = 1 610 612 736 = 1536 МБ.
-        assert!((est.kv_mb - 1536.0).abs() < 0.01, "KV: {} МБ (ожидалось 1536)", est.kv_mb);
+        assert!(
+            (est.kv_mb - 1536.0).abs() < 0.01,
+            "KV: {} МБ (ожидалось 1536)",
+            est.kv_mb
+        );
         // Старые дефолты (32 слоя, heads 32, heads_kv 32, embd 4096) дали бы ≥12 288 МБ.
         assert!(est.kv_mb < 2000.0, "KV всё ещё завышен: {} МБ", est.kv_mb);
     }
@@ -953,7 +1226,11 @@ mod tests {
         // arch=gemma3, но gemma3.* параметров нет → читаются llama.*:
         // layers=8, heads_kv=4, key/value=embd/heads=128, KV=8·1024·4·512=16 МБ.
         let est = crate::engine::vram_estimate::estimate_vram(p, 1024, false, false);
-        assert!((est.kv_mb - 16.0).abs() < 0.01, "KV: {} МБ (ожидалось 16)", est.kv_mb);
+        assert!(
+            (est.kv_mb - 16.0).abs() < 0.01,
+            "KV: {} МБ (ожидалось 16)",
+            est.kv_mb
+        );
     }
 
     #[test]
@@ -984,7 +1261,11 @@ mod tests {
         // ctx 1024 (n_ctx_seq=1024, SWA cells = min(1024, 1024·4+512)=1024):
         //   dense 16384·1024 = 16 MiB + SWA 327680·1024 = 320 MiB → 336 MiB.
         let est = crate::engine::vram_estimate::estimate_vram(p, 1024, false, false);
-        assert!((est.kv_mb - 336.0).abs() < 0.01, "KV: {} МБ (ожидалось 336)", est.kv_mb);
+        assert!(
+            (est.kv_mb - 336.0).abs() < 0.01,
+            "KV: {} МБ (ожидалось 336)",
+            est.kv_mb
+        );
         assert_eq!(est.num_attn_layers, 48);
 
         // ctx 18204 (n_ctx_seq=18432; SWA cells = min(18432, 1024·1+512)=1536 —
@@ -993,8 +1274,16 @@ mod tests {
         // При прежних 4 слотах было 1440+288 = 1728 MiB — вчетверо больше,
         // чем движок резервирует на самом деле.
         let est2 = crate::engine::vram_estimate::estimate_vram(p, 18_204, false, false);
-        assert!((est2.kv_mb - 768.0).abs() < 0.01, "KV: {} МБ (ожидалось 768)", est2.kv_mb);
-        assert!((est2.kv_swa_mb - 480.0).abs() < 0.01, "SWA KV: {} МБ (ожидалось 480)", est2.kv_swa_mb);
+        assert!(
+            (est2.kv_mb - 768.0).abs() < 0.01,
+            "KV: {} МБ (ожидалось 768)",
+            est2.kv_mb
+        );
+        assert!(
+            (est2.kv_swa_mb - 480.0).abs() < 0.01,
+            "SWA KV: {} МБ (ожидалось 480)",
+            est2.kv_swa_mb
+        );
     }
 
     #[test]
@@ -1022,7 +1311,11 @@ mod tests {
         //   dense 40·8·(512+512)·2 = 655360 Б/токен; SWA 8·1·(256+256)·2 = 8192 Б/ячейку.
         // ctx 1024: dense 655360·1024 = 640 MiB + SWA 8192·1024 = 8 MiB → 648 MiB.
         let est = crate::engine::vram_estimate::estimate_vram(p, 1024, false, false);
-        assert!((est.kv_mb - 648.0).abs() < 0.01, "KV: {} МБ (ожидалось 648)", est.kv_mb);
+        assert!(
+            (est.kv_mb - 648.0).abs() < 0.01,
+            "KV: {} МБ (ожидалось 648)",
+            est.kv_mb
+        );
     }
 
     #[test]
@@ -1042,8 +1335,16 @@ mod tests {
 
         let est = crate::engine::vram_estimate::estimate_vram(p, 24576, false, false);
         let file_mb = bytes.len() as f64 / (1024.0 * 1024.0);
-        assert!((est.model_mb - file_mb).abs() < 0.01, "model_mb: {}", est.model_mb);
+        assert!(
+            (est.model_mb - file_mb).abs() < 0.01,
+            "model_mb: {}",
+            est.model_mb
+        );
         assert!((est.buffers_mb - ((est.model_mb + est.kv_mb) * 0.10).min(256.0)).abs() < 0.01);
-        assert!((est.total_mb - (est.model_mb + est.kv_mb + est.buffers_mb)).abs() < 0.01, "total: {}", est.total_mb);
+        assert!(
+            (est.total_mb - (est.model_mb + est.kv_mb + est.buffers_mb)).abs() < 0.01,
+            "total: {}",
+            est.total_mb
+        );
     }
 }

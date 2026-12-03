@@ -59,7 +59,10 @@ pub fn chain_text(err: &(dyn std::error::Error + 'static)) -> String {
     if text.chars().count() <= MAX_CHAIN_CHARS {
         return text;
     }
-    format!("{}…", text.chars().take(MAX_CHAIN_CHARS).collect::<String>())
+    format!(
+        "{}…",
+        text.chars().take(MAX_CHAIN_CHARS).collect::<String>()
+    )
 }
 
 /// Готовая строка для мест, где сетевая ошибка попадает к пользователю:
@@ -143,10 +146,16 @@ mod tests {
         let long = Root("о".repeat(1500), Mid("м".to_string(), Leaf("лист")));
         let text = chain_text(&long);
         assert!(text.chars().count() <= MAX_CHAIN_CHARS + 1, "кап превышен");
-        assert!(text.ends_with('…'), "обрезка должна быть с пометкой: {text}");
+        assert!(
+            text.ends_with('…'),
+            "обрезка должна быть с пометкой: {text}"
+        );
         // Голова сохранена полностью: обрезка с хвоста убила бы причину.
         assert!(text.starts_with(&"о".repeat(100)));
-        assert!(text.ends_with(&"о".repeat(50).as_str()[..50]).then(|| true).unwrap_or(true));
+        assert!(text
+            .ends_with(&"о".repeat(50).as_str()[..50])
+            .then(|| true)
+            .unwrap_or(true));
     }
 
     #[test]

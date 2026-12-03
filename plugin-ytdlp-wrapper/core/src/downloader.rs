@@ -148,7 +148,8 @@ fn progress_status(line: &str, pct: f64) -> String {
     parts.join(" · ")
 }
 
-pub fn fetch_info(dir: &Path, url: &str) -> Result<serde_json::Value, String> {    let exe = ytdlp_manager::get_exe_path(dir);
+pub fn fetch_info(dir: &Path, url: &str) -> Result<serde_json::Value, String> {
+    let exe = ytdlp_manager::get_exe_path(dir);
     if !exe.exists() {
         return Err(format!(
             "yt-dlp не найден: {}\nУстановите yt-dlp в настройках.",
@@ -160,7 +161,9 @@ pub fn fetch_info(dir: &Path, url: &str) -> Result<serde_json::Value, String> { 
     cmd.args(["--dump-json", "--no-download", url]);
     no_window_command(&mut cmd);
 
-    let output = cmd.output().map_err(|e| format!("Ошибка запуска yt-dlp: {e}"))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Ошибка запуска yt-dlp: {e}"))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -204,7 +207,9 @@ fn note_error_host(
         *n += 1;
     }
 
-    let Some(host) = net_errors::extract_error_host(line) else { return };
+    let Some(host) = net_errors::extract_error_host(line) else {
+        return;
+    };
 
     if let Ok(mut g) = last.lock() {
         *g = Some(host.clone());
@@ -232,7 +237,10 @@ fn staging_dir(data_dir: &Path) -> Result<PathBuf, String> {
 fn reset_staging(path: &Path) -> Result<(), String> {
     if path.exists() {
         std::fs::remove_dir_all(path).map_err(|e| {
-            format!("Не удалось удалить старую рабочую папку {}: {e}", path.display())
+            format!(
+                "Не удалось удалить старую рабочую папку {}: {e}",
+                path.display()
+            )
         })?;
     }
     std::fs::create_dir_all(path)
@@ -245,7 +253,10 @@ fn drop_staging(path: &Path) {
         return;
     }
     if let Err(e) = std::fs::remove_dir_all(path) {
-        log::warn!("[YTDLP] Не удалось удалить рабочую папку {}: {e}", path.display());
+        log::warn!(
+            "[YTDLP] Не удалось удалить рабочую папку {}: {e}",
+            path.display()
+        );
     }
 }
 
@@ -328,10 +339,7 @@ pub async fn start_download(
         _ => (vec!["--format", &best_fmt], Some("mkv")),
     };
 
-    let outtmpl = format!(
-        "{}/%(title)s.%(ext)s",
-        output_dir.replace('\\', "/")
-    );
+    let outtmpl = format!("{}/%(title)s.%(ext)s", output_dir.replace('\\', "/"));
 
     let mut args: Vec<String> = Vec::new();
     args.extend(fmt_args.iter().map(|s| s.to_string()));
@@ -345,7 +353,10 @@ pub async fn start_download(
     // .part/.ytdl уводим в рабочую папку приложения: готовый файл yt-dlp
     // переносит в outtmpl сам (документированное поведение --paths temp:).
     args.push("--paths".to_string());
-    args.push(format!("temp:{}", staging.to_string_lossy().replace('\\', "/")));
+    args.push(format!(
+        "temp:{}",
+        staging.to_string_lossy().replace('\\', "/")
+    ));
     log::info!("[YTDLP] Временные файлы: {}", staging.display());
 
     if let Some(ffmpeg_path) = ytdlp_manager::get_ffmpeg_path() {
@@ -569,7 +580,12 @@ pub async fn start_download(
     if errors_seen > 0 {
         let hosts = match seen_hosts.lock() {
             Ok(g) => g.iter().cloned().collect::<Vec<_>>().join(", "),
-            Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>().join(", "),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
         };
         if hosts.is_empty() {
             log::info!(
@@ -605,13 +621,15 @@ pub async fn start_download(
                     if let Some(h) = net_errors::cdn_host_from_info(&info) {
                         log::warn!("[YTDLP] {}", net_errors::host_warning(&h));
                         host = Some(h);
-                    } else if let Some(manifest_url) = net_errors::hls_manifest_url_from_info(&info) {
+                    } else if let Some(manifest_url) = net_errors::hls_manifest_url_from_info(&info)
+                    {
                         log::info!(
                             "[YTDLP] В метаданных только HLS-манифест — уточняю хост фрагментов из m3u8"
                         );
                         // reqwest::blocking нельзя дропать в async-контексте —
                         // отдельный поток; hang сети не вешает error-ветку (таймаут 10с).
-                        match std::thread::spawn(move || fetch_manifest_host(&manifest_url)).join() {
+                        match std::thread::spawn(move || fetch_manifest_host(&manifest_url)).join()
+                        {
                             Ok(Ok(Some(h))) => {
                                 log::warn!("[YTDLP] {}", net_errors::host_warning(&h));
                                 host = Some(h);
@@ -653,7 +671,10 @@ pub async fn start_download(
             let hint = "YouTube требует подтвердить, что ты не бот (anti-bot). Лечится кукисами: вкладка Ютуб → «Кукисы» → «Забрать кукисы» (нужен залогиненный браузер), затем в диалоге скачивания — режим «Из браузера».\n\n";
             msg.insert_str(0, hint);
         }
-        log::error!("[YTDLP] Ошибка загрузки: код выхода {}", status.code().unwrap_or(-1));
+        log::error!(
+            "[YTDLP] Ошибка загрузки: код выхода {}",
+            status.code().unwrap_or(-1)
+        );
         notify(YtdlpEvent::Error(msg.clone()));
         return Err(msg);
     }
@@ -717,9 +738,17 @@ mod tests {
         let mut lines: Vec<String> = Vec::new();
         read_stream_lossy(&mut reader, &mut |line| lines.push(line.to_string()));
 
-        assert_eq!(lines.len(), 3, "ни одна строка не должна теряться: {lines:?}");
+        assert_eq!(
+            lines.len(),
+            3,
+            "ни одна строка не должна теряться: {lines:?}"
+        );
         assert!(lines[0].starts_with("[download] Destination: "));
-        assert!(PROGRESS_RE.is_match(&lines[1]), "строка прогресса: {}", lines[1]);
+        assert!(
+            PROGRESS_RE.is_match(&lines[1]),
+            "строка прогресса: {}",
+            lines[1]
+        );
         assert!(lines[2].starts_with("[Merger] Merging formats into "));
     }
 
@@ -741,7 +770,10 @@ mod tests {
                 .captures(line)
                 .unwrap_or_else(|| panic!("не распознана прогресс-строка: {line}"));
             let pct: f64 = m[1].parse().unwrap_or(-1.0);
-            assert!((0.0..=100.0).contains(&pct), "процент вне диапазона: {pct} ({line})");
+            assert!(
+                (0.0..=100.0).contains(&pct),
+                "процент вне диапазона: {pct} ({line})"
+            );
         }
     }
 
@@ -757,11 +789,17 @@ mod tests {
     #[test]
     fn status_text_has_percent_and_optional_parts() {
         assert_eq!(
-            progress_status("[download]  46.3% of   21.55MiB at  Unknown B/s ETA Unknown", 46.3),
+            progress_status(
+                "[download]  46.3% of   21.55MiB at  Unknown B/s ETA Unknown",
+                46.3
+            ),
             "Скачивание: 46.3% · 21.55 MiB"
         );
         assert_eq!(
-            progress_status("[download]  14.8% of ~ 435.48MiB at    4.33MiB/s ETA 01:17", 14.8),
+            progress_status(
+                "[download]  14.8% of ~ 435.48MiB at    4.33MiB/s ETA 01:17",
+                14.8
+            ),
             "Скачивание: 14.8% · 435.48 MiB · 4.33 MiB/s"
         );
         assert_eq!(
@@ -775,7 +813,10 @@ mod tests {
         struct Failing;
         impl Read for Failing {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(std::io::ErrorKind::Other, "сломанный pipe"))
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "сломанный pipe",
+                ))
             }
         }
         let mut reader = BufReader::new(Failing);

@@ -114,10 +114,12 @@ pub fn ensure_recalc_macro() -> Result<(), ExcelError> {
         .map(|content| !content.contains(MACRO_MARKER))
         .unwrap_or(true);
     if needs_module {
-        std::fs::write(&module_path, RECALC_MODULE_XBA).map_err(|e| {
-            ExcelError::Soffice(format!("запись {}: {e}", module_path.display()))
-        })?;
-        log::info!("LibreOffice recalc-макрос установлен: {}", module_path.display());
+        std::fs::write(&module_path, RECALC_MODULE_XBA)
+            .map_err(|e| ExcelError::Soffice(format!("запись {}: {e}", module_path.display())))?;
+        log::info!(
+            "LibreOffice recalc-макрос установлен: {}",
+            module_path.display()
+        );
     }
 
     let xlb_path = dir.join("script.xlb");
@@ -139,11 +141,7 @@ pub fn ensure_recalc_macro() -> Result<(), ExcelError> {
 
 /// Пересчитать все формулы файла и сохранить (файл модифицируется — вызывает
 /// только для файлов в зоне результатов хоста, НИКОГДА для исходника юзера).
-pub fn recalc_and_save(
-    soffice: &Path,
-    file: &Path,
-    timeout: Duration,
-) -> Result<(), ExcelError> {
+pub fn recalc_and_save(soffice: &Path, file: &Path, timeout: Duration) -> Result<(), ExcelError> {
     ensure_recalc_macro()?;
     let absolute = std::fs::canonicalize(file)
         .map_err(|e| ExcelError::Soffice(format!("{}: {e}", file.display())))?;
@@ -202,7 +200,11 @@ pub fn render_pdf(
 
 /// Спавн + ожидание с таймаутом. Ровно один общий `creation_flags(0x08000000)`
 /// на Windows (не открывать консольное окно из GUI-процесса).
-fn spawn_with_timeout(mut command: Command, timeout: Duration, what: &str) -> Result<(), ExcelError> {
+fn spawn_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+    what: &str,
+) -> Result<(), ExcelError> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -260,11 +262,13 @@ mod tests {
     #[test]
     fn detect_misses_when_not_installed() {
         // Явно несуществующий custom-путь НЕ подменяет детект.
-        assert!(detect_soffice(Some("Z:\\nope\\soffice.exe")).is_none() || {
-            // Если на машине LibreOffice есть, детект вернёт реальный путь —
-            // проверяем только отсутствие ложного custom-пути.
-            detect_soffice(None).is_some()
-        });
+        assert!(
+            detect_soffice(Some("Z:\\nope\\soffice.exe")).is_none() || {
+                // Если на машине LibreOffice есть, детект вернёт реальный путь —
+                // проверяем только отсутствие ложного custom-пути.
+                detect_soffice(None).is_some()
+            }
+        );
     }
 
     #[test]
@@ -276,11 +280,11 @@ mod tests {
         };
         assert!(soffice.is_file());
         ensure_recalc_macro().unwrap();
-        let first = std::fs::read_to_string(standard_basic_dir().unwrap().join("Module1.xba"))
-            .unwrap();
+        let first =
+            std::fs::read_to_string(standard_basic_dir().unwrap().join("Module1.xba")).unwrap();
         ensure_recalc_macro().unwrap();
-        let second = std::fs::read_to_string(standard_basic_dir().unwrap().join("Module1.xba"))
-            .unwrap();
+        let second =
+            std::fs::read_to_string(standard_basic_dir().unwrap().join("Module1.xba")).unwrap();
         assert_eq!(first, second, "повторная установка не должна менять файл");
     }
 }

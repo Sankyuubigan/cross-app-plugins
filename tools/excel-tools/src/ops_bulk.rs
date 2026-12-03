@@ -9,9 +9,7 @@
 
 use crate::ops::{apply_style, sheet_mut, CellStyle};
 use crate::{column_letter, parse_cell_addr, parse_range, ExcelError};
-use umya_spreadsheet::structs::{
-    ShowColumn, ShowStripes, Table, TableColumn, TableStyleInfo,
-};
+use umya_spreadsheet::structs::{ShowColumn, ShowStripes, Table, TableColumn, TableStyleInfo};
 
 /// Жёсткий потолок на объём одной массовой операции (в ячейках). Механическая
 /// защита от «A1:XFD1048576» — многовекового зависания на пустом месте.
@@ -59,7 +57,9 @@ pub(crate) fn write_cell_content(
         cell.set_formula(f);
     }
     if let Some(code) = number_format {
-        cell.style_mut().numbering_format_mut().set_format_code(code);
+        cell.style_mut()
+            .numbering_format_mut()
+            .set_format_code(code);
     }
     if let Some(style_spec) = style {
         apply_style(cell.style_mut(), &style_spec)?;
@@ -79,9 +79,9 @@ fn write_block_cell(
     let addr_label = format!("{}{}", column_letter(col), row);
     let (value, formula, number_format, style) = match payload {
         serde_json::Value::Null => return Ok(()),
-        plain @ (serde_json::Value::String(_) | serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => {
-            (Some(plain.clone()), None, None, None)
-        }
+        plain @ (serde_json::Value::String(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Bool(_)) => (Some(plain.clone()), None, None, None),
         serde_json::Value::Object(map) => {
             if map.is_empty() {
                 return Err(ExcelError::Usage(format!(
@@ -95,13 +95,11 @@ fn write_block_cell(
                 )));
             }
             let style = match map.get("style") {
-                Some(s) => {
-                    Some(serde_json::from_value::<CellStyle>(s.clone()).map_err(|e| {
-                        ExcelError::Usage(format!(
-                            "set_rows {addr_label}: style не соответствует схеме: {e}"
-                        ))
-                    })?)
-                }
+                Some(s) => Some(serde_json::from_value::<CellStyle>(s.clone()).map_err(|e| {
+                    ExcelError::Usage(format!(
+                        "set_rows {addr_label}: style не соответствует схеме: {e}"
+                    ))
+                })?),
                 None => None,
             };
             (
@@ -188,7 +186,9 @@ pub(crate) fn apply_format_range(
         for col in c1..=c2 {
             let cell = sheet_ref.cell_mut((col, row));
             if let Some(code) = number_format {
-                cell.style_mut().numbering_format_mut().set_format_code(code);
+                cell.style_mut()
+                    .numbering_format_mut()
+                    .set_format_code(code);
             }
             if let Some(style_spec) = &style {
                 apply_style(cell.style_mut(), style_spec)?;
@@ -386,7 +386,8 @@ mod tests {
         let err = apply_ops(&mut book, ops.as_array().unwrap()).unwrap_err();
         assert!(err.to_string().contains("БЕЗ ведущего '='"), "{err}");
 
-        let ops = serde_json::json!([{"op": "set_rows", "sheet": "Sheet1", "addr": "A1", "rows": []}]);
+        let ops =
+            serde_json::json!([{"op": "set_rows", "sheet": "Sheet1", "addr": "A1", "rows": []}]);
         let err = apply_ops(&mut book, ops.as_array().unwrap()).unwrap_err();
         assert!(err.to_string().contains("rows пуст"), "{err}");
 

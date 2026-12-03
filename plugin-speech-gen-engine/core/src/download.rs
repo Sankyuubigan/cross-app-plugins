@@ -202,7 +202,10 @@ fn classify_backend(name: &str) -> Option<(String, String)> {
     }
 
     let (cat, detail) = if slug.starts_with("cpu-legacy") {
-        ("CPU (legacy SSE2)", slug.strip_prefix("cpu-legacy").unwrap_or(""))
+        (
+            "CPU (legacy SSE2)",
+            slug.strip_prefix("cpu-legacy").unwrap_or(""),
+        )
     } else if slug.starts_with("cpu") {
         ("CPU (AVX2)", slug.strip_prefix("cpu").unwrap_or(""))
     } else if slug.contains("cuda") {
@@ -210,7 +213,9 @@ fn classify_backend(name: &str) -> Option<(String, String)> {
     } else if slug.contains("rocm") || slug.contains("hip") {
         (
             "AMD ROCm (GPU)",
-            slug.strip_prefix("rocm").or_else(|| slug.strip_prefix("hip")).unwrap_or(""),
+            slug.strip_prefix("rocm")
+                .or_else(|| slug.strip_prefix("hip"))
+                .unwrap_or(""),
         )
     } else if slug.contains("vulkan") {
         ("Vulkan (GPU)", slug.strip_prefix("vulkan").unwrap_or(""))
@@ -311,7 +316,9 @@ pub fn resolve_engine_exe(engine_dir: &str, backend_id: &str) -> PathBuf {
 /// Возвращает сохранённую версию установленного бэкенда (из `version.txt`), если есть.
 pub fn installed_engine_version(engine_dir: &str, backend_id: &str) -> Option<String> {
     let vf = engine_base(engine_dir).join(backend_id).join("version.txt");
-    std::fs::read_to_string(&vf).ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string(&vf)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 /// Локально установленный бэкенд движка, найденный сканированием папки.
@@ -363,7 +370,9 @@ fn validate_backend_id(backend_id: &str) -> Result<(), String> {
         || id.contains('\\')
         || id.contains(':');
     if bad {
-        return Err(format!("недопустимый идентификатор бэкенда: {backend_id:?}"));
+        return Err(format!(
+            "недопустимый идентификатор бэкенда: {backend_id:?}"
+        ));
     }
     Ok(())
 }
@@ -467,19 +476,19 @@ pub async fn download_engine(
     })?;
 
     let exe = find_exe(&target).ok_or_else(|| {
-        format!("после распаковки не найден crispasr.exe в {}", target.display())
+        format!(
+            "после распаковки не найден crispasr.exe в {}",
+            target.display()
+        )
     })?;
     Ok(exe.to_string_lossy().to_string())
 }
 
 /// Скачивает все GGUF выбранного пресета в папку `dest_dir/<preset_id>/` и возвращает
 /// пути к модели / codec / voice (codec и voice — пустые строки, если не нужны).
-pub async fn download_model(
-    preset_id: &str,
-    dest_dir: &str,
-) -> Result<serde_json::Value, String> {
-    let preset = preset_by_id(preset_id)
-        .ok_or_else(|| format!("неизвестный пресет TTS: {preset_id}"))?;
+pub async fn download_model(preset_id: &str, dest_dir: &str) -> Result<serde_json::Value, String> {
+    let preset =
+        preset_by_id(preset_id).ok_or_else(|| format!("неизвестный пресет TTS: {preset_id}"))?;
 
     let dest = PathBuf::from(dest_dir).join(&preset.id);
     std::fs::create_dir_all(&dest)
@@ -553,8 +562,8 @@ pub fn list_installed_models(models_dir: &str) -> Vec<serde_json::Value> {
 fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| format!("не удалось открыть zip {}: {e}", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("не удалось прочитать zip: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("не удалось прочитать zip: {e}"))?;
     archive
         .extract(dest.to_path_buf())
         .map_err(|e| format!("ошибка распаковки: {e}"))?;
@@ -617,7 +626,9 @@ pub async fn dialog_download_engine(dest_dir: &str) -> Result<String, String> {
         .iter()
         .find(|a| {
             let n = a.name.to_ascii_lowercase();
-            n.starts_with("speech-") && n.ends_with(".zip") && n.contains("windows")
+            n.starts_with("speech-")
+                && n.ends_with(".zip")
+                && n.contains("windows")
                 && n.contains("vulkan")
         })
         .ok_or_else(|| "в релизе speech.cpp не найден Windows-vulkan zip-ассет".to_string())?;
@@ -844,7 +855,10 @@ mod tests {
 
         let (id, label) = classify_backend("crispasr-windows-x86_64-cuda13.zip").unwrap();
         assert_eq!(id, "cuda13");
-        assert_eq!(label, "NVIDIA CUDA (GPU) — CUDA 13, для новых видеокарт (RTX 20+)");
+        assert_eq!(
+            label,
+            "NVIDIA CUDA (GPU) — CUDA 13, для новых видеокарт (RTX 20+)"
+        );
 
         let (id, label) = classify_backend("crispasr-windows-x86_64-vulkan.zip").unwrap();
         assert_eq!(id, "vulkan");
@@ -855,16 +869,7 @@ mod tests {
     fn backend_id_rejects_path_escapes() {
         // Защита `delete_engine` от выхода за пределы папки движка.
         for bad in [
-            "",
-            "   ",
-            ".",
-            "..",
-            "../cuda",
-            "..\\cuda",
-            "a/b",
-            "a\\b",
-            "C:",
-            "C:\\x",
+            "", "   ", ".", "..", "../cuda", "..\\cuda", "a/b", "a\\b", "C:", "C:\\x",
         ] {
             assert!(
                 validate_backend_id(bad).is_err(),
@@ -872,7 +877,10 @@ mod tests {
             );
         }
         for ok in ["cuda", "cuda13", "cpu", "cpu-legacy"] {
-            assert!(validate_backend_id(ok).is_ok(), "ожидался пропуск для {ok:?}");
+            assert!(
+                validate_backend_id(ok).is_ok(),
+                "ожидался пропуск для {ok:?}"
+            );
         }
     }
 

@@ -38,10 +38,7 @@ impl SttWsClient {
     /// Send a chunk of audio (float32 PCM, 16kHz mono) to CrispASR.
     pub fn send_audio(&mut self, samples: &[f32]) -> Result<(), String> {
         if let Some(ws) = &mut self.ws {
-            let bytes: Vec<u8> = samples
-                .iter()
-                .flat_map(|s| s.to_le_bytes())
-                .collect();
+            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
             ws.send(Message::Binary(bytes.into()))
                 .map_err(|e| format!("WS send error: {e}"))?;
             Ok(())

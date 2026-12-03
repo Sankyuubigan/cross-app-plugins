@@ -212,14 +212,16 @@ mod tests {
         ];
         let graph = build(&tags, &[], &[]);
         assert!(
-            graph.edges.contains(&("b.rs".to_string(), "a.rs".to_string(), 1.0)),
+            graph
+                .edges
+                .contains(&("b.rs".to_string(), "a.rs".to_string(), 1.0)),
             "b.rs упоминает alpha -> ребро должно идти в a.rs: {:?}",
             graph.edges
         );
     }
 
     /// Ссылка внутри одного файла — законное ребро: рекурсия это тоже связь.
-/// Запрещено другое — выдумывать самопетлю, когда ссылки не было вовсе.
+    /// Запрещено другое — выдумывать самопетлю, когда ссылки не было вовсе.
     #[test]
     fn reference_inside_one_file_is_a_real_edge_not_a_fabricated_loop() {
         let tags = vec![def("a.rs", "alpha"), reference("a.rs", "alpha")];

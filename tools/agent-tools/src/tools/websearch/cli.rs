@@ -10,8 +10,8 @@
 //! Отсутствие query/queries → код 2, неизвестный движок → код 2 с полным
 //! списком доступных.
 
-use web_tools::engines::ENGINE_NAMES;
 use crate::exit::Exit;
+use web_tools::engines::ENGINE_NAMES;
 
 /// Опции одного «обычного» (не MCP) вызова.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +88,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Intent, String> {
                             return Err("--queries: нет ни одного непустого запроса".into());
                         }
                         if list.len() > 5 {
-                            return Err(format!("--queries: максимум 5 запросов, получено {}", list.len()));
+                            return Err(format!(
+                                "--queries: максимум 5 запросов, получено {}",
+                                list.len()
+                            ));
                         }
                         queries = Some(list);
                     }
@@ -159,7 +162,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Intent, String> {
     Ok(Intent::Ask(Options {
         queries: final_queries,
         engines,
-            limit: limit.unwrap_or(web_tools::engines::MAX_RESULTS as u64),
+        limit: limit.unwrap_or(web_tools::engines::MAX_RESULTS as u64),
     }))
 }
 
@@ -185,7 +188,10 @@ pub(crate) fn run_to_exit(args: &[String]) -> Exit {
     match intent {
         Intent::Mcp => super::mcp::serve(),
         Intent::Stats => {
-            println!("{}", web_tools::stats::stats_summary(&super::store::data_dir()));
+            println!(
+                "{}",
+                web_tools::stats::stats_summary(&super::store::data_dir())
+            );
             Exit::Ok
         }
         Intent::Ask(options) => {
@@ -194,7 +200,9 @@ pub(crate) fn run_to_exit(args: &[String]) -> Exit {
                 arguments["engines"] = serde_json::json!(engines);
             }
             arguments["limit"] = serde_json::json!(options.limit);
-            let opts = web_tools::SearchOpts { data_dir: super::store::data_dir() };
+            let opts = web_tools::SearchOpts {
+                data_dir: super::store::data_dir(),
+            };
             match web_tools::search_blocking(&arguments, &opts) {
                 Ok(text) => {
                     println!("{text}");
@@ -225,17 +233,22 @@ mod tests {
     fn empty_args_show_usage() {
         assert!(parse(&[]).is_err());
         assert!(parse(&args(&["--help"])).is_err());
-        assert_eq!(parse(&args(&["сервисом"])).unwrap(), Intent::Ask(Options {
-            queries: vec!["сервисом".to_string()],
-            engines: None,
-            limit: 8,
-        }));
+        assert_eq!(
+            parse(&args(&["сервисом"])).unwrap(),
+            Intent::Ask(Options {
+                queries: vec!["сервисом".to_string()],
+                engines: None,
+                limit: 8,
+            })
+        );
     }
 
     #[test]
     fn positional_is_multiword_and_default_limit_is_max_results() {
         let parsed = parse(&args(&["купить ржаную муку", "с доставкой"])).unwrap();
-        let Intent::Ask(opts) = parsed else { panic!("not ask") };
+        let Intent::Ask(opts) = parsed else {
+            panic!("not ask")
+        };
         assert_eq!(opts.queries, vec!["купить ржаную муку с доставкой"]);
         assert_eq!(opts.limit, 8);
         assert!(opts.engines.is_none());
@@ -246,34 +259,45 @@ mod tests {
         // Боевой кейс: модель передавала и позиционный запрос, и --queries —
         // позиционный терялся. Теперь он первый элемент списка.
         let parsed = parse(&args(&["главный запрос", "--queries", "второй, третий"])).unwrap();
-        let Intent::Ask(opts) = parsed else { panic!("not ask") };
+        let Intent::Ask(opts) = parsed else {
+            panic!("not ask")
+        };
         assert_eq!(opts.queries, vec!["главный запрос", "второй", "третий"]);
         // Ограничение 5 запросов соблюдается и на объединённом списке.
-        let parsed = parse(&args(&[
-            "a", "--queries", "b,c,d,e,f",
-        ]))
-        .unwrap();
-        let Intent::Ask(opts) = parsed else { panic!("not ask") };
+        let parsed = parse(&args(&["a", "--queries", "b,c,d,e,f"])).unwrap();
+        let Intent::Ask(opts) = parsed else {
+            panic!("not ask")
+        };
         assert_eq!(opts.queries, vec!["a", "b", "c", "d", "e"]);
     }
 
     #[test]
     fn queries_engines_limit_are_validated() {
         let parsed = parse(&args(&[
-            "--queries", "один, два", "--engines", "EXA ,duckduckgo", "--limit", "20",
+            "--queries",
+            "один, два",
+            "--engines",
+            "EXA ,duckduckgo",
+            "--limit",
+            "20",
         ]))
         .unwrap();
-        let Intent::Ask(opts) = parsed else { panic!("not ask") };
+        let Intent::Ask(opts) = parsed else {
+            panic!("not ask")
+        };
         assert_eq!(opts.queries, vec!["один", "два"]);
-        assert_eq!(opts.engines, Some(vec!["exa".to_string(), "duckduckgo".to_string()]));
+        assert_eq!(
+            opts.engines,
+            Some(vec!["exa".to_string(), "duckduckgo".to_string()])
+        );
         assert_eq!(opts.limit, 20);
 
         assert_eq!(
             parse(&args(&["--engines", "yahoo"])).unwrap_err(),
-                format!(
-                    "неизвестные движки: yahoo. Доступны: {}",
-                    web_tools::engines::ENGINE_NAMES.join(", ")
-                )
+            format!(
+                "неизвестные движки: yahoo. Доступны: {}",
+                web_tools::engines::ENGINE_NAMES.join(", ")
+            )
         );
         assert!(parse(&args(&["--queries", "1,2,3,4,5,6"])).is_err());
         assert!(parse(&args(&["--limit", "2"])).is_err());
@@ -294,7 +318,11 @@ mod tests {
         // 'websearch' стал бы позиционным запросом (регрессия codemap/cli.rs:424).
         // Сеть не трогаем: --help → usage, битые движки → мгновенный Input.
         assert_eq!(
-            run(vec!["agent-tools.exe".into(), "websearch".into(), "--help".into()]),
+            run(vec![
+                "agent-tools.exe".into(),
+                "websearch".into(),
+                "--help".into()
+            ]),
             Exit::Ok
         );
         assert_eq!(

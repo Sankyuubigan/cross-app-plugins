@@ -63,15 +63,15 @@ pub fn tdr_section() -> Section {
     match read_u32(GRAPHICS_KEY, "TdrLevel") {
         Ok(0) => {
             findings = true;
-            lines.push("[!] TdrLevel = 0: перезапуск видеодрайвера ОТКЛЮЧЁН реестром. \
+            lines.push(
+                "[!] TdrLevel = 0: перезапуск видеодрайвера ОТКЛЮЧЁН реестром. \
                         Отвал драйвера теперь зависает всю систему наглухо \
                         вместо честного чёрного экрана и восстановления."
-                .to_string());
+                    .to_string(),
+            );
         }
         Ok(level) => lines.push(format!("TdrLevel = {level} (штат: 3 — проба «recover»)")),
-        Err(reason) => {
-            lines.push(format!("TdrLevel: не задан (дефолт 3). Детали: {reason}"))
-        }
+        Err(reason) => lines.push(format!("TdrLevel: не задан (дефолт 3). Детали: {reason}")),
     }
 
     match read_u32(GRAPHICS_KEY, "TdrDelay") {
@@ -83,9 +83,7 @@ pub fn tdr_section() -> Section {
             ));
         }
         Ok(delay) => lines.push(format!("TdrDelay = {delay} с (штат: 2)")),
-        Err(reason) => {
-            lines.push(format!("TdrDelay: не задан (дефолт 2). Детали: {reason}"))
-        }
+        Err(reason) => lines.push(format!("TdrDelay: не задан (дефолт 2). Детали: {reason}")),
     }
 
     if findings {
@@ -158,7 +156,11 @@ mod tests {
         assert!(!hvci.body.is_empty(), "HVCI секция пустая");
         let tdr = tdr_section();
         assert!(!tdr.body.is_empty(), "TDR секция пустая");
-        assert!(tdr.body.contains("TdrLevel"), "TDR обязан говорить TdrLevel:\n{}", tdr.body);
+        assert!(
+            tdr.body.contains("TdrLevel"),
+            "TDR обязан говорить TdrLevel:\n{}",
+            tdr.body
+        );
     }
 
     #[test]
@@ -166,7 +168,11 @@ mod tests {
         // Живой запуск (PowerShell до 30 с): статус валиден при любом
         // раскладе, тело непусто (§2.2: пустых секций нет).
         let sec = third_party_drivers_section();
-        assert!(!sec.body.is_empty(), "секция обязана иметь тело:\n{}", sec.body);
+        assert!(
+            !sec.body.is_empty(),
+            "секция обязана иметь тело:\n{}",
+            sec.body
+        );
         assert!(
             matches!(sec.status_str(), "OK" | "НАЙДЕНО" | "НЕ УДАЛОСЬ"),
             "статус обязан быть валидным: {}",

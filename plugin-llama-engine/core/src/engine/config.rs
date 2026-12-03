@@ -32,9 +32,15 @@ pub struct ModelParams {
     pub xtc_threshold: f32,
 }
 
-fn default_dry_base() -> f32 { 1.75 }
-fn default_dry_allowed_length() -> i32 { 2 }
-fn default_xtc_threshold() -> f32 { 0.1 }
+fn default_dry_base() -> f32 {
+    1.75
+}
+fn default_dry_allowed_length() -> i32 {
+    2
+}
+fn default_xtc_threshold() -> f32 {
+    0.1
+}
 
 impl Default for ModelParams {
     fn default() -> Self {
@@ -170,12 +176,19 @@ fn ensure_migrated(dest: &Path) {
             continue;
         };
         let Ok(legacy) = serde_json::from_str::<EngineConfig>(&data) else {
-            log::warn!("[config] {} не парсится как EngineConfig, пропускаю", src.display());
+            log::warn!(
+                "[config] {} не парсится как EngineConfig, пропускаю",
+                src.display()
+            );
             continue;
         };
         match save_engine_config_file(dest, &legacy) {
             Ok(()) => {
-                log::info!("[config] миграция движка: {} → {}", src.display(), dest.display());
+                log::info!(
+                    "[config] миграция движка: {} → {}",
+                    src.display(),
+                    dest.display()
+                );
             }
             Err(err) => log::warn!("[config] миграция не удалась: {err}"),
         }
@@ -271,18 +284,15 @@ pub fn find_catalog_entry_for_model<'a>(
         if dl_stem.as_deref() == Some(stem.as_str()) {
             return Some(entry);
         }
-        let mmp_stem = entry
-            .mmproj_url
-            .as_ref()
-            .map(|u| {
-                u.split('/')
-                    .last()
-                    .and_then(|s| s.split('?').next())
-                    .and_then(|f| Path::new(f).file_stem())
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_default()
-            });
+        let mmp_stem = entry.mmproj_url.as_ref().map(|u| {
+            u.split('/')
+                .last()
+                .and_then(|s| s.split('?').next())
+                .and_then(|f| Path::new(f).file_stem())
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default()
+        });
         if mmp_stem.as_deref() == Some(stem.as_str()) {
             return Some(entry);
         }
@@ -314,7 +324,9 @@ pub fn is_mmproj_file(path: &str) -> bool {
     if name.to_lowercase().contains("mmproj") {
         return true;
     }
-    if let Some(arch) = crate::engine::llm_gguf::extract_string_from_gguf(path, "general.architecture") {
+    if let Some(arch) =
+        crate::engine::llm_gguf::extract_string_from_gguf(path, "general.architecture")
+    {
         if arch.trim().eq_ignore_ascii_case("clip") {
             return true;
         }
@@ -344,8 +356,7 @@ pub fn find_sibling_llm_for_mmproj(model_path: &str, catalog: &[CatalogEntry]) -
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().map_or(false, |e| e == "gguf")
-                && !is_mmproj_file(&p.to_string_lossy())
+            if p.extension().map_or(false, |e| e == "gguf") && !is_mmproj_file(&p.to_string_lossy())
             {
                 candidates.push(p.to_string_lossy().to_string());
             }

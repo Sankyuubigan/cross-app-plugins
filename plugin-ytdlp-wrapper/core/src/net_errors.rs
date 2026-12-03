@@ -51,8 +51,12 @@ pub fn cdn_host_from_info(info: &serde_json::Value) -> Option<String> {
     let formats = info.get("formats")?.as_array()?;
     for key in ["fragment_base_url", "url"] {
         for f in formats {
-            let Some(u) = f.get(key).and_then(|v| v.as_str()) else { continue };
-            let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))
+            let Some(u) = f.get(key).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(rest) = u
+                .strip_prefix("https://")
+                .or_else(|| u.strip_prefix("http://"))
             else {
                 continue;
             };
@@ -72,7 +76,7 @@ fn is_manifest_host(host: &str) -> bool {
     host.starts_with("manifest.") || host.starts_with("manifest-")
 }
 
-/// URL HLS-манифеста из метаданных (формат 625 HLS: `url` = 
+/// URL HLS-манифеста из метаданных (формат 625 HLS: `url` =
 /// `manifest.googlevideo.com/api/manifest/hls_playlist/…`). None — HLS-манифеста
 /// в форматах нет (чистый DASH, хост и так берётся из `url`).
 pub fn hls_manifest_url_from_info(info: &serde_json::Value) -> Option<String> {
@@ -98,11 +102,12 @@ pub fn fragment_host_from_m3u8(body: &str) -> Option<String> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .find_map(|line| {
-            let rest = line.strip_prefix("https://").or_else(|| line.strip_prefix("http://"))?;
+            let rest = line
+                .strip_prefix("https://")
+                .or_else(|| line.strip_prefix("http://"))?;
             let end = rest.find('/').unwrap_or(rest.len());
             let host = &rest[..end];
-            (host.ends_with("googlevideo.com") && !is_manifest_host(host))
-                .then(|| host.to_string())
+            (host.ends_with("googlevideo.com") && !is_manifest_host(host)).then(|| host.to_string())
         })
 }
 
@@ -189,13 +194,13 @@ mod tests {
             cdn_host_from_info(&info),
             Some("rr3---sn-xguxaxjvh-8v1s.googlevideo.com".to_string())
         );
-        let url_only: serde_json::Value =
-            serde_json::json!({ "formats": [{"url": "https://rr2---sn-ixh7rn76.googlevideo.com/videoplayback/x"}] });
+        let url_only: serde_json::Value = serde_json::json!({ "formats": [{"url": "https://rr2---sn-ixh7rn76.googlevideo.com/videoplayback/x"}] });
         assert_eq!(
             cdn_host_from_info(&url_only),
             Some("rr2---sn-ixh7rn76.googlevideo.com".to_string())
         );
-        let no_cdn: serde_json::Value = serde_json::json!({ "formats": [{"url": "https://youtube.com/x"}] });
+        let no_cdn: serde_json::Value =
+            serde_json::json!({ "formats": [{"url": "https://youtube.com/x"}] });
         assert_eq!(cdn_host_from_info(&no_cdn), None);
         let empty: serde_json::Value = serde_json::json!({});
         assert_eq!(cdn_host_from_info(&empty), None);
@@ -255,7 +260,8 @@ mod tests {
             Some("rr3---sn-xguxaxjvh-8v1s.googlevideo.com".to_string())
         );
         // master-плейлист ссылается только на вариантные манифесты → None
-        const MASTER: &str = "#EXTM3U\nhttps://manifest.googlevideo.com/api/manifest/hls_playlist/variant\n";
+        const MASTER: &str =
+            "#EXTM3U\nhttps://manifest.googlevideo.com/api/manifest/hls_playlist/variant\n";
         assert_eq!(fragment_host_from_m3u8(MASTER), None);
     }
 }

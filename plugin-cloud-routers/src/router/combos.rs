@@ -41,7 +41,9 @@ pub fn is_healthy(base_url: &str) -> bool {
     match c.get(&url).timeout(Duration::from_secs(4)).send() {
         Ok(resp) => {
             let s = resp.status();
-            s.is_success() || s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN
+            s.is_success()
+                || s == reqwest::StatusCode::UNAUTHORIZED
+                || s == reqwest::StatusCode::FORBIDDEN
         }
         Err(_) => false,
     }
@@ -59,7 +61,11 @@ pub fn get_combos(base_url: &str, api_key: Option<&str>) -> Result<Vec<ComboInfo
             Err(e) => {
                 last_err = e;
                 if attempt < 3 {
-                    log::warn!("get_combos: попытка {}/3 не удалась: {}, повтор через 600мс", attempt, last_err);
+                    log::warn!(
+                        "get_combos: попытка {}/3 не удалась: {}, повтор через 600мс",
+                        attempt,
+                        last_err
+                    );
                     std::thread::sleep(Duration::from_millis(600));
                 }
             }
@@ -120,7 +126,9 @@ pub fn get_models(base_url: &str) -> Result<Vec<String>, String> {
     if !resp.status().is_success() {
         return Err(format!("/v1/models: HTTP {}", resp.status()));
     }
-    let v: serde_json::Value = resp.json().map_err(|e| format!("Bad JSON моделей: {}", e))?;
+    let v: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("Bad JSON моделей: {}", e))?;
     let mut out = Vec::new();
     if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
         for item in arr {

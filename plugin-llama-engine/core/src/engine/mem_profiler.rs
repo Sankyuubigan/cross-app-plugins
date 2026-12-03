@@ -55,7 +55,10 @@ impl MemSampler {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_ref = stop.clone();
         let handle = std::thread::spawn(move || sample_loop(server_pid, stop_ref));
-        Self { stop, join: Some(handle) }
+        Self {
+            stop,
+            join: Some(handle),
+        }
     }
 
     /// Останавливает поток и возвращает собранные пики.
@@ -222,7 +225,13 @@ mod tests {
 
     #[test]
     fn peak_line_contains_all_metrics() {
-        let line = peak_line("legacy:Агент#2", &report(), 6200 * MB, 12_500.0, "512 токенов за 20.1с (25 tok/s), причина: EOS");
+        let line = peak_line(
+            "legacy:Агент#2",
+            &report(),
+            6200 * MB,
+            12_500.0,
+            "512 токенов за 20.1с (25 tok/s), причина: EOS",
+        );
         assert!(line.contains("llama-server RSS=5123 МБ"), "line: {}", line);
         assert!(line.contains("приложение RSS=900 МБ"), "line: {}", line);
         assert!(line.contains("VRAM пик=12840 МБ"), "line: {}", line);

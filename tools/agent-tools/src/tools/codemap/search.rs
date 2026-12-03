@@ -136,8 +136,14 @@ pub fn summary(index: &Index) -> HashMap<&'static str, usize> {
     out.insert("files", index.files.len());
     out.insert("parsed", index.parsed_count());
     out.insert("flat", index.flat_count());
-    out.insert("definitions", index.tags.iter().filter(|t| t.kind == TagKind::Def).count());
-    out.insert("references", index.tags.iter().filter(|t| t.kind == TagKind::Ref).count());
+    out.insert(
+        "definitions",
+        index.tags.iter().filter(|t| t.kind == TagKind::Def).count(),
+    );
+    out.insert(
+        "references",
+        index.tags.iter().filter(|t| t.kind == TagKind::Ref).count(),
+    );
     out.insert("chunks", index.chunks.len());
     out
 }
@@ -227,7 +233,9 @@ mod tests {
     fn definitions_come_before_text_matches() {
         let hits = search(&sample(), "обработка платежей", 10);
         // Запрос на русском не найдёт символ по имени, но найдёт плоский файл.
-        assert!(hits.iter().any(|h| h.kind == "text" && h.rel_path == "notes.md"));
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == "text" && h.rel_path == "notes.md"));
     }
 
     /// ГЕЙТ 7: файл без AST-парсера не выпадает из индекса, а находится поиском.
@@ -261,7 +269,9 @@ mod tests {
         let hits = search(&sample(), "платежей правила", 10);
         assert!(hits.iter().any(|h| h.rel_path == "notes.md"));
         assert!(
-            !hits.iter().any(|h| h.rel_path == "a.rs" && h.kind == "text"),
+            !hits
+                .iter()
+                .any(|h| h.rel_path == "a.rs" && h.kind == "text"),
             "файл без части слов не должен попадать в выдачу"
         );
     }

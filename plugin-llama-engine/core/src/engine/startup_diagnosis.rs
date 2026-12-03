@@ -167,7 +167,7 @@ fn diagnose_kv_tail(haystack: &str, ctx: &DiagnosisContext) -> Option<StartupDia
     let is_tail_error = haystack.contains("kv tail has no execution descriptor")
         || (haystack.contains("kv tail") && haystack.contains("execution descriptor"))
         || (haystack.contains("kv tail") && haystack.contains("failed to initialize the context"));
-if !is_tail_error {
+    if !is_tail_error {
         return None;
     }
     Some(kv_tail_diagnosis(ctx, "after_crash", None))
@@ -183,7 +183,10 @@ if !is_tail_error {
 ///
 /// Критерий читается из GGUF, а не из имени файла, поэтому работает на любой
 /// модели с совместным KV-кэшем — без хардкода конкретных имён.
-pub fn diagnose_shared_kv_before_spawn(model_path: &str, ctx: &DiagnosisContext) -> Option<StartupDiagnosis> {
+pub fn diagnose_shared_kv_before_spawn(
+    model_path: &str,
+    ctx: &DiagnosisContext,
+) -> Option<StartupDiagnosis> {
     if ctx.kv_tail_tokens == 0 {
         return None;
     }
@@ -208,10 +211,21 @@ pub fn diagnose_shared_kv_before_spawn(model_path: &str, ctx: &DiagnosisContext)
 /// только у превентивного пути: у реактивного движок сообщает лишь номер
 /// слоя, на котором споткнулся, и без знания архитектуры модели мы это число
 /// не восстановим.
-fn kv_tail_diagnosis(ctx: &DiagnosisContext, detected: &str, shared_layers: Option<u32>) -> StartupDiagnosis {
-    let model = if ctx.model_name.is_empty() { "эта модель".to_string() } else { ctx.model_name.clone() };
+fn kv_tail_diagnosis(
+    ctx: &DiagnosisContext,
+    detected: &str,
+    shared_layers: Option<u32>,
+) -> StartupDiagnosis {
+    let model = if ctx.model_name.is_empty() {
+        "эта модель".to_string()
+    } else {
+        ctx.model_name.clone()
+    };
     let arch_note = match shared_layers {
-        Some(n) => format!(" В метаданных модели указано: {} слоёв используют общий KV-кэш.", n),
+        Some(n) => format!(
+            " В метаданных модели указано: {} слоёв используют общий KV-кэш.",
+            n
+        ),
         None => String::new(),
     };
     let reason = format!(
@@ -260,9 +274,17 @@ fn diagnose_no_kernel_image(haystack: &str, ctx: &DiagnosisContext) -> Option<St
     }
 
     let on_cuda13 = is_cuda13(ctx.variant.as_str());
-    let gpu = if ctx.gpu_name.is_empty() { "ваша видеокарта".to_string() } else { ctx.gpu_name.clone() };
+    let gpu = if ctx.gpu_name.is_empty() {
+        "ваша видеокарта".to_string()
+    } else {
+        ctx.gpu_name.clone()
+    };
     let arch = ctx.compute_label.as_str();
-    let model = if ctx.model_name.is_empty() { "модель".to_string() } else { ctx.model_name.clone() };
+    let model = if ctx.model_name.is_empty() {
+        "модель".to_string()
+    } else {
+        ctx.model_name.clone()
+    };
 
     let (reason, remedy, hint) = if on_cuda13 && !ctx.cuda13_supported {
         (
@@ -312,7 +334,10 @@ fn diagnose_no_kernel_image(haystack: &str, ctx: &DiagnosisContext) -> Option<St
                  Если не поможет — установите вариант «{}».",
                 ctx.recommended_variant
             ),
-            format!("cuda_arch_missing: unknown arch={} variant={}", arch, ctx.variant),
+            format!(
+                "cuda_arch_missing: unknown arch={} variant={}",
+                arch, ctx.variant
+            ),
         )
     } else {
         return None;
@@ -341,7 +366,11 @@ fn diagnose_driver_too_old(haystack: &str, ctx: &DiagnosisContext) -> Option<Sta
     if !too_old {
         return None;
     }
-    let min = if is_cuda13(ctx.variant.as_str()) { "580" } else { "527.41" };
+    let min = if is_cuda13(ctx.variant.as_str()) {
+        "580"
+    } else {
+        "527.41"
+    };
     Some(StartupDiagnosis {
         kind: StartupFailureKind::CudaDriverTooOld,
         user_message: format!(
@@ -350,7 +379,11 @@ fn diagnose_driver_too_old(haystack: &str, ctx: &DiagnosisContext) -> Option<Sta
              1. Обновите драйвер NVIDIA до версии {}+ (официальный сайт nvidia.com → «Драйверы»).\n\
              2. После перезагрузки повторите запрос.\n\
              Обновлять нужно именно драйвер видеокарты, а не программу.",
-            if ctx.gpu_name.is_empty() { "NVIDIA".to_string() } else { ctx.gpu_name.clone() },
+            if ctx.gpu_name.is_empty() {
+                "NVIDIA".to_string()
+            } else {
+                ctx.gpu_name.clone()
+            },
             ctx.variant_label,
             min
         ),
@@ -449,10 +482,17 @@ fn diagnose_cuda_init(haystack: &str, ctx: &DiagnosisContext) -> Option<StartupD
             "Драйвер видеокарты «{}» не смог инициализировать вычисления на GPU.\n\n\
              Что сделать: обновите драйвер NVIDIA до последней версии (nvidia.com → «Драйверы») и \
              перезагрузите компьютер. Если не поможет — переключитесь на вариант «{}» или CPU.",
-            if ctx.gpu_name.is_empty() { "NVIDIA".to_string() } else { ctx.gpu_name.clone() },
+            if ctx.gpu_name.is_empty() {
+                "NVIDIA".to_string()
+            } else {
+                ctx.gpu_name.clone()
+            },
             ctx.recommended_variant
         ),
-        log_hint: format!("cuda_init_failed: variant={} gpu={}", ctx.variant, ctx.gpu_name),
+        log_hint: format!(
+            "cuda_init_failed: variant={} gpu={}",
+            ctx.variant, ctx.gpu_name
+        ),
     })
 }
 
@@ -461,7 +501,11 @@ fn diagnose_cuda_init(haystack: &str, ctx: &DiagnosisContext) -> Option<StartupD
 /// Windows-код `-1073740791` = `0xC0000409` (STATUS_STACK_BUFFER_OVERRUN,
 /// он же fail-fast `__fastfail`). Сам по себе он ничего не говорит о причине,
 /// поэтому текст строим вокруг того, что удалось вытащить из stderr.
-fn diagnose_crash(exit_code: i32, haystack: &str, ctx: &DiagnosisContext) -> Option<StartupDiagnosis> {
+fn diagnose_crash(
+    exit_code: i32,
+    haystack: &str,
+    ctx: &DiagnosisContext,
+) -> Option<StartupDiagnosis> {
     if exit_code != FAIL_FAST_EXIT_CODE && exit_code != 1 {
         return None;
     }
@@ -545,13 +589,32 @@ pub fn build_context(
 /// Сохранить полный технический след в лог-файл приложения (вкладка «Логи»).
 /// Вызывается перед возвратом `user_message`, чтобы ни один диагностический
 /// признак не потерялся.
-pub fn log_full_trace(log_path: &Path, log_tail: &str, stderr_lines: &[String], diag: &StartupDiagnosis) {
-    log::error!("[llama-engine] startup failure ({:?}): {}", diag.kind, diag.log_hint);
-    log::error!("[llama-engine] exit_code={} log_path={}", diag.log_hint, log_path.display());
+pub fn log_full_trace(
+    log_path: &Path,
+    log_tail: &str,
+    stderr_lines: &[String],
+    diag: &StartupDiagnosis,
+) {
+    log::error!(
+        "[llama-engine] startup failure ({:?}): {}",
+        diag.kind,
+        diag.log_hint
+    );
+    log::error!(
+        "[llama-engine] exit_code={} log_path={}",
+        diag.log_hint,
+        log_path.display()
+    );
     if !log_tail.trim().is_empty() {
-        log::error!("[llama-engine] ---- llama_server.log (tail) ----\n{}", log_tail.trim_end());
+        log::error!(
+            "[llama-engine] ---- llama_server.log (tail) ----\n{}",
+            log_tail.trim_end()
+        );
     }
-    let stderr_tail: Vec<&String> = stderr_lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    let stderr_tail: Vec<&String> = stderr_lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     if !stderr_tail.is_empty() {
         log::error!("[llama-engine] ---- llama-server stderr (tail) ----");
         for line in stderr_tail {
@@ -603,7 +666,8 @@ E common_fit_params: encountered an error while trying to fit params to free dev
 W load: control-looking token: 50 '<|tool_response>' was not control-type
 E common_init_: failed to create context with model 'gemma-4-E4B-it-heretic-QAT-UD-Q4_K_XL.gguf'
 E srv llama_server: exiting due to model loading error";
-        let d = diagnose_startup_failure(log_tail, &[], 1, &beellama_ctx()).expect("диагноз обязателен");
+        let d = diagnose_startup_failure(log_tail, &[], 1, &beellama_ctx())
+            .expect("диагноз обязателен");
         assert_eq!(d.kind, StartupFailureKind::KvTailIncompatible);
         assert!(
             d.user_message.contains("Cross-Layer Attention"),
@@ -612,11 +676,16 @@ E srv llama_server: exiting due to model loading error";
         );
         // Юзер должен понимать, что виноват движок, а не модель и не драйвер.
         assert!(
-            d.user_message.contains("Модель исправна, несовместим именно движок"),
+            d.user_message
+                .contains("Модель исправна, несовместим именно движок"),
             "нет однозначного виновника: {}",
             d.user_message
         );
-        assert!(d.user_message.contains("ggml-org"), "не предложен официальный источник: {}", d.user_message);
+        assert!(
+            d.user_message.contains("ggml-org"),
+            "не предложен официальный источник: {}",
+            d.user_message
+        );
         assert!(d.log_hint.contains("detected=after_crash"));
         // Юзеру не показываем внутренности движка
         assert!(!d.user_message.contains("llama_init_from_model"));
@@ -638,8 +707,16 @@ E srv llama_server: exiting due to model loading error";
         )
         .unwrap();
         let lower = d.user_message.to_lowercase();
-        assert!(!lower.contains("скользящ"), "SWA в объяснении быть не должно: {}", d.user_message);
-        assert!(!lower.contains("swa"), "SWA в объяснении быть не должно: {}", d.user_message);
+        assert!(
+            !lower.contains("скользящ"),
+            "SWA в объяснении быть не должно: {}",
+            d.user_message
+        );
+        assert!(
+            !lower.contains("swa"),
+            "SWA в объяснении быть не должно: {}",
+            d.user_message
+        );
     }
 
     #[test]
@@ -670,10 +747,22 @@ E srv llama_server: exiting due to model loading error";
         let d = diagnose_shared_kv_before_spawn(SHARED_KV_GGUF, &beellama_ctx())
             .expect("модель с совместным KV обязана ловиться до запуска");
         assert_eq!(d.kind, StartupFailureKind::KvTailIncompatible);
-        assert!(d.user_message.contains("Cross-Layer Attention"), "{}", d.user_message);
+        assert!(
+            d.user_message.contains("Cross-Layer Attention"),
+            "{}",
+            d.user_message
+        );
         // Точное число слоёв из метаданных — конкретнее, чем номер слоя из лога.
-        assert!(d.user_message.contains("18"), "не названо число общих слоёв: {}", d.user_message);
-        assert!(d.user_message.contains("ggml-org"), "не предложен официальный источник: {}", d.user_message);
+        assert!(
+            d.user_message.contains("18"),
+            "не названо число общих слоёв: {}",
+            d.user_message
+        );
+        assert!(
+            d.user_message.contains("ggml-org"),
+            "не предложен официальный источник: {}",
+            d.user_message
+        );
         assert!(d.log_hint.contains("detected=preflight"));
         // Никакого spawn: юзер не должен платить за падение движка.
         assert!(!d.user_message.contains("автоматически"));
@@ -687,7 +776,10 @@ E srv llama_server: exiting due to model loading error";
             return;
         }
         let d = diagnose_shared_kv_before_spawn(NO_SHARED_KV_GGUF, &beellama_ctx());
-        assert!(d.is_none(), "модель без совместного KV запускается в BeeLlama");
+        assert!(
+            d.is_none(),
+            "модель без совместного KV запускается в BeeLlama"
+        );
     }
 
     /// Заведомо несуществующий путь: проверки на отсутствии файла.
@@ -696,8 +788,7 @@ E srv llama_server: exiting due to model loading error";
     const SHARED_KV_GGUF: &str =
         r"D:\nn\models\llm\uncen\gemma-4-8b\gemma-4-E4B-it-heretic-QAT-UD-Q4_K_XL.gguf";
     /// Gemma 4 12B — shared_kv_layers = 0 (работает на BeeLlama).
-    const NO_SHARED_KV_GGUF: &str =
-        r"D:\nn\models\llm\uncen\gemma-4-12B\gemma-4-12B-it-qat-q4_0-unquantized-heretic-ja-v2.i1-IQ4_NL.gguf";
+    const NO_SHARED_KV_GGUF: &str = r"D:\nn\models\llm\uncen\gemma-4-12B\gemma-4-12B-it-qat-q4_0-unquantized-heretic-ja-v2.i1-IQ4_NL.gguf";
 
     #[test]
     fn detects_no_kernel_image_from_stderr_on_pascal_with_cuda13() {
@@ -706,11 +797,24 @@ E srv llama_server: exiting due to model loading error";
             "I init: llama threadpool init, n_threads = 4".to_string(),
             "E CUDA error: no kernel image is available for execution on the device".to_string(),
         ];
-        let d = diagnose_startup_failure("I srv init: The UI is disabled", &stderr, -1073740791, &pascal_ctx())
-            .expect("диагноз обязателен");
+        let d = diagnose_startup_failure(
+            "I srv init: The UI is disabled",
+            &stderr,
+            -1073740791,
+            &pascal_ctx(),
+        )
+        .expect("диагноз обязателен");
         assert_eq!(d.kind, StartupFailureKind::CudaArchMissing);
-        assert!(d.user_message.contains("sm_6"), "не назван архитектуру: {}", d.user_message);
-        assert!(d.user_message.contains("cuda-12.4"), "не назван нужный вариант: {}", d.user_message);
+        assert!(
+            d.user_message.contains("sm_6"),
+            "не назван архитектуру: {}",
+            d.user_message
+        );
+        assert!(
+            d.user_message.contains("cuda-12.4"),
+            "не назван нужный вариант: {}",
+            d.user_message
+        );
         assert!(
             d.user_message.contains("не проблема драйвера"),
             "юзер должен понимать, что это не драйвер: {}",
@@ -723,7 +827,9 @@ E srv llama_server: exiting due to model loading error";
 
     #[test]
     fn no_kernel_image_never_blames_driver_on_old_arch() {
-        let stderr = vec!["E CUDA error: no kernel image is available for execution on the device".to_string()];
+        let stderr = vec![
+            "E CUDA error: no kernel image is available for execution on the device".to_string(),
+        ];
         let d = diagnose_startup_failure("", &stderr, -1073740791, &pascal_ctx()).unwrap();
         // Диагноз про сборку, а не про драйвер: иначе юзер пойдёт качать драйверы
         assert_ne!(d.kind, StartupFailureKind::CudaDriverTooOld);
@@ -742,7 +848,11 @@ E srv llama_server: exiting due to model loading error";
         let log = "E CUDA error: driver version is insufficient for CUDA runtime version";
         let d = diagnose_startup_failure(log, &[], 1, &ctx).expect("диагноз обязателен");
         assert_eq!(d.kind, StartupFailureKind::CudaDriverTooOld);
-        assert!(d.user_message.contains("527.41"), "не назван минимальный драйвер: {}", d.user_message);
+        assert!(
+            d.user_message.contains("527.41"),
+            "не назван минимальный драйвер: {}",
+            d.user_message
+        );
     }
 
     #[test]
@@ -750,17 +860,32 @@ E srv llama_server: exiting due to model loading error";
         let mut ctx = pascal_ctx();
         ctx.cuda13_supported = true;
         ctx.compute_label = "sm_8".into();
-        let d = diagnose_startup_failure("E CUDA error: driver version is insufficient", &[], 1, &ctx).unwrap();
-        assert!(d.user_message.contains("580"), "для cuda-13.x нужен 580+: {}", d.user_message);
+        let d =
+            diagnose_startup_failure("E CUDA error: driver version is insufficient", &[], 1, &ctx)
+                .unwrap();
+        assert!(
+            d.user_message.contains("580"),
+            "для cuda-13.x нужен 580+: {}",
+            d.user_message
+        );
     }
 
     #[test]
     fn cuda_oom_explains_what_to_shrink() {
         let ctx = pascal_ctx();
-        let d = diagnose_startup_failure("E ggml_cuda: out of memory\n  failed to allocate 512 MB", &[], 1, &ctx)
-            .expect("диагноз обязателен");
+        let d = diagnose_startup_failure(
+            "E ggml_cuda: out of memory\n  failed to allocate 512 MB",
+            &[],
+            1,
+            &ctx,
+        )
+        .expect("диагноз обязателен");
         assert_eq!(d.kind, StartupFailureKind::CudaOom);
-        assert!(d.user_message.contains("контекст"), "не сказано про контекст: {}", d.user_message);
+        assert!(
+            d.user_message.contains("контекст"),
+            "не сказано про контекст: {}",
+            d.user_message
+        );
     }
 
     /// Инцидент 30.10.26: BeeLlama падал на pinned CUDA_Host (аллокации 4.6-5.4 ГБ
@@ -779,8 +904,16 @@ E srv llama_server: exiting due to model loading error";
         )
         .expect("диагноз обязателен для CUDA_Host-отказа");
         assert_eq!(d.kind, StartupFailureKind::HostRamOom);
-        assert!(d.user_message.contains("ОЗУ"), "совет обязан быть про ОЗУ, не про VRAM: {}", d.user_message);
-        assert!(d.user_message.contains("контекст"), "не сказано про контекст: {}", d.user_message);
+        assert!(
+            d.user_message.contains("ОЗУ"),
+            "совет обязан быть про ОЗУ, не про VRAM: {}",
+            d.user_message
+        );
+        assert!(
+            d.user_message.contains("контекст"),
+            "не сказано про контекст: {}",
+            d.user_message
+        );
         // Вариант 2 крэша (19:12, другой размер аллокации — тоже матчится).
         let d2 = diagnose_startup_failure(
             "e ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 4039676000",
@@ -799,8 +932,16 @@ E srv llama_server: exiting due to model loading error";
         let d = diagnose_startup_failure("", &["boom".to_string()], -1073740791, &pascal_ctx())
             .expect("диагноз обязателен");
         assert_eq!(d.kind, StartupFailureKind::EngineCrash);
-        assert!(d.user_message.contains("Переустановить"), "нет действия для юзера: {}", d.user_message);
-        assert!(d.user_message.contains("cuda-12.4"), "не подсказан вариант: {}", d.user_message);
+        assert!(
+            d.user_message.contains("Переустановить"),
+            "нет действия для юзера: {}",
+            d.user_message
+        );
+        assert!(
+            d.user_message.contains("cuda-12.4"),
+            "не подсказан вариант: {}",
+            d.user_message
+        );
     }
 
     #[test]

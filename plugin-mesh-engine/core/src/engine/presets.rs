@@ -65,7 +65,9 @@ impl MeshQuant {
             "q4" => Ok(MeshQuant::Q4),
             "q8" => Ok(MeshQuant::Q8),
             "f16" | "fp16" => Ok(MeshQuant::Fp16),
-            other => Err(format!("неизвестный квант '{other}': доступны q4 | q8 | f16")),
+            other => Err(format!(
+                "неизвестный квант '{other}': доступны q4 | q8 | f16"
+            )),
         }
     }
 }

@@ -27,7 +27,8 @@ const WIBY_HTML: &str = concat!(
 );
 
 /// Антибот-страница DDG (wsыймаркиры из `is_anomaly`).
-const DDG_ANOMALY_HTML: &str = "<html><body><script>execDeep();</script>anomaly detected</body></html>";
+const DDG_ANOMALY_HTML: &str =
+    "<html><body><script>execDeep();</script>anomaly detected</body></html>";
 
 /// Пустой ответ Instant Answer API (без RelatedTopics).
 const IA_JSON: &str = "{}";
@@ -36,7 +37,10 @@ const IA_JSON: &str = "{}";
 /// (accept-цикл), т.е. его можно дёргать из нескольких тестов с разными URL.
 fn stub(handler: Handler) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("занять порт");
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().expect("адрес").port());
+    let base = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("адрес").port()
+    );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
@@ -64,7 +68,9 @@ fn read_http_request(stream: &mut TcpStream) -> HttpRequest {
     let mut chunk = [0u8; 4096];
     loop {
         if let Ok(n) = stream.read(&mut chunk) {
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             buf.extend_from_slice(&chunk[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -204,7 +210,11 @@ fn partial_failures_listed_after_results_exit_zero() {
     );
     assert_eq!(out.status.code(), Some(0), "частичный успех → код 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("⚠️ Движки с ошибками:"), "stdout: '{}'", stdout);
+    assert!(
+        stdout.contains("⚠️ Движки с ошибками:"),
+        "stdout: '{}'",
+        stdout
+    );
     assert!(stdout.contains("duckduckgo ("), "stdout: '{}'", stdout);
     assert!(stdout.contains("[1] Старый сайт"), "stdout: '{}'", stdout);
 }
@@ -221,7 +231,11 @@ fn empty_chain_is_honest_network_error() {
     );
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Все движки вернули пусто."), "stderr: '{}'", stderr);
+    assert!(
+        stderr.contains("Все движки вернули пусто."),
+        "stderr: '{}'",
+        stderr
+    );
 }
 
 // ─────────────────────────────── MCP-режим ────────────────────────────────
@@ -268,14 +282,12 @@ fn mcp_walkthrough_initialize_list_call_on_stub() {
         .collect();
     assert_eq!(lines.len(), 3, "три ответа, по одной строке каждый");
 
-    let init: serde_json::Value =
-        serde_json::from_str(&lines[0]).expect("initialize — JSON");
+    let init: serde_json::Value = serde_json::from_str(&lines[0]).expect("initialize — JSON");
     assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init["result"]["serverInfo"]["name"], "web-search-mcp");
 
-    let list: serde_json::Value =
-        serde_json::from_str(&lines[1]).expect("tools/list — JSON");
+    let list: serde_json::Value = serde_json::from_str(&lines[1]).expect("tools/list — JSON");
     assert_eq!(list["id"], 2);
     let tools = &list["result"]["tools"];
     assert_eq!(tools[0]["name"], "WebSearch");
@@ -286,10 +298,11 @@ fn mcp_walkthrough_initialize_list_call_on_stub() {
         );
     }
 
-    let call: serde_json::Value =
-        serde_json::from_str(&lines[2]).expect("tools/call — JSON");
+    let call: serde_json::Value = serde_json::from_str(&lines[2]).expect("tools/call — JSON");
     assert_eq!(call["id"], 3);
-    let text = call["result"]["content"][0]["text"].as_str().expect("текст вызова");
+    let text = call["result"]["content"][0]["text"]
+        .as_str()
+        .expect("текст вызова");
     assert!(text.contains("[1] Старый сайт"), "text: '{}'", text);
     assert!(
         call["result"].get("type").is_none(),
@@ -322,14 +335,15 @@ fn mcp_failure_shapes_error_like_ts() {
     }
     let out = child.wait_with_output().expect("дождаться выхода");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let resp: serde_json::Value = serde_json::from_str(
-        stdout.lines().next().expect("первая строка stdout"),
-    )
-    .expect("ответ — JSON");
+    let resp: serde_json::Value =
+        serde_json::from_str(stdout.lines().next().expect("первая строка stdout"))
+            .expect("ответ — JSON");
     // Форма ошибки — mcp_base.ts ({ type: "error", content: [...] }),
     // не jsonrpc-error и не isError (codemap-вариант).
     assert_eq!(resp["result"]["type"], "error");
-    let text = resp["result"]["content"][0]["text"].as_str().expect("текст ошибки");
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("текст ошибки");
     assert!(
         text.contains("wiby: лимит запросов (rate-limit)"),
         "text: '{}'",

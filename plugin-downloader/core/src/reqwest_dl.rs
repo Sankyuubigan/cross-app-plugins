@@ -6,11 +6,11 @@ use futures_util::StreamExt;
 use std::cmp::min;
 use std::fs::File;
 use std::io::SeekFrom;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 const CHUNK_COUNT: usize = 8;
 const MAX_CHUNK_RETRIES: usize = 10;
@@ -48,7 +48,10 @@ fn make_client() -> Result<reqwest::Client, String> {
 }
 
 /// Резолв: финальный URL, точный размер, поддержка Range.
-async fn resolve_target(client: &reqwest::Client, url: &str) -> Result<(String, u64, bool), String> {
+async fn resolve_target(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(String, u64, bool), String> {
     let resp = client
         .get(url)
         .header("User-Agent", UA)
@@ -152,7 +155,16 @@ pub async fn download(task: &TaskHandle, url: &str, dest: &Path) -> Result<(u64,
             } else {
                 0.0
             };
-            super::progress::emit_external(&rep_task_id, &rep_label, &rep_kind, &rep_url, &rep_dest, cur, *rep_total, speed);
+            super::progress::emit_external(
+                &rep_task_id,
+                &rep_label,
+                &rep_kind,
+                &rep_url,
+                &rep_dest,
+                cur,
+                *rep_total,
+                speed,
+            );
             last = now;
             last_bytes = cur;
             if cur >= *rep_total {
@@ -213,7 +225,8 @@ pub async fn download(task: &TaskHandle, url: &str, dest: &Path) -> Result<(u64,
                 };
 
                 let status = resp.status();
-                if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::UNAUTHORIZED
                 {
                     attempt += 1;
                     if attempt > MAX_CHUNK_RETRIES {
@@ -245,15 +258,17 @@ pub async fn download(task: &TaskHandle, url: &str, dest: &Path) -> Result<(u64,
                 };
 
                 let mut stalled = false;
-                while let Some(item) =
-                    tokio::time::timeout(STALL_TIMEOUT, stream.next()).await.unwrap_or(None)
+                while let Some(item) = tokio::time::timeout(STALL_TIMEOUT, stream.next())
+                    .await
+                    .unwrap_or(None)
                 {
                     match item {
                         Ok(bytes) => {
                             if bytes.is_empty() {
                                 continue;
                             }
-                            if let Err(e) = file.seek(SeekFrom::Start(range_start + written)).await {
+                            if let Err(e) = file.seek(SeekFrom::Start(range_start + written)).await
+                            {
                                 return Err(format!("чанк {}: seek: {}", i, e));
                             }
                             if let Err(e) = file.write_all(&bytes).await {
@@ -381,8 +396,9 @@ async fn download_single(
         let mut last_bytes: u64 = 0;
         let mut ok = true;
 
-        while let Some(item) =
-            tokio::time::timeout(STALL_TIMEOUT, stream.next()).await.unwrap_or(None)
+        while let Some(item) = tokio::time::timeout(STALL_TIMEOUT, stream.next())
+            .await
+            .unwrap_or(None)
         {
             match item {
                 Ok(bytes) => {
@@ -438,8 +454,7 @@ fn finalize(part_path: &Path, dest: &Path, total: u64) -> Result<(), String> {
         let _ = std::fs::remove_file(part_path);
         return Err("Скачанный файл пуст".into());
     }
-    std::fs::rename(part_path, dest)
-        .map_err(|e| format!("Ошибка переименования: {}", e))?;
+    std::fs::rename(part_path, dest).map_err(|e| format!("Ошибка переименования: {}", e))?;
     Ok(())
 }
 

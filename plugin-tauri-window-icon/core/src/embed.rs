@@ -29,9 +29,7 @@
 pub fn embed_exe_icon(icon_path: &str) -> Result<(), String> {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
-        log::info!(
-            "[WINDOW_ICON] target OS={target_os:?} — build-time иконка не встраивается"
-        );
+        log::info!("[WINDOW_ICON] target OS={target_os:?} — build-time иконка не встраивается");
         return Ok(());
     }
 

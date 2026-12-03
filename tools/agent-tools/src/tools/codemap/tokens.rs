@@ -75,14 +75,20 @@ mod tests {
     #[test]
     fn short_text_is_counted_whole() {
         assert_eq!(estimate("fn alpha() {}"), estimate("fn alpha() {}"));
-        assert!(estimate("fn alpha() {}") >= 1, "непустой текст стоит хотя бы токен");
+        assert!(
+            estimate("fn alpha() {}") >= 1,
+            "непустой текст стоит хотя бы токен"
+        );
     }
 
     #[test]
     fn estimate_grows_with_length() {
         let short = estimate("fn alpha() { return 1; }");
         let long = estimate(&"fn alpha() { return 1; }\n".repeat(20));
-        assert!(long > short, "длиннее текст обязан стоить больше: {short} vs {long}");
+        assert!(
+            long > short,
+            "длиннее текст обязан стоить больше: {short} vs {long}"
+        );
     }
 
     #[test]
@@ -109,6 +115,9 @@ mod tests {
     fn single_line_without_newlines_is_sampled_too() {
         let text = "x".repeat(10_000);
         let estimate = estimate(&text);
-        assert!(estimate > 1000, "одна длинная строка обязана оцениваться: {estimate}");
+        assert!(
+            estimate > 1000,
+            "одна длинная строка обязана оцениваться: {estimate}"
+        );
     }
 }

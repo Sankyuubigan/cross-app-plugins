@@ -188,7 +188,9 @@ impl ReasonCode {
 pub enum FeatureStatus {
     Available,
     /// Частично доступно: точный список недостающих атомарных возможностей.
-    Degraded { missing: Vec<CapabilityId> },
+    Degraded {
+        missing: Vec<CapabilityId>,
+    },
     /// Недоступно целиком. Причина — на атомарном уровне (см. реестр B1).
     Unavailable,
 }
@@ -269,7 +271,10 @@ mod tests {
 
     #[test]
     fn feature_status_all_available() {
-        let ops = [cap_available(CapabilityId::Ffmpeg), cap_available(CapabilityId::Ytdlp)];
+        let ops = [
+            cap_available(CapabilityId::Ffmpeg),
+            cap_available(CapabilityId::Ytdlp),
+        ];
         assert_eq!(FeatureStatus::derive(ops), FeatureStatus::Available);
     }
 
@@ -363,9 +368,7 @@ mod tests {
     #[test]
     fn registry_status_of_derives_module_status() {
         let reg = CapabilityRegistry::build(|id| match id {
-            CapabilityId::LibreOffice | CapabilityId::Ffmpeg => {
-                cap_unavailable(id, "нет").1
-            }
+            CapabilityId::LibreOffice | CapabilityId::Ffmpeg => cap_unavailable(id, "нет").1,
             _ => Capability::Available,
         });
         // Обе недоступны → Unavailable целиком.

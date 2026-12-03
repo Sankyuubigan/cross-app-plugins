@@ -69,13 +69,12 @@ pub fn grab_and_save(
 ) -> Result<(GrabOutcome, PathBuf), String> {
     let path = saved_cookies_path(app);
     let doms: Vec<String> = YT_DOMAINS.iter().map(|s| (*s).to_string()).collect();
-    let (cookies, source, mut notes) = if let Some(dir) =
-        profile_dir.filter(|s| !s.trim().is_empty())
-    {
-        grab_from_dir(dir, &doms)?
-    } else {
-        grab_from_name(browser.unwrap_or("chrome"), &doms)?
-    };
+    let (cookies, source, mut notes) =
+        if let Some(dir) = profile_dir.filter(|s| !s.trim().is_empty()) {
+            grab_from_dir(dir, &doms)?
+        } else {
+            grab_from_name(browser.unwrap_or("chrome"), &doms)?
+        };
     let count = cookies.len();
     if count == 0 {
         notes.push(
@@ -83,12 +82,16 @@ pub fn grab_and_save(
              в выбранном браузере и попробуйте снова."
                 .to_string(),
         );
-        notes.push(
-            "Файл cookies.txt не перезаписан (сохранён предыдущий, если был)."
-                .to_string(),
-        );
+        notes.push("Файл cookies.txt не перезаписан (сохранён предыдущий, если был).".to_string());
         log::warn!("[YTDLP] Кукисы: 0 шт. (источник: {source}) — cookies.txt не перезаписан");
-        return Ok((GrabOutcome { count: 0, source, notes }, path));
+        return Ok((
+            GrabOutcome {
+                count: 0,
+                source,
+                notes,
+            },
+            path,
+        ));
     }
     let text = cookies_to_netscape(&cookies);
     if let Some(parent) = path.parent() {
@@ -100,7 +103,14 @@ pub fn grab_and_save(
         "[YTDLP] Кукисы: {count} шт. (источник: {source}) — записаны в {}",
         path.display()
     );
-    Ok((GrabOutcome { count, source, notes }, path))
+    Ok((
+        GrabOutcome {
+            count,
+            source,
+            notes,
+        },
+        path,
+    ))
 }
 
 /// Захват по имени браузера (rookie знает стандартные пути). Ошибка чтения

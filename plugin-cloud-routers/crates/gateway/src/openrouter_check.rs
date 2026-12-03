@@ -174,9 +174,15 @@ mod tests {
 
     #[test]
     fn detector_matches_openrouter_base_urls() {
-        assert!(is_openrouter_provider(&provider("https://openrouter.ai/api/v1")));
-        assert!(is_openrouter_provider(&provider("https://openrouter.ai/api/v1/")));
-        assert!(!is_openrouter_provider(&provider("https://api.groq.com/openai/v1")));
+        assert!(is_openrouter_provider(&provider(
+            "https://openrouter.ai/api/v1"
+        )));
+        assert!(is_openrouter_provider(&provider(
+            "https://openrouter.ai/api/v1/"
+        )));
+        assert!(!is_openrouter_provider(&provider(
+            "https://api.groq.com/openai/v1"
+        )));
         assert!(!is_openrouter_provider(&provider("")));
     }
 
@@ -186,7 +192,10 @@ mod tests {
         assert_eq!(t, "https://openrouter.ai/api/v1/key");
         assert!(t.ends_with("/key"), "эндпоинт ключевой: {t}");
         assert!(!t.contains("countTokens"), "не модельный: {t}");
-        assert!(!t.contains("chat/completions"), "лимит генерации не расходуется: {t}");
+        assert!(
+            !t.contains("chat/completions"),
+            "лимит генерации не расходуется: {t}"
+        );
         assert!(key_info_target_url("   ").is_err(), "пустая база — отказ");
     }
 
@@ -247,17 +256,38 @@ mod tests {
         let good = r#"{"data":{"is_free_tier":true}}"#;
         assert_eq!(classify_openrouter(Some(200), good), CheckVerdict::Valid);
         // Мусорный 200 — не валидность (ответ пришёл, но не о ключе).
-        assert_eq!(classify_openrouter(Some(200), "<html>page</html>"), CheckVerdict::Unknown);
-        assert_eq!(classify_openrouter(Some(200), r#"{"data":null}"#), CheckVerdict::Unknown);
-        assert_eq!(classify_openrouter(Some(200), r#"{"foo":1}"#), CheckVerdict::Unknown);
+        assert_eq!(
+            classify_openrouter(Some(200), "<html>page</html>"),
+            CheckVerdict::Unknown
+        );
+        assert_eq!(
+            classify_openrouter(Some(200), r#"{"data":null}"#),
+            CheckVerdict::Unknown
+        );
+        assert_eq!(
+            classify_openrouter(Some(200), r#"{"foo":1}"#),
+            CheckVerdict::Unknown
+        );
         assert_eq!(
             classify_openrouter(Some(401), r#"{"error":{"message":"Invalid key"}}"#),
             CheckVerdict::Invalid
         );
-        assert_eq!(classify_openrouter(Some(403), "forbidden"), CheckVerdict::Invalid);
-        assert_eq!(classify_openrouter(Some(429), "rate limited"), CheckVerdict::ValidLimited);
-        assert_eq!(classify_openrouter(Some(500), "boom"), CheckVerdict::Unknown);
-        assert_eq!(classify_openrouter(None, "сеть: timeout"), CheckVerdict::Unknown);
+        assert_eq!(
+            classify_openrouter(Some(403), "forbidden"),
+            CheckVerdict::Invalid
+        );
+        assert_eq!(
+            classify_openrouter(Some(429), "rate limited"),
+            CheckVerdict::ValidLimited
+        );
+        assert_eq!(
+            classify_openrouter(Some(500), "boom"),
+            CheckVerdict::Unknown
+        );
+        assert_eq!(
+            classify_openrouter(None, "сеть: timeout"),
+            CheckVerdict::Unknown
+        );
     }
 
     #[test]
@@ -265,7 +295,8 @@ mod tests {
         let config = GatewayConfig::default();
         let mut p = provider("https://openrouter.ai/api/v1");
         p.relay_id = Some("ghost".into());
-        let err = build_openrouter_plan(&p, &config).expect_err("релей без слота обязан не пустить");
+        let err =
+            build_openrouter_plan(&p, &config).expect_err("релей без слота обязан не пустить");
         assert!(err.contains("ghost"), "{err}");
     }
 }

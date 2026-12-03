@@ -51,7 +51,9 @@ pub fn detect_prefix(query: &str) -> Option<(&'static str, String)> {
     }
     for (prefix, engine) in PREFIXES {
         let head_len = prefix.len();
-        let Some(head) = q.get(..head_len) else { continue };
+        let Some(head) = q.get(..head_len) else {
+            continue;
+        };
         if !head.eq_ignore_ascii_case(prefix) {
             continue;
         }
@@ -180,15 +182,26 @@ mod tests {
             "huggingface",
             "верхний регистр префикса допустим"
         );
-        assert_eq!(detect_prefix("лучше hf движок для поиска"), None, "префикс только в начале");
+        assert_eq!(
+            detect_prefix("лучше hf движок для поиска"),
+            None,
+            "префикс только в начале"
+        );
     }
 
     #[test]
     fn non_prefixed_queries_are_not_routed() {
-        assert_eq!(detect_prefix("сравнение Krea2 и тест апскейла на 8 ГБ"), None);
+        assert_eq!(
+            detect_prefix("сравнение Krea2 и тест апскейла на 8 ГБ"),
+            None
+        );
         assert_eq!(detect_prefix("какая нейронка лучше для апскейла"), None);
         assert_eq!(detect_prefix("rust futures"), None);
-        assert_eq!(detect_prefix("npm registry лежит"), None, "слово npm внутри — не префикс");
+        assert_eq!(
+            detect_prefix("npm registry лежит"),
+            None,
+            "слово npm внутри — не префикс"
+        );
         assert_eq!(detect_prefix(""), None);
     }
 
@@ -232,10 +245,15 @@ mod tests {
 
     #[test]
     fn apply_prefixes_cuts_and_requires_single_engine() {
-        let mut qs = vec![" so: espresso use custom scala version ".to_string(),
-            "hf: другое".to_string()];
+        let mut qs = vec![
+            " so: espresso use custom scala version ".to_string(),
+            "hf: другое".to_string(),
+        ];
         let err = apply_prefixes(&mut qs).unwrap_err();
-        assert!(err.contains("разных движков"), "разные префиксы → ошибка: {err}");
+        assert!(
+            err.contains("разных движков"),
+            "разные префиксы → ошибка: {err}"
+        );
     }
 
     #[test]
@@ -247,11 +265,16 @@ mod tests {
 
     #[test]
     fn apply_prefixes_routes_all_queries_to_one_engine() {
-        let mut qs = vec!["hf: krea2 turbo".to_string(),
-            "hf: flux schnell".to_string()];
+        let mut qs = vec![
+            "hf: krea2 turbo".to_string(),
+            "hf: flux schnell".to_string(),
+        ];
         let chosen = apply_prefixes(&mut qs).expect("один движок");
         assert_eq!(chosen, Some("huggingface"));
-        assert_eq!(qs, vec!["krea2 turbo".to_string(), "flux schnell".to_string()]);
+        assert_eq!(
+            qs,
+            vec!["krea2 turbo".to_string(), "flux schnell".to_string()]
+        );
     }
 
     #[test]

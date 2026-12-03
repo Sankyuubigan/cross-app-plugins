@@ -20,16 +20,15 @@ pub struct FfmpegStatus {
 /// Статус FFmpeg в переданном каталоге установки (сам каталог `ffmpeg`,
 /// не корень хранилища — резолвит хост, плагин нейтрален).
 #[tauri::command]
-pub fn ffmpeg_status<R: Runtime>(
-    _app: AppHandle<R>,
-    dir: String,
-) -> FfmpegStatus {
+pub fn ffmpeg_status<R: Runtime>(_app: AppHandle<R>, dir: String) -> FfmpegStatus {
     let dir = PathBuf::from(dir);
     let installed = crate::engine::installer::is_installed(&dir);
     let (ffmpeg_version, ffprobe_version) = if installed {
         (
-            crate::engine::installer::tool_version(&crate::engine::installer::ffmpeg_exe(&dir)).ok(),
-            crate::engine::installer::tool_version(&crate::engine::installer::ffprobe_exe(&dir)).ok(),
+            crate::engine::installer::tool_version(&crate::engine::installer::ffmpeg_exe(&dir))
+                .ok(),
+            crate::engine::installer::tool_version(&crate::engine::installer::ffprobe_exe(&dir))
+                .ok(),
         )
     } else {
         (None, None)

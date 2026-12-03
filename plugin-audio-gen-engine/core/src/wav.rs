@@ -5,7 +5,7 @@
 
 use std::io::Cursor;
 
-use hound::{SampleFormat, WavReader, WavWriter, WavSpec};
+use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 /// Декодированный WAV: интерливнутые сэмплы f32.
 #[derive(Debug, Clone)]
@@ -54,7 +54,11 @@ pub fn decode(bytes: &[u8]) -> Result<WavData, String> {
         }
         (fmt, bits) => return Err(format!("неподдерживаемый формат WAV: {fmt:?} {bits} бит")),
     }
-    Ok(WavData { samples, channels, sample_rate })
+    Ok(WavData {
+        samples,
+        channels,
+        sample_rate,
+    })
 }
 
 /// Кодирует в 16-bit PCM WAV (sr/каналы из `data`).
@@ -186,7 +190,11 @@ pub fn loop_crossfade(data: &mut WavData, secs: f32) {
 /// Полный конвейер: bytes → decode → нормализация громкости → опц. кроссфейд
 /// → encode. Нормализация автоматична после КАЖДОЙ генерации (решение юзера):
 /// RMS к -18 dBFS (≈0.126), пик не выше -1 dBFS.
-pub fn postprocess(wav_bytes: &[u8], normalize_loud: bool, loop_secs: f32) -> Result<(Vec<u8>, f32), String> {
+pub fn postprocess(
+    wav_bytes: &[u8],
+    normalize_loud: bool,
+    loop_secs: f32,
+) -> Result<(Vec<u8>, f32), String> {
     let mut data = decode(wav_bytes)?;
     if normalize_loud {
         // 48 кГц (весь MOSS) — K-взвешенная LUFS-норма (воспринимаемая
@@ -212,7 +220,12 @@ mod tests {
 
     /// Синтез стерео-синуса в WAV-байты (16-bit, амплитуда 0.95 — почти клип).
     fn sine_wav(sr: u32, freq: f32, secs: f32) -> Vec<u8> {
-        let spec = WavSpec { channels: 2, sample_rate: sr, bits_per_sample: 16, sample_format: SampleFormat::Int };
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
         let mut buf = Cursor::new(Vec::new());
         {
             let mut w = WavWriter::new(&mut buf, spec).unwrap();
@@ -244,7 +257,10 @@ mod tests {
             let sum_sq: f32 = re.samples.iter().map(|s| s * s).sum();
             (sum_sq / re.samples.len() as f32).sqrt()
         };
-        assert!((rms - 0.126).abs() < 0.01, "RMS должен быть у цели, rms={rms}");
+        assert!(
+            (rms - 0.126).abs() < 0.01,
+            "RMS должен быть у цели, rms={rms}"
+        );
     }
 
     #[test]
@@ -255,7 +271,10 @@ mod tests {
         loop_crossfade(&mut data, 0.5);
         assert!(data.samples.len() < before, "хвост должен обрезаться");
         let peak = data.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.2, "кроссфейд не должен заглушить сигнал, peak={peak}");
+        assert!(
+            peak > 0.2,
+            "кроссфейд не должен заглушить сигнал, peak={peak}"
+        );
     }
 
     /// RMS синуса амплитуды `amp` = amp/√2.
@@ -270,15 +289,26 @@ mod tests {
         let mut data = decode(&bytes).unwrap();
         normalize_loudness(&mut data, 0.126, 0.891);
         let out_rms = rms_of(&data);
-        assert!((out_rms - 0.126).abs() < 0.01, "RMS должен прижаться к цели, rms={out_rms}");
+        assert!(
+            (out_rms - 0.126).abs() < 0.01,
+            "RMS должен прижаться к цели, rms={out_rms}"
+        );
         let peak = data.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak <= 0.892, "пик не должен превысить потолок, peak={peak}");
+        assert!(
+            peak <= 0.892,
+            "пик не должен превысить потолок, peak={peak}"
+        );
     }
 
     #[test]
     fn normalize_loudness_boosts_quiet_signal() {
         // Тихий синус (амплитуда 0.05 → RMS ≈ 0.035): должен быть поднят до цели.
-        let spec = WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: SampleFormat::Int };
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
         let mut buf = Cursor::new(Vec::new());
         {
             let mut w = WavWriter::new(&mut buf, spec).unwrap();
@@ -291,7 +321,10 @@ mod tests {
         let mut data = decode(&buf.into_inner()).unwrap();
         normalize_loudness(&mut data, 0.126, 0.891);
         let out_rms = rms_of(&data);
-        assert!((out_rms - 0.126).abs() < 0.01, "тихий клип должен быть поднят до цели, rms={out_rms}");
+        assert!(
+            (out_rms - 0.126).abs() < 0.01,
+            "тихий клип должен быть поднят до цели, rms={out_rms}"
+        );
     }
 
     /// K-громкость клипа в LUFS (для ассертов).
@@ -326,7 +359,10 @@ mod tests {
         let mut data = decode(&sine_wav(48000, 880.0, 0.2)).unwrap();
         normalize_lufs(&mut data, -6.0, 0.891); // цель выше, чем позволяет пик
         let peak = data.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak <= 0.892, "пик не должен превысить потолок, peak={peak}");
+        assert!(
+            peak <= 0.892,
+            "пик не должен превысить потолок, peak={peak}"
+        );
     }
 
     #[test]
@@ -334,12 +370,20 @@ mod tests {
         let (out, _) = postprocess(&sine_wav(48000, 880.0, 0.5), true, 0.0).unwrap();
         let re = decode(&out).unwrap();
         let l = loudness_of(&re);
-        assert!((l - (-18.0)).abs() < 0.5, "48к должен идти по LUFS, lufs={l}");
+        assert!(
+            (l - (-18.0)).abs() < 0.5,
+            "48к должен идти по LUFS, lufs={l}"
+        );
     }
 
     #[test]
     fn normalize_loudness_skips_silence() {
-        let spec = WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: SampleFormat::Int };
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
         let mut buf = Cursor::new(Vec::new());
         {
             let mut w = WavWriter::new(&mut buf, spec).unwrap();
@@ -350,6 +394,9 @@ mod tests {
         }
         let mut data = decode(&buf.into_inner()).unwrap();
         normalize_loudness(&mut data, 0.126, 0.891); // не должно паниковать/усиливать
-        assert!(data.samples.iter().all(|s| s.abs() < 1e-6), "тишину не трогаем");
+        assert!(
+            data.samples.iter().all(|s| s.abs() < 1e-6),
+            "тишину не трогаем"
+        );
     }
 }

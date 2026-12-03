@@ -34,7 +34,8 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
         if !is_wait {
             break;
         }
-        let href_re = Regex::new(r#"href="(/search\?[^"]*sst=[^"]+)""#).expect("константная регулярка");
+        let href_re =
+            Regex::new(r#"href="(/search\?[^"]*sst=[^"]+)""#).expect("константная регулярка");
         let loc_re = Regex::new(r"location\.replace\('([^']+)'").expect("константная регулярка");
         let caps = href_re
             .captures(&res.text)
@@ -49,7 +50,10 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
             .captures(&res.text)
             .and_then(|c| c[1].parse().ok())
             .unwrap_or(1);
-        tokio::time::sleep(std::time::Duration::from_millis(tr.max(0) as u64 * 1000 + 1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(
+            tr.max(0) as u64 * 1000 + 1500,
+        ))
+        .await;
         res = http::request(
             &format!("https://marginalia-search.com{sst}"),
             &http::RequestOpts {
@@ -77,16 +81,17 @@ pub(super) async fn search(query: &str, _limit: usize) -> Result<Vec<SearchResul
     for m in re.captures_iter(&res.text) {
         let whole = m.get(0).expect("captures 0");
         let url = m[1].to_string();
-        let title = http::strip_tags(&m[2]).replace("&shy;", "").trim().to_string();
+        let title = http::strip_tags(&m[2])
+            .replace("&shy;", "")
+            .trim()
+            .to_string();
         if url.is_empty() || title.is_empty() {
             continue;
         }
         let tail = &res.text[whole.end()..];
         let snippet = snip_re
             .captures(tail)
-            .map(|c| {
-                clip_chars(&http::strip_tags(&c[1]).replace("&shy;", ""), 400)
-            })
+            .map(|c| clip_chars(&http::strip_tags(&c[1]).replace("&shy;", ""), 400))
             .unwrap_or_default();
         out.push(SearchResult {
             title: clip_chars(&title, 200),
@@ -110,16 +115,27 @@ mod tests {
     );
 
     fn parse_fixture(html: &str) -> Vec<SearchResult> {
-        let re = Regex::new(r#"(?is)<h2[^>]*>\s*<a[^>]+href="(https?://[^"]+)"[^>]*>\s*([\s\S]*?)\s*</a>\s*</h2>"#).unwrap();
+        let re = Regex::new(
+            r#"(?is)<h2[^>]*>\s*<a[^>]+href="(https?://[^"]+)"[^>]*>\s*([\s\S]*?)\s*</a>\s*</h2>"#,
+        )
+        .unwrap();
         let snip_re = Regex::new(r#"(?is)<p class="mt-2[^"]*"[^>]*>([\s\S]*?)</p>"#).unwrap();
         let mut out = Vec::new();
         for m in re.captures_iter(html) {
             let whole = m.get(0).expect("captures 0");
             let url = m[1].to_string();
-            let title = http::strip_tags(&m[2]).replace("&shy;", "").trim().to_string();
-            if url.is_empty() || title.is_empty() { continue; }
+            let title = http::strip_tags(&m[2])
+                .replace("&shy;", "")
+                .trim()
+                .to_string();
+            if url.is_empty() || title.is_empty() {
+                continue;
+            }
             let tail = &html[whole.end()..];
-            let snippet = snip_re.captures(tail).map(|c| clip_chars(&http::strip_tags(&c[1]).replace("&shy;", ""), 400)).unwrap_or_default();
+            let snippet = snip_re
+                .captures(tail)
+                .map(|c| clip_chars(&http::strip_tags(&c[1]).replace("&shy;", ""), 400))
+                .unwrap_or_default();
             out.push(SearchResult {
                 title: clip_chars(&title, 200),
                 url,
@@ -149,7 +165,10 @@ mod tests {
         let tr_re = Regex::new(r#"data-tr="(-?\d+)""#).unwrap();
         let caps = href_re.captures(page).expect("href есть");
         assert_eq!(caps[1].replace("&amp;", "&"), "/search?query=x&sst=217");
-        assert_eq!(tr_re.captures(page).and_then(|c| c[1].parse::<i64>().ok()), Some(4));
+        assert_eq!(
+            tr_re.captures(page).and_then(|c| c[1].parse::<i64>().ok()),
+            Some(4)
+        );
 
         // 2) JS location.replace('...') вариант.
         let page2 = r#"Wait A Moment<script>location.replace('/search?query=x&sst=5')</script>"#;
@@ -159,7 +178,9 @@ mod tests {
 
         // 3) Без data-tr -> дефолт 1 (таймер 1000+1500).
         // 4) Без sst-ссылки -> честный отказ.
-        assert!(href_re.captures("Wait A Moment, but no link").is_none()
-            && loc_re.captures("Wait A Moment, but no link").is_none());
+        assert!(
+            href_re.captures("Wait A Moment, but no link").is_none()
+                && loc_re.captures("Wait A Moment, but no link").is_none()
+        );
     }
 }

@@ -8,8 +8,8 @@
 //! после старта недоступна (--ctx-size фиксируется при запуске).
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use tauri::AppHandle;
@@ -46,10 +46,7 @@ pub struct GenerateTextRequest {
 }
 
 #[tauri::command]
-pub async fn generate_text(
-    app: AppHandle,
-    req: GenerateTextRequest,
-) -> Result<String, String> {
+pub async fn generate_text(app: AppHandle, req: GenerateTextRequest) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || generate_text_blocking(&app, req))
         .await
         .map_err(|e| format!("generate_text task join error: {e}"))?
@@ -108,12 +105,12 @@ fn generate_text_blocking(app: &AppHandle, req: GenerateTextRequest) -> Result<S
 /// модель», и фолбэка в общий конфиг больше нет (инцидент 13.11.26: чужой
 /// хост затирал выбор, и генерация молча уходила не на ту модель).
 fn resolve_model_path(explicit: Option<&str>) -> Result<String, String> {
-    let p = explicit.map(str::trim).filter(|p| !p.is_empty()).ok_or_else(
-        || {
-            "Модель не указана. Выбор модели принадлежит хосту — передайте model_path."
-                .to_string()
-        },
-    )?;
+    let p = explicit
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            "Модель не указана. Выбор модели принадлежит хосту — передайте model_path.".to_string()
+        })?;
     if !Path::new(p).is_file() {
         return Err(format!("Файл модели не найден: {p}"));
     }
@@ -129,7 +126,8 @@ fn resolve_model_path(explicit: Option<&str>) -> Result<String, String> {
 fn estimate_context(messages: &[LlmMessage], max_tokens: usize, model_max_ctx: u32) -> u32 {
     const CHARS_PER_TOKEN: usize = 3;
     const RESERVE: usize = 512;
-    let input_tokens: usize = messages.iter().map(|m| m.content.len()).sum::<usize>() / CHARS_PER_TOKEN;
+    let input_tokens: usize =
+        messages.iter().map(|m| m.content.len()).sum::<usize>() / CHARS_PER_TOKEN;
     let needed = input_tokens + max_tokens + RESERVE;
     (needed as u32).min(model_max_ctx).max(2048)
 }

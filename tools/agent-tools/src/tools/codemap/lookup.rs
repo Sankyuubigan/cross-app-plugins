@@ -85,7 +85,9 @@ impl FileView {
                 )));
             }
             text::Content::Unreadable(reason) => {
-                return Err(LookupError::Failed(format!("{rel_path}: не удалось прочитать файл: {reason}")));
+                return Err(LookupError::Failed(format!(
+                    "{rel_path}: не удалось прочитать файл: {reason}"
+                )));
             }
         };
         let lang = Lang::of_extension(&extension_of(&path));
@@ -101,7 +103,11 @@ impl FileView {
 
     /// Определения файла — по возрастанию строки.
     pub fn definitions(&self) -> Vec<&Tag> {
-        let mut defs: Vec<&Tag> = self.tags.iter().filter(|t| t.kind == TagKind::Def).collect();
+        let mut defs: Vec<&Tag> = self
+            .tags
+            .iter()
+            .filter(|t| t.kind == TagKind::Def)
+            .collect();
         defs.sort_by_key(|tag| tag.line);
         defs
     }

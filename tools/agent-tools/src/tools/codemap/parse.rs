@@ -65,8 +65,13 @@ mod tests {
             Lang::GdScript,
         )
         .expect("gdscript разбирается без ошибок");
-        assert!(tags.iter().any(|t| t.kind == TagKind::Def && t.name == "a"), "файл без class_name всё равно именованный модуль");
-        assert!(tags.iter().any(|t| t.kind == TagKind::Def && t.name == "_ready"));
+        assert!(
+            tags.iter().any(|t| t.kind == TagKind::Def && t.name == "a"),
+            "файл без class_name всё равно именованный модуль"
+        );
+        assert!(tags
+            .iter()
+            .any(|t| t.kind == TagKind::Def && t.name == "_ready"));
     }
 
     #[test]

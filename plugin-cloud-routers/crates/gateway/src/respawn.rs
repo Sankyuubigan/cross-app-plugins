@@ -48,7 +48,11 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 /// процесса, и `taskkill /T` по нему убил бы уже перезапущенный шлюз. Та же
 /// причина, что у старта из хоста (`gateway_process::gateway_launch_args`);
 /// инцидент 27.11.2026 — сборка убила работающий шлюз через обход дерева.
-pub fn spawn_replacement(exe: &Path, data_dir: &Path, config: &GatewayConfig) -> Result<(), String> {
+pub fn spawn_replacement(
+    exe: &Path,
+    data_dir: &Path,
+    config: &GatewayConfig,
+) -> Result<(), String> {
     let mut cmd = std::process::Command::new("cmd");
     cmd.arg("/C")
         .arg("start")
@@ -98,35 +102,35 @@ pub fn bind_with_retry_timeout(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-match std::net::TcpListener::bind(addr) {
-                Ok(l) => {
-                    // Сокет обязан быть НЕБЛОКИРУЮЩИМ: дальше его забирает
-                    // tokio (`TcpListener::from_std`), а tokio не переводит
-                    // сокет в non-blocking сам — он на это рассчитывает.
-                    //
-                    // На Windows `accept()` наследует режим слушающего сокета,
-                    // поэтому принятые соединения тоже оказываются
-                    // блокирующими. Блокирующий сокет внутри tokio-воркера
-                    // означает синхронное чтение, которое никогда не
-                    // отпускает воркер: hyper разбирает первые байты, но
-                    // обработчик не вызывается никогда — соединение живёт
-                    // вечно без ответа (проверено: curl → `code=000`).
-                    //
-                    // Инвариант ставится здесь, а не в вызывающем коде:
-                    // создатель сокета и есть единственное место, где его
-                    // нельзя забыть.
-                    if let Err(e) = l.set_nonblocking(true) {
-                        return Err(format!(
-                            "Не удалось переключить порт {} в неблокирующий режим: {}",
-                            addr.port(),
-                            e
-                        ));
-                    }
-                    if attempt > 1 {
-                        log::info!("порт {} занят после {} попыток", addr.port(), attempt);
-                    }
-                    return Ok(l);
+        match std::net::TcpListener::bind(addr) {
+            Ok(l) => {
+                // Сокет обязан быть НЕБЛОКИРУЮЩИМ: дальше его забирает
+                // tokio (`TcpListener::from_std`), а tokio не переводит
+                // сокет в non-blocking сам — он на это рассчитывает.
+                //
+                // На Windows `accept()` наследует режим слушающего сокета,
+                // поэтому принятые соединения тоже оказываются
+                // блокирующими. Блокирующий сокет внутри tokio-воркера
+                // означает синхронное чтение, которое никогда не
+                // отпускает воркер: hyper разбирает первые байты, но
+                // обработчик не вызывается никогда — соединение живёт
+                // вечно без ответа (проверено: curl → `code=000`).
+                //
+                // Инвариант ставится здесь, а не в вызывающем коде:
+                // создатель сокета и есть единственное место, где его
+                // нельзя забыть.
+                if let Err(e) = l.set_nonblocking(true) {
+                    return Err(format!(
+                        "Не удалось переключить порт {} в неблокирующий режим: {}",
+                        addr.port(),
+                        e
+                    ));
                 }
+                if attempt > 1 {
+                    log::info!("порт {} занят после {} попыток", addr.port(), attempt);
+                }
+                return Ok(l);
+            }
             Err(e) if Instant::now() < deadline => {
                 if attempt == 1 || attempt % 20 == 0 {
                     log::info!("порт {} ещё занят ({}), ждём…", addr.port(), e);
@@ -152,10 +156,17 @@ match std::net::TcpListener::bind(addr) {
 /// - на новом порту кто-то отвечает → значит это уже новый экземпляр.
 pub fn wait_and_exit(data_dir: &Path, old_port: u16, new_port: u16) -> ! {
     let deadline = Instant::now() + SHUTDOWN_WAIT;
-    log::info!("перезапуск шлюза: ждём завершения (порт {} → {})", old_port, new_port);
+    log::info!(
+        "перезапуск шлюза: ждём завершения (порт {} → {})",
+        old_port,
+        new_port
+    );
     loop {
         if old_port != new_port && port_answers(new_port) {
-            log::info!("новый экземпляр отвечает на порту {} — завершаемся", new_port);
+            log::info!(
+                "новый экземпляр отвечает на порту {} — завершаемся",
+                new_port
+            );
             cloud_routers_core::store::clear_server_record(data_dir);
             std::process::exit(0);
         }
@@ -250,7 +261,10 @@ mod tests {
             bind_with_retry(target)
         });
 
-        let listener = handle.join().expect("thread").expect("порт должен был освободиться");
+        let listener = handle
+            .join()
+            .expect("thread")
+            .expect("порт должен был освободиться");
         assert_eq!(listener.local_addr().expect("addr").port(), port);
     }
 
@@ -261,8 +275,12 @@ mod tests {
         let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = blocker.local_addr().expect("addr").port();
         let target: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
-        let err = bind_with_retry_timeout(target, Duration::from_millis(400)).expect_err("должен сдаться");
-        assert!(err.contains(&port.to_string()), "в ошибке должен быть порт: {err}");
+        let err = bind_with_retry_timeout(target, Duration::from_millis(400))
+            .expect_err("должен сдаться");
+        assert!(
+            err.contains(&port.to_string()),
+            "в ошибке должен быть порт: {err}"
+        );
         assert!(err.contains("Не удалось занять порт"), "{err}");
         drop(blocker);
     }
@@ -283,7 +301,10 @@ mod tests {
     fn replacement_args_carry_explicit_port() {
         // Новый экземпляр обязан получить порт явно, иначе взял бы порт из
         // аргументов старого процесса и не увидел бы смену настройки.
-        let cfg = GatewayConfig { port: 20999, ..Default::default() };
+        let cfg = GatewayConfig {
+            port: 20999,
+            ..Default::default()
+        };
         assert_eq!(cfg.port, 20999);
     }
 }

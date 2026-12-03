@@ -22,7 +22,9 @@ use super::super::sources::MODELS_HINT_LIMIT;
 pub fn parse_models_json_hints(raw: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("models.json: не JSON: {}", e))?;
-    let map = root.as_object().ok_or_else(|| "models.json: нет карты моделей".to_string())?;
+    let map = root
+        .as_object()
+        .ok_or_else(|| "models.json: нет карты моделей".to_string())?;
     if map.is_empty() {
         return Err("models.json: карта моделей пуста".to_string());
     }
@@ -30,11 +32,15 @@ pub fn parse_models_json_hints(raw: &str) -> Result<Vec<(String, Vec<String>)>, 
     let mut by_preset: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for (key, entry) in map {
-        let Some(obj) = entry.as_object() else { continue };
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
         if !is_chat_entry(obj) {
             continue;
         }
-        let Some((provider, model)) = split_provider_model(key) else { continue };
+        let Some((provider, model)) = split_provider_model(key) else {
+            continue;
+        };
         let provider = provider.trim();
         let model = model.trim();
         if provider.is_empty() || model.is_empty() {
@@ -65,9 +71,10 @@ fn is_chat_entry(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
 fn output_has_text(output: Option<&serde_json::Value>) -> bool {
     match output {
         Some(serde_json::Value::String(s)) => s.split_whitespace().any(|w| w == "text"),
-        Some(serde_json::Value::Array(items)) => {
-            items.iter().filter_map(|v| v.as_str()).any(|s| s.split_whitespace().any(|w| w == "text"))
-        }
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|s| s.split_whitespace().any(|w| w == "text")),
         _ => false,
     }
 }
@@ -98,20 +105,37 @@ mod tests {
     #[test]
     fn chat_models_grouped_by_provider() {
         let hints = parse_models_json_hints(FIXTURE).expect("parse");
-        let acme = hints.iter().find(|(id, _)| id == "acme").map(|(_, m)| m).expect("acme");
+        let acme = hints
+            .iter()
+            .find(|(id, _)| id == "acme")
+            .map(|(_, m)| m)
+            .expect("acme");
         assert!(acme.contains(&"chat-x1".to_string()), "{:?}", acme);
         assert!(acme.contains(&"chat-x2".to_string()), "{:?}", acme);
-        assert!(!acme.iter().any(|m| m == "embed-x1"), "эмбеддинг — не чат: {acme:?}");
-        assert!(!acme.iter().any(|m| m == "img-x1"), "картинки — не чат: {acme:?}");
+        assert!(
+            !acme.iter().any(|m| m == "embed-x1"),
+            "эмбеддинг — не чат: {acme:?}"
+        );
+        assert!(
+            !acme.iter().any(|m| m == "img-x1"),
+            "картинки — не чат: {acme:?}"
+        );
         // Хвост со слэшем сохраняется целиком.
-        let meta = hints.iter().find(|(id, _)| id == "meta").map(|(_, m)| m).expect("meta");
+        let meta = hints
+            .iter()
+            .find(|(id, _)| id == "meta")
+            .map(|(_, m)| m)
+            .expect("meta");
         assert_eq!(meta, &vec!["llama-4-scout".to_string()]);
     }
 
     #[test]
     fn rejects_broken_and_empty() {
         assert!(parse_models_json_hints("nope").is_err());
-        assert!(parse_models_json_hints("{}").is_err(), "пустая карта запрещена");
+        assert!(
+            parse_models_json_hints("{}").is_err(),
+            "пустая карта запрещена"
+        );
         assert!(parse_models_json_hints(r#"{"a/b":{"type":"embedding"}}"#).is_err());
     }
 }

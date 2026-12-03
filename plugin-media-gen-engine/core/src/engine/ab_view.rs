@@ -14,8 +14,10 @@ use std::path::{Path, PathBuf};
 use crate::engine::bench_upscale::denoise_tag;
 
 /// Бандлы глазного A/B по умолчанию (q6k снят вердиктом юзера — не показываем).
-pub const AB_DEFAULT_BUNDLES: &[&str] =
-    &["qwen-image-2.1-turbo-unsloth-q5_ks", "qwen-image-2.1-turbo-viggle-q4km"];
+pub const AB_DEFAULT_BUNDLES: &[&str] = &[
+    "qwen-image-2.1-turbo-unsloth-q5_ks",
+    "qwen-image-2.1-turbo-viggle-q4km",
+];
 
 /// Степени денойза, показываемые в upscale-рядках (только существующие файлы).
 pub const UPSCALE_TILE_DENOISES: &[f32] = &[0.25, 0.35, 0.45];
@@ -67,11 +69,17 @@ pub fn make_ab_collage_multi(paths: &[&Path], out_path: &Path) -> Result<(), Str
     if let Some(p) = out_path.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("Не создать {}: {}", p.display(), e))?;
     }
-    canvas.save(out_path).map_err(|e| format!("Не записать {}: {}", out_path.display(), e))
+    canvas
+        .save(out_path)
+        .map_err(|e| format!("Не записать {}: {}", out_path.display(), e))
 }
 
 /// Совместимость: два файла «до | после» в один коллаж.
-pub fn make_ab_collage(before_path: &Path, after_path: &Path, out_path: &Path) -> Result<(), String> {
+pub fn make_ab_collage(
+    before_path: &Path,
+    after_path: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
     make_ab_collage_multi(&[before_path, after_path], out_path)
 }
 
@@ -93,7 +101,12 @@ pub fn make_ab_crop_row(paths: &[&Path], out_path: &Path) -> Result<(), String> 
         if side == 0 {
             return Err(format!("Слишком мала для кропа: {}", p.display()));
         }
-        crops.push(img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side));
+        crops.push(img.crop_imm(
+            (img.width() - side) / 2,
+            (img.height() - side) / 2,
+            side,
+            side,
+        ));
         max_side = max_side.max(side);
     }
     let total_w: u32 = paths.len() as u32 * max_side;
@@ -104,12 +117,19 @@ pub fn make_ab_crop_row(paths: &[&Path], out_path: &Path) -> Result<(), String> 
         } else {
             c.clone()
         };
-        image::imageops::overlay(&mut canvas, &tile.to_rgb8(), (i as u32 * max_side) as i64, 0);
+        image::imageops::overlay(
+            &mut canvas,
+            &tile.to_rgb8(),
+            (i as u32 * max_side) as i64,
+            0,
+        );
     }
     if let Some(p) = out_path.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("Не создать {}: {}", p.display(), e))?;
     }
-    canvas.save(out_path).map_err(|e| format!("Не записать {}: {}", out_path.display(), e))
+    canvas
+        .save(out_path)
+        .map_err(|e| format!("Не записать {}: {}", out_path.display(), e))
 }
 
 /// Все ряды бандла с диска: edit (референс P0_S42 → 8×2), hires (P→H 8×2),
@@ -185,7 +205,10 @@ pub fn collect_pairs(bundle_dir: &Path, t2i: &[String], edit: &[String]) -> Vec<
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Страница ab.html: на одну строку — текст промпта + коллаж(и) обоих сидов.
@@ -255,7 +278,9 @@ pub fn build_ab_artifacts(
         ));
     }
     if sections.is_empty() {
-        return Err("Ни для одного бандла не нашлось пар P*/E*/H* — сначала прогоните bench".into());
+        return Err(
+            "Ни для одного бандла не нашлось пар P*/E*/H* — сначала прогоните bench".into(),
+        );
     }
     let html = format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Bench A/B</title><style>{}</style></head><body>\
@@ -307,7 +332,8 @@ mod integration {
     #[test]
     #[ignore = "склейка ГОТОВЫХ PNG bench-артефактов (LLM не нужен) — запуск по явной просьбе юзера"]
     fn ab_collages() {
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .try_init();
         let out_root = env_dir("IMG_BENCH_OUT").unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../king_orch_3/test/bench")
         });
@@ -325,6 +351,10 @@ mod integration {
         let (made, html) = build_ab_artifacts(&out_root, &bundles, &t2i, &edit)
             .expect("сборка A/B артефактов не удалась");
         println!("Коллажей: {}; страница: {}", made, html.display());
-        assert!(made >= 16, "ожидался как минимум edit-грид одного бандла (16 коллажей), сделано {}", made);
+        assert!(
+            made >= 16,
+            "ожидался как минимум edit-грид одного бандла (16 коллажей), сделано {}",
+            made
+        );
     }
 }

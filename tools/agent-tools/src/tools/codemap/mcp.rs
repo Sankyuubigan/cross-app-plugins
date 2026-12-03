@@ -218,10 +218,7 @@ fn call_tool(params: &Value, cli: &Cli) -> Result<Value, String> {
         }
         "codemap_search" => {
             let query = string_arg(&arguments, "query").ok_or("не указан query")?;
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(10) as usize;
+            let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
             cli.search(&query, limit)
         }
         "codemap_callers" => {
@@ -281,7 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-fn tool_names_are_unique() {
+    fn tool_names_are_unique() {
         let names: Vec<String> = tool_definitions()
             .iter()
             .map(|t| t["name"].as_str().unwrap_or_default().to_string())
@@ -339,7 +336,8 @@ fn tool_names_are_unique() {
     #[test]
     fn unknown_tool_is_reported_as_error_not_ignored() {
         let params = json!({"name": "codemap_nope", "arguments": {}});
-        let error = call_tool(&params, &Cli::for_tests()).expect_err("неизвестный тул обязан быть ошибкой");
+        let error =
+            call_tool(&params, &Cli::for_tests()).expect_err("неизвестный тул обязан быть ошибкой");
         assert!(error.contains("codemap_nope"), "{error}");
     }
 
@@ -348,7 +346,10 @@ fn tool_names_are_unique() {
     #[test]
     fn files_argument_is_parsed_for_the_map_tool() {
         let arguments = json!({"files": ["src/a.rs", "src/b.rs", "  ", 7]});
-        assert_eq!(string_array(&arguments, "files"), vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(
+            string_array(&arguments, "files"),
+            vec!["src/a.rs", "src/b.rs"]
+        );
     }
 
     #[test]

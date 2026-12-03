@@ -51,7 +51,10 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
         }
         // URL страницы файла: кодирование через ':' допустимо (MediaWiki
         // принимает %3A) — так же, как encodeURIComponent в JS.
-        let url = format!("https://commons.wikimedia.org/wiki/{}", http::js_encode_uri_component(&title));
+        let url = format!(
+            "https://commons.wikimedia.org/wiki/{}",
+            http::js_encode_uri_component(&title)
+        );
         let snippet = clip_chars(
             &decode_entities(&http::strip_tags(&str_field(hit, "snippet"))),
             300,
@@ -62,7 +65,10 @@ pub(super) async fn search(query: &str, limit: usize) -> Result<Vec<SearchResult
 }
 
 fn str_field(v: &serde_json::Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// MediaWiki в `snippet` отдаёт HTML-мнемоники («7 Queen&#039;s Park Cres E»).
@@ -89,9 +95,19 @@ mod tests {
 
     #[test]
     fn site_marker_is_removed_for_api_query() {
-        assert_eq!(strip_site_marker("site:commons.wikimedia.org File building windows"), "File building windows");
-        assert_eq!(strip_site_marker("File:Building in Toronto.jpg"), "File:Building in Toronto.jpg");
-        assert_eq!(strip_site_marker("site:commons.wikimedia.org"), "", "один маркер → пустой запрос");
+        assert_eq!(
+            strip_site_marker("site:commons.wikimedia.org File building windows"),
+            "File building windows"
+        );
+        assert_eq!(
+            strip_site_marker("File:Building in Toronto.jpg"),
+            "File:Building in Toronto.jpg"
+        );
+        assert_eq!(
+            strip_site_marker("site:commons.wikimedia.org"),
+            "",
+            "один маркер → пустой запрос"
+        );
     }
 
     /// Фикстура в форме живого ответа API (21.10.2026): title вида `File:...`,
@@ -122,24 +138,38 @@ mod tests {
             .flatten()
         {
             let title = clip_chars(&str_field(hit, "title"), 200);
-            if title.is_empty() { continue; }
-            let url = format!("https://commons.wikimedia.org/wiki/{}", http::js_encode_uri_component(&title));
+            if title.is_empty() {
+                continue;
+            }
+            let url = format!(
+                "https://commons.wikimedia.org/wiki/{}",
+                http::js_encode_uri_component(&title)
+            );
             out.push(SearchResult {
                 title,
                 url,
-                snippet: clip_chars(&decode_entities(&http::strip_tags(&str_field(hit, "snippet"))), 300),
+                snippet: clip_chars(
+                    &decode_entities(&http::strip_tags(&str_field(hit, "snippet"))),
+                    300,
+                ),
                 source: "commons.wikimedia.org".into(),
             });
         }
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].title, "File:Windows of the Frost Building (Toronto, Canada).jpg");
+        assert_eq!(
+            out[0].title,
+            "File:Windows of the Frost Building (Toronto, Canada).jpg"
+        );
         // encodeURIComponent НЕ кодирует скобки ( ) — они допустимы в URL
         // как есть; живой URL MediaWiki принимает.
         assert_eq!(
             out[0].url,
             "https://commons.wikimedia.org/wiki/File%3AWindows%20of%20the%20Frost%20Building%20(Toronto%2C%20Canada).jpg"
         );
-        assert_eq!(out[0].snippet, "Attribution-Share Alike 4.0 Windows of the Frost Building");
+        assert_eq!(
+            out[0].snippet,
+            "Attribution-Share Alike 4.0 Windows of the Frost Building"
+        );
         assert_eq!(out[0].source, "commons.wikimedia.org");
     }
 }

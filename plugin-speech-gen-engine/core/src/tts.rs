@@ -62,7 +62,12 @@ impl SynthTiming {
 /// `synthesized 3.6s audio in 0.56s (RTF=0.16) voice='...'` (TTS-бэкенды).
 fn parse_synth_timing(line: &str) -> Option<SynthTiming> {
     let rest = line.split_once("synthesized ")?.1;
-    let audio = rest.split_once("s audio in ")?.0.trim().parse::<f64>().ok()?;
+    let audio = rest
+        .split_once("s audio in ")?
+        .0
+        .trim()
+        .parse::<f64>()
+        .ok()?;
     let gen = rest
         .split_once("s audio in ")?
         .1
@@ -185,7 +190,10 @@ fn build_speech_body(
     seed: Option<u64>,
 ) -> serde_json::Value {
     let mut body = serde_json::Map::new();
-    body.insert("model".into(), serde_json::Value::String(backend.to_string()));
+    body.insert(
+        "model".into(),
+        serde_json::Value::String(backend.to_string()),
+    );
     body.insert("input".into(), serde_json::Value::String(text.to_string()));
     body.insert(
         "response_format".into(),
@@ -209,28 +217,30 @@ fn build_speech_body(
     if (speed - 1.0).abs() > f32::EPSILON {
         body.insert("speed".into(), serde_json::Value::from(speed));
     }
-if clone {
-            body.insert(
-                "consent_attestation".into(),
-                serde_json::Value::String("I confirm I have the legal right to clone this voice.".into()),
-            );
-            // Подавляем слышимый AI-дисклеймер (движок читает его голосом по
-            // умолчанию для каждого клона перед синтезом — 40-50 c «болтовни»
-            // в начале каждого ответа). Opt-out уважается только при наличии
-            // marking_attestation; старые сборки движка могут его игнорировать —
-            // тогда runaway-дисклеймер словит счётчик runaways и запрос не
-            // дойдёт до пользователя (см. speak()).
-            body.insert(
-                "spoken_disclaimer".into(),
-                serde_json::Value::Bool(false),
-            );
-            body.insert(
-                "marking_attestation".into(),
-                serde_json::Value::String(MARKING_ATTESTATION.into()),
-            );
-        }
+    if clone {
+        body.insert(
+            "consent_attestation".into(),
+            serde_json::Value::String(
+                "I confirm I have the legal right to clone this voice.".into(),
+            ),
+        );
+        // Подавляем слышимый AI-дисклеймер (движок читает его голосом по
+        // умолчанию для каждого клона перед синтезом — 40-50 c «болтовни»
+        // в начале каждого ответа). Opt-out уважается только при наличии
+        // marking_attestation; старые сборки движка могут его игнорировать —
+        // тогда runaway-дисклеймер словит счётчик runaways и запрос не
+        // дойдёт до пользователя (см. speak()).
+        body.insert("spoken_disclaimer".into(), serde_json::Value::Bool(false));
+        body.insert(
+            "marking_attestation".into(),
+            serde_json::Value::String(MARKING_ATTESTATION.into()),
+        );
+    }
     if !language.is_empty() {
-        body.insert("language".into(), serde_json::Value::String(language.to_string()));
+        body.insert(
+            "language".into(),
+            serde_json::Value::String(language.to_string()),
+        );
     }
     if !source_lang.is_empty() {
         // Язык, на котором говорит КЛОН-РЕФЕРЕНС (не выходной язык). cosyvoice3
@@ -293,11 +303,7 @@ impl TtsEngine {
 
     /// Берёт child+job из мьютексов (устойчиво к poison) и убивает движок.
     fn reap(&self) {
-        let child = self
-            .child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         match child {
             Some(c) => Self::kill_now(c, job),
@@ -361,12 +367,14 @@ impl TtsEngine {
         }
 
         let running = self.child.lock().unwrap().is_some();
-        if running && self.same_model(
-            &model.to_string_lossy(),
-            &codec_path,
-            &startup_voice_path,
-            backend,
-        ) {
+        if running
+            && self.same_model(
+                &model.to_string_lossy(),
+                &codec_path,
+                &startup_voice_path,
+                backend,
+            )
+        {
             return Ok(());
         }
         if running {
@@ -377,7 +385,8 @@ impl TtsEngine {
             return Err(format!("движок не найден по пути: {engine_exe}"));
         }
 
-        let port = Self::pick_port().ok_or_else(|| "не удалось выбрать свободный порт".to_string())?;
+        let port =
+            Self::pick_port().ok_or_else(|| "не удалось выбрать свободный порт".to_string())?;
 
         let mut cmd = Command::new(engine_exe);
         let voice_dir = crate::voices::voices_root(models_dir);
@@ -451,7 +460,9 @@ impl TtsEngine {
                         "Модель '{preset_id}' не поддерживается текущей версией движка CrispASR (unknown backend). Возможно, этот бэкенд ещё не реализован в установленной сборке — выберите другую модель или обновите движок TTS."
                     ));
                 }
-                return Err("процесс движка завершился сразу (см. Логи: ошибка запуска/модели)".into());
+                return Err(
+                    "процесс движка завершился сразу (см. Логи: ошибка запуска/модели)".into(),
+                );
             }
             if let Ok(resp) = client
                 .get(&health)
@@ -499,7 +510,7 @@ impl TtsEngine {
     /// («talker не выдал EOS, результат отброшен»), байты НЕ возвращаются — вместо
     /// файла с «тишиной/мусором» приходит понятная ошибка.
     ///
-/// Повторный запрос с другим seed здесь НЕ делается — решает вызывающая сторона
+    /// Повторный запрос с другим seed здесь НЕ делается — решает вызывающая сторона
     /// (PASS3 пайплайна озвучки) через параметр `seed`, т.к. для qwen3-tts декод
     /// talker'а greedy (seed бесполезен), а для cosyvoice3 RAS-семплер seed-зависим
     /// (см. retry-логику в dubbing пипeline). Runaway — это дивергенция
@@ -623,7 +634,11 @@ impl TtsEngine {
         if !wav.exists() {
             return Ok((voice_id.to_string(), false));
         }
-        let backend = if backend.is_empty() { "qwen3-tts" } else { backend };
+        let backend = if backend.is_empty() {
+            "qwen3-tts"
+        } else {
+            backend
+        };
         let cr = crate::clone::prepare_clone_reference(
             models_dir,
             &wav.to_string_lossy(),
@@ -633,7 +648,8 @@ impl TtsEngine {
         let server_name = ascii_voice_name(voice_id);
         let bytes = std::fs::read(&cr.voice_path)
             .map_err(|e| format!("не удалось прочитать файл голоса {}: {e}", cr.voice_path))?;
-        self.upload_voice(&server_name, &bytes, cr.ref_text.trim()).await?;
+        self.upload_voice(&server_name, &bytes, cr.ref_text.trim())
+            .await?;
         Ok((server_name, true))
     }
 
@@ -664,8 +680,8 @@ impl TtsEngine {
         let tmp = std::env::temp_dir().join(format!("crispasr_voice_{name}.wav"));
         crate::audio::wav::write_wav(&tmp.to_string_lossy(), &mono, rate)
             .map_err(|e| format!("не удалось записать 24кГц референс: {e}"))?;
-        let bytes = std::fs::read(&tmp)
-            .map_err(|e| format!("не удалось прочитать файл голоса: {e}"))?;
+        let bytes =
+            std::fs::read(&tmp).map_err(|e| format!("не удалось прочитать файл голоса: {e}"))?;
         let _ = std::fs::remove_file(&tmp);
         self.upload_voice(&name, &bytes, transcript).await?;
         Ok(name)
@@ -697,20 +713,14 @@ impl TtsEngine {
     }
 
     /// Загружает wav-голос в сервер (multipart POST /v1/voices).
-    async fn upload_voice(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        transcript: &str,
-    ) -> Result<(), String> {
+    async fn upload_voice(&self, name: &str, bytes: &[u8], transcript: &str) -> Result<(), String> {
         let port = *self.port.lock().unwrap();
         if port == 0 {
             return Err("движок не запущен (вызовите ensure перед speak)".into());
         }
         let client = Client::new();
         let url = format!("http://127.0.0.1:{port}/v1/voices?force=true");
-        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
-            .file_name(format!("{name}.wav"));
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(format!("{name}.wav"));
         let mut form = reqwest::multipart::Form::new()
             .part("voice", part)
             .text("name", name.to_string())
@@ -729,9 +739,13 @@ impl TtsEngine {
             .map_err(|e| format!("ошибка регистрации голоса «{name}»: {e}"))?;
         if !resp.status().is_success() {
             let detail = resp.text().await.unwrap_or_default();
-            return Err(format!("не удалось зарегистрировать голос «{name}»: {detail}"));
+            return Err(format!(
+                "не удалось зарегистрировать голос «{name}»: {detail}"
+            ));
         }
-        crate::log::app_log(&format!("[voices] голос «{name}» зарегистрирован в движке TTS"));
+        crate::log::app_log(&format!(
+            "[voices] голос «{name}» зарегистрирован в движке TTS"
+        ));
         Ok(())
     }
 
@@ -885,7 +899,14 @@ mod tests {
             );
             assert!(!args.iter().any(|a| a.contains("consent")));
         }
-        let args = engine_launch_args("cosyvoice3-tts", "m.gguf", "c.gguf", 18001, "C:\\v", "ref.wav");
+        let args = engine_launch_args(
+            "cosyvoice3-tts",
+            "m.gguf",
+            "c.gguf",
+            18001,
+            "C:\\v",
+            "ref.wav",
+        );
         assert!(args.iter().any(|a| a == "--voice"));
         assert!(args.iter().any(|a| a == "--no-watermark"));
     }
@@ -894,12 +915,22 @@ mod tests {
     fn launch_args_qwen3_tts_use_cpu_backend() {
         for backend in ["qwen3-tts", "qwen3-tts-customvoice", "qwen3-tts-1.7b-base"] {
             let args = engine_launch_args(backend, "m.gguf", "c.gguf", 18001, "C:\\v", "ref.wav");
-            let i = args.iter().position(|a| a == "--gpu-backend").unwrap_or_else(|| {
-                panic!("нет --gpu-backend для {backend}");
-            });
+            let i = args
+                .iter()
+                .position(|a| a == "--gpu-backend")
+                .unwrap_or_else(|| {
+                    panic!("нет --gpu-backend для {backend}");
+                });
             assert_eq!(args[i + 1], "cpu", "ожидал cpu для {backend}");
         }
-        let args = engine_launch_args("confucius4-tts", "m.gguf", "c.gguf", 18001, "C:\\v", "ref.wav");
+        let args = engine_launch_args(
+            "confucius4-tts",
+            "m.gguf",
+            "c.gguf",
+            18001,
+            "C:\\v",
+            "ref.wav",
+        );
         assert!(
             !args.iter().any(|a| a == "--gpu-backend"),
             "--gpu-backend не должен попадать в не-qwen3-tts бэкенды"
@@ -908,11 +939,31 @@ mod tests {
 
     #[test]
     fn speech_body_has_no_consent_attestation() {
-        let body = build_speech_body("cosyvoice3-tts", "привет", "voice1", "", "транскрипт", 1.0, false, "", "", None);
+        let body = build_speech_body(
+            "cosyvoice3-tts",
+            "привет",
+            "voice1",
+            "",
+            "транскрипт",
+            1.0,
+            false,
+            "",
+            "",
+            None,
+        );
         let obj = body.as_object().unwrap();
-        assert!(!obj.contains_key("consent_attestation"), "consent_attestation всё ещё в теле запроса — будет ватермарк");
-        assert_eq!(obj.get("response_format").unwrap(), &serde_json::Value::String("wav".into()));
-        assert_eq!(obj.get("input").unwrap(), &serde_json::Value::String("привет".into()));
+        assert!(
+            !obj.contains_key("consent_attestation"),
+            "consent_attestation всё ещё в теле запроса — будет ватермарк"
+        );
+        assert_eq!(
+            obj.get("response_format").unwrap(),
+            &serde_json::Value::String("wav".into())
+        );
+        assert_eq!(
+            obj.get("input").unwrap(),
+            &serde_json::Value::String("привет".into())
+        );
         assert!(!obj.contains_key("speed"));
         assert!(obj.contains_key("voice"));
 
@@ -925,7 +976,18 @@ mod tests {
 
     #[test]
     fn speech_body_clone_requests_opt_out_disclaimer() {
-        let body = build_speech_body("qwen3-tts", "Привет", "v123abc", "", "transcript text", 1.0, true, "ru", "", None);
+        let body = build_speech_body(
+            "qwen3-tts",
+            "Привет",
+            "v123abc",
+            "",
+            "transcript text",
+            1.0,
+            true,
+            "ru",
+            "",
+            None,
+        );
         let obj = body.as_object().unwrap();
         // Клон без consent_attestation движок отклоняет (400 consent_required),
         // поэтому поле обязано быть.
@@ -946,7 +1008,18 @@ mod tests {
 
     #[test]
     fn speech_body_non_clone_keeps_clean_payload() {
-        let body = build_speech_body("cosyvoice3-tts", "привет", "voice1", "", "", 1.0, false, "", "", None);
+        let body = build_speech_body(
+            "cosyvoice3-tts",
+            "привет",
+            "voice1",
+            "",
+            "",
+            1.0,
+            false,
+            "",
+            "",
+            None,
+        );
         let obj = body.as_object().unwrap();
         assert!(!obj.contains_key("consent_attestation"));
         assert!(!obj.contains_key("spoken_disclaimer"));
@@ -956,13 +1029,41 @@ mod tests {
     #[test]
     fn speech_body_source_lang_for_cross_lingual_clone() {
         // Cross-lingual clone: EN-референс → RU-озвучка. source_lang обязан попасть в тело.
-        let body = build_speech_body("cosyvoice3-tts", "Привет", "v123abc", "", "the reference transcript", 1.0, true, "ru", "en", None);
+        let body = build_speech_body(
+            "cosyvoice3-tts",
+            "Привет",
+            "v123abc",
+            "",
+            "the reference transcript",
+            1.0,
+            true,
+            "ru",
+            "en",
+            None,
+        );
         let obj = body.as_object().unwrap();
-        assert_eq!(obj.get("source_lang").unwrap(), &serde_json::Value::String("en".into()));
-        assert_eq!(obj.get("language").unwrap(), &serde_json::Value::String("ru".into()));
+        assert_eq!(
+            obj.get("source_lang").unwrap(),
+            &serde_json::Value::String("en".into())
+        );
+        assert_eq!(
+            obj.get("language").unwrap(),
+            &serde_json::Value::String("ru".into())
+        );
 
         // Пустой source_lang не загрязняет тело.
-        let body2 = build_speech_body("cosyvoice3-tts", "hi", "voice1", "", "", 1.0, false, "", "", None);
+        let body2 = build_speech_body(
+            "cosyvoice3-tts",
+            "hi",
+            "voice1",
+            "",
+            "",
+            1.0,
+            false,
+            "",
+            "",
+            None,
+        );
         let obj2 = body2.as_object().unwrap();
         assert!(!obj2.contains_key("source_lang"));
     }
@@ -975,8 +1076,12 @@ mod tests {
         assert!(is_runaway_line(
             "qwen3_tts: ERROR: talker ran to the KV ceiling without emitting EOS — stopped at frame 4095 (n_past=4683, 327.6 s of audio). The output is a runaway and should be discarded."
         ));
-        assert!(!is_runaway_line("qwen3_tts: produced 105 frames × 16 codebooks = 1680 codes"));
-        assert!(!is_runaway_line("crispasr-server: listening on 127.0.0.1:21644"));
+        assert!(!is_runaway_line(
+            "qwen3_tts: produced 105 frames × 16 codebooks = 1680 codes"
+        ));
+        assert!(!is_runaway_line(
+            "crispasr-server: listening on 127.0.0.1:21644"
+        ));
     }
 
     #[test]
@@ -990,7 +1095,10 @@ mod tests {
         assert!((t.rtf() - 6.428_57).abs() < 1e-3);
 
         // Чужие строки (ASR-тайминг, ошибки, старт сервера) не парсим.
-        assert!(parse_synth_timing("crispasr-server: transcribed 11.0s audio in 0.42s (26.2x realtime)").is_none());
+        assert!(parse_synth_timing(
+            "crispasr-server: transcribed 11.0s audio in 0.42s (26.2x realtime)"
+        )
+        .is_none());
         assert!(parse_synth_timing("crispasr-server: listening on 127.0.0.1:21644").is_none());
         assert!(parse_synth_timing("qwen3_tts: ERROR: runaway").is_none());
     }

@@ -92,9 +92,14 @@ pub fn get_image_engine_status(app: AppHandle) -> ImageEngineStatus {
     let required_variant = sdcpp_installer::select_variant();
 
     let message = if let Some(m) = &meta {
-        format!("Установлен: {} (вариант: {})", m.tag, sdcpp_installer::variant_label(&m.variant))
+        format!(
+            "Установлен: {} (вариант: {})",
+            m.tag,
+            sdcpp_installer::variant_label(&m.variant)
+        )
     } else if installed_variants.is_empty() {
-        "Движок изображений не установлен — генерация недоступна. Установите движок ниже.".to_string()
+        "Движок изображений не установлен — генерация недоступна. Установите движок ниже."
+            .to_string()
     } else {
         format!(
             "Выбран вариант «{}», но он ещё не установлен. Нажмите «Установить».",
@@ -124,19 +129,30 @@ pub async fn install_image_engine(app: AppHandle) -> Result<ImageEngineStatus, S
     let dir = engine_dir(&app);
     let selected = preferred_variant().unwrap_or_else(|| sdcpp_installer::VARIANT_AUTO.to_string());
     let variant = sdcpp_installer::resolve_variant(Some(&selected));
-    on_log(format!("Вариант бекенда: {} ({})", variant, sdcpp_installer::variant_label(&variant)));
+    on_log(format!(
+        "Вариант бекенда: {} ({})",
+        variant,
+        sdcpp_installer::variant_label(&variant)
+    ));
     let _meta = sdcpp_installer::install(&dir, "leejet", &variant, &on_log).await?;
     on_log(format!("📂 Папка движка: {}", dir.display()));
     Ok(get_image_engine_status(app))
 }
 
 #[tauri::command]
-pub async fn set_image_engine_variant(app: AppHandle, variant: String) -> Result<ImageEngineStatus, String> {
+pub async fn set_image_engine_variant(
+    app: AppHandle,
+    variant: String,
+) -> Result<ImageEngineStatus, String> {
     if variant != sdcpp_installer::VARIANT_AUTO && !sdcpp_installer::is_known_variant(&variant) {
         return Err(format!("Неизвестный вариант бекенда: {}", variant));
     }
     let mut cfg = engine::load_image_config();
-    cfg.image_engine_variant = if variant == sdcpp_installer::VARIANT_AUTO { None } else { Some(variant.clone()) };
+    cfg.image_engine_variant = if variant == sdcpp_installer::VARIANT_AUTO {
+        None
+    } else {
+        Some(variant.clone())
+    };
     engine::save_image_config(&cfg)?;
 
     let dir = engine_dir(&app);
@@ -222,17 +238,14 @@ fn free_space_gb_for(path: &Path) -> u64 {
             break;
         }
     }
-    let avail = best.unwrap_or_else(|| {
-        disks.iter().map(|d| d.available_space()).max().unwrap_or(0)
-    });
+    let avail =
+        best.unwrap_or_else(|| disks.iter().map(|d| d.available_space()).max().unwrap_or(0));
     avail / (1024 * 1024 * 1024)
 }
 
 /// Entry бандла для операции: явное имя → из каталога; без имени →
 /// активный (cfg.selected_bundle) → дефолт. Ошибка — честная, что где не так.
-pub fn bundle_entry(
-    name: Option<&str>,
-) -> Result<engine::ImageBundleEntry, String> {
+pub fn bundle_entry(name: Option<&str>) -> Result<engine::ImageBundleEntry, String> {
     if let Some(n) = name.filter(|n| !n.is_empty()) {
         return engine::bundle_by_name(n)
             .ok_or_else(|| format!("Бандл «{}» отсутствует в каталоге плагина.", n));
@@ -247,12 +260,14 @@ pub fn bundle_entry(
             });
         }
     }
-    engine::default_bundle_entry()
-        .ok_or_else(|| "В каталоге нет бандла по умолчанию".to_string())
+    engine::default_bundle_entry().ok_or_else(|| "В каталоге нет бандла по умолчанию".to_string())
 }
 
 #[tauri::command]
-pub fn get_image_bundle_info(_app: AppHandle, bundle_name: Option<String>) -> Result<ImageBundleInfo, String> {
+pub fn get_image_bundle_info(
+    _app: AppHandle,
+    bundle_name: Option<String>,
+) -> Result<ImageBundleInfo, String> {
     let entry = bundle_entry(bundle_name.as_deref())?;
     let save_dir = bundle_dir();
     let mut files = Vec::with_capacity(entry.files.len());
@@ -341,9 +356,8 @@ pub fn set_selected_image_bundle(
         engine::save_image_config(&cfg)?;
         return get_image_bundle_info(app, None);
     }
-    let entry = engine::bundle_by_name(&bundle_name).ok_or_else(|| {
-        format!("Бандл «{}» отсутствует в каталоге плагина.", bundle_name)
-    })?;
+    let entry = engine::bundle_by_name(&bundle_name)
+        .ok_or_else(|| format!("Бандл «{}» отсутствует в каталоге плагина.", bundle_name))?;
     // Гейт активации (решение юзера 25.10.2026): неполный бандл нельзя
     // сделать активным — иначе generate_image честно упадёт с «скачан
     // не полностью». Ошибка называет недостающие файлы.
@@ -369,7 +383,10 @@ pub fn set_selected_image_bundle(
 }
 
 /// Сборка ImageBundleInfo для конкретного entry (общая для info/set_selected).
-fn image_bundle_info_for(_app: &AppHandle, entry: &engine::ImageBundleEntry) -> Result<ImageBundleInfo, String> {
+fn image_bundle_info_for(
+    _app: &AppHandle,
+    entry: &engine::ImageBundleEntry,
+) -> Result<ImageBundleInfo, String> {
     let save_dir = bundle_dir();
     let mut files = Vec::with_capacity(entry.files.len());
     let mut fully = true;
@@ -445,8 +462,7 @@ pub async fn download_image_bundle(
         }
         // Adoption: файл из легаси per-bundle подпапки пула (установки вида
         // «каждый бандл — своя папка») переносится в пул вместо перекачки.
-        if let Some(src) =
-            crate::pool::find_adoptable(&dir, &entry.name, &f.filename, f.size_bytes)
+        if let Some(src) = crate::pool::find_adoptable(&dir, &entry.name, &f.filename, f.size_bytes)
         {
             match crate::pool::adopt_into_pool(&src, &dest) {
                 Ok(how) => {
@@ -511,7 +527,10 @@ fn catalog_filenames_except(except: &str) -> std::collections::HashSet<String> {
 }
 
 #[tauri::command]
-pub fn remove_image_bundle(app: AppHandle, bundle_name: Option<String>) -> Result<ImageBundleInfo, String> {
+pub fn remove_image_bundle(
+    app: AppHandle,
+    bundle_name: Option<String>,
+) -> Result<ImageBundleInfo, String> {
     let entry = bundle_entry(bundle_name.as_deref())?;
     let dir = bundle_dir();
     // Refcount-удаление (29.10.26): пул общий, файл, нужный ХОТЬ ОДНОМУ
@@ -618,14 +637,16 @@ pub fn estimate_image_memory(bundle_name: Option<String>) -> Result<ImageMemoryI
         Some(n) if !n.is_empty() => engine::bundle_by_name(n),
         _ => engine::default_bundle_entry(),
     };
-    let entry = entry_opt.ok_or_else(|| {
-        match bundle_name.as_deref() {
-            Some(n) => format!("Бандл «{}» отсутствует в каталоге плагина.", n),
-            None => "В каталоге нет бандла по умолчанию".to_string(),
-        }
+    let entry = entry_opt.ok_or_else(|| match bundle_name.as_deref() {
+        Some(n) => format!("Бандл «{}» отсутствует в каталоге плагина.", n),
+        None => "В каталоге нет бандла по умолчанию".to_string(),
     })?;
     let (verdict, estimate, message) = engine::preflight_check(&entry);
-    Ok(ImageMemoryInfo { estimate, verdict, message })
+    Ok(ImageMemoryInfo {
+        estimate,
+        verdict,
+        message,
+    })
 }
 
 // ─────────────────────────── Генерация ──────────────────────────
@@ -683,10 +704,27 @@ pub async fn generate_image(
     let edir = engine_dir(&app);
     let bdir = bundle_dir();
     let variant = preferred_variant();
-    let out = out_path.map(PathBuf::from).unwrap_or_else(|| default_out_path(&bdir));
+    let out = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_out_path(&bdir));
     let log_cb = |msg: String| log::info!("[IMG] {}", msg);
     tokio::task::spawn_blocking(move || {
-        engine::generate_image_simple(&edir, &bdir, &entry, variant.as_deref(), &prompt, w, h, st, cfg, sd, &out, &loras, None, log_cb)
+        engine::generate_image_simple(
+            &edir,
+            &bdir,
+            &entry,
+            variant.as_deref(),
+            &prompt,
+            w,
+            h,
+            st,
+            cfg,
+            sd,
+            &out,
+            &loras,
+            None,
+            log_cb,
+        )
     })
     .await
     .map_err(|e| format!("Задача генерации прервана: {}", e))?
@@ -731,20 +769,43 @@ pub async fn edit_image(
     // Гейт ДО планирования: бандл без контракта — отказ, Krea2 — автолора
     // krea2_identity_edit_v2_r128 + preset krea2_edit, Qwen — нативный стек.
     // [IMG] origin: хост-тул агентов идёт через ту же точку.
-    let (loras, ref_image_args) = match engine::plan_ref_edit(&entry, &engine::image_lora_dir_early(), user_loras)? {
-        engine::RefEditPlan::Unsupported { reason } => {
-            log::warn!("[IMG] ref-edit отказ (fail-closed): бандл «{}»", entry.name);
-            return Err(reason);
-        }
-        engine::RefEditPlan::Ready { loras, ref_image_args } => (loras, ref_image_args),
-    };
+    let (loras, ref_image_args) =
+        match engine::plan_ref_edit(&entry, &engine::image_lora_dir_early(), user_loras)? {
+            engine::RefEditPlan::Unsupported { reason } => {
+                log::warn!("[IMG] ref-edit отказ (fail-closed): бандл «{}»", entry.name);
+                return Err(reason);
+            }
+            engine::RefEditPlan::Ready {
+                loras,
+                ref_image_args,
+            } => (loras, ref_image_args),
+        };
     let edir = engine_dir(&app);
     let bdir = bundle_dir();
     let variant = preferred_variant();
-    let out = out_path.map(PathBuf::from).unwrap_or_else(|| default_out_path(&bdir));
+    let out = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_out_path(&bdir));
     let log_cb = |msg: String| log::info!("[IMG] {}", msg);
     tokio::task::spawn_blocking(move || {
-        engine::edit_image_files(&edir, &bdir, &entry, variant.as_deref(), &prompt, &ref_paths, w, h, st, cfg, sd, &out, &loras, None, log_cb, ref_image_args.as_deref())
+        engine::edit_image_files(
+            &edir,
+            &bdir,
+            &entry,
+            variant.as_deref(),
+            &prompt,
+            &ref_paths,
+            w,
+            h,
+            st,
+            cfg,
+            sd,
+            &out,
+            &loras,
+            None,
+            log_cb,
+            ref_image_args.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("Задача редактирования прервана: {}", e))?
@@ -901,7 +962,10 @@ pub fn set_selected_video_bundle(
         return get_video_bundle_info(app, None);
     }
     let entry = engine::video_bundle_by_name(&bundle_name).ok_or_else(|| {
-        format!("Видео-бандл «{}» отсутствует в каталоге плагина.", bundle_name)
+        format!(
+            "Видео-бандл «{}» отсутствует в каталоге плагина.",
+            bundle_name
+        )
     })?;
     // Гейт активации (зеркало image): неполный видео-бандл не активируется.
     let dir = video_bundle_dir();
@@ -937,7 +1001,10 @@ pub fn validate_video_bundle_dir(
 /// Custom-папка видео-бандла (зеркало `set_image_bundle_dir`): назначить папку
 /// текущего видео-бандла (add) или сбросить на дефолт (пустая строкa → None).
 #[tauri::command]
-pub fn set_video_bundle_dir(app: AppHandle, path: Option<String>) -> Result<VideoBundleInfo, String> {
+pub fn set_video_bundle_dir(
+    app: AppHandle,
+    path: Option<String>,
+) -> Result<VideoBundleInfo, String> {
     let mut cfg = engine::load_image_config();
     match path.filter(|p| !p.trim().is_empty()) {
         Some(p) => {
@@ -958,7 +1025,10 @@ pub fn set_video_bundle_dir(app: AppHandle, path: Option<String>) -> Result<Vide
 /// Удаление refcount-aware: общий файл (llm/vae/audio_vae/lora_draft),
 /// нужный другому видео-бандлу, остаётся в пуле.
 #[tauri::command]
-pub fn remove_video_bundle_files(app: AppHandle, bundle_name: Option<String>) -> Result<VideoBundleInfo, String> {
+pub fn remove_video_bundle_files(
+    app: AppHandle,
+    bundle_name: Option<String>,
+) -> Result<VideoBundleInfo, String> {
     let entry = video_entry(bundle_name.as_deref())?;
     let dir = video_bundle_dir();
     let other_referenced: std::collections::HashSet<String> = engine::load_video_catalog()
@@ -980,11 +1050,7 @@ pub fn remove_video_bundle_files(app: AppHandle, bundle_name: Option<String>) ->
             kept.join(", ")
         );
     }
-    if engine::load_image_config()
-        .selected_video_bundle
-        .as_deref()
-        == Some(entry.name.as_str())
-    {
+    if engine::load_image_config().selected_video_bundle.as_deref() == Some(entry.name.as_str()) {
         let mut cfg = engine::load_image_config();
         cfg.selected_video_bundle = None;
         engine::save_image_config(&cfg)?;
@@ -1024,8 +1090,7 @@ pub async fn download_video_bundle(
             }
         }
         // Adoption легаси per-bundle подпапок — как у image-бандлов.
-        if let Some(src) =
-            crate::pool::find_adoptable(&dir, &entry.name, &f.filename, f.size_bytes)
+        if let Some(src) = crate::pool::find_adoptable(&dir, &entry.name, &f.filename, f.size_bytes)
         {
             match crate::pool::adopt_into_pool(&src, &dest) {
                 Ok(how) => {
@@ -1193,7 +1258,8 @@ pub async fn generate_video(
     if secs > preset.max_seconds {
         log::warn!(
             "[VID] seconds={} выше лимита каталога {} — клампим.",
-            secs, preset.max_seconds
+            secs,
+            preset.max_seconds
         );
         secs = preset.max_seconds;
     }
@@ -1218,7 +1284,11 @@ pub async fn generate_video(
         ref_b64.push(file_to_b64(p)?);
     }
     let mut ref_audios_b64: Vec<String> = Vec::new();
-    for p in ref_audio_paths.unwrap_or_default().iter().filter(|p| !p.trim().is_empty()) {
+    for p in ref_audio_paths
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| !p.trim().is_empty())
+    {
         ref_audios_b64.push(format!("data:audio/wav;base64,{}", file_to_b64(p)?));
     }
 
@@ -1247,7 +1317,9 @@ pub async fn generate_video(
         lora,
     };
 
-    let out = out_path.map(PathBuf::from).unwrap_or_else(|| default_video_out_path(&bdir));
+    let out = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_video_out_path(&bdir));
     let log_cb = |msg: String| log::info!("[VID] {}", msg);
     log::info!(
         "[VID] generate_video «{}»: {}x{}, steps {}, {} сек @ {} fps",
@@ -1265,7 +1337,14 @@ pub async fn generate_video(
         // Режим — из заполненных полей запроса: он выбирает diffusion-файл
         // uni-бандла при спавне (resolve_diffusion_file).
         let mode = req.mode()?;
-        let eng = engine::VideoEngine::new(&edir, &bdir, &entry, mode.as_str(), variant.as_deref(), log_cb)?;
+        let eng = engine::VideoEngine::new(
+            &edir,
+            &bdir,
+            &entry,
+            mode.as_str(),
+            variant.as_deref(),
+            log_cb,
+        )?;
         eng.generate(&req, &out, None, log_cb)
     })
     .await

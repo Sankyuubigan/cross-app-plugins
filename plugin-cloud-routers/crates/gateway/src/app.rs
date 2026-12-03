@@ -128,7 +128,8 @@ impl Drop for ProxyInflightGuard {
     fn drop(&mut self) {
         self.inner.proxy_inflight.fetch_sub(1, Ordering::SeqCst);
     }
-}/// Состояние приложения, разделяемое всеми обработчиками.
+}
+/// Состояние приложения, разделяемое всеми обработчиками.
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
@@ -560,8 +561,8 @@ mod tests {
             "при лимите 1 второй запрос обязан ждать освобождения"
         );
         drop(held);
-        let got = tokio::time::timeout(Duration::from_millis(500), st.key_permit("groq", "k1", 1))
-            .await;
+        let got =
+            tokio::time::timeout(Duration::from_millis(500), st.key_permit("groq", "k1", 1)).await;
         assert!(got.is_ok(), "после освобождения пропуск выдаётся");
         let _ = std::fs::remove_dir_all(&d);
     }

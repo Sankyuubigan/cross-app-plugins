@@ -183,7 +183,10 @@ pub struct OAuthSessionDto {
 
 impl OAuthSessionDto {
     pub fn mask(session_id: &str, s: &OAuthSession) -> Self {
-        let has_refresh = s.refresh_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_refresh = s
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
         OAuthSessionDto {
             session_id: session_id.to_string(),
             provider_id: s.provider_id.clone(),
@@ -191,7 +194,10 @@ impl OAuthSessionDto {
             has_access_token: !s.access_token.trim().is_empty(),
             has_refresh_token: has_refresh,
             region: s.region.clone(),
-            has_profile_arn: s.profile_arn.as_deref().is_some_and(|a| !a.trim().is_empty()),
+            has_profile_arn: s
+                .profile_arn
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty()),
             email: s.email.clone(),
             expires_at_unix: s.expires_at_unix,
             refreshable: has_refresh || !s.refresh_context.is_empty(),
@@ -211,18 +217,35 @@ mod tests {
 
     #[test]
     fn protocol_parse_accepts_aliases_and_rejects_unknown() {
-        assert_eq!(VendorProtocol::parse("openai").expect("p"), VendorProtocol::Openai);
-        assert_eq!(VendorProtocol::parse("").expect("p"), VendorProtocol::Openai);
-        assert_eq!(VendorProtocol::parse("Kiro").expect("p"), VendorProtocol::Kiro);
-        assert_eq!(VendorProtocol::parse("amazon-q").expect("p"), VendorProtocol::Kiro);
-        assert!(VendorProtocol::parse("anthropic").is_err(), "неизвестный протокол обязан ошибаться");
+        assert_eq!(
+            VendorProtocol::parse("openai").expect("p"),
+            VendorProtocol::Openai
+        );
+        assert_eq!(
+            VendorProtocol::parse("").expect("p"),
+            VendorProtocol::Openai
+        );
+        assert_eq!(
+            VendorProtocol::parse("Kiro").expect("p"),
+            VendorProtocol::Kiro
+        );
+        assert_eq!(
+            VendorProtocol::parse("amazon-q").expect("p"),
+            VendorProtocol::Kiro
+        );
+        assert!(
+            VendorProtocol::parse("anthropic").is_err(),
+            "неизвестный протокол обязан ошибаться"
+        );
     }
 
     #[test]
     fn auth_defaults_to_api_keys() {
         assert_eq!(ProviderAuth::default(), ProviderAuth::ApiKeys);
         assert_eq!(ProviderAuth::ApiKeys.oauth_session_id(), None);
-        let o = ProviderAuth::OAuth { session_id: "s1".into() };
+        let o = ProviderAuth::OAuth {
+            session_id: "s1".into(),
+        };
         assert_eq!(o.oauth_session_id(), Some("s1"));
     }
 
@@ -240,7 +263,10 @@ mod tests {
         let dto = OAuthSessionDto::mask("s1", &s);
         let json = serde_json::to_string(&dto).expect("json");
         assert!(!json.contains("secret-access"), "access-токен утёк: {json}");
-        assert!(!json.contains("secret-refresh"), "refresh-токен утёк: {json}");
+        assert!(
+            !json.contains("secret-refresh"),
+            "refresh-токен утёк: {json}"
+        );
         assert!(!json.contains("arn:aws"), "profile_arn утёк: {json}");
         assert!(dto.has_access_token && dto.has_refresh_token && dto.refreshable);
         assert_eq!(dto.email.as_deref(), Some("u@example.com"));
@@ -248,7 +274,10 @@ mod tests {
 
     #[test]
     fn session_mask_marks_unrefreshable_without_context() {
-        let s = OAuthSession { provider_id: "kiro".into(), ..Default::default() };
+        let s = OAuthSession {
+            provider_id: "kiro".into(),
+            ..Default::default()
+        };
         let dto = OAuthSessionDto::mask("s1", &s);
         assert!(!dto.has_access_token);
         assert!(!dto.refreshable, "без токена и контекста рефреш невозможен");

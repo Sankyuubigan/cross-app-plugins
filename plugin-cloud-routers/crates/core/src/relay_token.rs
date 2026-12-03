@@ -81,7 +81,12 @@ mod tests {
     #[test]
     fn token_is_64_hex_chars() {
         let token = generate_relay_token().expect("энтропия доступна");
-        assert_eq!(token.len(), RELAY_TOKEN_BYTES * 2, "ожидалось 64 hex-символа: {}", token);
+        assert_eq!(
+            token.len(),
+            RELAY_TOKEN_BYTES * 2,
+            "ожидалось 64 hex-символа: {}",
+            token
+        );
         assert!(
             token.chars().all(|c| c.is_ascii_hexdigit()),
             "секрет обязан быть hex: {}",
@@ -109,12 +114,17 @@ mod tests {
         // последствий заставило бы гадать, работает ли релей.
         let msg = TokenError::Entropy("access denied".into()).to_string();
         assert!(msg.contains("публичным прокси"), "{msg}");
-        assert!(msg.contains("access denied"), "в сообщении нет причины: {msg}");
+        assert!(
+            msg.contains("access denied"),
+            "в сообщении нет причины: {msg}"
+        );
     }
 
     #[test]
     fn is_usable_token_rejects_absent_blank_and_padded_values() {
-        assert!(is_usable_token(Some(&generate_relay_token().expect("энтропия"))));
+        assert!(is_usable_token(Some(
+            &generate_relay_token().expect("энтропия")
+        )));
         assert!(!is_usable_token(None));
         assert!(!is_usable_token(Some("")), "пустая строка — не секрет");
         assert!(!is_usable_token(Some("   ")), "пробелы — не секрет");
@@ -128,6 +138,8 @@ mod tests {
     fn is_usable_token_accepts_exactly_the_generated_shape() {
         // Связка «генератор → проверка»: секрет, который мы сами произвели,
         // обязан проходить ту же проверку, которую проходит поле из конфига.
-        assert!(is_usable_token(Some(&generate_relay_token().expect("энтропия"))));
+        assert!(is_usable_token(Some(
+            &generate_relay_token().expect("энтропия")
+        )));
     }
 }

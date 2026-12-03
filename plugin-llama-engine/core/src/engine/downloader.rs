@@ -18,7 +18,7 @@ const MIN_GGUF_SIZE: u64 = 1024 * 1024;
 
 // Единый тип прогресса и хук — SSOT downloader-core (llama-шейп {downloaded,
 // total, speed_bps} конвертируется в мосту хоста: plugin-llama-engine/src/lib.rs).
-pub use downloader_core::{DownloadProgress, ProgressHook, set_progress_hook};
+pub use downloader_core::{set_progress_hook, DownloadProgress, ProgressHook};
 
 /// Скачать GGUF-модель. Валидация магии GGUF + минимального размера — внутри
 /// downloader-core (magic/min_size в DownloadOptions). Сигнатура прежняя
@@ -43,7 +43,11 @@ pub async fn download_model(url: String, save_path: String) -> Result<(), String
 
 /// Скачать бинарь движка. `extract_zip` — архив: качаем в память, распаковываем
 /// нужный exe (по имени или единственный .exe). Не-архив — сразу в `save_path`.
-pub async fn download_binary(url: String, save_path: String, extract_zip: bool) -> Result<(), String> {
+pub async fn download_binary(
+    url: String,
+    save_path: String,
+    extract_zip: bool,
+) -> Result<(), String> {
     log::info!("[download_binary] {url} -> {save_path} (zip={extract_zip})");
     let on_log = |msg: String| log::info!("[download] {msg}");
     let result = if extract_zip {
@@ -112,16 +116,12 @@ fn extract_binary_from_zip(bytes: &[u8], save_path: &str) -> Result<(), String> 
             chosen = Some((i, name));
         }
     }
-    let (idx, name) = chosen
-        .ok_or_else(|| format!("В архиве нет бинаря ({target_name})"))?;
+    let (idx, name) = chosen.ok_or_else(|| format!("В архиве нет бинаря ({target_name})"))?;
 
-    let mut entry = arch
-        .by_index(idx)
-        .map_err(|e| format!("zip: {e}"))?;
+    let mut entry = arch.by_index(idx).map_err(|e| format!("zip: {e}"))?;
     let mut out = fs::File::create(save_path)
         .map_err(|e| format!("Не удалось создать {}: {e}", save_path))?;
-    std::io::copy(&mut entry, &mut out)
-        .map_err(|e| format!("Распаковка {name}: {e}"))?;
+    std::io::copy(&mut entry, &mut out).map_err(|e| format!("Распаковка {name}: {e}"))?;
 
     log::info!("[download_binary] распакован {name} -> {save_path}");
     Ok(())

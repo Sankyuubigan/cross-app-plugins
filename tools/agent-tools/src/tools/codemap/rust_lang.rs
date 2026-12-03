@@ -29,7 +29,8 @@ fn line_u32(line: usize) -> u32 {
 /// Ошибка возвращается строкой, а не паникуется: агент обязан увидеть, какой
 /// файл не разобран, а не получить падение процесса без указания причины.
 pub fn tags(rel_path: &str, source: &str) -> Result<Vec<Tag>, String> {
-    let file = syn::parse_file(source).map_err(|e| format!("{rel_path}: не разобран как Rust: {e}"))?;
+    let file =
+        syn::parse_file(source).map_err(|e| format!("{rel_path}: не разобран как Rust: {e}"))?;
 
     let mut defs = DefCollector {
         rel_path,
@@ -60,7 +61,8 @@ struct DefCollector<'p> {
 
 impl DefCollector<'_> {
     fn push(&mut self, name: String, line: usize) {
-        self.out.push(Tag::def(self.rel_path, &name, line_u32(line)));
+        self.out
+            .push(Tag::def(self.rel_path, &name, line_u32(line)));
     }
 }
 
@@ -155,7 +157,8 @@ struct RefCollector<'p> {
 
 impl RefCollector<'_> {
     fn push(&mut self, name: String, line: usize) {
-        self.out.push(Tag::reference(self.rel_path, &name, line_u32(line)));
+        self.out
+            .push(Tag::reference(self.rel_path, &name, line_u32(line)));
     }
 }
 
@@ -283,8 +286,16 @@ fn gamma(x: u32) -> u32 {
         assert_eq!(def_line(&tags, "alpha"), 3);
         assert_eq!(def_line(&tags, "Beta"), 5);
         assert_eq!(def_line(&tags, "gamma"), 11);
-        assert_eq!(ref_line(&tags, "alpha"), 13, "вызов alpha() находится на строке 13");
-        assert_eq!(ref_line(&tags, "new"), 12, "вызов Beta::new() находится на строке 12");
+        assert_eq!(
+            ref_line(&tags, "alpha"),
+            13,
+            "вызов alpha() находится на строке 13"
+        );
+        assert_eq!(
+            ref_line(&tags, "new"),
+            12,
+            "вызов Beta::new() находится на строке 12"
+        );
     }
 
     #[test]
@@ -342,11 +353,14 @@ fn gamma(x: u32) -> u32 {
     fn use_statement_yields_a_reference_not_a_definition() {
         let tags = parse();
         assert!(
-            !tags.iter().any(|t| t.kind == TagKind::Def && t.name == "fmt"),
+            !tags
+                .iter()
+                .any(|t| t.kind == TagKind::Def && t.name == "fmt"),
             "импортный путь не должен считаться определением"
         );
         assert!(
-            tags.iter().any(|t| t.kind == TagKind::Ref && t.name == "fmt"),
+            tags.iter()
+                .any(|t| t.kind == TagKind::Ref && t.name == "fmt"),
             "импорт обязан дать ссылку, иначе граф не знает о зависимости"
         );
     }
@@ -378,8 +392,14 @@ fn gamma(x: u32) -> u32 {
             .map(|t| t.name.as_str())
             .collect();
         assert!(refs.contains(&"alpha"), "{refs:?}");
-        assert!(refs.contains(&"beta"), "переименование берёт исходное имя: {refs:?}");
+        assert!(
+            refs.contains(&"beta"),
+            "переименование берёт исходное имя: {refs:?}"
+        );
         assert!(refs.contains(&"delta"), "{refs:?}");
-        assert!(!refs.contains(&"*"), "звёздочка именем не является: {refs:?}");
+        assert!(
+            !refs.contains(&"*"),
+            "звёздочка именем не является: {refs:?}"
+        );
     }
 }

@@ -22,8 +22,8 @@ pub fn probe_json(ffprobe: &Path, input: &Path) -> Result<Value, String> {
     if !out.success {
         return Err(format!("ffprobe завершился с ошибкой: {}", out.stderr_tail));
     }
-    let raw: Value = serde_json::from_str(&out.stdout)
-        .map_err(|e| format!("ffprobe вернул не-JSON: {e}"))?;
+    let raw: Value =
+        serde_json::from_str(&out.stdout).map_err(|e| format!("ffprobe вернул не-JSON: {e}"))?;
     Ok(project(&raw))
 }
 

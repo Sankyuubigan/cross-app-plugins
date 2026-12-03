@@ -4,7 +4,9 @@
 //! host-схему тула `excel_apply`.
 
 use crate::ops_bulk::write_cell_content;
-use crate::{column_letter, column_number, parse_cell_addr, parse_range, split_sheet_range, ExcelError};
+use crate::{
+    column_letter, column_number, parse_cell_addr, parse_range, split_sheet_range, ExcelError,
+};
 use serde::Deserialize;
 use umya_spreadsheet::structs::drawing::spreadsheet::MarkerType;
 use umya_spreadsheet::structs::{
@@ -350,20 +352,20 @@ fn apply_one(book: &mut umya_spreadsheet::Workbook, op: Op) -> Result<(), ExcelE
             title,
             width_cells,
             height_cells,
-        } => {
-            apply_chart(
-                book,
-                &sheet,
-                &chart_type,
-                &anchor,
-                &series,
-                categories_range.as_deref(),
-                title.as_deref(),
-                width_cells.unwrap_or(8),
-                height_cells.unwrap_or(15),
-            )
+        } => apply_chart(
+            book,
+            &sheet,
+            &chart_type,
+            &anchor,
+            &series,
+            categories_range.as_deref(),
+            title.as_deref(),
+            width_cells.unwrap_or(8),
+            height_cells.unwrap_or(15),
+        ),
+        Op::SetRows { sheet, addr, rows } => {
+            crate::ops_bulk::apply_set_rows(book, &sheet, &addr, &rows)
         }
-        Op::SetRows { sheet, addr, rows } => crate::ops_bulk::apply_set_rows(book, &sheet, &addr, &rows),
         Op::FormatRange {
             sheet,
             range,
@@ -459,9 +461,7 @@ fn cell_value_text(cell: &umya_spreadsheet::structs::Cell) -> String {
 /// Отображаемая длина: полный шириной считаем символы вне латиницы/цифр
 /// (кириллица, CJK и прочие не-ASCII — ×2, как в Excel).
 fn display_len(text: &str) -> usize {
-    text.chars()
-        .map(|c| if c.is_ascii() { 1 } else { 2 })
-        .sum()
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
 pub(crate) fn apply_style(style: &mut Style, spec: &CellStyle) -> Result<(), ExcelError> {
@@ -485,7 +485,8 @@ pub(crate) fn apply_style(style: &mut Style, spec: &CellStyle) -> Result<(), Exc
     }
     if let Some(fill_color) = &spec.fill {
         let mut fill = Fill::default();
-        fill.pattern_fill_mut().set_pattern_type(PatternValues::Solid);
+        fill.pattern_fill_mut()
+            .set_pattern_type(PatternValues::Solid);
         fill.pattern_fill_mut()
             .foreground_color_mut()
             .set_argb_str(normalize_argb(fill_color)?);
@@ -673,12 +674,21 @@ mod tests {
         let mut book = umya_spreadsheet::new_file();
         ensure_new_book_sheets(&mut book, ops.as_array().unwrap()).unwrap();
         // Требуемый лист создан пре-пассом…
-        assert!(book.sheet_by_name("Продажи").is_ok(), "лист из ops не создан");
+        assert!(
+            book.sheet_by_name("Продажи").is_ok(),
+            "лист из ops не создан"
+        );
         // …а имя, которое создаст сам add_sheet, пре-пасс не дублирует.
-        assert!(book.sheet_by_name("Аналитика").is_err(), "дубль add_sheet-имени");
+        assert!(
+            book.sheet_by_name("Аналитика").is_err(),
+            "дубль add_sheet-имени"
+        );
         // Дефолтный лист новой книги, не упомянутый в ops, удалён (T-B1):
         // пустая вкладка-заглушка не остаётся в созданных файлах.
-        assert!(book.sheet_by_name("Sheet1").is_err(), "неиспользуемый дефолтный лист остался");
+        assert!(
+            book.sheet_by_name("Sheet1").is_err(),
+            "неиспользуемый дефолтный лист остался"
+        );
     }
 
     #[test]
@@ -721,7 +731,13 @@ mod tests {
 
         let sheet = book.sheet_by_name("Sheet1").unwrap();
         assert_eq!(sheet.cell("C1").unwrap().value(), "Итог");
-        assert!(sheet.cell("C1").unwrap().style().font().expect("шрифт задан стилем").bold());
+        assert!(sheet
+            .cell("C1")
+            .unwrap()
+            .style()
+            .font()
+            .expect("шрифт задан стилем")
+            .bold());
         assert_eq!(sheet.cell("C2").unwrap().formula(), "B2*2");
         assert_eq!(
             sheet
@@ -777,7 +793,11 @@ mod tests {
         assert_eq!(sheet.merge_cells().len(), 1);
         assert_eq!(sheet.merge_cells()[0].range(), "B2:D2");
         assert_eq!(
-            sheet.auto_filter().expect("автофильтр установлен").range().range(),
+            sheet
+                .auto_filter()
+                .expect("автофильтр установлен")
+                .range()
+                .range(),
             "A1:C10"
         );
     }
@@ -823,7 +843,10 @@ mod tests {
         // и диаграмма на месте (детальная проверка группировки — интеграционный
         // тест на перечитанном файле).
         assert_eq!(
-            book.sheet_by_name("Sheet1").unwrap().chart_collection().len(),
+            book.sheet_by_name("Sheet1")
+                .unwrap()
+                .chart_collection()
+                .len(),
             1
         );
     }

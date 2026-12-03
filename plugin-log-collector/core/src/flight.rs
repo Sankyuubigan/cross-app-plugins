@@ -50,7 +50,9 @@ fn app_stem() -> Option<String> {
 /// Каталог лог-файла: дампы обязаны лежать рядом с логом того же приложения
 /// (а не «где открылось» — resolve_log_file мог бы выбрать другой кандидат).
 fn app_log_dir() -> Option<PathBuf> {
-    crate::logger::log_file_path()?.parent().map(Path::to_path_buf)
+    crate::logger::log_file_path()?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// ERROR/фронт-дамп: `<stem>.crash.log` рядом с логом; fallback — старое имя.
@@ -122,7 +124,11 @@ fn append_file(path: &Path, content: &str) {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = f.write_all(content.as_bytes());
     }
 }
@@ -246,7 +252,10 @@ mod tests {
         let snap = snapshot();
         assert_eq!(snap.len(), BUFFER_CAPACITY);
         assert_eq!(snap.first().map(|s| s.as_str()), Some("line 50"));
-        assert_eq!(snap.last().map(|s| s.as_str()), Some(format!("line {}", BUFFER_CAPACITY + 49).as_str()));
+        assert_eq!(
+            snap.last().map(|s| s.as_str()),
+            Some(format!("line {}", BUFFER_CAPACITY + 49).as_str())
+        );
     }
 
     #[test]
@@ -258,7 +267,10 @@ mod tests {
         std::fs::write(&path, vec![b'x'; (DUMP_MAX_BYTES + 10) as usize]).unwrap();
         set_dump_path(path.clone());
         dump("TEST", Some("большой прошлый файл"), &[]);
-        assert!(path.with_extension("old").exists(), "старый файл должен уехать в .old");
+        assert!(
+            path.with_extension("old").exists(),
+            "старый файл должен уехать в .old"
+        );
         assert!(path.exists(), "текущий файл создан заново");
     }
 
@@ -271,7 +283,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("crash_dump.log");
         set_dump_path(path.clone());
-        dump("ERROR", Some("что-то сломалось"), &["[UI ACTION] клик".to_string()]);
+        dump(
+            "ERROR",
+            Some("что-то сломалось"),
+            &["[UI ACTION] клик".to_string()],
+        );
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("Trigger: ERROR"));
         assert!(content.contains("Detail: что-то сломалось"));
@@ -299,8 +315,14 @@ mod tests {
             pan.contains("контекст перед паникой"),
             "ring-буфер доступен и паник-дампу"
         );
-        assert!(!err.contains("текст паники"), "паника не попадает в ERROR-дамп");
-        assert!(!pan.contains("ошибка шлюза"), "ERROR не попадает в паник-дамп");
+        assert!(
+            !err.contains("текст паники"),
+            "паника не попадает в ERROR-дамп"
+        );
+        assert!(
+            !pan.contains("ошибка шлюза"),
+            "ERROR не попадает в паник-дамп"
+        );
     }
 
     #[test]
@@ -315,7 +337,10 @@ mod tests {
         let old = panic_log.with_extension("old");
         assert!(old.exists(), "переполненный паник-лог уезжает в .panic.old");
         let current = std::fs::read_to_string(&panic_log).unwrap();
-        assert!(current.contains("Trigger: PANIC"), "текущий файл начинается заново");
+        assert!(
+            current.contains("Trigger: PANIC"),
+            "текущий файл начинается заново"
+        );
         assert!(current.contains("свежая паника"));
     }
 
@@ -332,7 +357,10 @@ mod tests {
         }
         assert_eq!(
             names_for("repos_control.log"),
-            ("repos_control.crash.log".into(), "repos_control.panic.log".into())
+            (
+                "repos_control.crash.log".into(),
+                "repos_control.panic.log".into()
+            )
         );
         assert_eq!(
             names_for("king_orch.log"),

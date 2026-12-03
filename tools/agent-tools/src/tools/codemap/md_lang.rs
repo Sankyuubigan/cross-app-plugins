@@ -82,10 +82,7 @@ mod tests {
     fn headings_become_definitions_with_source_lines() {
         let source = "# Верх\n\nтекст\n\n## Середина\n\n### Низ\n";
         let tags = tags("doc.md", source);
-        let names: Vec<(&str, u32)> = tags
-            .iter()
-            .map(|t| (t.name.as_str(), t.line))
-            .collect();
+        let names: Vec<(&str, u32)> = tags.iter().map(|t| (t.name.as_str(), t.line)).collect();
         assert_eq!(
             names,
             vec![("Верх", 1), ("Середина", 5), ("Низ", 7)],
@@ -101,7 +98,8 @@ mod tests {
 
     #[test]
     fn headings_inside_code_fences_are_not_sections() {
-        let source = "# Настоящий\n\n```rust\n# это комментарий\n## не заголовок\n```\n\n## После блока\n";
+        let source =
+            "# Настоящий\n\n```rust\n# это комментарий\n## не заголовок\n```\n\n## После блока\n";
         let tags = tags("doc.md", source);
         let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
@@ -115,7 +113,11 @@ mod tests {
     fn closing_fence_reopens_headings() {
         let source = "```\n# не заголовок\n```\n# заголовок\n";
         let tags = tags("doc.md", source);
-        assert_eq!(tags.len(), 1, "после закрытия блока разбор продолжается: {tags:?}");
+        assert_eq!(
+            tags.len(),
+            1,
+            "после закрытия блока разбор продолжается: {tags:?}"
+        );
         assert_eq!(tags[0].line, 4);
     }
 

@@ -37,12 +37,25 @@ fn zone_rect(w: u32, h: u32, zx: f32, zy: f32, zw: f32, zh: f32) -> (u32, u32, u
     let y = (h as f32 * zy).round() as u32;
     let rw = ((w as f32 * zw).round() as u32).max(1);
     let rh = ((h as f32 * zh).round() as u32).max(1);
-    (x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)), rw.min(w - x), rh.min(h - y))
+    (
+        x.min(w.saturating_sub(1)),
+        y.min(h.saturating_sub(1)),
+        rw.min(w - x),
+        rh.min(h - y),
+    )
 }
 
 /// Кроп зоны из PNG. `scale2` — во столько раз увеличить (для оригинала: 2,
 /// чтобы пиксели совпали с масштабом ног = ×2).
-fn crop_zone(src: &Path, out: &Path, zx: f32, zy: f32, zw: f32, zh: f32, scale2: bool) -> Result<(), String> {
+fn crop_zone(
+    src: &Path,
+    out: &Path,
+    zx: f32,
+    zy: f32,
+    zw: f32,
+    zh: f32,
+    scale2: bool,
+) -> Result<(), String> {
     let img = image::open(src).map_err(|e| format!("Открыть {}: {}", src.display(), e))?;
     let (x, y, w, h) = zone_rect(img.width(), img.height(), zx, zy, zw, zh);
     let mut crop = img.crop_imm(x, y, w, h);
@@ -52,7 +65,8 @@ fn crop_zone(src: &Path, out: &Path, zx: f32, zy: f32, zw: f32, zh: f32, scale2:
     if let Some(p) = out.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("Создать {}: {}", p.display(), e))?;
     }
-    crop.save(out).map_err(|e| format!("Записать {}: {}", out.display(), e))
+    crop.save(out)
+        .map_err(|e| format!("Записать {}: {}", out.display(), e))
 }
 
 /// Относительный путь от out_dir до абсолютного (для <img src>).
@@ -71,7 +85,8 @@ pub fn build_krea_html(
     report: &KreaCompareReport,
 ) -> Result<PathBuf, String> {
     let crops_dir = out_dir.join("crops");
-    std::fs::create_dir_all(&crops_dir).map_err(|e| format!("Создать {}: {}", crops_dir.display(), e))?;
+    std::fs::create_dir_all(&crops_dir)
+        .map_err(|e| format!("Создать {}: {}", crops_dir.display(), e))?;
 
     let mut sections = String::new();
     let mut sources_note = String::new();
@@ -105,7 +120,9 @@ pub fn build_krea_html(
             for (zid, _, zx, zy, zw, zh) in KREA_ZONES {
                 let out = crops_dir.join(format!("K{}_zone{}_{}.png", src.id, zid, leg.id));
                 if !out.exists() {
-                    if let Err(e) = crop_zone(Path::new(&cell.image_path), &out, *zx, *zy, *zw, *zh, false) {
+                    if let Err(e) =
+                        crop_zone(Path::new(&cell.image_path), &out, *zx, *zy, *zw, *zh, false)
+                    {
                         crop_warnings.push(format!("{} / {}: {}", src.id, leg.id, e));
                     }
                 }
@@ -202,7 +219,11 @@ pub fn build_krea_html(
         .iter()
         .map(|l| {
             let sig = match &l.custom_sigmas {
-                Some(s) => format!("custom_sigmas: {} значений, последнее {:.4}", s.len(), s.last().copied().unwrap_or(0.0)),
+                Some(s) => format!(
+                    "custom_sigmas: {} значений, последнее {:.4}",
+                    s.len(),
+                    s.last().copied().unwrap_or(0.0)
+                ),
                 None => "custom_sigmas: нет (дефолт сервера)".to_string(),
             };
             format!(

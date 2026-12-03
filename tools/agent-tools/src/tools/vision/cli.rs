@@ -99,7 +99,12 @@ impl VisionArgs {
     /// Промт: `--prompt-file` > `--prompt` > stdin (если `--prompt -` или пусто).
     /// Читает stdin; вызывающий код ловит пустой промт как Input.
     pub fn resolve_prompt(&self) -> Result<String, String> {
-        if let Some(path) = self.prompt_file.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(path) = self
+            .prompt_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
             return std::fs::read_to_string(path)
                 .map_err(|e| format!("не прочитать --prompt-file {path}: {e}"));
         }

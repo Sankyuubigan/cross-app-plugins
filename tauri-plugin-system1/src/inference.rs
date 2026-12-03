@@ -106,13 +106,7 @@ impl System1Model {
             .with_intra_threads(crate::runtime::intra_threads())
             .map_err(|error| format!("ort threads error: {}", error))?
             .commit_from_file(&model_path)
-            .map_err(|error| {
-                format!(
-                    "ort commit error for {}: {}",
-                    model_path.display(),
-                    error
-                )
-            })?;
+            .map_err(|error| format!("ort commit error for {}: {}", model_path.display(), error))?;
 
         // Спецтокены: у Laya это Gemma-BPE + Metaspace, а не ModernBERT
         // ([CLS]/[SEP]/[MASK]). Поэтому берём по списку с fallback — иначе модель
@@ -203,7 +197,11 @@ impl System1Model {
     }
 
     /// Один проход: батч из всех вопросов, одна загрузка энкодера.
-    fn infer_batch(&self, state: &str, questions: &[TypedQuestion]) -> Result<Vec<f32>, ModelError> {
+    fn infer_batch(
+        &self,
+        state: &str,
+        questions: &[TypedQuestion],
+    ) -> Result<Vec<f32>, ModelError> {
         let n = questions.len();
 
         // Состояние токенизируется ОДИН раз и переиспользуется всеми вопросами.
@@ -232,7 +230,11 @@ impl System1Model {
         }
 
         let max_seq_len = items_ids.iter().map(|ids| ids.len()).max().unwrap_or(1);
-        let kmax = items_markers.iter().map(|markers| markers.len()).max().unwrap_or(2);
+        let kmax = items_markers
+            .iter()
+            .map(|markers| markers.len())
+            .max()
+            .unwrap_or(2);
 
         let mut input_ids = vec![self.pad_id as i64; n * max_seq_len];
         let mut attention_mask = vec![0i64; n * max_seq_len];
@@ -488,7 +490,10 @@ mod tests {
     fn passes_differ_in_letters() {
         let first = question().with_labels(PASS_LABELS[0].0, PASS_LABELS[0].1);
         let second = question().with_labels(PASS_LABELS[1].0, PASS_LABELS[1].1);
-        assert_ne!(first.options, second.options, "проходы совпали — усреднять нечего");
+        assert_ne!(
+            first.options, second.options,
+            "проходы совпали — усреднять нечего"
+        );
         assert_ne!(first.options[0], first.options[1]);
     }
 
@@ -500,7 +505,10 @@ mod tests {
         };
         let rendered = base.with_labels("A", "B");
         assert!(rendered.options[0].contains("(без описания)"));
-        assert!(!rendered.options[0].ends_with(": "), "не должно быть висящего двоеточия");
+        assert!(
+            !rendered.options[0].ends_with(": "),
+            "не должно быть висящего двоеточия"
+        );
     }
 }
 
@@ -550,7 +558,9 @@ mod real_model_tests {
         let questions = vec![TypedQuestion {
             id: "probe".into(),
             qtype: QuestionType::Noul,
-            instructions: "Говорит ли человек прямо, что у него мысль или действие стоят и не сдвигаются?".into(),
+            instructions:
+                "Говорит ли человек прямо, что у него мысль или действие стоят и не сдвигаются?"
+                    .into(),
             options: [
                 "жалоба на самочувствие и настроение: слабость, усталость, грусть, тревога".into(),
                 "прямо сказано, что мысль или действие стоят: блок, тупик, застревание".into(),
@@ -566,7 +576,10 @@ mod real_model_tests {
             .expect("инференс");
 
         assert_eq!(result.answers.len(), 1);
-        assert_eq!(result.answers[0].passes, 2, "ожидались два прохода перестановок");
+        assert_eq!(
+            result.answers[0].passes, 2,
+            "ожидались два прохода перестановок"
+        );
         assert_eq!(result.device, Device::Cpu);
 
         let p_true = result.answers[0].p_true;
