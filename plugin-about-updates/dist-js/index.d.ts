@@ -1,4 +1,6 @@
-import { type Update, type DownloadEvent } from '@tauri-apps/plugin-updater';
+import { type DownloadEvent } from '@tauri-apps/plugin-updater';
+import { type AppUpdate } from './platform';
+export { isMobilePlatform, type AppUpdate, type AndroidUpdateInfo } from './platform';
 export interface ReleaseInfo {
     version: string;
     pubDate?: string | null;
@@ -45,13 +47,21 @@ export declare function getInstallReport(): Promise<InstallReport | null>;
 export declare function getAppVersion(): Promise<string>;
 /** Настроенная ссылка «Поддержать автора» (или null, если не задана). */
 export declare function getSupportUrl(): Promise<string | null>;
-/** Проверка обновления через официальный tauri-plugin-updater (читает latest.json хоста). */
-export declare function checkForUpdate(): Promise<Update | null>;
+/**
+ * Проверка обновления.
+ *
+ * Android-ветка идёт через хост-команду `android_check_update`, которая зовёт
+ * `about_updates_core::check_for_update` — ту же цепочку каналов, что десктоп.
+ * Ключ платформы в latest.json — `android-aarch64` (SSOT ядра `latest::platform_key`).
+ */
+export declare function checkForUpdate(): Promise<AppUpdate | null>;
 /**
  * Скачивание и установка обновления (установка — только по явному клику юзера).
+ *
  * `onEvent` — прогресс скачивания (Started/Progress/Finished из plugin-updater);
- * фаза установки NSIS-инсталлера плагином не отчитывается.
+ * фаза установки NSIS-инсталлером плагином не отчитывается, а на Android
+ * установку ведёт системный установщик — там прогресс не эмитится вовсе.
  */
-export declare function downloadAndInstallUpdate(update: Update, onEvent?: (progress: DownloadEvent) => void): Promise<void>;
+export declare function downloadAndInstallUpdate(update: AppUpdate, onEvent?: (progress: DownloadEvent) => void): Promise<void>;
 export { updateStore, type UpdateState, type UpdateStatus, type UpdateStoreHooks, } from './update-store';
 import './web-components';

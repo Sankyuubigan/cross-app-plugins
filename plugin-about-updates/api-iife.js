@@ -24,6 +24,26 @@
     return updater.check(options);
   }
 
+  // guest-js/platform.ts
+  function isMobilePlatform() {
+    return typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
+  }
+  async function androidCheckForUpdate() {
+    return invoke("android_check_update");
+  }
+  async function androidInstallUpdate(url, version) {
+    return invoke("android_install_update", { url, version });
+  }
+  function androidUpdateHandle(info) {
+    return {
+      version: info.version,
+      androidUrl: info.url,
+      downloadAndInstall: async () => {
+        await androidInstallUpdate(info.url, info.version);
+      }
+    };
+  }
+
   // ../plugin-log-collector/node_modules/@tauri-apps/api/external/tslib/tslib.es6.js
   function __classPrivateFieldGet(receiver, state2, kind, f) {
     if (kind === "a" && !f) throw new TypeError("Private accessor was defined without a getter");
@@ -176,21 +196,34 @@
       this.root.innerHTML = `
       <style>
         :host { display: flex; flex-direction: column; height: 100%; min-height: 0;
+               min-width: 0; width: 100%; box-sizing: border-box;
                font-family: var(--font, system-ui, sans-serif); }
-        .toolbar { display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+        /* \u0422\u0443\u043B\u0431\u0430\u0440 \u041F\u0415\u0420\u0415\u041D\u041E\u0421\u0418\u0422\u0421\u042F, \u0430 \u043D\u0435 \u0432\u044B\u0434\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u0442 \u043A\u043D\u043E\u043F\u043A\u0438 \u0437\u0430 \u043A\u0440\u0430\u0439.
+           \u041F\u0440\u0438\u0447\u0438\u043D\u0430 \u0434\u0435\u0444\u0435\u043A\u0442\u0430 (Android, 03.12.2026): \u0441\u0442\u0440\u043E\u043A\u0430 \u0431\u044B\u043B\u0430 flex-nowrap, \u0443
+           \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0438 \u043D\u0435 \u0431\u044B\u043B\u043E min-width, \u0430 spacer \u0436\u0430\u0434\u043D\u043E \u0437\u0430\u0431\u0438\u0440\u0430\u043B \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u2014 \u043F\u0440\u0438
+           \u0443\u0437\u043A\u043E\u043C \u044D\u043A\u0440\u0430\u043D\u0435 \u0441\u0443\u043C\u043C\u0430\u0440\u043D\u0430\u044F \u0448\u0438\u0440\u0438\u043D\u0430 \u043A\u043D\u043E\u043F\u043E\u043A \u043F\u0440\u0435\u0432\u044B\u0448\u0430\u043B\u0430 \u043A\u043E\u043D\u0442\u0435\u0439\u043D\u0435\u0440, \u0438 \u043F\u0440\u0430\u0432\u044B\u0439
+           \u043A\u0440\u0430\u0439 \u043E\u0431\u0440\u0435\u0437\u0430\u043B\u0441\u044F \u0440\u043E\u0434\u0438\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u043C overflow:hidden. \u041F\u0435\u0440\u0435\u043D\u043E\u0441 \u0434\u0435\u043B\u0430\u0435\u0442 \u043E\u0431\u0440\u0435\u0437\u043A\u0443
+           \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u043D\u043E \u043D\u0435\u0432\u043E\u0437\u043C\u043E\u0436\u043D\u043E\u0439 \u043F\u0440\u0438 \u043B\u044E\u0431\u043E\u0439 \u0448\u0438\u0440\u0438\u043D\u0435, \u0431\u0435\u0437 \u043C\u0435\u0434\u0438\u0430-\u0437\u0430\u043F\u0440\u043E\u0441\u043E\u0432 \u0445\u043E\u0441\u0442\u0430. */
+        .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+                   padding: 6px 10px; box-sizing: border-box; min-width: 0;
                    background: var(--logs-toolbar-bg, #2a2d2e);
                    border-bottom: 1px solid var(--border, #3a3d3e);
                    border-top-left-radius: 8px; border-top-right-radius: 8px; }
-        .title { font-weight: 600; color: var(--text, #e0e0e0); font-size: 13px; white-space: nowrap; }
+        .title { font-weight: 600; color: var(--text, #e0e0e0); font-size: 13px;
+                 white-space: nowrap; flex: 0 0 auto; }
         .hint { color: var(--text-muted, #9a9a9a); font-size: 11px; overflow: hidden;
-                text-overflow: ellipsis; white-space: nowrap; }
-        .spacer { flex: 1; }
+                text-overflow: ellipsis; white-space: nowrap;
+                /* flex-grow \u0437\u0430\u043C\u0435\u043D\u044F\u0435\u0442 \u043F\u0440\u0435\u0436\u043D\u0438\u0439 .spacer: \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430 \u0437\u0430\u0431\u0438\u0440\u0430\u0435\u0442 \u0441\u0432\u043E\u0431\u043E\u0434\u043D\u043E\u0435
+                   \u043C\u0435\u0441\u0442\u043E, \u043D\u043E \u043C\u043E\u0436\u0435\u0442 \u0441\u0436\u0430\u0442\u044C\u0441\u044F \u0434\u043E \u043D\u0443\u043B\u044F (min-width:0), \u043D\u0435 \u0432\u044B\u0442\u0430\u043B\u043A\u0438\u0432\u0430\u044F
+                   \u043A\u043D\u043E\u043F\u043A\u0438 \u0438\u0437 \u0441\u0442\u0440\u043E\u043A\u0438. */
+                flex: 1 1 120px; min-width: 0; }
         button { font: inherit; font-size: 12px; padding: 4px 10px; cursor: pointer;
                  border: 1px solid var(--border, #3a3d3e); border-radius: 6px;
-                 background: var(--logs-btn-bg, #3a3d3e); color: var(--text, #e0e0e0); }
+                 background: var(--logs-btn-bg, #3a3d3e); color: var(--text, #e0e0e0);
+                 flex: 0 0 auto; white-space: nowrap; }
         button:hover { filter: brightness(1.15); }
-        textarea { flex: 1; resize: none; width: 100%; box-sizing: border-box; border: none;
-                   padding: 8px; background: var(--logs-area-bg, #1e1e1e);
+        textarea { flex: 1; resize: none; width: 100%; min-width: 0; box-sizing: border-box;
+                   border: none; padding: 8px; background: var(--logs-area-bg, #1e1e1e);
                    color: var(--logs-area-text, #d4d4d4);
                    font-family: var(--mono-font, Consolas, monospace); font-size: 12px;
                    line-height: 1.45; outline: none;
@@ -199,8 +232,8 @@
       <div class="toolbar">
         <span class="title">\u041B\u043E\u0433\u0438 \u0441\u0438\u0441\u0442\u0435\u043C\u044B</span>
         <span class="hint" id="hint"></span>
-        <div class="spacer"></div>
         <button id="copy">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C</button>
+        <button id="share" style="display:none">\u041F\u043E\u0434\u0435\u043B\u0438\u0442\u044C\u0441\u044F</button>
         <button id="save">\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C</button>
         <button id="clear">\u041E\u0447\u0438\u0441\u0442\u0438\u0442\u044C</button>
       </div>
@@ -212,11 +245,22 @@
       this.root.getElementById("copy").addEventListener("click", () => {
         void this.onCopy();
       });
+      this.root.getElementById("share").addEventListener("click", () => {
+        void this.onShare();
+      });
       this.root.getElementById("save").addEventListener("click", () => {
         void this.onSave();
       });
       this.root.getElementById("clear").addEventListener("click", () => {
         this.onClear();
+      });
+      void isLogsShareSupported().then((supported) => {
+        if (!supported)
+          return;
+        const btn = this.root.getElementById("share");
+        if (btn)
+          btn.style.display = "";
+      }).catch(() => {
       });
       void getLastLogsPath().then((p) => {
         if (p)
@@ -315,6 +359,25 @@
       if (saved)
         logFront(`[logs-panel] \u043B\u043E\u0433\u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B \u0432 ${saved}`);
     }
+    /**
+     * Поделиться логами (Android share-sheet: Telegram, почта и т.п.).
+     *
+     * Источник — тот же буфер, что видит пользователь. Пустой буфер не
+     * отправляем: отказ честно пишется и в UI-лог, и в системный лог —
+     * юзер не должен решить, что файл ушёл.
+     */
+    async onShare() {
+      if (this.lines.length === 0) {
+        logFront("[logs-panel] \xAB\u041F\u043E\u0434\u0435\u043B\u0438\u0442\u044C\u0441\u044F\xBB \u043F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E: \u0431\u0443\u0444\u0435\u0440 \u043B\u043E\u0433\u043E\u0432 \u043F\u0443\u0441\u0442");
+        return;
+      }
+      try {
+        const name = await shareLogsFile(this.lines.join("\n"));
+        logFront(`[logs-panel] \u043B\u043E\u0433\u0438 \u043F\u0435\u0440\u0435\u0434\u0430\u043D\u044B \u0432 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0439 \u0448\u0438\u0442: ${name}`);
+      } catch (e) {
+        logFront(`[logs-panel] \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u0434\u0435\u043B\u0438\u0442\u044C\u0441\u044F \u043B\u043E\u0433\u0430\u043C\u0438: ${String(e)}`);
+      }
+    }
   };
   if (!customElements.get("logs-panel")) {
     customElements.define("logs-panel", LogsPanel);
@@ -375,6 +438,16 @@
     } catch {
       return null;
     }
+  }
+  async function isLogsShareSupported() {
+    try {
+      return await invoke("plugin:logs|logs_share_supported");
+    } catch {
+      return false;
+    }
+  }
+  async function shareLogsFile(content) {
+    return invoke("plugin:logs|share_logs_file", { content });
   }
 
   // guest-js/update-store.ts
@@ -468,7 +541,11 @@
             logStage("\u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u043E, \u0437\u0430\u043F\u0443\u0441\u043A \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 (NSIS)");
           }
         });
-        set({ status: "installed" });
+        set({ status: update.androidUrl ? "installer-opened" : "installed" });
+        if (update.androidUrl) {
+          logStage("APK \u043F\u0435\u0440\u0435\u0434\u0430\u043D \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u043E\u043C\u0443 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0449\u0438\u043A\u0443");
+          return;
+        }
         logStage("\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430, \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u2026");
         if (hooks.onInstalled) hooks.onInstalled();
       } catch (e) {
@@ -563,10 +640,10 @@
       </style>
       <div>
         <div><strong>\u0412\u0435\u0440\u0441\u0438\u044F:</strong> <span id="ver">\u2026</span></div>
-        <div class="row" ${mobile ? "hidden" : ""}>
+        <div class="row" id="actions">
           <button id="check">\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F</button>
           <button id="install" class="primary" hidden>\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C</button>
-          <button id="rollback">\u0418\u0441\u0442\u043E\u0440\u0438\u044F / \u043E\u0442\u043A\u0430\u0442</button>
+          <button id="rollback" ${mobile ? "hidden" : ""}>\u0418\u0441\u0442\u043E\u0440\u0438\u044F / \u043E\u0442\u043A\u0430\u0442</button>
         </div>
         <div id="status" class="muted" style="margin-top:8px"></div>
         <progress id="install-progress" max="100" hidden></progress>
@@ -581,7 +658,7 @@
         sup.addEventListener("click", () => {
           open(supportUrl).catch(() => window.open(supportUrl, "_blank"));
         });
-        this.root.getElementById("rollback").parentElement.appendChild(sup);
+        this.root.getElementById("actions").appendChild(sup);
       }
       this.root.getElementById("check").addEventListener("click", () => this.onCheck());
       this.root.getElementById("install").addEventListener("click", () => this.onInstall());
@@ -636,6 +713,9 @@
             break;
           case "installed":
             this.setStatus("\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E, \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u2026");
+            break;
+          case "installer-opened":
+            this.setStatus("APK \u043F\u0435\u0440\u0435\u0434\u0430\u043D \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0449\u0438\u043A\u0443 Android \u2014 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0443 \u0432 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u043E\u043C \u043E\u043A\u043D\u0435.");
             break;
           case "error":
             this.setStatus("\u041E\u0448\u0438\u0431\u043A\u0430: " + st.errorMsg);
@@ -733,7 +813,16 @@
     return invoke("plugin:about-updates|get_support_url");
   }
   async function checkForUpdate() {
-    return check();
+    if (isMobilePlatform()) {
+      const info = await androidCheckForUpdate();
+      return info ? androidUpdateHandle(info) : null;
+    }
+    const found = await check();
+    if (!found) return null;
+    return {
+      version: found.version,
+      downloadAndInstall: (onEvent) => found.downloadAndInstall(onEvent)
+    };
   }
   async function downloadAndInstallUpdate(update, onEvent) {
     await update.downloadAndInstall(onEvent);

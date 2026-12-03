@@ -1,5 +1,13 @@
 import { invoke } from '@tauri-apps/api/core'
-import { check, type Update, type DownloadEvent } from '@tauri-apps/plugin-updater'
+import { check, type DownloadEvent } from '@tauri-apps/plugin-updater'
+import {
+  androidCheckForUpdate,
+  androidUpdateHandle,
+  isMobilePlatform,
+  type AppUpdate,
+} from './platform'
+
+export { isMobilePlatform, type AppUpdate, type AndroidUpdateInfo } from './platform'
 
 export interface ReleaseInfo {
   version: string
@@ -70,18 +78,35 @@ export async function getSupportUrl(): Promise<string | null> {
   return invoke<string | null>('plugin:about-updates|get_support_url')
 }
 
-/** Проверка обновления через официальный tauri-plugin-updater (читает latest.json хоста). */
-export async function checkForUpdate(): Promise<Update | null> {
-  return check()
+/**
+ * Проверка обновления.
+ *
+ * Android-ветка идёт через хост-команду `android_check_update`, которая зовёт
+ * `about_updates_core::check_for_update` — ту же цепочку каналов, что десктоп.
+ * Ключ платформы в latest.json — `android-aarch64` (SSOT ядра `latest::platform_key`).
+ */
+export async function checkForUpdate(): Promise<AppUpdate | null> {
+  if (isMobilePlatform()) {
+    const info = await androidCheckForUpdate()
+    return info ? androidUpdateHandle(info) : null
+  }
+  const found = await check()
+  if (!found) return null
+  return {
+    version: found.version,
+    downloadAndInstall: (onEvent?: (e: DownloadEvent) => void) => found.downloadAndInstall(onEvent),
+  }
 }
 
 /**
  * Скачивание и установка обновления (установка — только по явному клику юзера).
+ *
  * `onEvent` — прогресс скачивания (Started/Progress/Finished из plugin-updater);
- * фаза установки NSIS-инсталлера плагином не отчитывается.
+ * фаза установки NSIS-инсталлером плагином не отчитывается, а на Android
+ * установку ведёт системный установщик — там прогресс не эмитится вовсе.
  */
 export async function downloadAndInstallUpdate(
-  update: Update,
+  update: AppUpdate,
   onEvent?: (progress: DownloadEvent) => void,
 ): Promise<void> {
   await update.downloadAndInstall(onEvent)

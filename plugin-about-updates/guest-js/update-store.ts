@@ -2,9 +2,10 @@ import {
   checkForUpdate,
   downloadAndInstallUpdate,
   installRelease,
+  type AppUpdate,
   type ReleaseInfo,
 } from './index'
-import type { Update, DownloadEvent } from '@tauri-apps/plugin-updater'
+import type { DownloadEvent } from '@tauri-apps/plugin-updater'
 import { logFront, logFrontendEvent } from '@my-tauri-plugins/plugin-logs'
 
 /**
@@ -30,12 +31,13 @@ export type UpdateStatus =
   | 'available'
   | 'downloading'
   | 'installed'
+  | 'installer-opened'
   | 'error'
 
 export interface UpdateState {
   status: UpdateStatus
   /** Найденное проверкой обновление, ждёт явного клика «Обновить» (auto-install запрещён). */
-  update: Update | null
+  update: AppUpdate | null
   /** Процент скачивания 0–100; осмыслен только при totalBytes !== null. */
   progress: number
   /** Скачано байт (честные КБ, когда сервер не отдал размер). */
@@ -174,7 +176,13 @@ export const updateStore = {
           logStage('скачивание завершено, запуск установки (NSIS)')
         }
       })
-      set({ status: 'installed' })
+      set({ status: update.androidUrl ? 'installer-opened' : 'installed' })
+      if (update.androidUrl) {
+        // Android: APK отдан системному установщику (ACTION_VIEW). Факт
+        // установки приложению не виден — «установлено» было бы выдумкой.
+        logStage('APK передан системному установщику')
+        return
+      }
       logStage('установка завершена, перезапуск…')
       if (hooks.onInstalled) hooks.onInstalled()
     } catch (e) {

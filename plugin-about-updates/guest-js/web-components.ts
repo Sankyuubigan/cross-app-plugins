@@ -56,8 +56,9 @@ class AboutUpdatesPanel extends HTMLElement {
 
   private async render() {
     if (!this.root) return
-    // M3 (Android-port): на телефоне updater структурно недоступен —
-    // показываем только версию и «Поддержать автора», без мёртвых кнопок.
+    // Android: обновление по кнопке работает (APK из GitHub Releases), а
+    // «История / откат» — нет: откат ставит NSIS-инсталлер, которого на
+    // телефоне не существует. Поэтому скрываем ОДНУ кнопку, а не весь ряд.
     const mobile = typeof document !== 'undefined'
       && document.body.classList.contains('platform-mobile')
     this.root.innerHTML = `
@@ -77,10 +78,10 @@ class AboutUpdatesPanel extends HTMLElement {
       </style>
       <div>
         <div><strong>Версия:</strong> <span id="ver">…</span></div>
-        <div class="row" ${mobile ? 'hidden' : ''}>
+        <div class="row" id="actions">
           <button id="check">Проверить обновления</button>
           <button id="install" class="primary" hidden>Обновить</button>
-          <button id="rollback">История / откат</button>
+          <button id="rollback" ${mobile ? 'hidden' : ''}>История / откат</button>
         </div>
         <div id="status" class="muted" style="margin-top:8px"></div>
         <progress id="install-progress" max="100" hidden></progress>
@@ -97,7 +98,9 @@ class AboutUpdatesPanel extends HTMLElement {
       sup.addEventListener('click', () => {
         open(supportUrl).catch(() => window.open(supportUrl, '_blank'))
       })
-      this.root.getElementById('rollback')!.parentElement!.appendChild(sup)
+      // Контейнер — ряд действий, а не сосед скрытой кнопки отката:
+      // на Android «История / откат» скрыта, но кнопка поддержки видна.
+      this.root.getElementById('actions')!.appendChild(sup)
     }
 
     this.root.getElementById('check')!.addEventListener('click', () => this.onCheck())
@@ -162,6 +165,11 @@ class AboutUpdatesPanel extends HTMLElement {
           break
         case 'installed':
           this.setStatus('Обновление установлено, перезапуск…')
+          break
+        case 'installer-opened':
+          // Android: система сама спрашивает подтверждение установки. Врать
+          // «установлено» нельзя — факт установки приложению не виден.
+          this.setStatus('APK передан установщику Android — подтвердите установку в системном окне.')
           break
         case 'error':
           this.setStatus('Ошибка: ' + st.errorMsg)

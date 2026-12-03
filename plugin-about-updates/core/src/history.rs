@@ -2,13 +2,33 @@
 
 use crate::models::ReleaseInfo;
 
-/// URL ассета `-setup.exe` релиза (подпись `.sig` не считается). None —
-/// подходящего ассета нет.
+/// Является ли имя ассета артефактом обновления для платформы `android`
+/// (параметром, а не `cfg!` — чтобы обе ветки были проверяемы тестом на любой ОС).
+pub fn is_platform_asset_for(name: &str, android: bool) -> bool {
+    if android {
+        name.to_lowercase().ends_with(".apk")
+    } else {
+        name.ends_with("-setup.exe") && !name.ends_with(".sig")
+    }
+}
+
+/// Является ли имя ассета артефактом обновления ДЛЯ ТЕКУЩЕЙ платформы.
+///
+/// Один предикат на весь проект: на Android обновление — `.apk`, на десктопе —
+/// NSIS `-setup.exe` (его `.sig` не артефакт). Без этой развилки Fallback-канал
+/// на телефоне искал бы в релизе setup.exe, не находил и возвращал
+/// «обновлений нет» при живом APK — ложный вердикт.
+pub fn is_platform_asset(name: &str) -> bool {
+    is_platform_asset_for(name, cfg!(target_os = "android"))
+}
+
+/// URL ассета обновления текущей платформы (`.apk` на Android, `-setup.exe`
+/// на десктопе). None — подходящего ассета нет.
 pub fn setup_asset_url(rel: &serde_json::Value) -> Option<String> {
     let assets = rel.get("assets")?.as_array()?;
     for a in assets {
         let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if n.ends_with("-setup.exe") && !n.ends_with(".sig") {
+        if is_platform_asset(n) {
             let url = a
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
@@ -77,10 +97,16 @@ pub async fn fetch_release_history(
             .get("published_at")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let notes = rel.get("body").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let notes = rel
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
 
         let Some(download_url) = setup_asset_url(rel) else {
-            log::warn!("[about-updates] у релиза {} нет ассета -setup.exe, пропускаем", version);
+            log::warn!(
+                "[about-updates] у релиза {} нет ассета -setup.exe, пропускаем",
+                version
+            );
             continue;
         };
 
@@ -128,5 +154,19 @@ mod tests {
         assert!(setup_asset_url(&rel).is_none());
         let no_assets = serde_json::json!({"tag_name": "v1.0.0"});
         assert!(setup_asset_url(&no_assets).is_none());
+    }
+
+    /// Android-ветка предиката: обновление — APK, setup.exe не считается.
+    /// Проверяется параметром, а не `cfg!`, поэтому зелено на любой ОС.
+    #[test]
+    fn android_asset_is_apk_not_setup_exe() {
+        assert!(is_platform_asset_for("King.Orch_26.11.19_arm64.apk", true));
+        assert!(is_platform_asset_for("King.Orch_26.11.19_arm64.APK", true));
+        assert!(!is_platform_asset_for("App_26.11.19_x64-setup.exe", true));
+        assert!(!is_platform_asset_for("App_26.11.19_x64-setup.exe.sig", true));
+
+        // Десктопная ветка не изменилась.
+        assert!(!is_platform_asset_for("King.Orch_26.11.19_arm64.apk", false));
+        assert!(is_platform_asset_for("App_26.11.19_x64-setup.exe", false));
     }
 }

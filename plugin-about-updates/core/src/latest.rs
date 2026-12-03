@@ -40,7 +40,12 @@ pub struct PlatformArtifact {
 }
 
 /// Ключ платформы в `platforms` — правила именования Tauri v2
-/// («windows-x86_64», «darwin-aarch64», «linux-x86_64»).
+/// («windows-x86_64», «darwin-aarch64», «linux-x86_64», «android-aarch64»).
+///
+/// Android ОБЯЗАН проверяться ДО aarch64-ветки: без него aarch64-Android
+/// получал `linux-aarch64` и искал в latest.json несуществующий артефакт —
+/// «обновлений нет» на телефоне при живом релизе. Ключ `android-aarch64` —
+/// контракт Tauri v2, его же пишет релизный тулкит.
 pub fn platform_key() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows-x86_64"
@@ -50,6 +55,10 @@ pub fn platform_key() -> &'static str {
         } else {
             "darwin-x86_64"
         }
+    } else if cfg!(target_os = "android") {
+        // Android-сборки King Orch идут только под aarch64 (arm64-v8a);
+        // x86-эмулятор релизных APK не получает — отдельного ключа нет.
+        "android-aarch64"
     } else if cfg!(target_arch = "aarch64") {
         "linux-aarch64"
     } else {
@@ -77,15 +86,17 @@ pub async fn fetch_latest_json(url: &str) -> Result<LatestJson, String> {
         .await
         .map_err(|e| format!("latest.json {} недоступен: {}", url, e))?;
     if !resp.status().is_success() {
-        log::error!("[about-updates] latest.json {} вернул HTTP {}", url, resp.status());
+        log::error!(
+            "[about-updates] latest.json {} вернул HTTP {}",
+            url,
+            resp.status()
+        );
         return Err(format!("latest.json {}: HTTP {}", url, resp.status()));
     }
-    resp.json::<LatestJson>()
-        .await
-        .map_err(|e| {
-            log::error!("[about-updates] latest.json {} не разобран: {}", url, e);
-            format!("Некорректный latest.json {}: {}", url, e)
-        })
+    resp.json::<LatestJson>().await.map_err(|e| {
+        log::error!("[about-updates] latest.json {} не разобран: {}", url, e);
+        format!("Некорректный latest.json {}: {}", url, e)
+    })
 }
 
 #[cfg(test)]
@@ -122,6 +133,19 @@ mod tests {
     #[test]
     fn platform_key_matches_family() {
         let key = platform_key();
-        assert!(key.starts_with("windows-") || key.starts_with("darwin-") || key.starts_with("linux-"));
+        assert!(
+            key.starts_with("windows-")
+                || key.starts_with("darwin-")
+                || key.starts_with("linux-")
+                || key.starts_with("android-")
+        );
+    }
+
+    /// Android-ключ — `android-aarch64`, а не `linux-aarch64`.
+    /// Регресс-сторож: до фикса телефон искал linux-артефакт и не видел релиз.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn platform_key_is_android_aarch64() {
+        assert_eq!(platform_key(), "android-aarch64");
     }
 }

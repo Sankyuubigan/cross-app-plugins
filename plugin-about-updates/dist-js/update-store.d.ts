@@ -1,5 +1,4 @@
-import { type ReleaseInfo } from './index';
-import type { Update } from '@tauri-apps/plugin-updater';
+import { type AppUpdate, type ReleaseInfo } from './index';
 /**
  * Модульный стор обновлений — SSOT состояния «проверка/скачивание/откат».
  *
@@ -16,11 +15,11 @@ import type { Update } from '@tauri-apps/plugin-updater';
  * (dpi_gui: остановка обхода перед установкой) и про способ перезапуска
  * (plugin-process не является зависимостью плагина).
  */
-export type UpdateStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'installed' | 'error';
+export type UpdateStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'installed' | 'installer-opened' | 'error';
 export interface UpdateState {
     status: UpdateStatus;
     /** Найденное проверкой обновление, ждёт явного клика «Обновить» (auto-install запрещён). */
-    update: Update | null;
+    update: AppUpdate | null;
     /** Процент скачивания 0–100; осмыслен только при totalBytes !== null. */
     progress: number;
     /** Скачано байт (честные КБ, когда сервер не отдал размер). */

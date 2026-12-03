@@ -117,7 +117,13 @@ export const updateStore = {
                     logStage('скачивание завершено, запуск установки (NSIS)');
                 }
             });
-            set({ status: 'installed' });
+            set({ status: update.androidUrl ? 'installer-opened' : 'installed' });
+            if (update.androidUrl) {
+                // Android: APK отдан системному установщику (ACTION_VIEW). Факт
+                // установки приложению не виден — «установлено» было бы выдумкой.
+                logStage('APK передан системному установщику');
+                return;
+            }
             logStage('установка завершена, перезапуск…');
             if (hooks.onInstalled)
                 hooks.onInstalled();

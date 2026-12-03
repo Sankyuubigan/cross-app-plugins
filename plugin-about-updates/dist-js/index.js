@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { check } from '@tauri-apps/plugin-updater';
+import { androidCheckForUpdate, androidUpdateHandle, isMobilePlatform, } from './platform';
+export { isMobilePlatform } from './platform';
 /** История релизов GitHub (для отката). Репозиторий задан в tauri.conf.json плагина. */
 export async function getReleaseHistory() {
     return invoke('plugin:about-updates|get_release_history');
@@ -36,14 +38,32 @@ export async function getAppVersion() {
 export async function getSupportUrl() {
     return invoke('plugin:about-updates|get_support_url');
 }
-/** Проверка обновления через официальный tauri-plugin-updater (читает latest.json хоста). */
+/**
+ * Проверка обновления.
+ *
+ * Android-ветка идёт через хост-команду `android_check_update`, которая зовёт
+ * `about_updates_core::check_for_update` — ту же цепочку каналов, что десктоп.
+ * Ключ платформы в latest.json — `android-aarch64` (SSOT ядра `latest::platform_key`).
+ */
 export async function checkForUpdate() {
-    return check();
+    if (isMobilePlatform()) {
+        const info = await androidCheckForUpdate();
+        return info ? androidUpdateHandle(info) : null;
+    }
+    const found = await check();
+    if (!found)
+        return null;
+    return {
+        version: found.version,
+        downloadAndInstall: (onEvent) => found.downloadAndInstall(onEvent),
+    };
 }
 /**
  * Скачивание и установка обновления (установка — только по явному клику юзера).
+ *
  * `onEvent` — прогресс скачивания (Started/Progress/Finished из plugin-updater);
- * фаза установки NSIS-инсталлера плагином не отчитывается.
+ * фаза установки NSIS-инсталлером плагином не отчитывается, а на Android
+ * установку ведёт системный установщик — там прогресс не эмитится вовсе.
  */
 export async function downloadAndInstallUpdate(update, onEvent) {
     await update.downloadAndInstall(onEvent);
