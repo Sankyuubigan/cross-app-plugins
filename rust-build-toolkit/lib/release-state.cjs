@@ -15,15 +15,23 @@ function buildReleaseStateReport(state, opts = {}) {
     const rows = [
         ['Tag', tag],
         ['Published GitHub release', state.published ? 'yes' : 'no'],
+    ];
+    // Строка Android появляется только у проектов с включённым android-шагом:
+    // у desktop-only релиза её нет, иначе отчёт врал бы о невыполненном шаге.
+    if (opts.androidEnabled) {
+        rows.push(['APK in release + android manifest', state.android ? 'yes' : 'no']);
+    }
+    rows.push(
         ['latest.json written', state.latestJson ? 'yes' : 'no'],
         ['Version commit (local)', state.committed ? 'yes' : 'no'],
         [`Push to origin/${branch}`, state.pushed ? 'yes' : 'no'],
         ['Fetch tags (local)', state.fetchTags ? 'yes' : 'no'],
-    ];
+    );
 
+    const androidComplete = !opts.androidEnabled || !!state.android;
     const complete =
         !!state.published && !!state.latestJson && !!state.committed &&
-        !!state.pushed && !!state.fetchTags;
+        !!state.pushed && !!state.fetchTags && androidComplete;
 
     const w1 = Math.max(...rows.map(([k]) => k.length));
     const bar = '='.repeat(Math.max(40, w1 + 3 + 8));
@@ -57,6 +65,10 @@ function buildReleaseStateReport(state, opts = {}) {
         if (state.pushed && !state.fetchTags) {
             recovery.push('git fetch --tags --force origin');
         }
+    }
+    if (opts.androidEnabled && !state.android) {
+        recovery.push('APK обновления на Android нет в релизе: соберите APK и загрузите в тот же тег ' +
+            '(release.bat делает это автоматически при android.enabled=true).');
     }
     if (recovery.length) {
         lines.push('');

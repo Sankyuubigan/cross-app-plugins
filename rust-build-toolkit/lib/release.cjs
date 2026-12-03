@@ -14,6 +14,7 @@ const { findInstallerBundle } = require('./selector.cjs');
 const { setupSigningEnv, signInstaller } = require('./signing.cjs');
 const { copyVcRedistTo } = require('./copy-vc-redist.cjs');
 const { generateLatestJson } = require('./latest-json.cjs');
+const { prepareAndroidApk, publishAndroidManifest } = require('./android.cjs');
 const { readVersion } = require('./version.cjs');
 const {
     checkRepoMatches,
@@ -109,23 +110,44 @@ async function run(cfg) {
 
     checkGhAuth(cfg);
 
+    // Android-сборка — ДО создания релиза (см. prepareAndroidApk: упавшая
+    // Android-сборка не должна оставлять тег без ассета — такой релиз гард
+    // assertNotAlreadyPartiallyPublished не даст перезапустить).
+    const androidApk = prepareAndroidApk(cfg, version);
+
     // Обогащение каждой фазы общим state (§2.6.1). Печатается на обоих путях
     // (success/fail) — правдивое состояние релиза вместо голого [ERROR].
     const branch = getBranch(cfg);
-    const state = { published: false, latestJson: false, committed: false, pushed: false, fetchTags: false };
+    const androidEnabled = Boolean(cfg.android && cfg.android.enabled);
+    const state = { published: false, latestJson: false, committed: false, pushed: false, fetchTags: false, android: false };
     try {
         ghReleaseCreate(cfg, {
             tag,
             title: tag,
             notes,
-            assets: [installer, `${installer}.sig`],
+            assets: [
+                installer,
+                `${installer}.sig`,
+                ...(androidApk ? [androidApk.apk] : []),
+            ],
         });
         state.published = true;
 
         generateLatestJson(cfg, { version, exeFileName, notes: `${product} ${version}` });
         state.latestJson = true;
+
+        // Манифест android-платформы пишется ПОСЛЕ публикации: latest.json не
+        // должен ссылаться на ещё не загруженный APK.
+        if (androidApk) {
+            publishAndroidManifest(cfg, {
+                version,
+                assetName: androidApk.assetName,
+                notes: `${product} ${version}`,
+            });
+            state.android = true;
+        }
     } catch (e) {
-        printReleaseState(state, { tag, version, branch, error: e });
+        printReleaseState(state, { tag, version, branch, androidEnabled, error: e });
         throw e;
     }
 
@@ -144,11 +166,11 @@ async function run(cfg) {
         const extra = e.steps || {};
         state.committed = Boolean(extra.committed ?? state.committed);
         state.pushed = Boolean(extra.pushed ?? state.pushed);
-        printReleaseState(state, { tag, version, branch, error: e });
+        printReleaseState(state, { tag, version, branch, androidEnabled, error: e });
         throw e;
     }
 
-    printReleaseState(state, { tag, version, branch });
+    printReleaseState(state, { tag, version, branch, androidEnabled });
 
     // Success report: консоль не закрывается молча — печатаем итоги релиза
     // (сам шаблон release.bat делает pause после завершения).
@@ -157,6 +179,7 @@ async function run(cfg) {
         ['Tag', tag],
         ['Product', product],
         ['Installer', installer],
+        ...(androidApk ? [['APK (Android)', `${androidApk.assetName} (${androidApk.apk})`]] : []),
         ['Release', releaseUrl],
         ['latest.json', cfg.latestJsonPath],
         ['Branch', `${branch} (pushed)`],

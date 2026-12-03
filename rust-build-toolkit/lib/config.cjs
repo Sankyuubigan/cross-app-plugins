@@ -235,6 +235,34 @@ function loadProjectConfig(projectArg, cwd) {
             : null,
 
         latestJsonPath: path.join(projectRoot, 'latest.json'),
+
+        // Android-шаг релиза (opt-in, 04.12.2026): `android.enabled: true`
+        // включает сборку/подпись/публикацию APK в том же GitHub Release.
+        // Без секции поведение прежнее — desktop-only релиз.
+        //
+        // keystore обязателен: Android не установит APK с другим ключом поверх
+        // установленной копии (INSTALL_FAILED_UPDATE_INCOMPATIBLE), поэтому
+        // «обновление по кнопке» возможно только при совпадении подписи.
+        android: (() => {
+            const a = cfgRaw.android && typeof cfgRaw.android === 'object' ? cfgRaw.android : null;
+            if (!a || a.enabled !== true) return null;
+            if (!a.sdkDir) {
+                throw new Error('android.enabled=true, но android.sdkDir не задан в .build-config.json');
+            }
+            if (!a.keystore) {
+                throw new Error('android.enabled=true, но android.keystore не задан в .build-config.json');
+            }
+            return {
+                enabled: true,
+                sdkDir: path.resolve(projectRoot, a.sdkDir),
+                keystore: path.resolve(projectRoot, a.keystore),
+                storePass: a.storePass || 'android',
+                keyAlias: a.keyAlias || null,
+                keyPass: a.keyPass || null,
+                target: a.target || 'aarch64',
+                buildScript: a.buildScript || 'scripts/android-build.cjs',
+            };
+        })(),
     };
 }
 
