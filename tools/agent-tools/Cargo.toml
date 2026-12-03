@@ -57,3 +57,15 @@ base64 = "0.22"
 tempfile = "3"
 # Ctrl+C → cancel_flag (гасит зависший запрос/спавн, не оставляя зомби).
 ctrlc = "3"
+
+# Тул `ui`: CDP для Tauri/WebView2 по WebSocket (тот же клиент, что у STT-плагина).
+tungstenite = { workspace = true }
+# Убийство дерева процессов драйверов (Android/Tauri/GPUI/Godot) без зомби.
+engine-proc-util = { path = "../../engine-proc-util" }
+
+# Zero-Hijack драйверы: увести окно под другие без активации/сворачивания.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -36,7 +36,11 @@ pub(crate) fn lint_baseline(ctx: &ToolCtx, path: &Path) -> LintBaseline {
             LintBaseline::Unavailable("сервер проверки недоступен".to_string())
         }
         Err(reason) => {
-            log::warn!("lint-gate: {} — проверка не выполнена: {}", path.display(), reason);
+            log::warn!(
+                "lint-gate: {} — проверка не выполнена: {}",
+                path.display(),
+                reason
+            );
             LintBaseline::Unavailable(reason)
         }
     }
@@ -135,10 +139,7 @@ fn describe_lint_problems(content: &str, problems: &[crate::contract::LintProble
         if index > 0 {
             out.push('\n');
         }
-        out.push_str(&format!(
-            "строка {}: {}\n",
-            problem.line, problem.message
-        ));
+        out.push_str(&format!("строка {}: {}\n", problem.line, problem.message));
         let center = problem.line.max(1) as usize;
         let start = center.saturating_sub(LINT_CONTEXT_LINES as usize).max(1);
         let end = (center + LINT_CONTEXT_LINES as usize).min(lines.len().max(1));
@@ -155,9 +156,9 @@ fn describe_lint_problems(content: &str, problems: &[crate::contract::LintProble
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::test_util::{auth_for, tmpdir};
     use crate::contract::CodeTool;
     use crate::contract::ToolCtx;
-    use crate::contract::test_util::{auth_for, tmpdir};
     use crate::fs::{EditFile, WriteFile};
     use std::fs;
     use std::path::Path;
@@ -213,10 +214,16 @@ mod tests {
                 &ctx,
             )
             .unwrap_err();
-        assert!(matches!(err, ToolError::Lint(_)), "отказ гейта — свой класс: {err}");
+        assert!(
+            matches!(err, ToolError::Lint(_)),
+            "отказ гейта — свой класс: {err}"
+        );
         let text = err.to_string();
         assert!(text.contains("expected `;`"), "сообщение об ошибке: {text}");
-        assert!(text.contains("1→ fn broken("), "окружение строк показано: {text}");
+        assert!(
+            text.contains("1→ fn broken("),
+            "окружение строк показано: {text}"
+        );
         assert_eq!(
             fs::read_to_string(d.join("a.rs")).unwrap(),
             "fn ok() {}\n",
@@ -232,7 +239,10 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth);
         let r = WriteFile
-            .execute(&serde_json::json!({"path": "b.rs", "content": "fn ok() {}\n"}), &ctx)
+            .execute(
+                &serde_json::json!({"path": "b.rs", "content": "fn ok() {}\n"}),
+                &ctx,
+            )
             .unwrap();
         assert!(r.contains("создан"), "запись состоялась: {r}");
         assert_eq!(fs::read_to_string(d.join("b.rs")).unwrap(), "fn ok() {}\n");
@@ -249,9 +259,15 @@ mod tests {
         let auth = auth_for(&d);
         let ctx = ToolCtx::new(&d, &auth).with_lint_gate(&gate);
         let r = WriteFile
-            .execute(&serde_json::json!({"path": "c.rs", "content": "fn ok() {}\n"}), &ctx)
+            .execute(
+                &serde_json::json!({"path": "c.rs", "content": "fn ok() {}\n"}),
+                &ctx,
+            )
             .unwrap();
-        assert!(r.contains("не выполнена"), "сбой проверки виден в ответе: {r}");
+        assert!(
+            r.contains("не выполнена"),
+            "сбой проверки виден в ответе: {r}"
+        );
         assert!(r.contains("сервер не запущен"), "причина сбоя названа: {r}");
         assert_eq!(
             fs::read_to_string(d.join("c.rs")).unwrap(),

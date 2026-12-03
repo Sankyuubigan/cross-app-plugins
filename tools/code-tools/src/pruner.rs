@@ -188,8 +188,14 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     #[test]
     fn cargo_pass_noise_is_removed_and_summary_stays() {
         let pruned = prune(Family::Cargo, CARGO_OUTPUT);
-        assert!(!pruned.contains("case_one ... ok"), "PASS-шум удалён: {pruned}");
-        assert!(!pruned.contains("case_two ... ok"), "PASS-шум удалён: {pruned}");
+        assert!(
+            !pruned.contains("case_one ... ok"),
+            "PASS-шум удалён: {pruned}"
+        );
+        assert!(
+            !pruned.contains("case_two ... ok"),
+            "PASS-шум удалён: {pruned}"
+        );
         assert!(
             pruned.contains("test result: FAILED. 2 passed; 1 failed"),
             "сводка осталась: {pruned}"
@@ -220,14 +226,23 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     #[test]
     fn unknown_lines_are_never_dropped() {
         let pruned = prune(Family::Cargo, CARGO_OUTPUT);
-        assert!(pruned.contains("Compiling code-tools"), "сборка осталась: {pruned}");
-        assert!(pruned.contains("running 3 tests"), "счётчик тестов остался: {pruned}");
+        assert!(
+            pruned.contains("Compiling code-tools"),
+            "сборка осталась: {pruned}"
+        );
+        assert!(
+            pruned.contains("running 3 tests"),
+            "счётчик тестов остался: {pruned}"
+        );
     }
 
     #[test]
     fn vitest_pass_noise_is_removed_and_failure_stays() {
         let pruned = prune(Family::Vitest, VITEST_OUTPUT);
-        assert!(!pruned.contains("✓ test/user.test.ts"), "PASS-шум удалён: {pruned}");
+        assert!(
+            !pruned.contains("✓ test/user.test.ts"),
+            "PASS-шум удалён: {pruned}"
+        );
         assert!(
             pruned.contains("× parser parses nested braces"),
             "упавший тест остался: {pruned}"
@@ -249,11 +264,12 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         for i in 0..400 {
             output.push_str(&format!("строка шума {i}\n"));
         }
-        output.push_str("thread 'beta' panicked at src/lib.rs:42:9:\nassertion failed: expected 1, got 2\n");
+        output.push_str(
+            "thread 'beta' panicked at src/lib.rs:42:9:\nassertion failed: expected 1, got 2\n",
+        );
         let pruned = prune(Family::Cargo, &output);
         assert!(
-            pruned.contains(CUT_MARKER.replace('N', &"").as_str())
-                || pruned.contains("[обрезано"),
+            pruned.contains(CUT_MARKER.replace('N', &"").as_str()) || pruned.contains("[обрезано"),
             "маркер обрезки есть: {pruned}"
         );
         assert!(
@@ -269,7 +285,10 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "хвост блока сохранён: {pruned}"
         );
         let lines = pruned.lines().count();
-        assert!(lines <= MAX_SEGMENT_LINES + 8, "блок ужат до лимита: {lines}");
+        assert!(
+            lines <= MAX_SEGMENT_LINES + 8,
+            "блок ужат до лимита: {lines}"
+        );
     }
 
     #[test]

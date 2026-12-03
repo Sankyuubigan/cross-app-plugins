@@ -17,7 +17,9 @@ pub(super) fn parse_edits_array(args: &Value) -> Result<Vec<EditSpec>, ToolError
     let arr = args
         .get("edits")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| ToolError::Usage("параметр 'edits' (массив {oldText,newText}) обязателен".to_string()))?;
+        .ok_or_else(|| {
+            ToolError::Usage("параметр 'edits' (массив {oldText,newText}) обязателен".to_string())
+        })?;
     if arr.is_empty() {
         return Err(ToolError::Usage("edits не может быть пустым".to_string()));
     }
@@ -118,8 +120,8 @@ pub(super) fn strip_line_number_prefixes_from_block(text: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::super::EditFile;
-    use crate::contract::CodeTool;
     use crate::contract::test_util::{auth_for, tmpdir};
+    use crate::contract::CodeTool;
     use crate::contract::{ToolCtx, ToolError};
     use std::fs;
 
@@ -138,10 +140,21 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert!(r.contains("сняты"), "должен сработать ретрай со strip: {}", r);
+        assert!(
+            r.contains("сняты"),
+            "должен сработать ретрай со strip: {}",
+            r
+        );
         let content = fs::read_to_string(d.join("r.rs")).unwrap();
-        assert!(content.contains("return 2;"), "замена должна примениться: {}", content);
-        assert!(!content.contains("2→"), "новый текст с префиксом — ненормализован");
+        assert!(
+            content.contains("return 2;"),
+            "замена должна примениться: {}",
+            content
+        );
+        assert!(
+            !content.contains("2→"),
+            "новый текст с префиксом — ненормализован"
+        );
     }
 
     #[test]
@@ -159,7 +172,9 @@ mod tests {
             )
             .unwrap();
         assert!(r.contains("сняты"));
-        assert!(fs::read_to_string(d.join("s.rs")).unwrap().contains("gamma"));
+        assert!(fs::read_to_string(d.join("s.rs"))
+            .unwrap()
+            .contains("gamma"));
     }
 
     #[test]
@@ -178,6 +193,9 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ToolError::NotFound(_)));
-        assert_eq!(fs::read_to_string(d.join("t.txt")).unwrap(), "hello world\n");
+        assert_eq!(
+            fs::read_to_string(d.join("t.txt")).unwrap(),
+            "hello world\n"
+        );
     }
 }

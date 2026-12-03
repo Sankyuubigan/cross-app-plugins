@@ -31,6 +31,50 @@ const FORBIDDEN_GIT_SUBCOMMANDS: &[&str] = &[
     "rm", "fetch",
 ];
 
+/// Zero-Hijack: системный ввод мыши/клавиатуры, перехват фокуса и захват
+/// рабочего стола запрещены. Агент тестирует GUI фоновым протоколом своего
+/// стека (ADB, CDP, VisualTestContext, headless), а не мышью владельца.
+const FORBIDDEN_OS_INPUT: &[&str] = &[
+    "sendkeys",
+    "sendinput",
+    "mouse_event",
+    "keybd_event",
+    "setcursorpos",
+    "setforegroundwindow",
+    "switchtothiswindow",
+    "appactivate",
+    "blockinput",
+    "pyautogui",
+    "pynput",
+    "pydirectinput",
+    "xdotool",
+    "nircmd",
+    "copyfromscreen",
+    "imagegrab.grab",
+    "mss.mss",
+];
+
+/// Найти запрещённый паттерн системного ввода. `allow` — явный обход
+/// (`CODE_TOOLS_ALLOW_OS_INPUT=1`), нужен только человеку за машиной.
+fn os_input_blocked(command: &str, allow: bool) -> Option<&'static str> {
+    if allow {
+        return None;
+    }
+    let lower = command.to_lowercase();
+    FORBIDDEN_OS_INPUT
+        .iter()
+        .copied()
+        .find(|pattern| lower.contains(*pattern))
+}
+
+/// Проверка Zero-Hijack с учётом env-обхода.
+fn os_input_forbidden(command: &str) -> Option<&'static str> {
+    let allow = std::env::var("CODE_TOOLS_ALLOW_OS_INPUT")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    os_input_blocked(command, allow)
+}
+
 /// Проверка команды: разбор на простые команды + git-подкоманда, а не
 /// подстрока. Иначе `git -C repo commit`, `git  commit` и
 /// `cmd /c "git commit"` проскакивают мимо списка запретов.
@@ -372,7 +416,7 @@ impl CodeTool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Выполнить shell-команду в корне проекта (cwd — корень или указанная папка внутри корня). command — команда; timeout_sec — таймаут (по умолчанию 30, максимум 120); cwd — рабочая папка относительно корня. ЗАПРЕЩЕНЫ git-мутации (commit/push/pull/rebase/merge/checkout/reset и т.п.) и разрушительные команды. Результат — stdout+stderr. Запуск в корне авто-разрешён (логируется); вне корня — запросит подтверждение."
+        "Выполнить shell-команду в корне проекта (cwd — корень или указанная папка внутри корня). command — команда; timeout_sec — таймаут (по умолчанию 30, максимум 120); cwd — рабочая папка относительно корня. ЗАПРЕЩЕНЫ git-мутации (commit/push/pull/rebase/merge/checkout/reset и т.п.), разрушительные команды и Zero-Hijack: SendInput/SendKeys/mouse_event/keybd_event/SetCursorPos/SetForegroundWindow/pyautogui/CopyFromScreen (обход только CODE_TOOLS_ALLOW_OS_INPUT=1). GUI тестируй фоновым ui_test. Результат — stdout+stderr. Запуск в корне авто-разрешён (логируется); вне корня — запросит подтверждение."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -402,6 +446,11 @@ impl CodeTool for Bash {
             return Err(ToolError::Forbidden(format!(
                 "команда содержит запрещённую операцию: {}",
                 bad
+            )));
+        }
+        if let Some(pattern) = os_input_forbidden(command) {
+            return Err(ToolError::Forbidden(format!(
+                "ЗАБЛОКИРОВАНО (Zero-Hijack): системный ввод мыши/клавиатуры, перехват фокуса и скриншот экрана владельца запрещены (паттерн `{pattern}`). Используй фоновый тул ui_test (android/tauri/gpui/godot) или run_tests."
             )));
         }
         let timeout = Duration::from_secs(
@@ -718,6 +767,51 @@ mod tests {
                 "вложенный запрет: {command}"
             );
         }
+    }
+
+    #[test]
+    fn bash_rejects_os_input_and_screen_capture() {
+        for command in [
+            "powershell -Command \"(New-Object -ComObject WScript.Shell).SendKeys('x')\"",
+            "powershell -c \"Add-Type ...; [W]::mouse_event(2,0,0,0,0)\"",
+            "powershell -c \"[W]::SetCursorPos(10,10)\"",
+            "powershell -c \"[W]::SetForegroundWindow($h)\"",
+            "python -c \"import pyautogui; pyautogui.click(1,2)\"",
+            "python -c \"from pynput import mouse\"",
+            "python -c \"from PIL import ImageGrab; ImageGrab.grab()\"",
+            "python -c \"import mss; mss.mss()\"",
+            "powershell -c \"$bmp.CopyFromScreen(0,0,0,0,$size)\"",
+            "xdotool mousemove 10 10",
+            "nircmd sendkeypress enter",
+        ] {
+            assert!(
+                os_input_blocked(command, false).is_some(),
+                "Zero-Hijack должен блокировать: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_allows_background_ui_and_regular_commands() {
+        for command in [
+            "cargo test",
+            "git status",
+            "agent-tools.exe ui android tree",
+            "agent-tools.exe ui godot screenshot --path .",
+            "cargo run -p fleet-ui",
+        ] {
+            assert!(
+                os_input_blocked(command, false).is_none(),
+                "должно быть разрешено: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_os_input_guard_has_explicit_owner_bypass() {
+        let command = "python -c \"import pyautogui; pyautogui.click()\"";
+        assert!(os_input_blocked(command, false).is_some());
+        assert!(os_input_blocked(command, true).is_none());
     }
 
     #[test]

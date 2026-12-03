@@ -4,9 +4,9 @@
 
 use serde_json::Value;
 
-use crate::contract::{CodeTool, ToolCtx, ToolError, resolve_path, truncate};
+use crate::contract::{resolve_path, truncate, CodeTool, ToolCtx, ToolError};
 
-use super::{DEFAULT_MAX_RESULTS, walker};
+use super::{walker, DEFAULT_MAX_RESULTS};
 
 /// `glob` — поиск файлов по маске.
 pub struct Glob;
@@ -36,7 +36,9 @@ impl CodeTool for Glob {
         let pattern = args
             .get("pattern")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::Usage("параметр 'pattern' (строка) обязателен".to_string()))?;
+            .ok_or_else(|| {
+                ToolError::Usage("параметр 'pattern' (строка) обязателен".to_string())
+            })?;
         let max_results = args
             .get("max_results")
             .and_then(|v| v.as_u64())
@@ -114,7 +116,10 @@ impl CodeTool for ListDirectory {
             .clamp(0, 6) as usize;
 
         if !base.is_dir() {
-            return Err(ToolError::NotFound(format!("папка не найдена: {}", base.display())));
+            return Err(ToolError::NotFound(format!(
+                "папка не найдена: {}",
+                base.display()
+            )));
         }
 
         let mut out = format!("📁 {}\n", base.display());

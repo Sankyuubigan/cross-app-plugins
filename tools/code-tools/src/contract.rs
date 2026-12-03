@@ -290,7 +290,8 @@ pub(crate) mod test_util {
 
     /// Синтетическая папка: создаётся заново, гарантированно пуста.
     pub fn tmpdir(prefix: &str, name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("koct_{}_{}_{}", prefix, name, std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("koct_{}_{}_{}", prefix, name, std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -311,8 +312,14 @@ mod tests {
     #[test]
     fn resolve_path_handles_absolute_and_relative() {
         let root = Path::new("C:/proj");
-        assert_eq!(resolve_path(root, "a/b.ts"), PathBuf::from("C:/proj/a/b.ts"));
-        assert_eq!(resolve_path(root, "D:/other/c.ts"), PathBuf::from("D:/other/c.ts"));
+        assert_eq!(
+            resolve_path(root, "a/b.ts"),
+            PathBuf::from("C:/proj/a/b.ts")
+        );
+        assert_eq!(
+            resolve_path(root, "D:/other/c.ts"),
+            PathBuf::from("D:/other/c.ts")
+        );
     }
 
     #[test]
@@ -335,31 +342,39 @@ mod tests {
 
     #[test]
     fn registry_has_no_duplicate_names() {
-        let names: Vec<String> = all_code_tools().iter().map(|t| t.name().to_string()).collect();
+        let names: Vec<String> = all_code_tools()
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect();
         let unique: std::collections::HashSet<&String> = names.iter().collect();
         assert_eq!(names.len(), unique.len(), "дубли имён тулов в реестре ядра");
     }
 
     #[test]
     fn schema_filter_readonly_base_and_explicit() {
-        let read_only: std::collections::HashSet<String> =
-            schema_entries(false, &[]).into_iter().map(|(n, _)| n).collect();
+        let read_only: std::collections::HashSet<String> = schema_entries(false, &[])
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert!(read_only.contains("read_file"));
-        assert!(!read_only.contains("write_file"), "мутатор не входит в read-базу");
+        assert!(
+            !read_only.contains("write_file"),
+            "мутатор не входит в read-базу"
+        );
 
-        let explicit: std::collections::HashSet<String> = schema_entries(
-            false,
-            &["bash".to_string()],
-        )
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+        let explicit: std::collections::HashSet<String> =
+            schema_entries(false, &["bash".to_string()])
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
         assert!(explicit.contains("bash"), "explicit добавляет мутатор");
         assert!(explicit.contains("read_file"), "readonly-база остаётся");
         assert!(!explicit.contains("write_file"), "write_file не добавлен");
 
-        let full: std::collections::HashSet<String> =
-            schema_entries(true, &[]).into_iter().map(|(n, _)| n).collect();
+        let full: std::collections::HashSet<String> = schema_entries(true, &[])
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert!(full.contains("write_file"));
     }
 
@@ -371,8 +386,12 @@ mod tests {
 
         assert!(auth.authorize(&root.join("a.txt"), "write_file").is_ok());
         // Новый файл: родительская папка внутри корня — разрешено.
-        assert!(auth.authorize(&root.join("sub/b.txt"), "write_file").is_ok());
-        let err = auth.authorize(&other.join("c.txt"), "write_file").unwrap_err();
+        assert!(auth
+            .authorize(&root.join("sub/b.txt"), "write_file")
+            .is_ok());
+        let err = auth
+            .authorize(&other.join("c.txt"), "write_file")
+            .unwrap_err();
         assert!(matches!(err, ToolError::Forbidden(_)));
     }
 }

@@ -15,7 +15,14 @@ rem инициализирован, либо через test-plugin.bat agent-to
 
 setlocal
 set REPO=%~dp0..
-set TARGET=%REPO%\target\release
+rem target может быть переопределён глобальным ~/.cargo/config.toml (target-dir),
+rem поэтому спрашиваем фактический каталог у cargo, а не угадываем target\.
+if defined CARGO_TARGET_DIR (
+    set TARGET=%CARGO_TARGET_DIR%\release
+) else (
+    for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "$m = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json; $m.target_directory"`) do set TARGET=%%T\release
+    if not defined TARGET set TARGET=%REPO%\target\release
+)
 set DEST=%REPO%\bin
 
 if not exist "%DEST%" mkdir "%DEST%"
