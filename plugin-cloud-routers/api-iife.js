@@ -302,6 +302,55 @@
     margin-bottom: 14px;
   }
 
+  /* \u2500\u2500 \u0410\u0432\u0442\u043E\u0437\u0430\u043F\u0443\u0441\u043A \u043F\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u2500\u2500
+     \u041E\u0442\u0434\u0435\u043B\u044C\u043D\u0430\u044F \u0441\u0442\u0440\u043E\u043A\u0430-\u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430, \u0430 \u043D\u0435 \u043A\u043D\u043E\u043F\u043A\u0430: \u044D\u0442\u043E \u043F\u0435\u0440\u0435\u043A\u043B\u044E\u0447\u0430\u0442\u0435\u043B\u044C \u043D\u0430\u043C\u0435\u0440\u0435\u043D\u0438\u044F,
+     \u0430 \u043D\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435. flex + min-width:0 \u2014 \u043F\u0440\u0438 \u0443\u0437\u043A\u043E\u043C \u044D\u043A\u0440\u0430\u043D\u0435 \u043F\u043E\u0434\u043F\u0438\u0441\u044C \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u0438\u0442\u0441\u044F,
+     \u0430 \u043D\u0435 \u0432\u044B\u0434\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u0442 \u0447\u0435\u043A\u0431\u043E\u043A\u0441 \u0437\u0430 \u043A\u0440\u0430\u0439 (\u0442\u043E\u0442 \u0436\u0435 \u043A\u043B\u0430\u0441\u0441 \u0434\u0435\u0444\u0435\u043A\u0442\u0430, \u0447\u0442\u043E \u0443 \u0442\u0443\u043B\u0431\u0430\u0440\u0430 \u043B\u043E\u0433\u043E\u0432). */
+  .start-on-launch {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    margin: 0 0 14px;
+    padding: 9px 11px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-surface);
+    cursor: pointer;
+    user-select: none;
+    min-width: 0;
+  }
+  .start-on-launch:hover:not(.disabled) {
+    border-color: var(--border-strong);
+  }
+  .start-on-launch.disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .start-on-launch input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 1px 0 0;
+    flex: 0 0 auto;
+    accent-color: var(--accent);
+    cursor: inherit;
+  }
+  .start-on-launch-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .start-on-launch-title {
+    color: var(--text-main);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .start-on-launch-hint {
+    color: var(--text-dim);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
   /* Inline-\u0432\u044B\u0431\u043E\u0440 \u0432\u0435\u0440\u0441\u0438\u0438 \u0434\u043B\u044F \u043E\u0442\u043A\u0430\u0442\u0430: \u043F\u043E\u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E \u043A\u043B\u0438\u043A\u0443 \xAB\u041E\u0442\u043A\u0430\u0442\u0438\u0442\u044C\u2026\xBB,
      \u0447\u0442\u043E\u0431\u044B \u043F\u0430\u043D\u0435\u043B\u044C \u043D\u0435 \u0434\u0451\u0440\u0433\u0430\u043B\u0430 --version \u043F\u0440\u0438 \u043A\u0430\u0436\u0434\u043E\u043C \u0440\u0435\u043D\u0434\u0435\u0440\u0435. */
   .rollback-panel {
@@ -817,6 +866,27 @@
       }
       this.render();
     }
+    /**
+     * Переключатель «Автозапуск при старте».
+     *
+     * Намерение сохраняется в конфиг плагина и возвращается в статусе — UI не
+     * держит второго источника правды. Ошибка записи обязана быть видна: тихий
+     * откат чекбокса выглядел бы как «настройка не применилась», и человек
+     * считал бы, что шлюз поднимется, хотя конфиг не сохранён.
+     */
+    async onStartOnLaunchToggle(enabled) {
+      const router = this.router;
+      const box = this.root.querySelector(".start-on-launch-box");
+      if (box) box.disabled = true;
+      try {
+        this.setStatus(router, await setStartOnLaunch(router, enabled));
+      } catch (e) {
+        const msg = `\u041E\u0448\u0438\u0431\u043A\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F \u0430\u0432\u0442\u043E\u0437\u0430\u043F\u0443\u0441\u043A\u0430: ${String(e)}`;
+        logPlugin(`[cloud-routers] ${msg}`);
+        toast(msg, "error");
+      }
+      this.render();
+    }
     async onSetDir() {
       const router = this.router;
       this.setBtnBusy(".setdir", true);
@@ -1197,6 +1267,19 @@
         ${actions}
       </div>
 
+      ${known ? `
+        <!-- \u0410\u0432\u0442\u043E\u0437\u0430\u043F\u0443\u0441\u043A \u043F\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F: \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u2014 \u0422\u041E\u041B\u042C\u041A\u041E \u0438\u0437
+             RouterStatus.start_on_launch (\u043E\u0434\u0438\u043D \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u043F\u0440\u0430\u0432\u0434\u044B, \xA70.7).
+             \u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E, \u043F\u043E\u043A\u0430 \u0440\u043E\u0443\u0442\u0435\u0440 \u043D\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D: \u043F\u043E\u0434\u043D\u0438\u043C\u0430\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E. -->
+        <label class="start-on-launch ${installed ? "" : "disabled"}" title="${installed ? "\u041F\u043E\u0434\u043D\u0438\u043C\u0430\u0442\u044C " + ROUTER_LABELS[this.router] + " \u043F\u0440\u0438 \u043A\u0430\u0436\u0434\u043E\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F" : "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 " + ROUTER_LABELS[this.router]}">
+          <input type="checkbox" class="start-on-launch-box" ${s?.start_on_launch ? "checked" : ""} ${installed ? "" : "disabled"}>
+          <span class="start-on-launch-text">
+            <span class="start-on-launch-title">\u0410\u0432\u0442\u043E\u0437\u0430\u043F\u0443\u0441\u043A \u043F\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435</span>
+            <span class="start-on-launch-hint">${installed ? running ? "\u0423\u0436\u0435 \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u0441\u0435\u0439\u0447\u0430\u0441; \u043F\u0440\u0438 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043D\u0438\u043C\u0435\u0442\u0441\u044F \u0441\u0430\u043C." : "\u0417\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043F\u0440\u0438 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F." : "\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043F\u043E\u0441\u043B\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438."}</span>
+          </span>
+        </label>
+      ` : ""}
+
       ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ""}
 
       <!-- \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F/\u0411\u0430\u043D\u043D\u0435\u0440\u044B -->
@@ -1245,6 +1328,10 @@
       this.root.querySelector(".copy-url")?.addEventListener("click", () => void this.onCopyUrl());
       this.root.querySelector(".start")?.addEventListener("click", () => void this.onStart());
       this.root.querySelector(".stop")?.addEventListener("click", () => void this.onStop());
+      this.root.querySelector(".start-on-launch-box")?.addEventListener("change", (ev) => {
+        const box = ev.currentTarget;
+        void this.onStartOnLaunchToggle(box.checked);
+      });
       this.root.querySelector(".open")?.addEventListener("click", () => void this.onOpen());
       this.root.querySelector(".setdir")?.addEventListener("click", () => void this.onSetDir());
       this.root.querySelector(".reinstall")?.addEventListener("click", () => void this.onReinstall());
@@ -1302,6 +1389,9 @@
   }
   function setRouterDir(router, path) {
     return invoke("plugin:cloud-routers|set_router_dir", { router, path });
+  }
+  function setStartOnLaunch(router, enabled) {
+    return invoke("plugin:cloud-routers|set_start_on_launch", { router, enabled });
   }
   function getCombos(router) {
     return invoke("plugin:cloud-routers|get_combos", { router });

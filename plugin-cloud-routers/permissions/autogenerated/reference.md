@@ -9,6 +9,7 @@ Default permissions for the cloud-routers plugin.
 - `allow-ensure-started`
 - `allow-stop`
 - `allow-set-router-dir`
+- `allow-set-start-on-launch`
 - `allow-get-combos`
 - `allow-set-api-key`
 - `allow-open-dashboard`
@@ -315,6 +316,32 @@ Denies the set_router_dir command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-cloud-routers:allow-set-start-on-launch`
+
+</td>
+<td>
+
+Enables the set_start_on_launch command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:deny-set-start-on-launch`
+
+</td>
+<td>
+
+Denies the set_start_on_launch command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-cloud-routers:allow-stop`
 
 </td>
@@ -399,6 +426,19 @@ Allow stopping the cloud router server.
 <td>
 
 Allow overriding the cloud router install directory and re-checking whether the router is present there.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:allow-set-start-on-launch`
+
+</td>
+<td>
+
+Allow toggling whether the router starts automatically when the host application launches.
 
 </td>
 </tr>

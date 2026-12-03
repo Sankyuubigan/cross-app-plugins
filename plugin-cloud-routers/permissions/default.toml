@@ -28,6 +28,11 @@ description = "Allow overriding the cloud router install directory and re-checki
 commands.allow = ["set_router_dir"]
 
 [[permission]]
+identifier = "allow-set-start-on-launch"
+description = "Allow toggling whether the router starts automatically when the host application launches."
+commands.allow = ["set_start_on_launch"]
+
+[[permission]]
 identifier = "allow-get-combos"
 description = "Allow listing cloud router LLM combos for the chat model picker."
 commands.allow = ["get_combos"]
@@ -70,6 +75,7 @@ permissions = [
   "allow-ensure-started",
   "allow-stop",
   "allow-set-router-dir",
+  "allow-set-start-on-launch",
   "allow-get-combos",
   "allow-set-api-key",
   "allow-open-dashboard",

@@ -9,11 +9,15 @@
 //!
 //! ## Как
 //!
-//! Плагин раз в [`POLL_INTERVAL`] читает `GET /api/events?since={seq}` у
-//! запущенного шлюза (тот же курсорный протокол, что у дашборда) и пишет
-//! события в `log::info!/warn!/error!` с префиксом `gateway:`. Ошибки опроса
-//! молчаливы: шлюз вправе быть остановлен или перезапущен — это норма, а не
-//! отказ (core rules §2.2 требует логировать отказы, а не нормальные паузы).
+//! Плагин раз в [`POLL_INTERVAL`] читает `GET /api/events?since={seq}&audience=host`
+//! у запущенного шлюза (тот же курсорный протокол, что у дашборда) и пишет
+//! события в `log::info!/warn!/error!` с префиксом `gateway:`. `audience=host`
+//! отсекает построчный трафик чужих запросов: общий шлюз обслуживает несколько
+//! программ, и их запросы/ответы не принадлежат этому хосту. Базовые события
+//! (конфиг, ключи, модели, admin-отказы) несут `audience: host` и зеркалятся.
+//! Ошибки опроса молчаливы: шлюз вправе быть остановлен или перезапущен — это
+//! норма, а не отказ (core rules §2.2 требует логировать отказы, а не
+//! нормальные паузы).
 //!
 //! Обратной связи нет: записи плагина не попадают в `EventLog` шлюза
 //! (разные процессы), цикл невозможен. Первое чтение синхронизирует курсор
@@ -25,8 +29,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use tauri::AppHandle;
 
-use crate::spec::RouterId;
 use crate::router::config;
+use crate::spec::RouterId;
 
 /// Пауза между опросами. Дашборд использует 3 с при видимой вкладке журнала.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -49,6 +53,10 @@ pub struct GatewayEvent {
     pub seq: u64,
     #[serde(default)]
     pub level: String,
+    /// Адресат события (`host` | `dashboard`). Старый шлюз поля не отдаёт —
+    /// тогда работает серверный фильтр по query и совместимость сохраняется.
+    #[serde(default)]
+    pub audience: Option<String>,
     #[serde(default)]
     pub message: String,
 }
@@ -96,6 +104,11 @@ pub fn mirror_plan(
         if ev.seq > seq {
             seq = ev.seq;
         }
+        // Клиентский фильтр — вторая линия: даже если шлюз проигнорировал
+        // `audience` (старая версия), явно помеченный трафик в лог не пройдёт.
+        if ev.audience.as_deref() == Some("dashboard") {
+            continue;
+        }
         if let Some(level) = log_level(&ev.level) {
             out.push((level, format!("{PREFIX} {}", ev.message)));
         }
@@ -108,7 +121,10 @@ pub fn spawn_mirror(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         // Один клиент на весь цикл: без новой коннекции на каждый опрос.
-        let client = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().ok();
+        let client = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .ok();
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
             poll_once(&client, &handle).await;
@@ -126,7 +142,7 @@ async fn poll_once(client: &Option<reqwest::Client>, app: &AppHandle) {
         return;
     };
     let url = format!(
-        "http://127.0.0.1:{}/api/events?since={}",
+        "http://127.0.0.1:{}/api/events?since={}&audience=host",
         rec.port,
         LAST_SEQ.load(Ordering::Relaxed)
     );
@@ -158,18 +174,14 @@ mod tests {
         GatewayEvent {
             seq,
             level: level.into(),
+            audience: None,
             message: message.into(),
         }
     }
 
     #[test]
     fn first_poll_syncs_cursor_without_backlog() {
-        let (seq, lines) = mirror_plan(
-            0,
-            false,
-            vec![ev(1, "info", "a"), ev(2, "warn", "b")],
-            2,
-        );
+        let (seq, lines) = mirror_plan(0, false, vec![ev(1, "info", "a"), ev(2, "warn", "b")], 2);
         assert_eq!(seq, 2, "курсор перепрыгивает на хвост шлюза");
         assert!(lines.is_empty(), "бэклог не зеркалится: {}", lines.len());
     }
@@ -179,13 +191,20 @@ mod tests {
         let (seq, lines) = mirror_plan(
             2,
             true,
-            vec![ev(3, "info", "валиден"), ev(4, "warn", "непонятный ответ"), ev(5, "error", "падение")],
+            vec![
+                ev(3, "info", "валиден"),
+                ev(4, "warn", "непонятный ответ"),
+                ev(5, "error", "падение"),
+            ],
             5,
         );
         assert_eq!(seq, 5);
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], (log::Level::Info, "gateway: валиден".into()));
-        assert_eq!(lines[1], (log::Level::Warn, "gateway: непонятный ответ".into()));
+        assert_eq!(
+            lines[1],
+            (log::Level::Warn, "gateway: непонятный ответ".into())
+        );
         assert_eq!(lines[2], (log::Level::Error, "gateway: падение".into()));
     }
 
@@ -202,7 +221,10 @@ mod tests {
     #[test]
     fn unknown_level_falls_back_to_info() {
         let (_, lines) = mirror_plan(0, true, vec![ev(1, "трейс", "что-то новое")], 1);
-        assert_eq!(lines, vec![(log::Level::Info, "gateway: что-то новое".into())]);
+        assert_eq!(
+            lines,
+            vec![(log::Level::Info, "gateway: что-то новое".into())]
+        );
     }
 
     #[test]
@@ -210,5 +232,19 @@ mod tests {
         let (seq, lines) = mirror_plan(7, true, vec![], 7);
         assert_eq!(seq, 7);
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn dashboard_events_never_reach_host_log() {
+        let mut traffic = ev(2, "info", "запрос sandbase → ключ k1");
+        traffic.audience = Some("dashboard".into());
+        let mut host = ev(3, "warn", "ключ k1 отвергнут");
+        host.audience = Some("host".into());
+        let (seq, lines) = mirror_plan(1, true, vec![traffic, host], 3);
+        assert_eq!(seq, 3, "курсор обязан пройти и отфильтрованный трафик");
+        assert_eq!(
+            lines,
+            vec![(log::Level::Warn, "gateway: ключ k1 отвергнут".into())]
+        );
     }
 }

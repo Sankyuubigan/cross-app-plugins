@@ -40,7 +40,7 @@ use serde::Serialize;
 
 use crate::app::AppState;
 use crate::logbuf::mask_secret;
-use crate::upstream::{HDR_RELAY_TOKEN, HDR_TARGET_URL, RELAY_PATH_PREFIX, relay_route_base};
+use crate::upstream::{relay_route_base, HDR_RELAY_TOKEN, HDR_TARGET_URL, RELAY_PATH_PREFIX};
 
 /// Запасная модель для проверки, если выбранного/найденного списка нет.
 ///
@@ -128,7 +128,9 @@ pub struct FreeUsageDto {
 /// Провайдер Gemini? SSOT: используется и хендлером проверки, и полем
 /// `is_gemini` в `ProviderDto` (дашборд решает по полю DTO, не по своей копии).
 pub fn is_gemini_provider(p: &ProviderConfig) -> bool {
-    p.base_url.to_ascii_lowercase().contains("generativelanguage.googleapis.com")
+    p.base_url
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com")
 }
 
 /// Какая проверка ключей применима к провайдеру.
@@ -253,7 +255,10 @@ fn check_target_url(base: &str, model: &str) -> Result<String, String> {
     if base.is_empty() {
         return Err("у провайдера нет адреса — проверять нечего".to_string());
     }
-    Ok(format!("{}/models/{model}:countTokens", gemini_native_root(base)))
+    Ok(format!(
+        "{}/models/{model}:countTokens",
+        gemini_native_root(base)
+    ))
 }
 
 /// Проверка маршрута и целей ДО сети. Все причины отказа — понятные строки,
@@ -331,7 +336,10 @@ pub fn ensure_relay_route(provider: &ProviderConfig, config: &GatewayConfig) -> 
     // жёсткая ошибка, молчаливого прямого запроса нет.
     relay_route_base(provider, config)?;
     let token_owned = crate::upstream::relay_route_token(provider, config)?;
-    let token = token_owned.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let token = token_owned
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     if token.is_none() {
         return Err(
             "релей настроен, но секрет релея не задан — впишите его в воркер (кнопка \
@@ -360,7 +368,10 @@ pub async fn run_plan(
         .cloned()
         .collect();
     if keys.is_empty() {
-        return Err(format!("у провайдера «{}» нет активных ключей для проверки", provider.name));
+        return Err(format!(
+            "у провайдера «{}» нет активных ключей для проверки",
+            provider.name
+        ));
     }
 
     let config = state.config();
@@ -381,7 +392,12 @@ pub async fn run_plan(
         None => reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
-            .map_err(|e| format!("не удалось собрать HTTP-клиент: {}", crate::neterr::chain_text(&e)))?,
+            .map_err(|e| {
+                format!(
+                    "не удалось собрать HTTP-клиент: {}",
+                    crate::neterr::chain_text(&e)
+                )
+            })?,
     };
     // Воркер-заголовки ставятся только для воркер-релея: у прокси их нет.
     let use_worker = plan.via_relay && plan.proxy.is_none();
@@ -389,9 +405,11 @@ pub async fn run_plan(
     // Метод и способ авторизации — по роду проверки: Gemini шлёт POST с
     // JSON-телом (`x-goog-api-key`), OpenRouter — GET без тела (Bearer).
     let (method, auth, json_body): (reqwest::Method, CheckAuth, Option<&str>) = match plan.kind {
-        KeyCheckKind::GeminiCountTokens => {
-            (reqwest::Method::POST, CheckAuth::GoogApiKey, Some(GEMINI_CHECK_BODY))
-        }
+        KeyCheckKind::GeminiCountTokens => (
+            reqwest::Method::POST,
+            CheckAuth::GoogApiKey,
+            Some(GEMINI_CHECK_BODY),
+        ),
         KeyCheckKind::OpenRouterKeyInfo => (reqwest::Method::GET, CheckAuth::Bearer, None),
     };
 
@@ -441,34 +459,33 @@ pub async fn run_plan(
             // Для валидного ключа OpenRouter тело 200 — распарсенный JSON:
             // в detail его не тащим (структурные поля показывает дашборд);
             // Invalid/Unknown оставляют тело — там объяснение причины.
-            let detail = if plan.kind == KeyCheckKind::OpenRouterKeyInfo
-                && verdict == CheckVerdict::Valid
-            {
-                String::new()
-            } else {
-                truncate_detail(&body)
-            };
+            let detail =
+                if plan.kind == KeyCheckKind::OpenRouterKeyInfo && verdict == CheckVerdict::Valid {
+                    String::new()
+                } else {
+                    truncate_detail(&body)
+                };
             // Тело ошибки апстрима (например, 404 «model … is no longer
             // available») обязано доживать в журнале — только по вердиктам,
             // где оно объясняет причину (запрос 25.10.2026).
             let _ = match verdict {
-                CheckVerdict::Valid => state.events().info(format!(
+                CheckVerdict::Valid => state.events().host_info(format!(
                     "ключ {} {}: {target_label}: валиден (HTTP {})",
                     provider.id,
                     &masked,
                     status.unwrap_or(0)
                 )),
-                CheckVerdict::ValidLimited => state.events().info(format!(
+                CheckVerdict::ValidLimited => state.events().host_info(format!(
                     "ключ {} {}: {target_label}: валиден, сейчас в лимите (HTTP 429)",
                     provider.id, &masked
                 )),
-                CheckVerdict::Invalid => state.events().warn(format!(
+                CheckVerdict::Invalid => state.events().host_warn(format!(
                     "ключ {} {}: {target_label}: отвергнут (HTTP {}) — {detail}",
                     provider.id,
                     &masked,
                     status.unwrap_or(0)
                 )),
-                CheckVerdict::Unknown => state.events().error(format!(
+                CheckVerdict::Unknown => state.events().host_error(format!(
                     "ключ {} {}: {target_label}: непонятный ответ (HTTP {}) — ключ не осуждён — {detail}",
                     provider.id,
                     &masked,
@@ -494,7 +511,7 @@ pub async fn run_plan(
         None if plan.via_relay => "релей".to_string(),
         None => "напрямую".to_string(),
     };
-    state.events().info(format!(
+    state.events().host_info(format!(
         "проверка ключей «{}» (моделей {}) через {through}: валидных {valid}, в лимите {limited}, невалидных {invalid}, неизвестно {unknown}",
         provider.name,
         plan.models.len()
@@ -641,7 +658,10 @@ mod tests {
             }],
             models: models
                 .iter()
-                .map(|m| DiscoveredModel { id: m.to_string(), ..Default::default() })
+                .map(|m| DiscoveredModel {
+                    id: m.to_string(),
+                    ..Default::default()
+                })
                 .collect(),
             ..Default::default()
         }
@@ -653,8 +673,14 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/openai",
             &[]
         )));
-        assert!(!is_gemini_provider(&provider("https://api.groq.com/openai/v1", &[])));
-        assert!(!is_gemini_provider(&provider("", &[])), "пустая база не Gemini");
+        assert!(!is_gemini_provider(&provider(
+            "https://api.groq.com/openai/v1",
+            &[]
+        )));
+        assert!(
+            !is_gemini_provider(&provider("", &[])),
+            "пустая база не Gemini"
+        );
     }
 
     /// Регресс базы: три реальных вида base_url Gemini-провайдера — голый хост,
@@ -679,12 +705,25 @@ mod tests {
     #[test]
     fn model_candidate_prefers_provider_models_and_strips_model_prefix() {
         let mut p = provider("https://generativelanguage.googleapis.com", &[]);
-        assert_eq!(model_candidate(&p), GEMINI_CHECK_FALLBACK_MODEL, "списка нет — fallback");
+        assert_eq!(
+            model_candidate(&p),
+            GEMINI_CHECK_FALLBACK_MODEL,
+            "списка нет — fallback"
+        );
 
         p.models = vec![
-            DiscoveredModel { id: "chat-iron".into(), ..Default::default() },
-            DiscoveredModel { id: "models/gemini-3.8-flash".into(), ..Default::default() },
-            DiscoveredModel { id: "gemini-2.5-pro".into(), ..Default::default() },
+            DiscoveredModel {
+                id: "chat-iron".into(),
+                ..Default::default()
+            },
+            DiscoveredModel {
+                id: "models/gemini-3.8-flash".into(),
+                ..Default::default()
+            },
+            DiscoveredModel {
+                id: "gemini-2.5-pro".into(),
+                ..Default::default()
+            },
         ];
         // Первый gemini в списке побеждает («chat-iron» ничем не помогает),
         // литеральный префикс models/ снимается.
@@ -702,12 +741,19 @@ mod tests {
             "   ".into(),
             "gemini-3.8-flash".into(), // дубль после снятия префикса/трима
         ];
-        assert_eq!(sanitize_check_models(&raw), vec!["gemini-3.8-flash", "gemini-2.5-pro"]);
+        assert_eq!(
+            sanitize_check_models(&raw),
+            vec!["gemini-3.8-flash", "gemini-2.5-pro"]
+        );
 
         let many: Vec<String> = (0..25).map(|i| format!("gemini-m{i}")).collect();
         let got = sanitize_check_models(&many);
         assert_eq!(got.len(), MAX_CHECK_MODELS, "кап обязателен");
-        assert_eq!(got.first().map(String::as_str), Some("gemini-m0"), "порядок сохранён");
+        assert_eq!(
+            got.first().map(String::as_str),
+            Some("gemini-m0"),
+            "порядок сохранён"
+        );
     }
 
     /// Кодовая гарантия нулевого расхода лимита: построить цель, отличную
@@ -721,10 +767,16 @@ mod tests {
                 target.ends_with(":countTokens"),
                 "цель обязана быть ровно countTokens: {target}"
             );
-            assert!(target.contains("generativelanguage.googleapis.com"), "{target}");
+            assert!(
+                target.contains("generativelanguage.googleapis.com"),
+                "{target}"
+            );
             assert!(!target.contains("generateContent"), "{target}");
             assert!(!target.contains("embedContent"), "{target}");
-            assert!(!target.contains("openai"), "нативный путь без /openai: {target}");
+            assert!(
+                !target.contains("openai"),
+                "нативный путь без /openai: {target}"
+            );
         }
     }
 
@@ -738,18 +790,28 @@ mod tests {
             &["models/gemini-9.9-pro", "gemini-3.8-flash"],
         );
 
-        let requested = vec!["models/gemini-3.8-flash".to_string(), " gemini-2.5-pro ".to_string()];
+        let requested = vec![
+            "models/gemini-3.8-flash".to_string(),
+            " gemini-2.5-pro ".to_string(),
+        ];
         let plan = build_check_plan(&p, &config, Some(&requested)).expect("plan");
         assert_eq!(plan.models, vec!["gemini-3.8-flash", "gemini-2.5-pro"]);
         assert_eq!(plan.target_urls.len(), plan.models.len());
         for (url, model) in plan.target_urls.iter().zip(&plan.models) {
-            assert!(url.ends_with(&format!("/models/{model}:countTokens")), "{url}");
+            assert!(
+                url.ends_with(&format!("/models/{model}:countTokens")),
+                "{url}"
+            );
         }
 
         // Санитайзинг съел всё явное (пустые строки) — дефолтный кандидат.
         let empty: Vec<String> = vec!["   ".into(), String::new()];
         let plan = build_check_plan(&p, &config, Some(&empty)).expect("plan");
-        assert_eq!(plan.models, vec!["gemini-9.9-pro"], "первый gemini из списка провайдера");
+        assert_eq!(
+            plan.models,
+            vec!["gemini-9.9-pro"],
+            "первый gemini из списка провайдера"
+        );
 
         // Тела нет вовсе — прежнее поведение.
         let plan = build_check_plan(&p, &config, None).expect("plan");
@@ -772,11 +834,23 @@ mod tests {
             CheckVerdict::Unknown,
             "прочий 400 — вина запроса, ключ не осуждаем"
         );
-        assert_eq!(classify_key_check(Some(401), "unauthorized"), CheckVerdict::Invalid);
-        assert_eq!(classify_key_check(Some(403), "forbidden"), CheckVerdict::Invalid);
-        assert_eq!(classify_key_check(Some(429), "rate limited"), CheckVerdict::ValidLimited);
+        assert_eq!(
+            classify_key_check(Some(401), "unauthorized"),
+            CheckVerdict::Invalid
+        );
+        assert_eq!(
+            classify_key_check(Some(403), "forbidden"),
+            CheckVerdict::Invalid
+        );
+        assert_eq!(
+            classify_key_check(Some(429), "rate limited"),
+            CheckVerdict::ValidLimited
+        );
         assert_eq!(classify_key_check(Some(500), "boom"), CheckVerdict::Unknown);
-        assert_eq!(classify_key_check(None, "сеть: timeout"), CheckVerdict::Unknown);
+        assert_eq!(
+            classify_key_check(None, "сеть: timeout"),
+            CheckVerdict::Unknown
+        );
     }
 
     #[test]
@@ -788,15 +862,22 @@ mod tests {
 
         // Gemini без ключей: план строится (ключевые условия проверяет
         // run_plan перед сетью), отказ планирования — только про маршрут.
-        let mut no_keys = provider("https://generativelanguage.googleapis.com/v1beta/openai", &[]);
+        let mut no_keys = provider(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            &[],
+        );
         no_keys.keys[0].is_active = false;
         assert!(build_check_plan(&no_keys, &config, None).is_ok());
 
         // Релей назначен привязкой к слоту, которого в конфиге нет — жёсткая
         // ошибка (слот удалён?), прямой запрос молча не выполняется.
-        let mut relayed = provider("https://generativelanguage.googleapis.com/v1beta/openai", &[]);
+        let mut relayed = provider(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            &[],
+        );
         relayed.relay_id = Some("ghost".into());
-        let err = build_check_plan(&relayed, &config, None).expect_err("релей без слота обязан не пустить");
+        let err = build_check_plan(&relayed, &config, None)
+            .expect_err("релей без слота обязан не пустить");
         assert!(err.contains("ghost"), "{err}");
     }
 
@@ -813,7 +894,11 @@ mod tests {
         assert_eq!(key_check_kind(&gem), Some(KeyCheckKind::GeminiCountTokens));
         let plan = build_check_plan(&gem, &config, None).expect("plan");
         assert_eq!(plan.kind, KeyCheckKind::GeminiCountTokens);
-        assert!(plan.target_urls[0].ends_with(":countTokens"), "{:?}", plan.target_urls);
+        assert!(
+            plan.target_urls[0].ends_with(":countTokens"),
+            "{:?}",
+            plan.target_urls
+        );
 
         let or = provider("https://openrouter.ai/api/v1", &[]);
         assert_eq!(key_check_kind(&or), Some(KeyCheckKind::OpenRouterKeyInfo));
@@ -834,7 +919,14 @@ mod tests {
     fn detail_is_truncated() {
         let long = "x".repeat(1000);
         let cut = truncate_detail(&long);
-        assert!(cut.chars().count() <= DETAIL_MAX_CHARS + 1, "{}", cut.chars().count());
-        assert!(truncate_detail("  ok  ") == "ok", "края тела не сохраняются");
+        assert!(
+            cut.chars().count() <= DETAIL_MAX_CHARS + 1,
+            "{}",
+            cut.chars().count()
+        );
+        assert!(
+            truncate_detail("  ok  ") == "ok",
+            "края тела не сохраняются"
+        );
     }
 }

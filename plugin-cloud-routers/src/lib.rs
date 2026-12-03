@@ -85,6 +85,56 @@ impl<'de> Deserialize<'de> for Config {
     }
 }
 
+/// Запуск роутеров, у которых включён «автозапуск при старте приложения».
+///
+/// Вызывается из `setup()` последним: сеть, конфиг и каталоги данных к этому
+/// моменту уже готовы. Сам подъём идёт в ФОНОВОМ потоке — ожидание порта и
+/// спавн процесса занимают секунды, а окно хоста не должно ждать шлюз.
+///
+/// Один поток на роутер, а не общий цикл: `install_guard` — мьютекс на роутер,
+/// поэтому роутеры друг друга не блокируют, а общий поток ждал бы их по очереди.
+fn spawn_start_on_launch(app: &tauri::AppHandle) {
+    for router_id in spec::RouterId::ALL.iter().copied() {
+        let cfg = router::config::load_config(app, router_id);
+        if !cfg.start_on_launch {
+            continue;
+        }
+        let handle = app.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("start-on-launch-{}", router_id.as_str()))
+            .spawn(move || {
+                // Уже работает — автозапуск ничего не делает (идемпотентность
+                // важнее скорости: повторный старт занял бы занятый порт).
+                if commands::build_status(&handle, router_id).running {
+                    log::info!(
+                        "{}: автозапуск при старте — уже работает, пропускаю",
+                        router_id
+                    );
+                    return;
+                }
+                log::info!("{}: автозапуск при старте приложения…", router_id);
+                let result = commands::start_for_host(&handle, router_id);
+                match result {
+                    Ok(()) => log::info!("{}: автозапуск выполнен", router_id),
+                    // Отказ не глотаем: пользователь включил галочку и обязан
+                    // увидеть причину в логе, а не молчание.
+                    Err(e) => log::warn!(
+                        "{}: автозапуск при старте не удался: {}",
+                        router_id,
+                        e
+                    ),
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!(
+                "{}: поток автозапуска не создан: {}",
+                router_id,
+                e
+            );
+        }
+    }
+}
+
 /// Инициализация плагина: `.plugin(plugin_cloud_routers::init())`.
 pub fn init() -> TauriPlugin<Wry, Config> {
     Builder::<Wry, Config>::new("cloud-routers")
@@ -138,6 +188,11 @@ pub fn init() -> TauriPlugin<Wry, Config> {
                 // (инцидент 25.10.2026: тихая смерть 0.1.7 + застрявшая вкладка).
                 router::gateway_supervisor::spawn_supervisor(&handle);
             }
+            // Автозапуск при старте приложения (чекбокс в панели): фоновый поток,
+            // чтобы не задерживать открытие окна — подъём шлюза занимает до
+            // нескольких секунд (спавн процесса + ожидание порта). Ошибки честно
+            // попадают в лог хоста: тихий отказ выглядел бы как «галочка не работает».
+            spawn_start_on_launch(&handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -147,6 +202,7 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::ensure_started,
             commands::stop,
             commands::set_router_dir,
+            commands::set_start_on_launch,
             commands::get_combos,
             commands::set_api_key,
             commands::open_dashboard,

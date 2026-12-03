@@ -1,4 +1,4 @@
-﻿//! Конфигурация плагина cloud-routers — вложенная секция `cloud_routers` файла
+//! Конфигурация плагина cloud-routers — вложенная секция `cloud_routers` файла
 //! `app_config.json` САМОГО ПЛАГИНА (`APPDATA/cloud-routers/app_config.json`).
 //!
 //! ## Почему не в файле хоста
@@ -108,6 +108,16 @@ pub struct RouterConfig {
     /// Ленивый автозапуск: поднимать сервер, когда хост выбирает комбо роутера.
     #[serde(default = "default_true")]
     pub auto_start: bool,
+    /// Автозапуск при старте приложения-хоста: поднять сервер сразу после
+    /// запуска хоста, если роутер установлен и ещё не работает.
+    ///
+    /// ОТДЕЛЬНОЕ поле, а не `auto_start`: тот управляет ЛЕНИВЫМ стартом в момент
+    /// выбора комбо (`get_combos`), и совмещение двух разных намерений в одном
+    /// флаге ломало бы одно из них — выключив «старт при запуске», пользователь
+    /// неожиданно терял бы и ленивый подъём. По умолчанию `false`: шлюз не
+    /// должен сам занимать порт и память без явного согласия владельца.
+    #[serde(default)]
+    pub start_on_launch: bool,
     /// API-ключ роутера (для `/v1/chat/completions`). Опционально.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -123,13 +133,17 @@ pub struct RouterConfig {
     pub pending_no_login: bool,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 impl RouterConfig {
     /// Порт из конфига или дефолт по роутеру.
     pub fn port_or_default(&self, router_id: RouterId) -> u16 {
         if let Some(p) = self.port {
-            if p != 0 { return p; }
+            if p != 0 {
+                return p;
+            }
         }
         router_id.default_port()
     }
@@ -194,11 +208,7 @@ fn ensure_migrated(dest: &Path) {
     }
     if let Some(dir) = dest.parent() {
         if let Err(e) = fs::create_dir_all(dir) {
-            log::warn!(
-                "cloud-routers: не удалось создать {}: {}",
-                dir.display(),
-                e
-            );
+            log::warn!("cloud-routers: не удалось создать {}: {}", dir.display(), e);
             return;
         }
     }
@@ -307,13 +317,21 @@ pub fn load_config(app: &AppHandle, router_id: RouterId) -> RouterConfig {
 
 /// Сохраняет секцию `cloud_routers.<id>` в `app_config.json` field-preserving merge:
 /// существующие хостовые и движковые ключи НЕ затираются.
-pub fn save_config(app: &AppHandle, router_id: RouterId, config: &RouterConfig) -> Result<(), String> {
+pub fn save_config(
+    app: &AppHandle,
+    router_id: RouterId,
+    config: &RouterConfig,
+) -> Result<(), String> {
     let path = get_config_path(app);
     save_config_file(&path, router_id, config)
 }
 
 /// Расширяемая для тестов версия сохранения (по явному пути).
-pub fn save_config_file(path: &PathBuf, router_id: RouterId, config: &RouterConfig) -> Result<(), String> {
+pub fn save_config_file(
+    path: &PathBuf,
+    router_id: RouterId,
+    config: &RouterConfig,
+) -> Result<(), String> {
     let value = serde_json::to_value(config).map_err(|e| e.to_string())?;
     json_store::update_json(path, move |root: &mut serde_json::Value| {
         if !root.is_object() {
@@ -366,7 +384,10 @@ pub fn set_default_install_root_file(path: &PathBuf, root: &Path) -> Result<bool
     let existing = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("install_root").and_then(|r| r.as_str().map(str::to_string)))
+        .and_then(|v| {
+            v.get("install_root")
+                .and_then(|r| r.as_str().map(str::to_string))
+        })
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(current) = existing {
@@ -399,7 +420,13 @@ pub fn set_default_install_root_file(path: &PathBuf, root: &Path) -> Result<bool
             );
         }
     })
-    .map_err(|e| format!("Не удалось записать install_root в {}: {}", path.display(), e))?;
+    .map_err(|e| {
+        format!(
+            "Не удалось записать install_root в {}: {}",
+            path.display(),
+            e
+        )
+    })?;
     log::info!("cloud-routers: install_root установлен: {}", proposed);
     Ok(true)
 }
@@ -715,7 +742,10 @@ mod tests {
     fn install_root_gives_machine_default() {
         for router in RouterId::ALL.iter().copied() {
             let expected = choose_router_dir_from(None, None, Some(r"D:\Programs\storage"), router);
-            assert_eq!(expected, PathBuf::from(r"D:\Programs\storage").join(router.dir_name()));
+            assert_eq!(
+                expected,
+                PathBuf::from(r"D:\Programs\storage").join(router.dir_name())
+            );
         }
     }
 
@@ -730,14 +760,22 @@ mod tests {
         let plugin_dir = plugin_data_dir_from(None);
         for router in RouterId::ALL.iter().copied() {
             let expected = default_router_dir_from(None, None, router);
-            assert_eq!(expected.parent(), Some(plugin_dir.as_path()), "роутер {}", router);
+            assert_eq!(
+                expected.parent(),
+                Some(plugin_dir.as_path()),
+                "роутер {}",
+                router
+            );
             assert_eq!(
                 expected.file_name().and_then(|n| n.to_str()),
                 Some(router.dir_name()),
                 "подкаталог обязан называться как dir_name роутера"
             );
             // Пустой/пробельный install_root — тоже не выбор (фоллбэк).
-            assert_eq!(choose_router_dir_from(None, None, Some("   "), router), expected);
+            assert_eq!(
+                choose_router_dir_from(None, None, Some("   "), router),
+                expected
+            );
         }
     }
 
@@ -791,7 +829,10 @@ mod tests {
         assert!(!set_default_install_root_file(&path, Path::new(r"C:\Elsewhere")).unwrap_or(true));
         let kept: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
-        assert_eq!(kept["install_root"], r"D:\Storage", "first-wins обязан сохранить первый корень");
+        assert_eq!(
+            kept["install_root"], r"D:\Storage",
+            "first-wins обязан сохранить первый корень"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -838,8 +879,13 @@ mod tests {
         let legacy = appdata.join("com.kingorch.app").join("app_config.json");
         fs::create_dir_all(legacy.parent().expect("parent")).expect("mkdir");
         fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir");
-        fs::write(&legacy, r#"{"cloud_routers":{"gateway":{"dir":"D:\\legacy"}}}"#).expect("write legacy");
-        fs::write(&dest, r#"{"cloud_routers":{"gateway":{"dir":"D:\\mine"}}}"#).expect("write dest");
+        fs::write(
+            &legacy,
+            r#"{"cloud_routers":{"gateway":{"dir":"D:\\legacy"}}}"#,
+        )
+        .expect("write legacy");
+        fs::write(&dest, r#"{"cloud_routers":{"gateway":{"dir":"D:\\mine"}}}"#)
+            .expect("write dest");
 
         ensure_migrated(&dest);
 
@@ -897,8 +943,16 @@ mod tests {
         };
         let text = with_version.describe();
         assert!(text.contains("3.8.51"), "названа целевая версия: {}", text);
-        assert!(text.contains("не удалось"), "сказано, что не удалось: {}", text);
-        assert!(text.contains("npm install"), "причина дошла до текста: {}", text);
+        assert!(
+            text.contains("не удалось"),
+            "сказано, что не удалось: {}",
+            text
+        );
+        assert!(
+            text.contains("npm install"),
+            "причина дошла до текста: {}",
+            text
+        );
 
         // Без версии текст не должен содержать пустого «до v».
         let no_version = FailedUpdate {
@@ -907,7 +961,11 @@ mod tests {
             reason: "сеть недоступна".to_string(),
         };
         let text = no_version.describe();
-        assert!(!text.contains("до v"), "пустой тег выглядит как ошибка вёрстки: {}", text);
+        assert!(
+            !text.contains("до v"),
+            "пустой тег выглядит как ошибка вёрстки: {}",
+            text
+        );
     }
 
     /// Запись о неудаче переживает перезапуск: она в конфиге, а не в памяти.
@@ -926,7 +984,11 @@ mod tests {
         };
         save_config_file(&path, RouterId::NineRouter, &cfg).expect("сохранить");
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("failed_update"), "запись обязана попасть в файл: {}", raw);
+        assert!(
+            raw.contains("failed_update"),
+            "запись обязана попасть в файл: {}",
+            raw
+        );
         assert!(
             raw.contains("3.8.50"),
             "рабочая версия сохраняется рядом со сбоем: {}",
@@ -966,7 +1028,10 @@ mod tests {
     #[test]
     fn test_server_script_paths() {
         let dist = PathBuf::from("D:\\test\\dist");
-        assert_eq!(server_script(&dist, RouterId::NineRouter), dist.join("app/custom-server.js"));
+        assert_eq!(
+            server_script(&dist, RouterId::NineRouter),
+            dist.join("app/custom-server.js")
+        );
     }
 
     #[test]
@@ -996,7 +1061,10 @@ mod tests {
         // временный каталог приводил к взаимному удалению папок.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let tmp = crate::router::test_scratch::scratch_dir(&format!("cr_test_server_record_legacy_{}", seq));
+        let tmp = crate::router::test_scratch::scratch_dir(&format!(
+            "cr_test_server_record_legacy_{}",
+            seq
+        ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(server_record_path(&tmp), r#"{"pid":7,"port":20128}"#).unwrap();

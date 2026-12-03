@@ -28,16 +28,16 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use cloud_routers_core::config::{
-    AccountKey, ProviderConfig, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5, RELAY_KIND_CLOUDFLARE,
-    RELAY_KIND_PROXY, RELAY_KIND_VERCEL, trim_base_url,
+    trim_base_url, AccountKey, ProviderConfig, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5,
+    RELAY_KIND_CLOUDFLARE, RELAY_KIND_PROXY, RELAY_KIND_VERCEL,
 };
 use cloud_routers_core::presets;
 use cloud_routers_core::store as core_store;
 
 use crate::app::AppState;
 use crate::key_check;
+use crate::logbuf::{mask_secret, Audience};
 use crate::openrouter_check::today_ymd;
-use crate::logbuf::mask_secret;
 use crate::proxy;
 use crate::relay;
 use crate::relay_cf;
@@ -49,7 +49,13 @@ struct ApiError {
 }
 
 fn err(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(ApiError { error: message.into() })).into_response()
+    (
+        status,
+        Json(ApiError {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 pub(crate) fn bad_request(message: impl Into<String>) -> Response {
@@ -124,7 +130,9 @@ async fn status(State(state): State<AppState>) -> Response {
             .unwrap_or(false),
         auto_start: config.auto_start,
         presets_sources: config.effective_presets_sources(),
-        log_path: core_store::log_path(state.data_dir()).to_string_lossy().to_string(),
+        log_path: core_store::log_path(state.data_dir())
+            .to_string_lossy()
+            .to_string(),
     };
     Json(dto).into_response()
 }
@@ -219,10 +227,7 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
             let sessions = cloud_routers_core::store::load_oauth_sessions(state.data_dir());
             match sessions.get(session_id) {
                 Some(s) => {
-                    let dto = cloud_routers_core::protocol::OAuthSessionDto::mask(
-                        session_id,
-                        s,
-                    );
+                    let dto = cloud_routers_core::protocol::OAuthSessionDto::mask(session_id, s);
                     ProviderAuthDto::OAuth {
                         session_id: session_id.to_string(),
                         session_present: true,
@@ -296,10 +301,16 @@ async fn get_config(State(state): State<AppState>) -> Response {
             .map(|t| !t.trim().is_empty())
             .unwrap_or(false),
         presets_sources: config.effective_presets_sources(),
-        providers: config.providers.iter().map(|p| provider_dto(&state, p)).collect(),
+        providers: config
+            .providers
+            .iter()
+            .map(|p| provider_dto(&state, p))
+            .collect(),
         problems: config.validate(),
         data_dir: state.data_dir().to_string_lossy().to_string(),
-        config_path: core_store::config_path(state.data_dir()).to_string_lossy().to_string(),
+        config_path: core_store::config_path(state.data_dir())
+            .to_string_lossy()
+            .to_string(),
     };
     Json(dto).into_response()
 }
@@ -324,7 +335,10 @@ struct ConfigPatch {
     presets_sources: Option<Vec<String>>,
 }
 
-async fn put_config(State(state): State<AppState>, Json(patch): Json<ConfigPatch>) -> ApiResult<Json<ConfigDto>> {
+async fn put_config(
+    State(state): State<AppState>,
+    Json(patch): Json<ConfigPatch>,
+) -> ApiResult<Json<ConfigDto>> {
     let port_changed = patch.port.is_some();
     state
         .update_config(|c| {
@@ -424,18 +438,27 @@ async fn put_config(State(state): State<AppState>, Json(patch): Json<ConfigPatch
         host: config.host.clone(),
         auto_start: config.auto_start,
         vercel_relay_url: config.relay_url(),
-        vercel_relay_token_set: config.relay_token().map(|t| !t.trim().is_empty()).unwrap_or(false),
+        vercel_relay_token_set: config
+            .relay_token()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false),
         presets_sources: config.effective_presets_sources(),
-        providers: config.providers.iter().map(|p| provider_dto(&state, p)).collect(),
+        providers: config
+            .providers
+            .iter()
+            .map(|p| provider_dto(&state, p))
+            .collect(),
         problems: config.validate(),
         data_dir: state.data_dir().to_string_lossy().to_string(),
-        config_path: core_store::config_path(state.data_dir()).to_string_lossy().to_string(),
+        config_path: core_store::config_path(state.data_dir())
+            .to_string_lossy()
+            .to_string(),
     }))
 }
 
 async fn reload_config(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     state.reload().map_err(|e| internal(e))?;
-    state.events().info("конфигурация перечитана с диска");
+    state.events().host_info("конфигурация перечитана с диска");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -510,11 +533,19 @@ struct NewProvider {
     keys: Vec<KeySpec>,
 }
 
-async fn add_provider(State(state): State<AppState>, Json(body): Json<NewProvider>) -> ApiResult<Json<ProviderDto>> {
+async fn add_provider(
+    State(state): State<AppState>,
+    Json(body): Json<NewProvider>,
+) -> ApiResult<Json<ProviderDto>> {
     let config = state.config();
     let (catalog, _) = presets::load(state.data_dir());
 
-    let preset = match body.preset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let preset = match body
+        .preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(pid) => Some(presets::find(&catalog, pid).cloned().ok_or_else(|| {
             not_found(format!(
                 "Пресет «{}» не найден в каталоге (в нём {} провайдеров). Обновите каталог.",
@@ -600,12 +631,15 @@ async fn add_provider(State(state): State<AppState>, Json(body): Json<NewProvide
         })
         .map_err(internal)?;
 
-    state.events().info(format!(
+    state.events().host_info(format!(
         "добавлен провайдер «{}» ({} ключей: {})",
         id, key_count, key_brief
     ));
     notify_host(&state, "provider-added");
-    Ok(Json(provider_dto(&state, &state.config().provider(&id).cloned().unwrap_or_default())))
+    Ok(Json(provider_dto(
+        &state,
+        &state.config().provider(&id).cloned().unwrap_or_default(),
+    )))
 }
 
 /// `null` → `Some(None)`, отсутствие поля → `None` — serde сам по себе оба
@@ -741,12 +775,12 @@ async fn patch_provider(
         .map_err(internal)?;
 
     if patch.visible_models.is_some() {
-        state.events().info(format!(
+        state.events().host_info(format!(
             "провайдер «{}»: обновлён список моделей, отображаемых в чате",
             id
         ));
     } else {
-        state.events().info(format!("обновлён провайдер «{}»", id));
+        state.events().host_info(format!("обновлён провайдер «{}»", id));
     }
     notify_host(&state, "provider-updated");
     Ok(Json(provider_dto(&state, &updated)))
@@ -812,7 +846,10 @@ async fn move_provider(
     Ok(Json(serde_json::json!({ "ids": ids })))
 }
 
-async fn delete_provider(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
     require_provider(&state, &id)?;
     // Связки, ссылающиеся на удаляемого провайдера, остаются в конфиге — но
     // молча оставить их значило бы ложь: пользователь узнал бы о сломанной
@@ -830,9 +867,11 @@ async fn delete_provider(State(state): State<AppState>, Path(id): Path<String>) 
             Ok(())
         })
         .map_err(internal)?;
-    state.events().warn(format!("удалён провайдер «{}» вместе с его ключами", id));
+    state
+        .events()
+        .warn(format!("удалён провайдер «{}» вместе с его ключами", id));
     if !affected.is_empty() {
-        state.events().warn(format!(
+        state.events().host_warn(format!(
             "комбо-связки [{}] ссылались на удалённого провайдера «{}» — их участники, указывающие на него, будут пропускаться",
             affected.join(", "),
             id
@@ -886,7 +925,9 @@ async fn add_keys(
             .keys
             .iter()
             .map(|spec| match spec {
-                KeySpec::Named { name, secret } => format!("{name} ({})", mask_secret(secret.trim())),
+                KeySpec::Named { name, secret } => {
+                    format!("{name} ({})", mask_secret(secret.trim()))
+                }
                 KeySpec::Plain(secret) => mask_secret(secret.trim()),
             })
             .collect::<Vec<_>>()
@@ -896,7 +937,7 @@ async fn add_keys(
             id, masks
         )));
     }
-    state.events().info(format!(
+    state.events().host_info(format!(
         "к провайдеру «{}» добавлено {} ключ(ей): {}",
         id,
         added,
@@ -928,7 +969,10 @@ async fn delete_key(
 ) -> ApiResult<Json<serde_json::Value>> {
     let provider = require_provider(&state, &id)?;
     if !provider.keys.iter().any(|k| k.id == key_id) {
-        return Err(not_found(format!("Ключ «{}» у провайдера «{}» не найден", key_id, id)));
+        return Err(not_found(format!(
+            "Ключ «{}» у провайдера «{}» не найден",
+            key_id, id
+        )));
     }
     state
         .update_config(|c| {
@@ -944,7 +988,9 @@ async fn delete_key(
         })
         .map_err(internal)?;
     state.rotation().clear_cooldown(&id, &key_id);
-    state.events().warn(format!("удалён ключ {} провайдера «{}»", key_id, id));
+    state
+        .events()
+        .warn(format!("удалён ключ {} провайдера «{}»", key_id, id));
     notify_host(&state, "keys-changed");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -960,7 +1006,10 @@ async fn reset_key(
 ) -> ApiResult<Json<serde_json::Value>> {
     let provider = require_provider(&state, &id)?;
     if !provider.keys.iter().any(|k| k.id == key_id) {
-        return Err(not_found(format!("Ключ «{}» у провайдера «{}» не найден", key_id, id)));
+        return Err(not_found(format!(
+            "Ключ «{}» у провайдера «{}» не найден",
+            key_id, id
+        )));
     }
     state
         .update_config(|c| {
@@ -977,7 +1026,9 @@ async fn reset_key(
         })
         .map_err(internal)?;
     state.rotation().clear_cooldown(&id, &key_id);
-    state.events().info(format!("ключ {} провайдера «{}» снова включён", key_id, id));
+    state
+        .events()
+        .info(format!("ключ {} провайдера «{}» снова включён", key_id, id));
     notify_host(&state, "keys-changed");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -994,7 +1045,10 @@ struct ModelsRefreshDto {
 }
 
 /// Реальный `GET /models` провайдера и запись результата в конфиг.
-async fn refresh_models(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ModelsRefreshDto>> {
+async fn refresh_models(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ModelsRefreshDto>> {
     let config = state.config();
     let provider = require_provider(&state, &id)?;
 
@@ -1045,8 +1099,7 @@ async fn refresh_models(State(state): State<AppState>, Path(id): Path<String>) -
                         .iter()
                         .map(|m| m.id.trim().to_string())
                         .filter(|id| {
-                            !id.is_empty()
-                                && !p.hidden_models.iter().any(|h| h.trim() == *id)
+                            !id.is_empty() && !p.hidden_models.iter().any(|h| h.trim() == *id)
                         })
                         .collect();
                     p.hidden_models.clear();
@@ -1057,12 +1110,16 @@ async fn refresh_models(State(state): State<AppState>, Path(id): Path<String>) -
         })
         .map_err(|e| internal(e))?;
 
-    state.events().info(format!(
+    state.events().host_info(format!(
         "провайдер «{}»: обнаружено {} моделей за {} мс{}",
         provider.name,
         count,
         latency_ms,
-        if via_relay { " (через релей)" } else { "" }
+        if via_relay {
+            " (через релей)"
+        } else {
+            ""
+        }
     ));
     notify_host(&state, "models-changed");
     Ok(Json(ModelsRefreshDto {
@@ -1083,7 +1140,10 @@ struct TestDto {
     target: String,
 }
 
-async fn test_provider(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<TestDto>> {
+async fn test_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<TestDto>> {
     let config = state.config();
     let provider = require_provider(&state, &id)?;
     match proxy::ping_provider(&state, &provider, &config).await {
@@ -1095,7 +1155,10 @@ async fn test_provider(State(state): State<AppState>, Path(id): Path<String>) ->
             target: r.target,
         })),
         Err(e) => {
-            state.events().error(format!("проверка провайдера «{}» не удалась: {}", provider.name, e));
+            state.events().host_error(format!(
+                "проверка провайдера «{}» не удалась: {}",
+                provider.name, e
+            ));
             Err(bad_request(e))
         }
     }
@@ -1129,7 +1192,10 @@ async fn oauth_start(
     if !crate::protocol_kiro::valid_region(&region) {
         return Err(bad_request(format!("некорректный AWS-регион «{region}»")));
     }
-    crate::kiro_oauth::start_device_flow(&state, &id, &region).await.map(Json).map_err(bad_request)
+    crate::kiro_oauth::start_device_flow(&state, &id, &region)
+        .await
+        .map(Json)
+        .map_err(bad_request)
 }
 
 /// Одна итерация поллинга: дашборд зовёт раз в несколько секунд.
@@ -1150,7 +1216,10 @@ async fn oauth_poll(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad_request("нет session_id device flow"))?;
-    match crate::kiro_oauth::poll_once(&state, session_id).await.map_err(bad_request)? {
+    match crate::kiro_oauth::poll_once(&state, session_id)
+        .await
+        .map_err(bad_request)?
+    {
         crate::kiro_oauth::PollOutcome::Pending => {
             Ok(Json(serde_json::json!({ "status": "pending" })))
         }
@@ -1167,7 +1236,9 @@ async fn oauth_poll(
                     Ok(())
                 })
                 .map_err(internal)?;
-            state.events().info(format!("«{id}»: привязана OAuth-сессия, обновите модели"));
+            state
+                .events()
+                .info(format!("«{id}»: привязана OAuth-сессия, обновите модели"));
             Ok(Json(serde_json::json!({
                 "status": "done",
                 "profile_arn": profile_arn,
@@ -1177,7 +1248,10 @@ async fn oauth_poll(
 }
 
 /// Статус OAuth-привязки провайдера (маскированный — без секретов).
-async fn oauth_status(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+async fn oauth_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
     let provider = require_provider(&state, &id)?;
     let Some(session_id) = provider.auth.oauth_session_id() else {
         return Ok(Json(serde_json::json!({ "bound": false })));
@@ -1203,7 +1277,9 @@ async fn oauth_disconnect(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_provider(&state, &id)?;
     let removed = crate::kiro_oauth::disconnect(&state, &id).map_err(internal)?;
-    Ok(Json(serde_json::json!({ "ok": true, "session_removed": removed })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "session_removed": removed }),
+    ))
 }
 
 // ────────────────────────────── Каталог пресетов ──────────────────────────────
@@ -1290,8 +1366,14 @@ async fn sync_presets(State(state): State<AppState>) -> ApiResult<Json<PresetsSy
         log::error!("cloud-routers: sync каталога: {url}: {detail}");
         // Отказ загрузки каталога — реальная ошибка (не 429-лимит): красный
         // уровень (правило подсветки 24.11.2026: всё, кроме 429, — красное).
-        state.events().error(format!("sync каталога: {url}: {detail}"));
-        attempts.push(SourceAttempt { url: url.to_string(), ok: false, detail });
+        state
+            .events()
+            .error(format!("sync каталога: {url}: {detail}"));
+        attempts.push(SourceAttempt {
+            url: url.to_string(),
+            ok: false,
+            detail,
+        });
     };
 
     for url in &urls {
@@ -1304,7 +1386,11 @@ async fn sync_presets(State(state): State<AppState>) -> ApiResult<Json<PresetsSy
                 // litellm и models.json давали тысячи «провайдеров» с пустыми
                 // моделями, и подсказки терялись).
                 let mut push_ok = |url: &str, detail: String| {
-                    attempts.push(SourceAttempt { url: url.to_string(), ok: true, detail });
+                    attempts.push(SourceAttempt {
+                        url: url.to_string(),
+                        ok: true,
+                        detail,
+                    });
                 };
                 match classify_source_body(&text) {
                     SourceBodyKind::ModelsDev => match parse_models_dev_body(&text) {
@@ -1313,8 +1399,7 @@ async fn sync_presets(State(state): State<AppState>) -> ApiResult<Json<PresetsSy
                                 push_ok(url, format!("провайдеров: {}", list.len()));
                                 external = Some((url.clone(), list));
                             } else {
-                                let hint_count: usize =
-                                    list.iter().map(|p| p.models.len()).sum();
+                                let hint_count: usize = list.iter().map(|p| p.models.len()).sum();
                                 push_ok(url, format!("модели в подсказки: {hint_count}"));
                                 accumulate_models_as_hints(&mut extra_hints, &list);
                             }
@@ -1349,7 +1434,9 @@ async fn sync_presets(State(state): State<AppState>) -> ApiResult<Json<PresetsSy
                             format!("models.json-тело не разобралось: {e}"),
                         ),
                     },
-                    SourceBodyKind::Unknown => push_fail(&mut attempts, url, unknown_body_reason(&text)),
+                    SourceBodyKind::Unknown => {
+                        push_fail(&mut attempts, url, unknown_body_reason(&text))
+                    }
                 }
                 // Успешная после фоллбэка попытка несёт в detail своё
                 // пояснение: откуда тело, если релей провалился.
@@ -1376,9 +1463,12 @@ async fn sync_presets(State(state): State<AppState>) -> ApiResult<Json<PresetsSy
         )));
     };
 
-    let catalog = presets::sources::merge_catalogs(list, &extra_hints, &today_ymd()).map_err(|e| {
-        bad_request(format!("Источники дали несобираемый каталог ({e}). Каталог не изменён."))
-    })?;
+    let catalog =
+        presets::sources::merge_catalogs(list, &extra_hints, &today_ymd()).map_err(|e| {
+            bad_request(format!(
+                "Источники дали несобираемый каталог ({e}). Каталог не изменён."
+            ))
+        })?;
 
     let (previous, _) = presets::load(state.data_dir());
     let before: Vec<&str> = previous.providers.iter().map(|p| p.id.as_str()).collect();
@@ -1387,7 +1477,7 @@ async fn sync_presets(State(state): State<AppState>) -> ApiResult<Json<PresetsSy
     let removed = before.iter().filter(|id| !after.contains(id)).count();
 
     presets::save_cache(state.data_dir(), &catalog).map_err(|e| internal(e))?;
-    state.events().info(format!(
+    state.events().host_info(format!(
         "каталог провайдеров обновлён: {} пресетов (+{} / -{}), источник {}",
         catalog.providers.len(),
         added,
@@ -1506,7 +1596,10 @@ async fn fetch_source_text(
     // «исправьте поле», а не четыре нулевразумительных «builder error».
     let relay_ready = allow_relay
         && config.relay_url().is_some()
-        && config.relay_token().map(|t| !t.trim().is_empty()).unwrap_or(false);
+        && config
+            .relay_token()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false);
     if relay_ready {
         let relay_url_owned = config.relay_url();
         let relay_raw = relay_url_owned
@@ -1548,7 +1641,9 @@ async fn fetch_source_text(
             ))
             .header(crate::upstream::HDR_TARGET_URL, url)
             .header(crate::upstream::HDR_RELAY_TOKEN, relay_token)
-            .timeout(std::time::Duration::from_secs(presets::sources::SOURCE_TIMEOUT_SECS));
+            .timeout(std::time::Duration::from_secs(
+                presets::sources::SOURCE_TIMEOUT_SECS,
+            ));
 
         let response = request.send().await.map_err(|e| {
             let msg = format!("{}: запрос к релею: {}", url, crate::neterr::describe(&e));
@@ -1581,7 +1676,9 @@ async fn fetch_source_text(
     let response = state
         .http()
         .get(url)
-        .timeout(std::time::Duration::from_secs(presets::sources::SOURCE_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(
+            presets::sources::SOURCE_TIMEOUT_SECS,
+        ))
         .send()
         .await
         .map_err(|e| {
@@ -1612,7 +1709,10 @@ async fn fetch_source_text_with_fallback(
     url: &str,
 ) -> (Result<String, String>, Option<String>) {
     let relay_ready = config.relay_url().is_some()
-        && config.relay_token().map(|t| !t.trim().is_empty()).unwrap_or(false);
+        && config
+            .relay_token()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false);
 
     if !relay_ready {
         return (fetch_source_text(state, config, url, false).await, None);
@@ -1640,7 +1740,10 @@ async fn fetch_source_text_with_fallback(
 async fn relay_worker() -> Response {
     (
         StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
         relay::RELAY_WORKER,
     )
         .into_response()
@@ -1675,13 +1778,21 @@ struct DeployBody {
     kind: Option<String>,
 }
 
-async fn relay_deploy(State(state): State<AppState>, Json(body): Json<DeployBody>) -> ApiResult<Json<serde_json::Value>> {
+async fn relay_deploy(
+    State(state): State<AppState>,
+    Json(body): Json<DeployBody>,
+) -> ApiResult<Json<serde_json::Value>> {
     let result: relay::DeployResult = match body.kind.as_deref().unwrap_or(RELAY_KIND_VERCEL) {
         RELAY_KIND_CLOUDFLARE => {
             // CF-путь сам пишет свой слот и делает его активным (relay_cf.rs).
-            relay_cf::deploy_relay_cf(&state, &body.vercel_token, body.account_id.as_deref(), body.script.as_deref())
-                .await
-                .map_err(|e| bad_request(e))?
+            relay_cf::deploy_relay_cf(
+                &state,
+                &body.vercel_token,
+                body.account_id.as_deref(),
+                body.script.as_deref(),
+            )
+            .await
+            .map_err(|e| bad_request(e))?
         }
         // Оба пути сами записывают свой слот и делают его активным, admin-слой
         // только пробрасывает результат: CF — deploy_relay_cf, Vercel —
@@ -1694,12 +1805,18 @@ async fn relay_deploy(State(state): State<AppState>, Json(body): Json<DeployBody
             .map_err(|e| bad_request(e))?,
     };
     notify_host(&state, "relay-deployed");
-    Ok(Json(serde_json::to_value(result).map_err(|e| internal(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(result).map_err(|e| internal(e.to_string()))?,
+    ))
 }
 
 async fn relay_test(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    let probe = relay::probe_relay(&state).await.map_err(|e| bad_request(e))?;
-    Ok(Json(serde_json::to_value(probe).map_err(|e| internal(e.to_string()))?))
+    let probe = relay::probe_relay(&state)
+        .await
+        .map_err(|e| bad_request(e))?;
+    Ok(Json(
+        serde_json::to_value(probe).map_err(|e| internal(e.to_string()))?,
+    ))
 }
 
 // ────────────────────────────── Слоты релея ──────────────────────────────
@@ -1816,7 +1933,7 @@ async fn relay_slot_delete(
         .map_err(|e| internal(e))?;
     if !unbound.is_empty() {
         // `id` moved в замыкание — имя берём из `body` (не перемещён).
-        state.events().info(format!(
+        state.events().host_info(format!(
             "слот «{}» удалён: отвязаны провайдеры {} — теперь идут напрямую",
             body.id,
             unbound.join(", ")
@@ -1890,9 +2007,9 @@ async fn relay_slot_create(
             Ok(())
         })
         .map_err(|e| internal(e))?;
-    state
-        .events()
-        .info(format!("добавлен прокси-релей «{id}»: {kind}://{host}:{port}"));
+    state.events().host_info(format!(
+        "добавлен прокси-релей «{id}»: {kind}://{host}:{port}"
+    ));
     notify_host(&state, "relay-slot-created");
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -1938,7 +2055,11 @@ async fn relay_slot_test_proxy(
         .send()
         .await
         .map_err(|e| {
-            let msg = format!("прокси {}: {}", spec.describe(), crate::neterr::describe(&e));
+            let msg = format!(
+                "прокси {}: {}",
+                spec.describe(),
+                crate::neterr::describe(&e)
+            );
             log::warn!("cloud-routers: проверка прокси: {msg}");
             bad_request(msg)
         })?;
@@ -1953,9 +2074,11 @@ async fn relay_slot_test_proxy(
         )));
     }
     let latency_ms = started.elapsed().as_millis() as u64;
-    state
-        .events()
-        .info(format!("прокси «{}»: проверка прошла, IP выхода {}", slot.id, ip.trim()));
+    state.events().host_info(format!(
+        "прокси «{}»: проверка прошла, IP выхода {}",
+        slot.id,
+        ip.trim()
+    ));
     Ok(Json(serde_json::json!({
         "ok": true,
         "ip": ip.trim(),
@@ -1984,7 +2107,9 @@ async fn relay_slot_test_worker(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad_request("URL релея не задан — проверять нечего"))?;
     let base = cloud_routers_core::config::relay_base_url(base_raw).ok_or_else(|| {
-        bad_request(format!("URL релея «{base_raw}» не начинается с http:// или https://"))
+        bad_request(format!(
+            "URL релея «{base_raw}» не начинается с http:// или https://"
+        ))
     })?;
     let secret = slot
         .relay_secret
@@ -2000,7 +2125,10 @@ async fn relay_slot_test_worker(
             .http()
             .get(&url)
             .header(crate::upstream::HDR_RELAY_TOKEN, token)
-            .header(crate::upstream::HDR_TARGET_URL, crate::relay::PROBE_TARGET_URL)
+            .header(
+                crate::upstream::HDR_TARGET_URL,
+                crate::relay::PROBE_TARGET_URL,
+            )
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
@@ -2064,9 +2192,10 @@ async fn relay_slot_test_worker(
     } else {
         "Воркер жив и доступен (ожидаемый 401 без секрета); сквозная проверка невозможна — секрет слота не задан"
     };
-    state
-        .events()
-        .info(format!("релей «{}»: доступен (HTTP {}), сквозная проба без секрета", slot.id, status));
+    state.events().host_info(format!(
+        "релей «{}»: доступен (HTTP {}), сквозная проба без секрета",
+        slot.id, status
+    ));
     Ok(Json(serde_json::json!({
         "ok": true,
         "ip": serde_json::Value::Null,
@@ -2077,7 +2206,10 @@ async fn relay_slot_test_worker(
 }
 
 /// Единый текст ошибки «соединение не установилось» для обеих проб слота.
-fn relay_slot_unreachable(slot: &cloud_routers_core::config::RelaySlot, e: &reqwest::Error) -> Response {
+fn relay_slot_unreachable(
+    slot: &cloud_routers_core::config::RelaySlot,
+    e: &reqwest::Error,
+) -> Response {
     let msg = format!(
         "Релей недоступен: {} (соединение не установилось — вероятные причины: домен заблокирован провайдером/РКН, деплой удалён, URL неверен)",
         crate::neterr::describe(e)
@@ -2104,13 +2236,22 @@ struct EventsQuery {
     since: Option<u64>,
     /// Сколько последних событий вернуть (без `since`).
     limit: Option<usize>,
+    /// Фильтр адресата: `host` — только базовая работа шлюза (для зеркала
+    /// в лог приложения). Без параметра отдаётся весь журнал — дашборд.
+    audience: Option<Audience>,
 }
 
-async fn get_events(State(state): State<AppState>, axum::extract::Query(q): axum::extract::Query<EventsQuery>) -> Response {
+async fn get_events(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<EventsQuery>,
+) -> Response {
     let (events, last_seq) = match q.since {
-        Some(since) => (state.events().since(since), state.events().last_seq()),
+        Some(since) => (
+            state.events().since_for(since, q.audience),
+            state.events().last_seq(),
+        ),
         None => {
-            let ev = state.events().tail(q.limit.unwrap_or(200));
+            let ev = state.events().tail_for(q.limit.unwrap_or(200), q.audience);
             let last = state.events().last_seq();
             (ev, last)
         }
@@ -2227,7 +2368,7 @@ async fn report_ui_error(State(state): State<AppState>, body: axum::body::Bytes)
     // начинается с самого текста ошибки, поэтому честная обрезка — с головы;
     // хвост-фреймы стека в журнал не доживают — это усечение, а не ложь:
     // смысл события сохранён.
-    state.events().push(
+    state.events().host_push(
         "warn",
         format!("ui: {}: {}", where_text, head_chars(message, 300)),
     );
@@ -2250,7 +2391,13 @@ fn head_chars(s: &str, max: usize) -> &str {
 /// «модели не появились» при уже применённом изменении.
 pub(crate) fn notify_host(state: &AppState, kind: &str) {
     let combos = cloud_routers_core::models::list_all_combos(&state.config()).len();
-    state.events().push("info", format!("конфигурация изменена ({}) — комбо доступно: {}", kind, combos));
+    state.events().host_push(
+        "info",
+        format!(
+            "конфигурация изменена ({}) — комбо доступно: {}",
+            kind, combos
+        ),
+    );
 }
 
 // ────────────────────────────── Перезапуск ──────────────────────────────
@@ -2265,11 +2412,13 @@ pub(crate) fn notify_host(state: &AppState, kind: &str) {
 /// хост/`/api/shutdown` после дренажа.
 async fn drain_start(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let inflight = state.start_drain();
-    state.events().warn(format!(
+    state.events().host_warn(format!(
         "запрошен graceful-drain: новые запросы на паузе, активных сейчас {}",
         inflight
     ));
-    Ok(Json(serde_json::json!({ "status": "draining", "inflight": inflight })))
+    Ok(Json(
+        serde_json::json!({ "status": "draining", "inflight": inflight }),
+    ))
 }
 
 /// Состояние drain: сколько запросов ещё активно.
@@ -2284,7 +2433,9 @@ async fn drain_status(State(state): State<AppState>) -> Json<serde_json::Value> 
 /// без перезапуска. Идемпотентно.
 async fn drain_cancel(State(state): State<AppState>) -> Json<serde_json::Value> {
     state.cancel_drain();
-    state.events().warn("graceful-drain отменён: шлюз снова принимает запросы");
+    state
+        .events()
+        .warn("graceful-drain отменён: шлюз снова принимает запросы");
     Json(serde_json::json!({ "status": "ok", "draining": false }))
 }
 
@@ -2301,7 +2452,7 @@ async fn drain_cancel(State(state): State<AppState>) -> Json<serde_json::Value> 
 /// процесс — на Android это убило бы всё приложение. Режим проверяется ДО
 /// любой платформенной работы: отказ конструктивный, а не «не вызовут».
 async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    state.events().warn("запрошен перезапуск шлюза");
+    state.events().host_warn("запрошен перезапуск шлюза");
     if !state.mode().may_exit_process() {
         return Err(conflict(
             "Шлюз работает внутри приложения: перезапуск процесса недоступен. \
@@ -2318,7 +2469,10 @@ async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
             // обрыв соединения вместо подтверждения.
             crate::respawn::wait_and_exit(&data_dir, config.port, config.port);
         }
-        Err(e) => Err(internal(format!("Не удалось запустить новый экземпляр: {}", e))),
+        Err(e) => Err(internal(format!(
+            "Не удалось запустить новый экземпляр: {}",
+            e
+        ))),
     }
 }
 
@@ -2338,7 +2492,7 @@ async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
 /// В embedded-режиме `exit` запрещён: жизнью задачи владеет хост, поэтому
 /// обработчик отвечает отказом, а не гасит приложение.
 async fn shutdown(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    state.events().warn("запрошена остановка шлюза по HTTP");
+    state.events().host_warn("запрошена остановка шлюза по HTTP");
     if !state.mode().may_exit_process() {
         return Err(conflict(
             "Шлюз работает внутри приложения: остановкой владеет приложение, а не сам шлюз.",
@@ -2418,7 +2572,9 @@ async fn check_provider_keys(
     let summary = key_check::check_provider_keys(&state, &provider, requested.as_deref())
         .await
         .map_err(bad_request)?;
-    Ok(Json(serde_json::to_value(&summary).expect("сводка проверки сериализуется")))
+    Ok(Json(
+        serde_json::to_value(&summary).expect("сводка проверки сериализуется"),
+    ))
 }
 
 /// Тело проверки доступности моделей: id, отмеченные пользователем.
@@ -2428,8 +2584,8 @@ struct CheckModelsBody {
     models: Vec<String>,
 }
 
-/// «Проверить выбранные модели» (P3.2): минимальный настоящий chat-запрос на
-/// каждую модель, последовательно, с вердиктом и латентностью.
+/// «Проверить выбранные модели» (P3.2): вердикт по каждой модели — из
+/// health-каталога провайдера, если он есть, иначе живой стриминговой пробой.
 ///
 /// Это диагностика, а не боевой путь: ротация ключей, кулдауны и метрики не
 /// затрагиваются, используется первый активный ключ. Тело обязательно: пустой
@@ -2600,11 +2756,20 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()
         .route("/api/status", axum::routing::get(status))
         .route("/api/health", axum::routing::get(health_check))
-        .route("/api/config", axum::routing::get(get_config).put(put_config))
+        .route(
+            "/api/config",
+            axum::routing::get(get_config).put(put_config),
+        )
         .route("/api/config/reload", axum::routing::post(reload_config))
         .route("/api/providers", axum::routing::post(add_provider))
-        .route("/api/providers/:id", axum::routing::patch(patch_provider).delete(delete_provider))
-        .route("/api/providers/:id/move", axum::routing::post(move_provider))
+        .route(
+            "/api/providers/:id",
+            axum::routing::patch(patch_provider).delete(delete_provider),
+        )
+        .route(
+            "/api/providers/:id/move",
+            axum::routing::post(move_provider),
+        )
         .route("/api/providers/:id/keys", axum::routing::post(add_keys))
         .route(
             "/api/providers/:id/keys/:key_id",
@@ -2618,8 +2783,14 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
             "/api/providers/:id/keys/check",
             axum::routing::post(check_provider_keys),
         )
-        .route("/api/providers/:id/models/refresh", axum::routing::post(refresh_models))
-        .route("/api/providers/:id/models/check", axum::routing::post(check_provider_models))
+        .route(
+            "/api/providers/:id/models/refresh",
+            axum::routing::post(refresh_models),
+        )
+        .route(
+            "/api/providers/:id/models/check",
+            axum::routing::post(check_provider_models),
+        )
         .route(
             "/api/providers/:id/models/check-all",
             axum::routing::post(check_all_provider_models),
@@ -2628,11 +2799,23 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
             "/api/providers/:id/models/stability",
             axum::routing::post(stability_provider_model),
         )
-        .route("/api/providers/:id/test", axum::routing::post(test_provider))
-        .route("/api/providers/:id/oauth/start", axum::routing::post(oauth_start))
-        .route("/api/providers/:id/oauth/poll", axum::routing::post(oauth_poll))
+        .route(
+            "/api/providers/:id/test",
+            axum::routing::post(test_provider),
+        )
+        .route(
+            "/api/providers/:id/oauth/start",
+            axum::routing::post(oauth_start),
+        )
+        .route(
+            "/api/providers/:id/oauth/poll",
+            axum::routing::post(oauth_poll),
+        )
         .route("/api/providers/:id/oauth", axum::routing::get(oauth_status))
-        .route("/api/providers/:id/oauth/disconnect", axum::routing::post(oauth_disconnect))
+        .route(
+            "/api/providers/:id/oauth/disconnect",
+            axum::routing::post(oauth_disconnect),
+        )
         .route("/api/presets", axum::routing::get(get_presets))
         .route("/api/presets/sync", axum::routing::post(sync_presets))
         .route("/api/relay/worker", axum::routing::get(relay_worker))
@@ -2640,10 +2823,22 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         .route("/api/relay/deploy", axum::routing::post(relay_deploy))
         .route("/api/relay/test", axum::routing::post(relay_test))
         .route("/api/relay/slots", axum::routing::get(relay_slots_list))
-        .route("/api/relay/slots/create", axum::routing::post(relay_slot_create))
-        .route("/api/relay/slots/test", axum::routing::post(relay_slot_test))
-        .route("/api/relay/slots/activate", axum::routing::post(relay_slot_activate))
-        .route("/api/relay/slots/delete", axum::routing::post(relay_slot_delete))
+        .route(
+            "/api/relay/slots/create",
+            axum::routing::post(relay_slot_create),
+        )
+        .route(
+            "/api/relay/slots/test",
+            axum::routing::post(relay_slot_test),
+        )
+        .route(
+            "/api/relay/slots/activate",
+            axum::routing::post(relay_slot_activate),
+        )
+        .route(
+            "/api/relay/slots/delete",
+            axum::routing::post(relay_slot_delete),
+        )
         .route("/api/events", axum::routing::get(get_events))
         .route("/api/metrics", axum::routing::get(get_metrics))
         .route("/api/ui-error", axum::routing::post(report_ui_error))
@@ -2685,7 +2880,11 @@ pub(crate) async fn log_admin_errors(
         Ok(b) => b,
         Err(_) => axum::body::Bytes::new(),
     };
-    let reason: String = String::from_utf8_lossy(&bytes).trim().chars().take(300).collect();
+    let reason: String = String::from_utf8_lossy(&bytes)
+        .trim()
+        .chars()
+        .take(300)
+        .collect();
     state
         .events()
         .error(format!("{} {} → {}: {}", method, path, status, reason));
@@ -2802,7 +3001,12 @@ mod tests {
             id: "mock".into(),
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "sk-existing".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "sk-existing".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -2836,9 +3040,21 @@ mod tests {
         assert_eq!(keys.len(), 5, "существующий + 4 добавленных");
         let by_secret = |s: &str| keys.iter().find(|k| k.key == s).expect("key");
         assert_eq!(by_secret("AQ.Ab8-1").name.as_deref(), Some("mihael2"));
-        assert_eq!(by_secret("AQ.Ab8-2").name.as_deref(), Some("maredon3"), "имя обрезается");
-        assert_eq!(by_secret("AQ.Ab8-3").name, None, "плоская строка — без имени");
-        assert_eq!(by_secret("AQ.Ab8-4").name, None, "пустое имя схлопывается в None");
+        assert_eq!(
+            by_secret("AQ.Ab8-2").name.as_deref(),
+            Some("maredon3"),
+            "имя обрезается"
+        );
+        assert_eq!(
+            by_secret("AQ.Ab8-3").name,
+            None,
+            "плоская строка — без имени"
+        );
+        assert_eq!(
+            by_secret("AQ.Ab8-4").name,
+            None,
+            "пустое имя схлопывается в None"
+        );
         // Нумерация продолжается от существующих ключей.
         assert_eq!(by_secret("AQ.Ab8-1").id, "k2");
         assert_eq!(by_secret("AQ.Ab8-4").id, "k5");
@@ -2850,12 +3066,18 @@ mod tests {
                     .method(axum::http::Method::POST)
                     .uri("/api/providers/mock/keys")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"keys":[{"name":"again","secret":"AQ.Ab8-1"}]}"#))
+                    .body(Body::from(
+                        r#"{"keys":[{"name":"again","secret":"AQ.Ab8-1"}]}"#,
+                    ))
                     .expect("req"),
             )
             .await
             .expect("response");
-        assert_eq!(dup.status(), StatusCode::BAD_REQUEST, "все переданные уже добавлены");
+        assert_eq!(
+            dup.status(),
+            StatusCode::BAD_REQUEST,
+            "все переданные уже добавлены"
+        );
         let saved2 = cloud_routers_core::load_config(&dir);
         assert_eq!(saved2.providers[0].keys.len(), 5, "дубликат не добавлен");
         assert_eq!(
@@ -2902,27 +3124,34 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
         let resp = {
             let app = crate::server::build(state);
-            app.oneshot(Request::builder().uri("/api/config").body(Body::empty()).expect("req"))
-                .await
-                .expect("response")
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("response")
         };
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(
-            v["providers"][0]["keys"][0]["name"],
-            "mihael2",
+            v["providers"][0]["keys"][0]["name"], "mihael2",
             "имя ключа обязано дойти до дашборда: {v}"
         );
-        assert!(v["providers"][0]["keys"][0]["masked"].is_string(), "маска обязана быть");
+        assert!(
+            v["providers"][0]["keys"][0]["masked"].is_string(),
+            "маска обязана быть"
+        );
         assert_eq!(
-            v["providers"][0]["relay_id"],
-            "vercel",
+            v["providers"][0]["relay_id"], "vercel",
             "привязка релея доходит до дашборда (селект в карточке рисует её)"
         );
         assert_eq!(
-            v["providers"][0]["key_check"],
-            "gemini",
+            v["providers"][0]["key_check"], "gemini",
             "род проверки доходит до дашборда (кнопка не дублирует эвристику по host'у)"
         );
         let text = serde_json::to_string(&v).expect("text");
@@ -2947,7 +3176,10 @@ mod tests {
         // Дашборд проверяет `p.auth.kind === 'o_auth'`: строка обязана совпадать.
         assert_eq!(v["kind"], "o_auth", "{v}");
         let dto = ProviderAuthDto::ApiKeys;
-        assert_eq!(serde_json::to_value(&dto).expect("json")["kind"], "api_keys");
+        assert_eq!(
+            serde_json::to_value(&dto).expect("json")["kind"],
+            "api_keys"
+        );
     }
 
     #[tokio::test]
@@ -2965,7 +3197,10 @@ mod tests {
                 is_active: true,
                 name: None,
             }],
-            models: vec![cloud_routers_core::DiscoveredModel { id: "m1".into(), ..Default::default() }],
+            models: vec![cloud_routers_core::DiscoveredModel {
+                id: "m1".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -2973,7 +3208,9 @@ mod tests {
 
         let r = get_config(State(state)).await;
         assert_eq!(r.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let text = String::from_utf8_lossy(&bytes);
         let secret = "gsk_supersecretvalue123";
         assert!(!text.contains(secret), "секрет утек в /api/config:\n{text}");
@@ -2983,7 +3220,10 @@ mod tests {
             text.contains(&format!("{}********{}", &secret[..6], secret.len())),
             "ожидалась маска с префиксом и длиной:\n{text}"
         );
-        assert!(text.contains("config_path"), "путь к конфигу должен быть виден");
+        assert!(
+            text.contains("config_path"),
+            "путь к конфигу должен быть виден"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2994,7 +3234,10 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
         let r = put_config(
             State(state),
-            Json(ConfigPatch { host: Some("0.0.0.0".into()), ..Default::default() }),
+            Json(ConfigPatch {
+                host: Some("0.0.0.0".into()),
+                ..Default::default()
+            }),
         )
         .await;
         assert!(r.is_err(), "0.0.0.0 должен быть отвергнут");
@@ -3005,7 +3248,14 @@ mod tests {
     async fn put_config_rejects_zero_port() {
         let dir = tmp("port0");
         let state = AppState::new(&dir).expect("state");
-        let r = put_config(State(state), Json(ConfigPatch { port: Some(0), ..Default::default() })).await;
+        let r = put_config(
+            State(state),
+            Json(ConfigPatch {
+                port: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
         assert!(r.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3060,16 +3310,22 @@ mod tests {
             ]),
             ..Default::default()
         });
-        let _ = put_config(State(state.clone()), patch).await.expect("принять список");
+        let _ = put_config(State(state.clone()), patch)
+            .await
+            .expect("принять список");
         assert_eq!(
             cloud_routers_core::load_config(&dir).presets_sources,
             vec!["https://example.com/a.json".to_string()],
             "пробелы обрезаются, дубликаты схлопываются"
         );
 
-        let patch =
-            Json(ConfigPatch { presets_sources: Some(vec![]), ..Default::default() });
-        let _ = put_config(State(state.clone()), patch).await.expect("сброс к дефолтам");
+        let patch = Json(ConfigPatch {
+            presets_sources: Some(vec![]),
+            ..Default::default()
+        });
+        let _ = put_config(State(state.clone()), patch)
+            .await
+            .expect("сброс к дефолтам");
         let cfg = cloud_routers_core::load_config(&dir);
         assert!(cfg.presets_sources.is_empty());
         assert_eq!(
@@ -3091,19 +3347,27 @@ mod tests {
 
         let _ = put_config(
             State(state.clone()),
-            Json(ConfigPatch { vercel_relay_token: Some("  my-secret  ".into()), ..Default::default() }),
+            Json(ConfigPatch {
+                vercel_relay_token: Some("  my-secret  ".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("принять секрет");
         assert_eq!(
-            cloud_routers_core::load_config(&dir).relay_token().as_deref(),
+            cloud_routers_core::load_config(&dir)
+                .relay_token()
+                .as_deref(),
             Some("my-secret"),
             "секрет должен сохраниться без краёв пробелов"
         );
 
         let _ = put_config(
             State(state.clone()),
-            Json(ConfigPatch { vercel_relay_token: Some("   ".into()), ..Default::default() }),
+            Json(ConfigPatch {
+                vercel_relay_token: Some("   ".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("сброс секрета");
@@ -3128,10 +3392,18 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
 
         let r = get_config(State(state)).await;
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let text = String::from_utf8_lossy(&bytes);
-        assert!(!text.contains("super_secret_relay_token_value"), "секрет релея утек в /api/config:\n{text}");
-        assert!(text.contains("\"vercel_relay_token_set\":true"), "пользователь должен видеть, что секрет задан");
+        assert!(
+            !text.contains("super_secret_relay_token_value"),
+            "секрет релея утек в /api/config:\n{text}"
+        );
+        assert!(
+            text.contains("\"vercel_relay_token_set\":true"),
+            "пользователь должен видеть, что секрет задан"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3145,12 +3417,16 @@ mod tests {
         assert!(state.config().relay_token().is_none());
 
         let r = relay_token(State(state)).await.expect("секрет выдаётся");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         let token = v["token"].as_str().expect("token");
         assert_eq!(token.len(), 64, "ожидался 64 hex-символа: {}", token);
         assert_eq!(
-            cloud_routers_core::load_config(&dir).relay_token().as_deref(),
+            cloud_routers_core::load_config(&dir)
+                .relay_token()
+                .as_deref(),
             Some(token),
             "выданный секрет обязан сохраниться, а не жить только в ответе"
         );
@@ -3186,11 +3462,15 @@ mod tests {
 
         let r = relay_slot_activate(
             State(state.clone()),
-            Json(RelaySlotIdBody { id: "cloudflare".into() }),
+            Json(RelaySlotIdBody {
+                id: "cloudflare".into(),
+            }),
         )
         .await
         .expect("activate ok");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["active"], "cloudflare");
 
@@ -3200,7 +3480,9 @@ mod tests {
             "после активации доставка идёт через активированный слот"
         );
         assert_eq!(
-            cloud_routers_core::load_config(&dir).active_relay.as_deref(),
+            cloud_routers_core::load_config(&dir)
+                .active_relay
+                .as_deref(),
             Some("cloudflare"),
             "активация обязана пережить перезапуск шлюза"
         );
@@ -3220,7 +3502,10 @@ mod tests {
         .await
         .expect_err("must be 404");
         assert_eq!(r.into_response().status(), StatusCode::NOT_FOUND);
-        assert!(state.config().active_relay.is_none(), "неудачная активация не должна менять конфиг");
+        assert!(
+            state.config().active_relay.is_none(),
+            "неудачная активация не должна менять конфиг"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3245,14 +3530,19 @@ mod tests {
 
         let _ = relay_slot_delete(
             State(state.clone()),
-            Json(RelaySlotIdBody { id: "cloudflare".into() }),
+            Json(RelaySlotIdBody {
+                id: "cloudflare".into(),
+            }),
         )
         .await
         .expect("delete ok");
 
         let cfg = state.config();
         assert!(cfg.relays.is_empty(), "слот должен быть удалён");
-        assert!(cfg.active_relay.is_none(), "активный указатель обязан был сняться");
+        assert!(
+            cfg.active_relay.is_none(),
+            "активный указатель обязан был сняться"
+        );
         assert_eq!(
             cfg.relay_url(),
             None,
@@ -3297,7 +3587,9 @@ mod tests {
 
         let _ = relay_slot_delete(
             State(state.clone()),
-            Json(RelaySlotIdBody { id: "vercel".into() }),
+            Json(RelaySlotIdBody {
+                id: "vercel".into(),
+            }),
         )
         .await
         .expect("delete ok");
@@ -3311,7 +3603,9 @@ mod tests {
 
         let events = state.events().since(0);
         assert!(
-            events.iter().any(|e| e.message.contains("groq") && e.message.contains("напрямую")),
+            events
+                .iter()
+                .any(|e| e.message.contains("groq") && e.message.contains("напрямую")),
             "журнал обязан назвать отвязанных провайдеров: {:?}",
             events.iter().map(|e| e.message.clone()).collect::<Vec<_>>()
         );
@@ -3336,7 +3630,12 @@ mod tests {
             id: "mock".into(),
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "sk-1".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "sk-1".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -3356,9 +3655,15 @@ mod tests {
             )
             .await
             .expect("response");
-        assert_eq!(r.status(), StatusCode::OK, "валидный слот обязан примениться");
         assert_eq!(
-            cloud_routers_core::load_config(&dir).providers[0].relay_id.as_deref(),
+            r.status(),
+            StatusCode::OK,
+            "валидный слот обязан примениться"
+        );
+        assert_eq!(
+            cloud_routers_core::load_config(&dir).providers[0]
+                .relay_id
+                .as_deref(),
             Some("vercel")
         );
 
@@ -3377,12 +3682,23 @@ mod tests {
             )
             .await
             .expect("response");
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "dangling-привязка обязана отклоняться");
-        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("body");
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        assert!(text.contains("ghost"), "ошибка обязана назвать слот: {text}");
         assert_eq!(
-            cloud_routers_core::load_config(&dir).providers[0].relay_id.as_deref(),
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "dangling-привязка обязана отклоняться"
+        );
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(
+            text.contains("ghost"),
+            "ошибка обязана назвать слот: {text}"
+        );
+        assert_eq!(
+            cloud_routers_core::load_config(&dir).providers[0]
+                .relay_id
+                .as_deref(),
             Some("vercel"),
             "отклонённый PATCH не должен менять прежнюю привязку"
         );
@@ -3440,9 +3756,15 @@ mod tests {
         )
         .await
         .expect("add");
-        let _ = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let _ = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         assert_eq!(
-            state.config().provider("groq").and_then(|p| p.relay_id.clone()).as_deref(),
+            state
+                .config()
+                .provider("groq")
+                .and_then(|p| p.relay_id.clone())
+                .as_deref(),
             Some("vercel"),
             "новый провайдер наследует релей по умолчанию"
         );
@@ -3459,9 +3781,14 @@ mod tests {
         )
         .await
         .expect("add");
-        let _ = axum::body::to_bytes(r2.into_response().into_body(), usize::MAX).await.expect("body");
+        let _ = axum::body::to_bytes(r2.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         assert_eq!(
-            state2.config().provider("groq").and_then(|p| p.relay_id.clone()),
+            state2
+                .config()
+                .provider("groq")
+                .and_then(|p| p.relay_id.clone()),
             None,
             "без релея по умолчанию новый провайдер идёт напрямую"
         );
@@ -3483,11 +3810,16 @@ mod tests {
         )
         .await
         .expect("add");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["id"], "groq");
         assert_eq!(v["base_url"], "https://api.groq.com/openai/v1");
-        assert_eq!(v["models_count"], 0, "модели появляются только после реального опроса");
+        assert_eq!(
+            v["models_count"], 0,
+            "модели появляются только после реального опроса"
+        );
         assert_eq!(v["keys"].as_array().expect("keys").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3500,11 +3832,16 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
         let r = add_provider(
             State(state),
-            Json(NewProvider { preset_id: Some("groq".into()), ..Default::default() }),
+            Json(NewProvider {
+                preset_id: Some("groq".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("add");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["models_count"], 0);
         assert_eq!(v["routable"], false);
@@ -3561,7 +3898,10 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
         let r = add_provider(
             State(state),
-            Json(NewProvider { preset_id: Some("no-such-provider".into()), ..Default::default() }),
+            Json(NewProvider {
+                preset_id: Some("no-such-provider".into()),
+                ..Default::default()
+            }),
         )
         .await;
         assert!(r.is_err());
@@ -3577,8 +3917,16 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
-            models: vec![cloud_routers_core::DiscoveredModel { id: "old-model".into(), ..Default::default() }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: vec![cloud_routers_core::DiscoveredModel {
+                id: "old-model".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -3587,13 +3935,21 @@ mod tests {
         let r = patch_provider(
             State(state),
             Path("groq".to_string()),
-            Json(ProviderPatch { base_url: Some("https://other.dev/v1".into()), ..Default::default() }),
+            Json(ProviderPatch {
+                base_url: Some("https://other.dev/v1".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("patch");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(v["models_count"], 0, "смена апстрима обесценивает список моделей");
+        assert_eq!(
+            v["models_count"], 0,
+            "смена апстрима обесценивает список моделей"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3608,7 +3964,12 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-secret".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-secret".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -3617,15 +3978,23 @@ mod tests {
         let r = patch_provider(
             State(state),
             Path("groq".to_string()),
-            Json(ProviderPatch { name: Some("Groq (мой)".into()), ..Default::default() }),
+            Json(ProviderPatch {
+                name: Some("Groq (мой)".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("patch");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["name"], "Groq (мой)");
         assert_eq!(v["keys"].as_array().expect("keys").len(), 1);
-        assert_eq!(core_store::load(&dir).providers[0].keys[0].key, "gsk-secret");
+        assert_eq!(
+            core_store::load(&dir).providers[0].keys[0].key,
+            "gsk-secret"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3640,10 +4009,21 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
             models: vec![
-                cloud_routers_core::DiscoveredModel { id: "m1".into(), ..Default::default() },
-                cloud_routers_core::DiscoveredModel { id: "m2".into(), ..Default::default() },
+                cloud_routers_core::DiscoveredModel {
+                    id: "m1".into(),
+                    ..Default::default()
+                },
+                cloud_routers_core::DiscoveredModel {
+                    id: "m2".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         });
@@ -3660,27 +4040,41 @@ mod tests {
         )
         .await
         .expect("patch");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(
             v["visible_models"],
             serde_json::json!(["m1"]),
             "trim, пустые отброшены, дубликаты схлопнуты"
         );
-        assert_eq!(core_store::load(&dir).providers[0].visible_models, vec!["m1".to_string()]);
+        assert_eq!(
+            core_store::load(&dir).providers[0].visible_models,
+            vec!["m1".to_string()]
+        );
 
         // PATCH без поля visible_models — «не трогать»: выбор сохраняется.
         let state2 = AppState::new(&dir).expect("state2");
         let r2 = patch_provider(
             State(state2),
             Path("groq".to_string()),
-            Json(ProviderPatch { name: Some("Groq (мой)".into()), ..Default::default() }),
+            Json(ProviderPatch {
+                name: Some("Groq (мой)".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("patch2");
-        let bytes2 = axum::body::to_bytes(r2.into_response().into_body(), usize::MAX).await.expect("body2");
+        let bytes2 = axum::body::to_bytes(r2.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body2");
         let v2: serde_json::Value = serde_json::from_slice(&bytes2).expect("json2");
-        assert_eq!(v2["visible_models"], serde_json::json!(["m1"]), "без поля список не меняется");
+        assert_eq!(
+            v2["visible_models"],
+            serde_json::json!(["m1"]),
+            "без поля список не меняется"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3695,8 +4089,16 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-1".into(), is_active: true, name: None }],
-            models: vec![cloud_routers_core::DiscoveredModel { id: "old-model".into(), ..Default::default() }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            models: vec![cloud_routers_core::DiscoveredModel {
+                id: "old-model".into(),
+                ..Default::default()
+            }],
             visible_models: vec!["old-model".into()],
             ..Default::default()
         });
@@ -3706,14 +4108,25 @@ mod tests {
         let r = patch_provider(
             State(state),
             Path("groq".to_string()),
-            Json(ProviderPatch { base_url: Some("https://other.dev/v1".into()), ..Default::default() }),
+            Json(ProviderPatch {
+                base_url: Some("https://other.dev/v1".into()),
+                ..Default::default()
+            }),
         )
         .await
         .expect("patch");
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(v["visible_models"].as_array().expect("visible").len(), 0, "смена апстрима стирает выбор");
-        assert!(core_store::load(&dir).providers[0].visible_models.is_empty());
+        assert_eq!(
+            v["visible_models"].as_array().expect("visible").len(),
+            0,
+            "смена апстрима стирает выбор"
+        );
+        assert!(core_store::load(&dir).providers[0]
+            .visible_models
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3744,7 +4157,12 @@ mod tests {
             id: "groq".into(),
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "gsk-same".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "gsk-same".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -3753,10 +4171,15 @@ mod tests {
         let r = add_keys(
             State(state),
             Path("groq".into()),
-            Json(NewKeys { keys: vec![KeySpec::Plain("gsk-same".into())] }),
+            Json(NewKeys {
+                keys: vec![KeySpec::Plain("gsk-same".into())],
+            }),
         )
         .await;
-        assert!(r.is_err(), "дубль секрета должен отвергаться, а не плодить запись");
+        assert!(
+            r.is_err(),
+            "дубль секрета должен отвергаться, а не плодить запись"
+        );
         assert_eq!(core_store::load(&dir).providers[0].keys.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3791,10 +4214,14 @@ mod tests {
 
         let r = sync_presets(State(state)).await;
         let err_resp = r.expect_err("sync обязан упасть").into_response();
-        let bytes =
-            axum::body::to_bytes(err_resp.into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(err_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
         let err_text = String::from_utf8_lossy(&bytes);
-        assert!(err_text.contains("127.0.0.1:1"), "ошибка обязана назвать виновный URL: {err_text}");
+        assert!(
+            err_text.contains("127.0.0.1:1"),
+            "ошибка обязана назвать виновный URL: {err_text}"
+        );
         assert!(
             err_text.contains("нет соединения") || err_text.contains("таймаут"),
             "ошибка обязана назвать вид отказа, а не «builder error»: {err_text}"
@@ -3811,7 +4238,9 @@ mod tests {
         // давала «.../api/gatewayhttps://models.dev/api.json» (нет соединения).
         assert_eq!(source_path_tail("https://models.dev/api.json"), "/api.json");
         assert_eq!(
-            source_path_tail("https://raw.githubusercontent.com/BerriAI/litellm/main/prices.json?v=2"),
+            source_path_tail(
+                "https://raw.githubusercontent.com/BerriAI/litellm/main/prices.json?v=2"
+            ),
             "/BerriAI/litellm/main/prices.json?v=2"
         );
         assert_eq!(source_path_tail("http://127.0.0.1:8808/x.json"), "/x.json");
@@ -3840,8 +4269,9 @@ mod tests {
 
         let r = sync_presets(State(state)).await;
         let err_resp = r.expect_err("sync обязан упасть").into_response();
-        let bytes =
-            axum::body::to_bytes(err_resp.into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(err_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
         let err_text = String::from_utf8_lossy(&bytes);
         assert!(
             err_text.contains("my-relay.vercel.app") && err_text.contains("http:// или https://"),
@@ -3867,9 +4297,13 @@ mod tests {
         // упасть с «неизвестный формат тела».
         let (relay_base, source_base) = {
             let html_router = axum::Router::new().fallback(fake_relay_fallback);
-            let rl = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+            let rl = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind relay");
             let relay_port = rl.local_addr().expect("relay addr").port();
-            tokio::spawn(async move { let _ = axum::serve(rl, html_router).await; });
+            tokio::spawn(async move {
+                let _ = axum::serve(rl, html_router).await;
+            });
 
             let src_router = axum::Router::new().route(
                 "/api.json",
@@ -3877,11 +4311,18 @@ mod tests {
                     r#"{"groq":{"name":"Groq","api":"https://api.groq.example/openai/v1","models":{"llama-3":{}}}}"#
                 }),
             );
-            let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind source");
+            let sl = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind source");
             let src_port = sl.local_addr().expect("source addr").port();
-            tokio::spawn(async move { let _ = axum::serve(sl, src_router).await; });
+            tokio::spawn(async move {
+                let _ = axum::serve(sl, src_router).await;
+            });
 
-            (format!("http://127.0.0.1:{relay_port}"), format!("http://127.0.0.1:{src_port}"))
+            (
+                format!("http://127.0.0.1:{relay_port}"),
+                format!("http://127.0.0.1:{src_port}"),
+            )
         };
 
         let dir = tmp("relayfb");
@@ -3897,7 +4338,9 @@ mod tests {
         .expect("write");
         let state = AppState::new(&dir).expect("state");
 
-        let r = sync_presets(State(state)).await.expect("sync обязан выжить через фоллбэк");
+        let r = sync_presets(State(state))
+            .await
+            .expect("sync обязан выжить через фоллбэк");
         assert_eq!(r.attempts.len(), 1, "одна попытка — один источник");
         let a = &r.attempts[0];
         assert!(a.ok, "попытка обязана быть успешной (фоллбэк): {:?}", a);
@@ -3918,7 +4361,11 @@ mod tests {
         assert!(
             catalog.providers.iter().any(|p| p.id == "groq"),
             "groq из мок-источника обязан попасть в каталог: {:?}",
-            catalog.providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>()
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3935,7 +4382,9 @@ mod tests {
         .expect("write");
         let state = AppState::new(&dir).expect("state");
         let r = health_check(State(state)).await;
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["status"], "degraded");
         assert!(!v["problems"].as_array().expect("problems").is_empty());
@@ -3949,16 +4398,22 @@ mod tests {
         // процесса и НЕ перечитывается из файла. Отдельный AppState видел бы
         // пустой журнал — и это правильное поведение (журнал сессионный).
         let state = AppState::new(&dir).expect("state");
-        state.events().info("первое");
-        let mark = state.events().info("второе");
-        state.events().warn("третье");
+        state.events().host_info("первое");
+        let mark = state.events().host_info("второе");
+        state.events().host_warn("третье");
 
         let r = get_events(
             State(state.clone()),
-            axum::extract::Query(EventsQuery { since: Some(mark), limit: None }),
+            axum::extract::Query(EventsQuery {
+                since: Some(mark),
+                limit: None,
+                audience: None,
+            }),
         )
         .await;
-        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         let msgs: Vec<&str> = v["events"]
             .as_array()
@@ -3967,6 +4422,40 @@ mod tests {
             .map(|e| e["message"].as_str().expect("msg"))
             .collect();
         assert_eq!(msgs, vec!["третье"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_endpoint_can_return_only_host_events() {
+        let dir = tmp("events_host");
+        let state = AppState::new(&dir).expect("state");
+        state.events().info("чужой трафик");
+        state.events().host_info("конфиг перечитан");
+        state.events().warn("чужой ответ");
+        state.events().host_warn("ключ отвергнут");
+
+        let r = get_events(
+            State(state.clone()),
+            axum::extract::Query(EventsQuery {
+                since: Some(0),
+                limit: None,
+                audience: Some(Audience::Host),
+            }),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let msgs: Vec<&str> = v["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|e| e["message"].as_str().expect("msg"))
+            .collect();
+        assert_eq!(msgs, vec!["конфиг перечитан", "ключ отвергнут"]);
+        // last_seq глобальный: курсор хоста не застревает на отфильтрованном трафике.
+        assert_eq!(v["last_seq"], 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4030,7 +4519,11 @@ mod tests {
         let hit = events
             .iter()
             .find(|e| e.level == "warn" && e.message.contains("ui: loadEvents:"));
-        assert!(hit.is_some(), "ui-отчёт обязан быть в журнале: {:?}", events);
+        assert!(
+            hit.is_some(),
+            "ui-отчёт обязан быть в журнале: {:?}",
+            events
+        );
         assert!(
             hit.unwrap().message.contains("Failed to fetch"),
             "текст ошибки обязан попасть в журнал: {}",
@@ -4044,13 +4537,21 @@ mod tests {
         let long = format!("НАЧАЛО-СООБЩЕНИЯ-{}-{}", "м".repeat(100), "х".repeat(400));
         let r = report_ui_error(
             State(state.clone()),
-            axum::body::Bytes::from(format!("{{\"where\":\"refreshModels\",\"message\":\"{long}\"}}")),
+            axum::body::Bytes::from(format!(
+                "{{\"where\":\"refreshModels\",\"message\":\"{long}\"}}"
+            )),
         )
         .await;
         assert_eq!(r.status(), StatusCode::OK);
         let events = state.events().tail(10);
-        let hit = events.iter().find(|e| e.message.contains("ui: refreshModels:"));
-        assert!(hit.is_some(), "длинный ui-отчёт обязан быть в журнале: {:?}", events);
+        let hit = events
+            .iter()
+            .find(|e| e.message.contains("ui: refreshModels:"));
+        assert!(
+            hit.is_some(),
+            "длинный ui-отчёт обязан быть в журнале: {:?}",
+            events
+        );
         assert!(
             hit.unwrap().message.contains("НАЧАЛО-СООБЩЕНИЯ"),
             "голова сообщения обязана дожить: {}",
@@ -4105,7 +4606,12 @@ mod tests {
             id: "mock".into(),
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
-            keys: vec![AccountKey { id: "k1".into(), key: "sk-1".into(), is_active: true, name: None }],
+            keys: vec![AccountKey {
+                id: "k1".into(),
+                key: "sk-1".into(),
+                is_active: true,
+                name: None,
+            }],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
@@ -4124,9 +4630,14 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "кривой JSON — 400");
-        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("тело запроса"), "причина называет проблему тела: {text}");
+        assert!(
+            text.contains("тело запроса"),
+            "причина называет проблему тела: {text}"
+        );
 
         let state2 = AppState::new(&dir).expect("state");
         let app2 = crate::server::build(state2);
@@ -4141,8 +4652,14 @@ mod tests {
             )
             .await
             .expect("response");
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "апстрим без проверки отклоняется планом");
-        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "апстрим без проверки отклоняется планом"
+        );
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
         let text = String::from_utf8_lossy(&bytes);
         assert!(
             text.contains("не поддерживается"),
@@ -4213,9 +4730,13 @@ mod tests {
         let router = axum::Router::new()
             .fallback(probe_worker_handler)
             .with_state(mode);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr: std::net::SocketAddr = listener.local_addr().expect("addr");
-        tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
         format!("http://127.0.0.1:{}", addr.port())
     }
 
@@ -4248,7 +4769,9 @@ mod tests {
             .await
             .expect("response");
         let status = r.status();
-        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
         (status, serde_json::from_slice(&bytes).expect("json"))
     }
 
@@ -4261,7 +4784,10 @@ mod tests {
         let (status, v) = slot_test_json(app, "vercel").await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["ok"], serde_json::Value::Bool(true), "{v}");
-        assert_eq!(v["ip"], "203.0.113.7", "сквозная проба возвращает IP выхода: {v}");
+        assert_eq!(
+            v["ip"], "203.0.113.7",
+            "сквозная проба возвращает IP выхода: {v}"
+        );
         assert!(v["latency_ms"].as_u64().is_some(), "{v}");
         assert!(v["via"].as_str().is_some(), "{v}");
     }
@@ -4275,7 +4801,9 @@ mod tests {
         let (status, v) = slot_test_json(app, "vercel").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["error"].as_str().is_some_and(|m| m.contains("секрет слота не совпадает")),
+            v["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("секрет слота не совпадает")),
             "{v}"
         );
     }
@@ -4292,7 +4820,9 @@ mod tests {
         assert_eq!(v["ok"], serde_json::Value::Bool(true), "{v}");
         assert!(v["ip"].is_null(), "сквозной IP без секрета невозможен: {v}");
         assert!(
-            v["note"].as_str().is_some_and(|m| m.contains("секрет слота не задан")),
+            v["note"]
+                .as_str()
+                .is_some_and(|m| m.contains("секрет слота не задан")),
             "{v}"
         );
     }
@@ -4307,7 +4837,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["ok"], serde_json::Value::Bool(true), "{v}");
         assert!(
-            v["note"].as_str().is_some_and(|m| m.contains("RELAY_TOKEN на деплое не задан")),
+            v["note"]
+                .as_str()
+                .is_some_and(|m| m.contains("RELAY_TOKEN на деплое не задан")),
             "{v}"
         );
     }
@@ -4322,7 +4854,9 @@ mod tests {
         let (status, v) = slot_test_json(app, "vercel").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["error"].as_str().is_some_and(|m| m.contains("не наш воркер")),
+            v["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("не наш воркер")),
             "{v}"
         );
 
@@ -4330,7 +4864,9 @@ mod tests {
         let (status2, v2) = slot_test_json(app2, "vercel").await;
         assert_eq!(status2, StatusCode::BAD_REQUEST, "{v2}");
         assert!(
-            v2["error"].as_str().is_some_and(|m| m.contains("не похоже на IP")),
+            v2["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("не похоже на IP")),
             "{v2}"
         );
     }
@@ -4341,14 +4877,22 @@ mod tests {
     async fn relay_slot_test_unreachable_is_honest_error() {
         // Порт, который гарантированно никто не слушает: bind → узнать номер →
         // дропнуть listener.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let port = listener.local_addr().expect("addr").port();
         drop(listener);
-        let app = slot_test_app("slottest_dead", format!("http://127.0.0.1:{port}"), Some("right"));
+        let app = slot_test_app(
+            "slottest_dead",
+            format!("http://127.0.0.1:{port}"),
+            Some("right"),
+        );
         let (status, v) = slot_test_json(app, "vercel").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["error"].as_str().is_some_and(|m| m.contains("Релей недоступен")),
+            v["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("Релей недоступен")),
             "{v}"
         );
     }
@@ -4380,7 +4924,10 @@ mod tests {
             probe.reachable,
             "наш воркер с верным секретом обязан опознаться: {probe:?}"
         );
-        assert_eq!(probe.status, 400, "проба без цели → 400 missing x-target-url: {probe:?}");
+        assert_eq!(
+            probe.status, 400,
+            "проба без цели → 400 missing x-target-url: {probe:?}"
+        );
         assert!(probe.detail.contains("x-target-url"), "{probe:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4405,7 +4952,10 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
 
         let probe = crate::relay::probe_relay(&state).await.expect("probe");
-        assert!(!probe.reachable, "HTML без отпечатков — не наш воркер: {probe:?}");
+        assert!(
+            !probe.reachable,
+            "HTML без отпечатков — не наш воркер: {probe:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

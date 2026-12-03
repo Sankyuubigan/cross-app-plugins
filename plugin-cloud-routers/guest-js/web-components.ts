@@ -12,6 +12,7 @@ import {
   ROUTER_IDS,
   setApiKey,
   setRouterDir,
+  setStartOnLaunch,
   stop,
   type ComboInfo,
   type GatewayVersionInfo,
@@ -249,6 +250,55 @@ const STYLE = `
     gap: 8px;
     align-items: center;
     margin-bottom: 14px;
+  }
+
+  /* ── Автозапуск при старте приложения ──
+     Отдельная строка-настройка, а не кнопка: это переключатель намерения,
+     а не действие. flex + min-width:0 — при узком экране подпись переносится,
+     а не выдавливает чекбокс за край (тот же класс дефекта, что у тулбара логов). */
+  .start-on-launch {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    margin: 0 0 14px;
+    padding: 9px 11px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-surface);
+    cursor: pointer;
+    user-select: none;
+    min-width: 0;
+  }
+  .start-on-launch:hover:not(.disabled) {
+    border-color: var(--border-strong);
+  }
+  .start-on-launch.disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .start-on-launch input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 1px 0 0;
+    flex: 0 0 auto;
+    accent-color: var(--accent);
+    cursor: inherit;
+  }
+  .start-on-launch-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .start-on-launch-title {
+    color: var(--text-main);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .start-on-launch-hint {
+    color: var(--text-dim);
+    font-size: 11.5px;
+    line-height: 1.4;
   }
 
   /* Inline-выбор версии для отката: появляется только по клику «Откатить…»,
@@ -843,6 +893,31 @@ export class CloudRoutersPanel extends HTMLElement {
     this.render()
   }
 
+  /**
+   * Переключатель «Автозапуск при старте».
+   *
+   * Намерение сохраняется в конфиг плагина и возвращается в статусе — UI не
+   * держит второго источника правды. Ошибка записи обязана быть видна: тихий
+   * откат чекбокса выглядел бы как «настройка не применилась», и человек
+   * считал бы, что шлюз поднимется, хотя конфиг не сохранён.
+   */
+  private async onStartOnLaunchToggle(enabled: boolean) {
+    const router = this.router
+    const box = this.root.querySelector<HTMLInputElement>('.start-on-launch-box')
+    if (box) box.disabled = true
+    try {
+      this.setStatus(router, await setStartOnLaunch(router, enabled))
+    } catch (e) {
+      const msg = `Ошибка сохранения автозапуска: ${String(e)}`
+      logPlugin(`[cloud-routers] ${msg}`)
+      toast(msg, 'error')
+    }
+    // Перерисовка обязательна в обоих исходах: при успехе — новое состояние из
+    // статуса, при ошибке — возврат чекбокса к сохранённому значению (иначе он
+    // показывал бы намерение, которого в конфиге нет).
+    this.render()
+  }
+
   private async onSetDir() {
     const router = this.router
     this.setBtnBusy('.setdir', true)
@@ -1275,6 +1350,21 @@ export class CloudRoutersPanel extends HTMLElement {
         ${actions}
       </div>
 
+      ${known ? `
+        <!-- Автозапуск при старте приложения: состояние — ТОЛЬКО из
+             RouterStatus.start_on_launch (один источник правды, §0.7).
+             Недоступно, пока роутер не установлен: поднимать нечего. -->
+        <label class="start-on-launch ${installed ? '' : 'disabled'}" title="${installed ? 'Поднимать ' + ROUTER_LABELS[this.router] + ' при каждом запуске приложения' : 'Сначала установите ' + ROUTER_LABELS[this.router]}">
+          <input type="checkbox" class="start-on-launch-box" ${s?.start_on_launch ? 'checked' : ''} ${installed ? '' : 'disabled'}>
+          <span class="start-on-launch-text">
+            <span class="start-on-launch-title">Автозапуск при старте</span>
+            <span class="start-on-launch-hint">${installed
+          ? (running ? 'Уже работает сейчас; при следующем запуске приложения поднимется сам.' : 'Запустится автоматически при следующем запуске приложения.')
+          : 'Доступно после установки.'}</span>
+          </span>
+        </label>
+      ` : ''}
+
       ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ''}
 
       <!-- Уведомления/Баннеры -->
@@ -1327,6 +1417,10 @@ export class CloudRoutersPanel extends HTMLElement {
     this.root.querySelector('.copy-url')?.addEventListener('click', () => void this.onCopyUrl())
     this.root.querySelector('.start')?.addEventListener('click', () => void this.onStart())
     this.root.querySelector('.stop')?.addEventListener('click', () => void this.onStop())
+    this.root.querySelector('.start-on-launch-box')?.addEventListener('change', (ev) => {
+      const box = ev.currentTarget as HTMLInputElement
+      void this.onStartOnLaunchToggle(box.checked)
+    })
     this.root.querySelector('.open')?.addEventListener('click', () => void this.onOpen())
     this.root.querySelector('.setdir')?.addEventListener('click', () => void this.onSetDir())
     this.root.querySelector('.reinstall')?.addEventListener('click', () => void this.onReinstall())

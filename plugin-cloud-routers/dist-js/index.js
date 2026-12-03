@@ -58,6 +58,17 @@ export function stop(router) {
 export function setRouterDir(router, path) {
     return invoke('plugin:cloud-routers|set_router_dir', { router, path });
 }
+/**
+ * Включить/выключить автозапуск роутера при старте приложения-хоста.
+ *
+ * Это НЕ {@link ensureStarted} (ленивый подъём при выборе комбо): здесь
+ * сохраняется намерение «поднимать при каждом запуске приложения», и сам подъём
+ * делает backend в своём старте. Возвращает обновлённый статус, где флаг уже
+ * прочитан из конфига — UI не держит второго источника правды.
+ */
+export function setStartOnLaunch(router, enabled) {
+    return invoke('plugin:cloud-routers|set_start_on_launch', { router, enabled });
+}
 /** Список LLM-комбо (лениво стартует сервер, если нужно). */
 export function getCombos(router) {
     return invoke('plugin:cloud-routers|get_combos', { router });

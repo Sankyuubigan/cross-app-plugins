@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-start-on-launch"
+description = "Enables the set_start_on_launch command without any pre-configured scope."
+commands.allow = ["set_start_on_launch"]
+
+[[permission]]
+identifier = "deny-set-start-on-launch"
+description = "Denies the set_start_on_launch command without any pre-configured scope."
+commands.deny = ["set_start_on_launch"]

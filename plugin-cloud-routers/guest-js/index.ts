@@ -78,6 +78,13 @@ export interface RouterStatus {
    * не было», и человек решает, что ничего не сломалось (core_rules.md §2.2).
    */
   failed_update: FailedUpdateInfo | null
+  /**
+   * Автозапуск при старте приложения-хоста (чекбокс в панели).
+   *
+   * Отдельно от ленивого подъёма при выборе комбо: здесь — намерение «поднимать
+   * при каждом запуске приложения». Источник правды один: это поле статуса.
+   */
+  start_on_launch: boolean
 }
 
 /** Исход последней попытки обновления. */
@@ -180,6 +187,18 @@ export function stop(router: RouterId): Promise<RouterStatus> {
  */
 export function setRouterDir(router: RouterId, path: string): Promise<RouterStatus> {
   return invoke<RouterStatus>('plugin:cloud-routers|set_router_dir', { router, path })
+}
+
+/**
+ * Включить/выключить автозапуск роутера при старте приложения-хоста.
+ *
+ * Это НЕ {@link ensureStarted} (ленивый подъём при выборе комбо): здесь
+ * сохраняется намерение «поднимать при каждом запуске приложения», и сам подъём
+ * делает backend в своём старте. Возвращает обновлённый статус, где флаг уже
+ * прочитан из конфига — UI не держит второго источника правды.
+ */
+export function setStartOnLaunch(router: RouterId, enabled: boolean): Promise<RouterStatus> {
+  return invoke<RouterStatus>('plugin:cloud-routers|set_start_on_launch', { router, enabled })
 }
 
 /** Список LLM-комбо (лениво стартует сервер, если нужно). */

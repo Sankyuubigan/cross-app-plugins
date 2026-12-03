@@ -4,6 +4,7 @@ const COMMANDS: &[&str] = &[
     "ensure_started",
     "stop",
     "set_router_dir",
+    "set_start_on_launch",
     "get_combos",
     "set_api_key",
     "open_dashboard",

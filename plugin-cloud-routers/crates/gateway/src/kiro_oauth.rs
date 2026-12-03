@@ -34,7 +34,10 @@ const CLIENT_TYPE: &str = "public";
 /// Области из 9Router (`KIRO_CONFIG.scopes`): точный список — после первого
 /// живого зонда; пока минимальный честный набор для CodeWhisperer.
 const SCOPES: &[&str] = &["codewhisperer:conversations", "codewhisperer:read"];
-const GRANT_TYPES: &[&str] = &["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"];
+const GRANT_TYPES: &[&str] = &[
+    "urn:ietf:params:oauth:grant-type:device_code",
+    "refresh_token",
+];
 /// `startUrl` Builder ID (подтверждено кодом 9Router: дефолтный startUrl).
 const BUILDER_ID_START_URL: &str = "https://view.awsapps.com/start";
 /// Ошибка AWS «ещё не подтвердили»: продолжаем поллинг, а не падаем.
@@ -62,7 +65,10 @@ pub struct OAuthState {
 
 impl OAuthState {
     pub fn new() -> Self {
-        Self { pending: Mutex::new(BTreeMap::new()), refreshing: Mutex::new(Default::default()) }
+        Self {
+            pending: Mutex::new(BTreeMap::new()),
+            refreshing: Mutex::new(Default::default()),
+        }
     }
 
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PendingFlow>> {
@@ -117,7 +123,7 @@ pub async fn start_device_flow(
             expires_in: dev.expires_in,
         },
     );
-    state.events().info(format!(
+    state.events().host_info(format!(
         "Kiro OAuth: device flow начат для «{provider_id}», код {}",
         prompt.user_code
     ));
@@ -157,7 +163,11 @@ pub async fn poll_once(state: &AppState, session_id: &str) -> Result<PollOutcome
     let (provider_id, region, client_id, client_secret, device_code) = flow;
     match poll_token(state, &region, &client_id, &client_secret, &device_code).await? {
         PollResult::Pending => Ok(PollOutcome::Pending),
-        PollResult::Tokens { access_token, refresh_token, expires_in } => {
+        PollResult::Tokens {
+            access_token,
+            refresh_token,
+            expires_in,
+        } => {
             let profile_arn = fetch_profile_arn(state, &region, &access_token).await?;
             let session = OAuthSession {
                 provider_id: provider_id.clone(),
@@ -174,7 +184,7 @@ pub async fn poll_once(state: &AppState, session_id: &str) -> Result<PollOutcome
             sessions.insert(session_id.to_string(), session);
             cloud_routers_core::store::save_oauth_sessions(state.data_dir(), &sessions)?;
             state.oauth().lock_pending().remove(session_id);
-            state.events().info(format!(
+            state.events().host_info(format!(
                 "Kiro OAuth: вход завершён для «{provider_id}» (профиль {})",
                 profile_arn.as_deref().unwrap_or("без профиля")
             ));
@@ -195,7 +205,9 @@ pub fn disconnect(state: &AppState, provider_id: &str) -> Result<bool, String> {
         .config()
         .provider(provider_id)
         .and_then(|p| p.auth.oauth_session_id().map(|s| s.to_string()));
-    let Some(session_id) = session_id else { return Ok(false) };
+    let Some(session_id) = session_id else {
+        return Ok(false);
+    };
     let mut sessions = cloud_routers_core::store::load_oauth_sessions(state.data_dir());
     let removed = sessions.remove(&session_id).is_some();
     cloud_routers_core::store::save_oauth_sessions(state.data_dir(), &sessions)?;
@@ -206,9 +218,9 @@ pub fn disconnect(state: &AppState, provider_id: &str) -> Result<bool, String> {
         }
         Ok(())
     })?;
-    state
-        .events()
-        .info(format!("Kiro OAuth: «{provider_id}» отвязан (сессия {session_id})"));
+    state.events().host_info(format!(
+        "Kiro OAuth: «{provider_id}» отвязан (сессия {session_id})"
+    ));
     Ok(removed)
 }
 
@@ -219,28 +231,38 @@ pub fn disconnect(state: &AppState, provider_id: &str) -> Result<bool, String> {
 /// иначе вторая попытка со старым токеном падает.
 pub async fn ensure_fresh(state: &AppState, session_id: &str) -> Result<(), String> {
     {
-        let mut set =
-            state.oauth().refreshing.lock().unwrap_or_else(|p| p.into_inner());
+        let mut set = state
+            .oauth()
+            .refreshing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if !set.insert(session_id.to_string()) {
             return Err("рефреш уже выполняется параллельно: повторите запрос".to_string());
         }
     }
     let result = refresh_inner(state, session_id).await;
-    state.oauth().refreshing.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+    state
+        .oauth()
+        .refreshing
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(session_id);
     result
 }
 
 async fn refresh_inner(state: &AppState, session_id: &str) -> Result<(), String> {
     let sessions = cloud_routers_core::store::load_oauth_sessions(state.data_dir());
-    let s = sessions.get(session_id).ok_or_else(|| {
-        format!("OAuth-сессия «{session_id}» не найдена: пройдите вход заново")
-    })?;
+    let s = sessions
+        .get(session_id)
+        .ok_or_else(|| format!("OAuth-сессия «{session_id}» не найдена: пройдите вход заново"))?;
     if fresh_enough(s) {
         return Ok(());
     }
-    let refresh_token = s.refresh_token.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| {
-        format!("У сессии «{session_id}» нет refresh-токена: войдите заново")
-    })?;
+    let refresh_token = s
+        .refresh_token
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| format!("У сессии «{session_id}» нет refresh-токена: войдите заново"))?;
     let (client_id, client_secret, region) = refresh_parts(s)?;
     let (access, new_refresh, expires_in) =
         refresh_token_grant(state, &region, &client_id, &client_secret, refresh_token).await?;
@@ -253,7 +275,9 @@ async fn refresh_inner(state: &AppState, session_id: &str) -> Result<(), String>
         entry.expires_at_unix = now_unix() + expires_in;
     }
     cloud_routers_core::store::save_oauth_sessions(state.data_dir(), &sessions)?;
-    state.events().info(format!("Kiro OAuth: токен сессии «{session_id}» обновлён"));
+    state
+        .events()
+        .info(format!("Kiro OAuth: токен сессии «{session_id}» обновлён"));
     Ok(())
 }
 
@@ -264,8 +288,16 @@ fn fresh_enough(s: &OAuthSession) -> bool {
 }
 
 fn refresh_parts(s: &OAuthSession) -> Result<(String, String, String), String> {
-    let client_id = s.refresh_context.get("client_id").cloned().unwrap_or_default();
-    let client_secret = s.refresh_context.get("client_secret").cloned().unwrap_or_default();
+    let client_id = s
+        .refresh_context
+        .get("client_id")
+        .cloned()
+        .unwrap_or_default();
+    let client_secret = s
+        .refresh_context
+        .get("client_secret")
+        .cloned()
+        .unwrap_or_default();
     if client_id.trim().is_empty() || client_secret.trim().is_empty() {
         return Err("У сессии нет данных рефреша (clientId/secret): войдите заново".to_string());
     }
@@ -340,7 +372,11 @@ struct ProfilesResponse {
 
 enum PollResult {
     Pending,
-    Tokens { access_token: String, refresh_token: String, expires_in: u64 },
+    Tokens {
+        access_token: String,
+        refresh_token: String,
+        expires_in: u64,
+    },
 }
 
 async fn register_client(
@@ -376,8 +412,12 @@ async fn device_authorization(
         "startUrl": BUILDER_ID_START_URL,
     });
     let text = post_json(state, &url, &body, &HeaderMap::new()).await?;
-    serde_json::from_str(&text)
-        .map_err(|e| format!("OIDC device_authorization: неверный ответ ({e}): {}", head(&text)))
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "OIDC device_authorization: неверный ответ ({e}): {}",
+            head(&text)
+        )
+    })
 }
 
 async fn poll_token(
@@ -435,12 +475,19 @@ async fn refresh_token_grant(
         .map_err(|e| format!("OIDC refresh: неверный ответ ({e}): {}", head(&text)))?;
     if let Some(err) = r.error.as_deref() {
         let desc = r.error_description.as_deref().unwrap_or("");
-        return Err(format!("OIDC refresh: {err} {desc} — войдите заново").trim().to_string());
+        return Err(format!("OIDC refresh: {err} {desc} — войдите заново")
+            .trim()
+            .to_string());
     }
-    let access = r.access_token.filter(|a| !a.trim().is_empty()).ok_or_else(|| {
-        format!("OIDC refresh: нет access-токена: {}", head(&text))
-    })?;
-    Ok((access, r.refresh_token.unwrap_or_default(), r.expires_in.unwrap_or(3600)))
+    let access = r
+        .access_token
+        .filter(|a| !a.trim().is_empty())
+        .ok_or_else(|| format!("OIDC refresh: нет access-токена: {}", head(&text)))?;
+    Ok((
+        access,
+        r.refresh_token.unwrap_or_default(),
+        r.expires_in.unwrap_or(3600),
+    ))
 }
 
 async fn fetch_profile_arn(
@@ -465,16 +512,27 @@ async fn fetch_profile_arn(
             .map_err(|_| "access-токен не ложится в заголовок".to_string())?,
     );
     let text = post_json(state, &url, &body, &headers).await?;
-    let r: ProfilesResponse = serde_json::from_str(&text)
-        .map_err(|e| format!("ListAvailableProfiles: неверный ответ ({e}): {}", head(&text)))?;
+    let r: ProfilesResponse = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "ListAvailableProfiles: неверный ответ ({e}): {}",
+            head(&text)
+        )
+    })?;
     let profiles = r.profiles.unwrap_or_default();
     let arn_of = |p: &serde_json::Value| {
-        p.get("arn").or_else(|| p.get("profileArn")).and_then(|v| v.as_str()).map(|s| s.to_string())
+        p.get("arn")
+            .or_else(|| p.get("profileArn"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     };
     // Тот же выбор, что у 9Router: профиль того же региона, иначе первый.
     let matched = profiles.iter().find_map(|p| {
         let arn = arn_of(p)?;
-        if arn.split(':').nth(3) == Some(region) { Some(arn) } else { None }
+        if arn.split(':').nth(3) == Some(region) {
+            Some(arn)
+        } else {
+            None
+        }
     });
     Ok(matched.or_else(|| profiles.iter().find_map(arn_of)))
 }
@@ -502,7 +560,12 @@ async fn post_json(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("{} ответил HTTP {}: {}", url, status.as_u16(), head(&text)));
+        return Err(format!(
+            "{} ответил HTTP {}: {}",
+            url,
+            status.as_u16(),
+            head(&text)
+        ));
     }
     Ok(text)
 }

@@ -72,7 +72,11 @@ const RELAY_TOKEN_ENV: &str = "RELAY_TOKEN";
 /// токен (пустой токен воркер примет как «не настроено» и отдаст `503`, а
 /// пользователь решил бы, что сломался релей, а не генератор).
 pub fn ensure_relay_token(state: &AppState) -> Result<String, String> {
-    if let Some(existing) = state.config().relay_token().filter(|t| cloud_routers_core::is_usable_token(Some(t))) {
+    if let Some(existing) = state
+        .config()
+        .relay_token()
+        .filter(|t| cloud_routers_core::is_usable_token(Some(t)))
+    {
         return Ok(existing);
     }
     let fresh = cloud_routers_core::generate_relay_token().map_err(|e| e.to_string())?;
@@ -157,7 +161,13 @@ pub async fn probe_relay_base(
     let reachable = detail.contains("x-target-url")
         || detail.contains("x-relay-token")
         || detail.contains("relay is not configured");
-    Ok(RelayProbe { reachable, status, detail: detail.chars().take(300).collect(), latency_ms, url })
+    Ok(RelayProbe {
+        reachable,
+        status,
+        detail: detail.chars().take(300).collect(),
+        latency_ms,
+        url,
+    })
 }
 
 /// Проверка активного релея (URL и секрет — `config.relay_url()` /
@@ -171,7 +181,10 @@ pub async fn probe_relay(state: &AppState) -> Result<RelayProbe, String> {
         .map(|s| s.trim())
         .unwrap_or_default()
         .to_string();
-    let token = config.relay_token().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let token = config
+        .relay_token()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     probe_relay_base(state, &raw, token.as_deref()).await
 }
 
@@ -218,7 +231,13 @@ async fn set_relay_env(
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("Не удалось обратиться к Vercel API при настройке {}: {}", RELAY_TOKEN_ENV, crate::neterr::describe(&e)))?;
+        .map_err(|e| {
+            format!(
+                "Не удалось обратиться к Vercel API при настройке {}: {}",
+                RELAY_TOKEN_ENV,
+                crate::neterr::describe(&e)
+            )
+        })?;
     let status = response.status();
     let raw = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -326,7 +345,12 @@ async fn create_deployment(
         .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
-        .map_err(|e| format!("Не удалось обратиться к Vercel API: {}", crate::neterr::describe(&e)))?;
+        .map_err(|e| {
+            format!(
+                "Не удалось обратиться к Vercel API: {}",
+                crate::neterr::describe(&e)
+            )
+        })?;
 
     let status = response.status();
     let raw = response.text().await.unwrap_or_default();
@@ -338,16 +362,36 @@ async fn create_deployment(
         let msg = detail
             .pointer("/error/code")
             .and_then(|v| v.as_str())
-            .map(|c| format!("{}: {}", c, detail.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("")))
+            .map(|c| {
+                format!(
+                    "{}: {}",
+                    c,
+                    detail
+                        .pointer("/error/message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                )
+            })
             .unwrap_or_else(|| raw.chars().take(400).collect());
-        state
-            .events()
-            .error(format!("развёртывание релея не удалось: HTTP {} — {}", status.as_u16(), msg));
-        return Err(format!("Vercel API ответил HTTP {} за {} мс: {}", status.as_u16(), elapsed, msg));
+        state.events().host_error(format!(
+            "развёртывание релея не удалось: HTTP {} — {}",
+            status.as_u16(),
+            msg
+        ));
+        return Err(format!(
+            "Vercel API ответил HTTP {} за {} мс: {}",
+            status.as_u16(),
+            elapsed,
+            msg
+        ));
     }
 
     let body: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        format!("Ответ Vercel не является JSON ({}): {}", e, raw.chars().take(300).collect::<String>())
+        format!(
+            "Ответ Vercel не является JSON ({}): {}",
+            e,
+            raw.chars().take(300).collect::<String>()
+        )
     })?;
     let id = body
         .pointer("/id")
@@ -385,7 +429,13 @@ async fn wait_deployment_ready(
             .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
-            .map_err(|e| format!("Не удалось опросить деплой {}: {}", deployment_id, crate::neterr::describe(&e)))?;
+            .map_err(|e| {
+                format!(
+                    "Не удалось опросить деплой {}: {}",
+                    deployment_id,
+                    crate::neterr::describe(&e)
+                )
+            })?;
         let status = response.status();
         let raw = response.text().await.unwrap_or_default();
 
@@ -398,7 +448,12 @@ async fn wait_deployment_ready(
             ));
         }
         let body: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            format!("Ответ опроса деплоя {} не является JSON ({}): {}", deployment_id, e, raw.chars().take(200).collect::<String>())
+            format!(
+                "Ответ опроса деплоя {} не является JSON ({}): {}",
+                deployment_id,
+                e,
+                raw.chars().take(200).collect::<String>()
+            )
         })?;
         match body.pointer("/readyState").and_then(|v| v.as_str()) {
             Some("READY") => return Ok(body),
@@ -407,18 +462,30 @@ async fn wait_deployment_ready(
                     .pointer("/errorMessage")
                     .and_then(|m| m.as_str())
                     .unwrap_or("причина не указана API");
-                let code = body.pointer("/errorCode").and_then(|c| c.as_str()).unwrap_or("");
+                let code = body
+                    .pointer("/errorCode")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
                 return Err(format!(
                     "Деплой {} завершился со статусом {}{}: {}",
                     deployment_id,
-                    body.pointer("/readyState").and_then(|v| v.as_str()).unwrap_or("?"),
-                    if code.is_empty() { String::new() } else { format!(" ({})", code) },
+                    body.pointer("/readyState")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?"),
+                    if code.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", code)
+                    },
                     msg
                 ));
             }
             _ => {
                 if std::time::Instant::now() >= deadline {
-                    let state_now = body.pointer("/readyState").and_then(|v| v.as_str()).unwrap_or("неизвестно");
+                    let state_now = body
+                        .pointer("/readyState")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("неизвестно");
                     return Err(format!(
                         "Деплой {} не стал READY за {} с (последний статус: {}). \
                          Продолжение строится дольше ожидаемого — проверьте деплой в панели Vercel.",
@@ -445,11 +512,19 @@ fn ready_deployment_url(body: &serde_json::Value) -> Result<String, String> {
     let url = body
         .pointer("/url")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim_start_matches("https://").trim_start_matches("//").to_string())
+        .map(|s| {
+            s.trim_start_matches("https://")
+                .trim_start_matches("//")
+                .to_string()
+        })
         .ok_or_else(|| {
             format!(
                 "Готовый деплой не содержит url (ответ: {})",
-                serde_json::to_string(body).unwrap_or_default().chars().take(300).collect::<String>()
+                serde_json::to_string(body)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
             )
         })?;
     Ok(format!("https://{}", url))
@@ -462,7 +537,11 @@ fn ready_deployment_url(body: &serde_json::Value) -> Result<String, String> {
 /// вместо ответа воркера. Документированный способ — `PATCH /v9/projects/
 /// {idOrName}` c `ssoProtection: null` (именно это делает деплой 9router,
 /// иначе его деплой-URL недоступен снаружи). Версия пути — `/v9`, НЕ `/v10`.
-async fn unprotect_deployment(state: &AppState, vercel_token: &str, project: &str) -> Result<(), String> {
+async fn unprotect_deployment(
+    state: &AppState,
+    vercel_token: &str,
+    project: &str,
+) -> Result<(), String> {
     let response = state
         .http()
         .patch(format!("{}/{}", VERCEL_PROJECT_PATCH_URL, project))
@@ -471,7 +550,12 @@ async fn unprotect_deployment(state: &AppState, vercel_token: &str, project: &st
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("Не удалось обратиться к Vercel API при снятии защиты проекта: {}", crate::neterr::describe(&e)))?;
+        .map_err(|e| {
+            format!(
+                "Не удалось обратиться к Vercel API при снятии защиты проекта: {}",
+                crate::neterr::describe(&e)
+            )
+        })?;
     let status = response.status();
     let raw = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -582,7 +666,11 @@ pub async fn deploy_relay(
     // Проход 1: создаёт проект. URL не используется — в нём ещё нет секрета
     // и деплой ещё не готов (см. `wait_deployment_ready`).
     let (bootstrap_id, _) = create_deployment(state, token, project, false).await?;
-    log::info!("релей: проект «{}» создан деплоем {}", project, bootstrap_id);
+    log::info!(
+        "релей: проект «{}» создан деплоем {}",
+        project,
+        bootstrap_id
+    );
 
     // Защита снимается, пока проект уже существует, а деплой-URL ещё не издан:
     // Standard Protection закрывает сгенерированный деплой-URL аутентификацией
@@ -598,7 +686,7 @@ pub async fn deploy_relay(
         Err(e) => {
             // Секрет на проекте уже сохранён, поэтому ситуация поправима:
             // сообщаем об этом явно, а не «деплой не удался» без подсказки.
-            state.events().warn(format!(
+            state.events().host_warn(format!(
                 "релей: {} сохранён в проекте, но повторный деплой не удался ({})",
                 RELAY_TOKEN_ENV, e
             ));
@@ -618,11 +706,15 @@ pub async fn deploy_relay(
     // конфиге без Vercel-слота URL уезжал бы в legacy и релей «исчезал» бы
     // из списка слотов (регресс 27.10.2026).
     save_deployed_url(state, &url, &relay_token)?;
-    state.events().info(format!("релей развёрнут на {}", url));
+    state.events().host_info(format!("релей развёрнут на {}", url));
     Ok(DeployResult {
         url,
         deployment_id: Some(deployment_id),
-        raw: serde_json::to_string(&ready).unwrap_or_default().chars().take(600).collect(),
+        raw: serde_json::to_string(&ready)
+            .unwrap_or_default()
+            .chars()
+            .take(600)
+            .collect(),
     })
 }
 
@@ -633,13 +725,22 @@ mod tests {
     #[test]
     fn worker_source_demands_shared_secret() {
         // Без секрета развёрнутый воркер — публичный прокси для всех.
-        assert!(RELAY_WORKER.contains("x-relay-token"), "воркер не проверяет секрет");
-        assert!(RELAY_WORKER.contains("RELAY_TOKEN"), "воркер не сверяет секрет с env");
+        assert!(
+            RELAY_WORKER.contains("x-relay-token"),
+            "воркер не проверяет секрет"
+        );
+        assert!(
+            RELAY_WORKER.contains("RELAY_TOKEN"),
+            "воркер не сверяет секрет с env"
+        );
     }
 
     #[test]
     fn worker_source_reads_absolute_target_url() {
-        assert!(RELAY_WORKER.contains("x-target-url"), "воркер ждёт абсолютный URL цели");
+        assert!(
+            RELAY_WORKER.contains("x-target-url"),
+            "воркер ждёт абсолютный URL цели"
+        );
         // Схема «host + pathname» из исходного ТЗ тут была бы с двойным /v1,
         // поэтому воркер строит URL целиком из заголовка.
         assert!(
@@ -654,8 +755,13 @@ mod tests {
 
     #[test]
     fn worker_source_is_edge_runtime_module() {
-        assert!(RELAY_WORKER.contains("runtime: 'edge'") || RELAY_WORKER.contains("runtime: \"edge\""));
-        assert!(RELAY_WORKER.contains("export default"), "воркер должен быть ES-модулем с default-экспортом");
+        assert!(
+            RELAY_WORKER.contains("runtime: 'edge'") || RELAY_WORKER.contains("runtime: \"edge\"")
+        );
+        assert!(
+            RELAY_WORKER.contains("export default"),
+            "воркер должен быть ES-модулем с default-экспортом"
+        );
     }
 
     #[test]
@@ -684,7 +790,10 @@ mod tests {
             RELAY_WORKER.contains("if (!expected)"),
             "воркер должен fail-closed при отсутствии RELAY_TOKEN"
         );
-        assert!(RELAY_WORKER.contains("503"), "ожидался статус 503 при ненастроенном секрете");
+        assert!(
+            RELAY_WORKER.contains("503"),
+            "ожидался статус 503 при ненастроенном секрете"
+        );
     }
 
     /// РЕГРЕССИЯ на неверный порядок вызовов.
@@ -701,15 +810,24 @@ mod tests {
         let src = include_str!("relay.rs");
         let body = &src[src.find("pub async fn deploy_relay").expect("функция есть")..];
 
-        let bootstrap = body.find("create_deployment(state, token, project, false)")
+        let bootstrap = body
+            .find("create_deployment(state, token, project, false)")
             .expect("создающий проект деплой");
-        let env = body.find("set_relay_env(state, token, project, &relay_token)")
+        let env = body
+            .find("set_relay_env(state, token, project, &relay_token)")
             .expect("установка переменной");
-        let final_deploy = body.find("create_deployment(state, token, project, true)")
+        let final_deploy = body
+            .find("create_deployment(state, token, project, true)")
             .expect("финальный деплой с секретом");
 
-        assert!(bootstrap < env, "переменная ставится ДО создания проекта -> 404");
-        assert!(env < final_deploy, "финальный деплой идёт ДО установки секрета -> релей без секрета");
+        assert!(
+            bootstrap < env,
+            "переменная ставится ДО создания проекта -> 404"
+        );
+        assert!(
+            env < final_deploy,
+            "финальный деплой идёт ДО установки секрета -> релей без секрета"
+        );
     }
 
     #[test]
@@ -718,7 +836,10 @@ mod tests {
             VERCEL_ENV_URL.contains("/v10/projects"),
             "переменные окружения ставятся документированным POST /v10/projects/{{id}}/env, а не полем env в теле деплоя"
         );
-        assert_eq!(RELAY_TOKEN_ENV, "RELAY_TOKEN", "имя обязано совпадать с тем, что читает воркер");
+        assert_eq!(
+            RELAY_TOKEN_ENV, "RELAY_TOKEN",
+            "имя обязано совпадать с тем, что читает воркер"
+        );
         assert!(
             RELAY_WORKER.contains(RELAY_TOKEN_ENV),
             "воркер читает другое имя переменной, чем задаёт деплой"
@@ -766,7 +887,11 @@ mod tests {
 
         let token = ensure_relay_token(&state).expect("секрет создаётся");
         assert_eq!(token.len(), 64, "ожидался 64 hex-символа: {}", token);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "не hex: {}", token);
+        assert!(
+            token.chars().all(|c| c.is_ascii_hexdigit()),
+            "не hex: {}",
+            token
+        );
 
         // Читаем через геттер: конфиг без слотов → миграция на чтении переносит
         // legacy-значение в слот, и геттер его возвращает (SSOT-чтение).
@@ -789,7 +914,10 @@ mod tests {
         let state = AppState::new(&dir).expect("state");
         let first = ensure_relay_token(&state).expect("первый");
         let second = ensure_relay_token(&state).expect("второй");
-        assert_eq!(first, second, "секрет не должен меняться при повторном обращении");
+        assert_eq!(
+            first, second,
+            "секрет не должен меняться при повторном обращении"
+        );
 
         // Пустая строка в конфиге — не секрет: воркер сравнивает посимвольно,
         // и пробельный токен прошёл бы проверку «задан», но отдавал бы 401.
@@ -800,7 +928,12 @@ mod tests {
             })
             .expect("update");
         let third = ensure_relay_token(&state).expect("пересоздание");
-        assert_eq!(third.len(), 64, "подставлен настоящий секрет, а не пробелы: {:?}", third);
+        assert_eq!(
+            third.len(),
+            64,
+            "подставлен настоящий секрет, а не пробелы: {:?}",
+            third
+        );
         assert_ne!(third, first, "битый секрет обязан быть заменён");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -810,7 +943,9 @@ mod tests {
         let dir = std::env::temp_dir().join("cr_gw_relay_notoken");
         let _ = std::fs::remove_dir_all(&dir);
         let state = AppState::new(&dir).expect("state");
-        let err = deploy_relay(&state, "   ", None).await.expect_err("must fail");
+        let err = deploy_relay(&state, "   ", None)
+            .await
+            .expect_err("must fail");
         assert!(err.contains("Токен Vercel"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -851,7 +986,8 @@ mod tests {
             .pointer("/files/0/data")
             .and_then(|v| v.as_str())
             .expect("package.json в теле деплоя");
-        let parsed: serde_json::Value = serde_json::from_str(pkg).expect("package.json — валидный JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(pkg).expect("package.json — валидный JSON");
         assert_eq!(
             parsed.pointer("/version").and_then(|v| v.as_str()),
             Some("1.0.0"),
@@ -871,8 +1007,13 @@ mod tests {
             .and_then(|v| v.as_str())
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             .expect("vercel.json в теле деплоя");
-        let rewrite = vercel_json.pointer("/rewrites/0").expect("rewrite в vercel.json");
-        assert_eq!(rewrite.get("source").and_then(|v| v.as_str()), Some("/(.*)"));
+        let rewrite = vercel_json
+            .pointer("/rewrites/0")
+            .expect("rewrite в vercel.json");
+        assert_eq!(
+            rewrite.get("source").and_then(|v| v.as_str()),
+            Some("/(.*)")
+        );
         // destination обязан указывать ровно на файл воркера (assert ниже):
         // расхождение означало бы rewrite в никуда и тот же NOT_FOUND.
         assert_eq!(
@@ -903,7 +1044,10 @@ mod tests {
             "url": "relay-abc123-team.vercel.app"
         });
         let url = ready_deployment_url(&ready).expect("url есть");
-        assert_eq!(url, "https://relay-abc123-team.vercel.app", "ожидается деплой-URL, а не алиас");
+        assert_eq!(
+            url, "https://relay-abc123-team.vercel.app",
+            "ожидается деплой-URL, а не алиас"
+        );
     }
 
     #[test]
@@ -924,9 +1068,13 @@ mod tests {
         let dir = std::env::temp_dir().join("cr_gw_relay_wait404");
         let _ = std::fs::remove_dir_all(&dir);
         let state = AppState::new(&dir).expect("state");
-        let err = wait_deployment_ready(&state, "vercel_invalid_token_for_test", "dpl_nonexistent_regresion")
-            .await
-            .expect_err("должен вернуть ошибку");
+        let err = wait_deployment_ready(
+            &state,
+            "vercel_invalid_token_for_test",
+            "dpl_nonexistent_regresion",
+        )
+        .await
+        .expect_err("должен вернуть ошибку");
         assert!(
             err.contains("dpl_nonexistent_regresion"),
             "ошибка обязана называть опрашиваемый деплой: {err}"
@@ -942,11 +1090,15 @@ mod tests {
         let dir = std::env::temp_dir().join("cr_gw_relay_save_new");
         let _ = std::fs::remove_dir_all(&dir);
         let state = AppState::new(&dir).expect("state");
-        save_deployed_url(&state, "https://relay-abc-team.vercel.app", "tok64hex").expect("слот создан");
+        save_deployed_url(&state, "https://relay-abc-team.vercel.app", "tok64hex")
+            .expect("слот создан");
 
         let config = state.config();
         let slot = config.vercel_slot().expect("vercel-слот после деплоя");
-        assert_eq!(slot.url.as_deref(), Some("https://relay-abc-team.vercel.app"));
+        assert_eq!(
+            slot.url.as_deref(),
+            Some("https://relay-abc-team.vercel.app")
+        );
         assert_eq!(slot.relay_secret.as_deref(), Some("tok64hex"));
         assert_eq!(config.active_relay.as_deref(), Some("vercel"));
         // SSOT: legacy очищается той же записью.
@@ -954,7 +1106,10 @@ mod tests {
         assert_eq!(config.vercel_relay_token, None);
         // Слот переживает перезапуск шлюза (лежит в gateway.json).
         let on_disk = cloud_routers_core::load_config(&dir);
-        assert!(on_disk.vercel_slot().is_some(), "слот обязан лежать в gateway.json");
+        assert!(
+            on_disk.vercel_slot().is_some(),
+            "слот обязан лежать в gateway.json"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -993,8 +1148,16 @@ mod tests {
         let slot = config.vercel_slot().expect("слот");
         assert_eq!(slot.url.as_deref(), Some("https://new.vercel.app"));
         assert_eq!(slot.relay_secret.as_deref(), Some("new-tok"));
-        let cf = config.relays.iter().find(|s| s.id == "cloudflare").expect("cf");
-        assert_eq!(cf.url.as_deref(), Some("https://cf.workers.dev"), "соседний слот не трогается");
+        let cf = config
+            .relays
+            .iter()
+            .find(|s| s.id == "cloudflare")
+            .expect("cf");
+        assert_eq!(
+            cf.url.as_deref(),
+            Some("https://cf.workers.dev"),
+            "соседний слот не трогается"
+        );
         assert_eq!(config.active_relay.as_deref(), Some("vercel"));
         let _ = std::fs::remove_dir_all(&dir);
     }

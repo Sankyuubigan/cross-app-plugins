@@ -80,6 +80,15 @@ export declare class CloudRoutersPanel extends HTMLElement {
     private onOpen;
     private onStart;
     private onStop;
+    /**
+     * Переключатель «Автозапуск при старте».
+     *
+     * Намерение сохраняется в конфиг плагина и возвращается в статусе — UI не
+     * держит второго источника правды. Ошибка записи обязана быть видна: тихий
+     * откат чекбокса выглядел бы как «настройка не применилась», и человек
+     * считал бы, что шлюз поднимется, хотя конфиг не сохранён.
+     */
+    private onStartOnLaunchToggle;
     private onSetDir;
     private onCheckUpdate;
     /** Скопировать адрес Web UI: юзер открывает дашборд в обычном браузере, а не
