@@ -69,7 +69,7 @@ impl PairingSession {
         if let Some(tx) = self.cancel_handle.take() {
             let _ = tx.send(());
         }
-        self.runtime.take();
+        shutdown_runtime(self.runtime.take());
     }
 }
 
@@ -78,7 +78,30 @@ impl Drop for PairingSession {
         if let Some(tx) = self.cancel_handle.take() {
             let _ = tx.send(());
         }
-        self.runtime.take();
+        shutdown_runtime(self.runtime.take());
+    }
+}
+
+/// Погасить рантайм сервера безопасно из ЛЮБОГО контекста.
+///
+/// `Runtime::drop` внутри async-контекста паникует: tokio не может дождаться
+/// завершения воркеров, не заблокировав поток, а блокировать его в async
+/// запрещено («Cannot drop a runtime in a context where blocking is not
+/// allowed», `tokio/src/runtime/blocking/shutdown.rs`). Сессия выдаётся из
+/// async-команды Tauri и гасится там же (повторный экспорт), поэтому дроп
+/// обязан быть контекст-независимым:
+/// - внутри рантайма (в т.ч. поток `spawn_blocking`) — `shutdown_background`
+///   (единственный безопасный вариант: задачи снимаются, сокет закрывается);
+/// - вне рантайма — обычный дроп, он честно дожидается воркеров.
+///
+/// Ошибка здесь была бы тихой и опасной: паника в async-команде оставляет
+/// IPC-вызов без ответа (UI висит), хотя сервер уже поднят.
+fn shutdown_runtime(runtime: Option<tokio::runtime::Runtime>) {
+    let Some(runtime) = runtime else { return };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
     }
 }
 
@@ -578,5 +601,49 @@ mod tests {
             !manifest.contains("tauri"),
             "L1-крейт обязан быть без Tauri"
         );
+    }
+
+    /// Регресс 05.12.2026: повторный экспорт гасит прошлую сессию ИЗ async-
+    /// команды Tauri. `Runtime::drop` там паникует («Cannot drop a runtime in
+    /// a context where blocking is not allowed»), IPC остаётся без ответа, а
+    /// сервер уже поднят — UI висит. Проба воспроизводит ровно этот путь.
+    #[test]
+    fn session_cancel_from_async_context_does_not_panic() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let first = start_lan_handoff(PROFILE.to_vec(), 30).unwrap();
+            // Гашение из async-контекста — именно здесь падал прежний код.
+            first.cancel();
+            // И обычный drop тоже обязан быть безопасен из async.
+            let second = start_lan_handoff(PROFILE.to_vec(), 30).unwrap();
+            drop(second);
+        });
+    }
+
+    /// Погашенная сессия обязана реально перестать слушать порт: если бы
+    /// `shutdown_background` оставлял сокет живым, «мёртвый QR» оставался бы
+    /// рабочим и второй экспорт давал бы две валидные ссылки.
+    ///
+    /// Проверяется именно TCP-подключение, а не `fetch_lan_handoff`: живой
+    /// сервер ответил бы данными, и тест прошёл бы по ложной причине.
+    #[test]
+    fn cancelled_session_port_is_closed() {
+        let session = start_lan_handoff(PROFILE.to_vec(), 30).unwrap();
+        let port = session.bound_addr.port();
+        session.cancel();
+
+        // Задачи снимаются воркерами асинхронно — ждём закрытия до 3 с.
+        let mut still_open = true;
+        for _ in 0..30 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                still_open = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!still_open, "порт {} остался открытым после cancel", port);
     }
 }
