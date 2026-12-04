@@ -730,3 +730,102 @@ cargo test -p agent-tools --test cli_e2e   # сквозные: реальный 
 ```bash
 cargo test -p agent-tools --test cli_e2e -- --ignored --nocapture
 ```
+
+## Роль в архитектуре (для ревьюера)
+
+- **Слой — L0** по `D:\Projects\king_orch_3\docs\TOOL_ARCHITECTURE.md` (таблица L0–L5,
+  строка L0): «CLI/MCP для ИИ-кодеров внешних харнессов: codemap, websearch, consult,
+  code. Не входит в поставку King Orch». Потребители по этой же таблице — ZCode/OpenCode/
+  Claude Code.
+- **Для кого бинарь — для АГЕНТА, а не для хоста-приложения.** Это не lib-крейт:
+  контракт задан через процесс — аргументы, stdout и код возврата (`src/exit.rs:1-35`).
+  Агент зовёт `agent-tools.exe <инструмент> …` из своей оболочки (см. `agents/coder/*.md`).
+  В крейте есть `[lib] agent_tools` (`Cargo.toml:8-10`), но он — внутренняя дверь для
+  `main.rs` и unit-тестов, а не публичное API для линковки.
+- **Чем отличается от L1-крейтов `tools/`.** L1 (`code-tools`, `web-tools`, `excel-tools`,
+  `diag-tools`, `json-store`, `engine-proc-util`, …) — Tauri-free SSOT-ядра, которые
+  линкуются **в хост** King Orch и **в agent-tools**. agent-tools — их **CLI/MCP-обёртка**,
+  ничего не отдаёт хосту как библиотеку. Проверяемый факт: agent-tools **НЕ** в path-зависимостях
+  `D:\Projects\king_orch_3\src-tauri\Cargo.toml` (в списке `cross-app-plugins`-зависимостей
+  есть `code-tools`, `excel-tools`, `web-tools`, `research-tools`, `fetch-tools`, `astro-tools`,
+  `…plugin-*`, но `agent-tools` нет; корневого `Cargo.toml`-воркспейса в `king_orch_3` нет).
+- **Нейтральность L0–L2** (`TOOL_ARCHITECTURE.md`, «Правило нейтральности»): в имени/коде/
+  env доков L0 не должно быть путей и имён продуктов-потребителей. Крейт в основном
+  нейтрален, но см. «Места для ревьюера» (тул `anim` и док-якоря).
+
+## Кто использует
+
+- **Агенты King Orch (хардкод пути к бинарю):**
+  - `D:\Projects\king_orch_3\agents\coder\project_mapper.md` — строки 17, 24, 28-34, 43
+    (и `code check` на строке 55): `D:\Projects\cross-app-plugins\bin\agent-tools.exe codemap …`.
+  - `D:\Projects\king_orch_3\agents\coder\task_planner.md` — строки 21-28, 40-42.
+  - (Те же файлы продублированы в `src-tauri\gen\android\app\src\main\assets\agents\coder\`.)
+- **Документация хоста:** `docs\TOOL_ARCHITECTURE.md` (L0 + «Известные ограничения» — там прямо
+  зафиксирован хардкод дев-пути к exe в этих агентах, exe не бандлится), `docs\ARCHITECTURE.md:345`
+  (упоминает CLI `code check`), `docs\FOLDER_STRUCTURE.md:121-133`.
+- **Глобальный `AGENTS.md` пользователя** (`C:\Users\user\.zcode\AGENTS.md`, §0 и §1):
+  вызывает `D:\Projects\cross-app-plugins\bin\agent-tools.exe codemap …` и `… vision …`.
+- **MCP-режимы** `codemap mcp` / `code mcp` / `websearch mcp` (JSON-RPC 2.0 через stdin/stdout)
+  потребимы внешними харнессами. Важно: **сам хост King Orch** MCP-путь исполнения удалил
+  04.12.2026 (`TOOL_ARCHITECTURE.md`, L5 + decision tree) — т.е. MCP-режим agent-tools теперь
+  ориентирован на внешние харнессы, а не на King Orch.
+- **Размещение бинаря:** `cross-app-plugins\bin\agent-tools.exe` (и резервная копия
+  `agent-tools.exe.bak-20261130`) лежат на диске; автоматического скрипта сборки/копирования
+  exe в `bin/` поиском не найдено (grep по `*.bat`/`*.ps1`/`*.js`/`*.mjs`/`*.sh` в
+  `cross-app-plugins` — без совпадений). Вывод: путь `bin/agent-tools.exe`, на который ссылаются
+  агенты, заполняется вручную/вне репозитория — это и есть причина ограничения из
+  `TOOL_ARCHITECTURE.md` (на чужой машине такого пути нет).
+
+## Места для ревьюера
+
+Точки риска по фактам кода (прод-пути, не тесты). Строки — на момент ревизии.
+
+1. **unsafe Win32 + глобальный стейт + panic через FFI-границу** —
+   `src/tools/ui/tauri_cdp.rs:439` (`unsafe extern "system" fn collect(hwnd, lparam)` —
+   колбэк `EnumWindows`), `:433` (`static TARGET: OnceLock<Mutex<(u32, Vec<isize>)>>` —
+   глобальный изменяемый стейт), `:454`, `:463`, `:470` (`.lock().expect("window target lock")`).
+   `collect` крутится внутри Win32-цикла; `.expect` при отравленном мьютексе даст панику,
+   разворачивающуюся через `extern "system"` (аварийный abort/UB). Глобальный ключ — только `pid`.
+2. **Внешние процессы и PATH-инъекция** —
+   `src/tools/anim/mod.rs:184` (читает `PATH` из окружения), `:186-199` (спавн
+   `build/cpu/kmd-generate.exe` с подменённым `PATH` и `cwd`), `:205` (спавн Godot-гейта);
+   `src/tools/vision/media.rs:119`, `:176`, `:270` (`Command::new("ffmpeg")/("ffprobe")` — только
+   через PATH, без проверки бинаря). Тул `anim` также **зашивает продуктовые пути по умолчанию**:
+   `src/tools/anim/cli.rs:78-82` (`D:\nn\kimodo.cpp`, путь к Godot exe, `D:\Projects\3d_game`) и
+   `mod.rs:126-140` (жёсткая раскладка `Graphics/Animations/neuro_soma`) — это функциональная
+   привязка к внешнему проекту 3d_game и кандидат на нарушение нейтральности L0.
+3. **Прод-`unwrap`/`expect` (не тесты):** `src/tools/anim/mod.rs:123`
+   (`winner.unwrap()` — логически защищён ветками выше, но не проверен типом);
+   `src/tools/vision/media.rs:144` (`out.to_str().unwrap()` — не-UTF8 путь даст панику);
+   `src/tools/ui/tauri_cdp.rs:47` и `src/tools/ui/gpui.rs:46` (`.expect("reqwest client")` —
+   сборка клиента может упасть). Блокирующее I/O и сеть — по всему крейту сознательно
+   (`reqwest::blocking`, синхронный `tungstenite`): модель «спросил — ответил — вышел».
+4. **Секреты/ключи.** `src/tools/consult/client.rs:20-26` — зашитые дефолты
+   `http://localhost:20128/v1`, ключ `9router-key`, модель `smart-expert`; переопределяются
+   env `ROUTER_BASE_URL`/`ROUTER_API_KEY`/`SMART_MODEL_NAME` (`:99-108`). Настоящего секрета
+   в репозитории нет (ключ — локальная заглушка шлюза), но дефолт стоит держать в поле зрения
+   ревьюера. Прочие env-ключи: `AGENT_TOOLS_LOG` (`src/logging.rs:29`), `AGENT_ADB_EXE`
+   (`src/tools/ui/android.rs:39`), `AGENT_GODOT_EXE` (`src/tools/ui/godot.rs:30`),
+   `GPUI_TEST_PORT` (`src/tools/ui/gpui.rs:35`), vision-ключи (`src/tools/vision/engine.rs:88,100`),
+   каталог данных websearch (`src/tools/websearch/store.rs:28`).
+5. **Убийство процессов.** `src/tools/ui/tauri_cdp.rs:401-411` (`stop` → `kill_pid_tree(pid)`),
+   реализация — `engine-proc-util/src/lib.rs:43` (Windows `taskkill /F /T /PID`). Убийство
+   **по PID**, не по имени — соответствует запрету «не убивать по имени», но PID берётся из
+   `--pid`, то есть тул убивает произвольное дерево по указанному PID.
+6. **Расхождения старой доки с кодом** (код не правился, только зафиксировано):
+   - Сводная таблица инструментов в начале README (строки 10-17) перечисляет **6** инструментов,
+     а реестр `src/tools/mod.rs:23-32,36-53` содержит **8**: добавлены `webfetch` и `ui`,
+     у которых в README **нет** отдельного раздела (есть только в `src/tools/{webfetch,ui}/mod.rs`).
+   - Строка README 8 («Единственный общий с остальным репозиторием примитив — `json-store`»)
+     устарела: `Cargo.toml:20-64` объявляет path-зависимости ещё и на `code-tools`, `web-tools`,
+     `llama-engine-core`, `engine-proc-util`.
+   - Число движков websearch: README (строка 15) и CLI-справка (`src/tools/websearch/cli.rs:49`)
+     говорят «11», а `Tool::Websearch.about()` (`src/tools/mod.rs:83`) — «17 движков». По коду
+     диспетчер `web-tools/src/engines/mod.rs:134-150` знает 17 имён (11 keyless-скрейперов из
+     CLI-списка + `commons/stackexchange/npm/mdn/huggingface/crates`); CLI-видимый набор — 11.
+   - Ссылки на уже выведенный из эксплуатации MCP-контур: README строки 173 (`Deno`-инструмент
+     `ast_treesitter.ts`), 324 и 336 (пример вывода карты с `src-tauri/mcp_servers/…`),
+     536 и 568 («тот же протокол, что у Deno-сервера `src-tauri/mcp_servers/web_search.ts`»).
+     MCP-серверы перенесены в `archive/mcp_servers/` 04.12.2026 (`TOOL_ARCHITECTURE.md`, L5) —
+     это исторические якоря, а не действующие пути. Сами разделы «MCP-режим» (строки 411, 500, 566)
+     коду **не противоречат**: `…/mcp.rs` в codemap/code/websearch существуют и поныне.
