@@ -482,12 +482,47 @@ fn build_attempt_list(st: &State) -> Vec<Attempt> {
     attempts
 }
 
+/// Self-healing: перезаписать пул кандидатов и вернуть новый список попыток.
+///
+/// Захват `state()`-лока локализован здесь, наружу уходят только owned-данные.
+/// Так guard структурно не может попасть в код, вызывающий сеть: `run_chain`/`run_fanout`
+/// зовут `mark_working`/`mark_failed`, которые берут `state()` повторно, а
+/// `std::sync::Mutex` нереентрантен — удержание guard'а до `run_*` давало вечный дедлок
+/// (инцидент: полный провал всех инстансов → ветка self-healing → зависание).
+fn refresh_candidates_and_build_retry(urls: Vec<String>) -> Vec<Attempt> {
+    let mut st = state().lock().expect("state lock");
+    st.candidates = urls;
+    st.last_discovery_ms = now_ms();
+    build_attempt_list(&st)
+}
+
 fn ensure_pool(data_dir: &Path) {
+    {
+        let st = state().lock().expect("state lock");
+        if st.poolloaded {
+            return;
+        }
+    }
+    // Диск и сеть — ВНЕ `state()`-лока: guard не удерживается во время I/O, иначе
+    // первый поиск залипал бы для всех потоков на всё время discovery.
+    let cached = load_cache(data_dir);
+    let (need_lazy, need_refresh) = {
+        let st = state().lock().expect("state lock");
+        let lazy = st.candidates.is_empty();
+        let refresh = !lazy && now_ms() - st.last_discovery_ms > CANDIDATES_TTL_MS;
+        (lazy, refresh)
+    };
+    let discovered = if need_lazy || need_refresh {
+        Some(discover_candidates())
+    } else {
+        None
+    };
+
     let mut st = state().lock().expect("state lock");
     if st.poolloaded {
-        return;
+        return; // другой поток успел наполнить пул, пока шёл discovery
     }
-    if let Some(cached) = load_cache(data_dir) {
+    if let Some(cached) = cached {
         let fresh: Vec<Working> = cached
             .into_iter()
             .filter(|w| now_ms() - w.last_ok_ms < CACHE_TTL_MS)
@@ -497,17 +532,15 @@ fn ensure_pool(data_dir: &Path) {
             st.working = fresh;
         }
     }
-    if st.candidates.is_empty() {
-        let urls = discover_candidates();
-        log::debug!("[SEARX] кандидатов для lazy-пробы: {}", urls.len());
+    if let Some(urls) = discovered {
+        if need_lazy {
+            log::debug!("[SEARX] кандидатов для lazy-пробы: {}", urls.len());
+        } else {
+            // Порт `refreshCandidatesBackground`, но синхронно (см. шапку модуля).
+            log::debug!("[SEARX] кандидаты обновлены: {}", urls.len());
+        }
         st.candidates = urls;
         st.last_discovery_ms = now_ms();
-    } else if now_ms() - st.last_discovery_ms > CANDIDATES_TTL_MS {
-        // Порт `refreshCandidatesBackground`, но синхронно (см. шапку модуля).
-        let urls = discover_candidates();
-        st.candidates = urls;
-        st.last_discovery_ms = now_ms();
-        log::debug!("[SEARX] кандидаты обновлены: {}", st.candidates.len());
     }
     st.poolloaded = true;
 }
@@ -1301,17 +1334,15 @@ pub fn search_searxng(args: &Value, data_dir: &Path) -> Result<String, crate::Se
         // Self-healing: все недоступны — обновляем кандидатов и повторяем.
         if out.all.is_empty() {
             let urls = discover_candidates();
-            {
-                let mut st = state().lock().expect("state lock");
-                st.candidates = urls;
-                st.last_discovery_ms = now_ms();
-                let retry = build_attempt_list(&st);
-                out = if parallel {
-                    run_fanout(&retry, &query, &opts, data_dir)
-                } else {
-                    run_chain(&retry, &query, &opts, data_dir)
-                };
-            }
+            // Лок берёт хелпер и отпускает внутри себя (см. его док-комментарий):
+            // иначе guard жил бы во время run_*, а mark_working/mark_failed берут
+            // state() повторно — нереентрантный Mutex = вечный дедлок.
+            let retry = refresh_candidates_and_build_retry(urls);
+            out = if parallel {
+                run_fanout(&retry, &query, &opts, data_dir)
+            } else {
+                run_chain(&retry, &query, &opts, data_dir)
+            };
         }
         out
     };
@@ -1488,6 +1519,36 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = search_searxng(&serde_json::json!({"query": "  "}), &dir).unwrap_err();
         assert!(matches!(err, crate::SearchError::Input(_)));
+    }
+
+    /// Регресс дедлока self-healing: retry-ветка держала `state()`-лок и внутри звала
+    /// `run_chain`/`run_fanout` → `mark_working`/`mark_failed` → повторный `state().lock()`.
+    /// `std::sync::Mutex` нереентрантен ⇒ вечное зависание на полном провале инстансов.
+    /// Проба чисто локальная (без сети) и повторяет ровно повторный захват лока после
+    /// сборки списка попыток; ожидание — с таймаутом, чтобы регресс падал, а не вешал прогон.
+    #[test]
+    fn self_healing_retry_releases_state_lock_before_reuse() {
+        let retry = refresh_candidates_and_build_retry(vec!["http://127.0.0.1:9/".to_string()]);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].url, "http://127.0.0.1:9/");
+        assert!(state().try_lock().is_ok(), "state()-лок удержан после сборки retry");
+
+        let url = retry[0].url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Ровно то, что зовут run_chain/run_fanout: повторный захват того же лока.
+            mark_working(&url, Mode::Html);
+            mark_failed(&url, false);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("повторный захват state()-лока завис: guard удержан вызывающим кодом");
+
+        // Чистка глобального пула — проба не должна влиять на другие тесты.
+        let url = retry[0].url.clone();
+        let mut st = state().lock().expect("state lock");
+        st.working.retain(|w| w.url != url);
+        st.cooldowns.remove(&url);
     }
 
     #[test]
