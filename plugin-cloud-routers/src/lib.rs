@@ -50,6 +50,7 @@ pub use router::config::{set_app_data_dir_name, set_default_install_root, set_sa
 pub use spec::{RouterKind, RouterSpec, ROUTERS};
 
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::Wry;
 
@@ -84,6 +85,39 @@ impl<'de> Deserialize<'de> for Config {
             .unwrap_or_default())
     }
 }
+
+/// Событие, на котором плагин выполняет стартовую работу (миграция + автозапуск).
+///
+/// `RunEvent::Ready` — единственная точка, где хост-setup ГАРАНТИРОВАННО уже
+/// выполнен: Tauri зовёт `setup` хоста в обработчике `RuntimeRunEvent::Ready`
+/// (`app.rs`), и только ПОСЛЕ этого рассылает событие плагинам
+/// (`on_event_loop_event` → `plugins.on_event`). Значит песочница, которую хост
+/// задаёт в своём setup, к этому моменту уже установлена.
+fn is_startup_event(event: &tauri::RunEvent) -> bool {
+    matches!(event, tauri::RunEvent::Ready)
+}
+
+/// Один раз за процесс. `on_event` вызывается на КАЖДОЕ событие event loop
+/// (окно, мышь, кадры), поэтому без защёлки автозапуск порождал бы поток на
+/// каждый кадр и пытался стартовать шлюз заново.
+///
+/// Вынесено в тип, а не в голый `static`, чтобы правило «ровно один раз»
+/// проверялось юнит-тестом без запуска Tauri.
+struct StartupLatch(AtomicBool);
+
+impl StartupLatch {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// `true` — вызывающий выиграл гонку и обязан выполнить стартовую работу.
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// Защёлка [`StartupLatch`] процесса — стартовая работа уже запущена.
+static STARTUP: StartupLatch = StartupLatch::new();
 
 /// Запуск роутеров, у которых включён «автозапуск при старте приложения».
 ///
@@ -144,8 +178,10 @@ pub fn init() -> TauriPlugin<Wry, Config> {
                     router::config::set_app_data_dir_name(name);
                 }
             }
+            // `handle` нужен только платформенным наблюдателям (desktop): на
+            // мобильном их нет, и переменная была бы неиспользуемой.
+            #[cfg(not(mobile))]
             let handle = app.clone();
-            router::config::migrate_legacy_config(&handle);
             // На мобильных ОС внешних процессов нет: ни node-роутера, ни
             // отдельного бинаря шлюза. Сверка состояния процессов там
             // бессмысленна (проверять нечего), а супервизор/зеркала читали бы
@@ -192,8 +228,25 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             // чтобы не задерживать открытие окна — подъём шлюза занимает до
             // нескольких секунд (спавн процесса + ожидание порта). Ошибки честно
             // попадают в лог хоста: тихий отказ выглядел бы как «галочка не работает».
-            spawn_start_on_launch(&handle);
+            //
+            // НЕ здесь: setup плагина идёт в `Builder::build()` — раньше setup'а
+            // хоста, где на Android задаётся песочница. Перенесено в
+            // `on_event(Ready)`, см. [`is_startup_event`]. На mobile setup вообще
+            // ничего не делает — только конфиг имени каталога выше.
+            #[cfg(mobile)]
+            let _ = app;
             Ok(())
+        })
+        .on_event(|app, event| {
+            // Стартовая работа (миграция конфига + автозапуск) выполняется здесь,
+            // а не в `setup`: к `RunEvent::Ready` setup хоста уже отработал, и
+            // песочница Android задана. Без этого конфиг читался по
+            // desktop-фолбэку и автозапуск молча не срабатывал (04.12.2026).
+            if !is_startup_event(event) || !STARTUP.claim() {
+                return;
+            }
+            router::config::migrate_legacy_config(app);
+            spawn_start_on_launch(app);
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
@@ -212,4 +265,61 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::rollback_gateway,
         ])
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Стартовая работа обязана выполниться РОВНО ОДИН раз: `on_event` зовётся
+    /// на каждое событие event loop, а автозапуск порождает поток на роутер.
+    /// Без защёлки шлюз пытались бы стартовать на каждый кадр окна.
+    #[test]
+    fn startup_latch_claims_exactly_once() {
+        let latch = StartupLatch::new();
+        assert!(latch.claim(), "первый вызов обязан выиграть защёлку");
+        for i in 0..1000 {
+            assert!(!latch.claim(), "вызов {} не должен выигрывать повторно", i);
+        }
+    }
+
+    /// Защёлка потокобезопасна: гонка нескольких потоков (события могут
+    /// прийти с разных потоков event loop) обязана дать РОВНО одного
+    /// победителя — иначе автозапуск выполнился бы дважды.
+    #[test]
+    fn startup_latch_is_race_safe() {
+        use std::sync::Arc;
+        let latch = Arc::new(StartupLatch::new());
+        let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let latch = latch.clone();
+            let winners = winners.clone();
+            handles.push(std::thread::spawn(move || {
+                if latch.claim() {
+                    winners.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("поток защёлки не должен паниковать");
+        }
+        assert_eq!(
+            winners.load(Ordering::SeqCst),
+            1,
+            "победитель защёлки обязан быть ровно один"
+        );
+    }
+
+    /// Стартовая работа привязана именно к `Ready`: Tauri зовёт setup хоста
+    /// в обработчике `RuntimeRunEvent::Ready` и только ПОСЛЕ этого рассылает
+    /// событие плагинам. Если привязать к другому событию (`MainEventsCleared`,
+    /// `WindowEvent`, …), порядок снова станет негарантированным.
+    #[test]
+    fn startup_is_bound_to_ready_event() {
+        assert!(is_startup_event(&tauri::RunEvent::Ready));
+        assert!(!is_startup_event(&tauri::RunEvent::MainEventsCleared));
+        assert!(!is_startup_event(&tauri::RunEvent::Exit));
+        assert!(!is_startup_event(&tauri::RunEvent::Resumed));
+    }
 }

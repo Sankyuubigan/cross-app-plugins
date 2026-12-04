@@ -55,6 +55,45 @@ pub fn set_sandbox_root(root: &Path) -> Result<bool, String> {
     Ok(won)
 }
 
+/// Каталог данных плагина с учётом платформы.
+///
+/// ## Почему от `AppHandle`, а не от глобального [`SANDBOX_ROOT`]
+///
+/// На Android `%APPDATA%` не существует, поэтому единственный законный корень —
+/// песочница `app.path().app_data_dir()`. Она доступна из handle в ЛЮБОЙ момент,
+/// а `SANDBOX_ROOT` заполняется хостом в ЕГО setup — то есть позже setup'а
+/// плагина. Пока путь зависел от глобального сеттера, раннее чтение (автозапуск)
+/// уходило в desktop-фолбэк, не находило конфиг и молча не срабатывало
+/// (инцидент 04.12.2026). Здесь корень берётся напрямую из handle — порядок
+/// инициализации перестаёт влиять, и забытый сеттер тоже ничего не ломает.
+///
+/// Desktop не меняется: там общий `%APPDATA%/cloud-routers` — один на все
+/// проекты, потому что процесс шлюза один на машину.
+pub fn data_dir_for(app: &AppHandle) -> PathBuf {
+    #[cfg(mobile)]
+    {
+        use tauri::Manager;
+        match app.path().app_data_dir() {
+            Ok(root) => root.join(APP_DATA_DIR_NAME),
+            Err(e) => {
+                // Честно: песочница недоступна — дальше только общий путь,
+                // и на Android он, скорее всего, не пишется. Молчать нельзя:
+                // иначе «настройки не сохраняются» выглядело бы загадкой.
+                log::error!(
+                    "cloud-routers: app_data_dir недоступен ({}), использую общий каталог плагина",
+                    e
+                );
+                app_data_dir()
+            }
+        }
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        app_data_dir()
+    }
+}
+
 /// Неудачная попытка обновления. Живёт в конфиге, а не в памяти, потому что
 /// пользователь возвращается к панели после перезапуска приложения: без записи
 /// «обновление не удалось» он видит рабочую прежнюю версию и решает, что
@@ -279,8 +318,11 @@ fn ensure_migrated(dest: &Path) {
 }
 
 /// Путь к `app_config.json` плагина (`APPDATA/cloud-routers/app_config.json`).
-pub fn get_config_path(_app: &AppHandle) -> PathBuf {
-    let path = app_data_dir().join("app_config.json");
+///
+/// На mobile корень — песочница из [`data_dir_for`]: она не зависит от того,
+/// успел ли хост вызвать `set_sandbox_root`.
+pub fn get_config_path(app: &AppHandle) -> PathBuf {
+    let path = data_dir_for(app).join("app_config.json");
     ensure_migrated(&path);
     path
 }
@@ -479,6 +521,44 @@ pub fn choose_router_dir(
     )
 }
 
+/// То же, но с корнем из `AppHandle` — порядок инициализации не важен.
+///
+/// Продуктовый путь (`router_dir`) идёт сюда: на mobile корень берётся из
+/// песочницы напрямую ([`data_dir_for`]), а не из глобального сеттера.
+pub fn choose_router_dir_for(
+    app: &AppHandle,
+    dir_override: Option<&str>,
+    install_root: Option<&str>,
+    router_id: RouterId,
+) -> PathBuf {
+    let sandbox = sandbox_root_for(app);
+    choose_router_dir_from(sandbox.as_deref(), dir_override, install_root, router_id)
+}
+
+/// Корень песочницы из handle: на mobile — `app_data_dir()`, на desktop —
+/// `None` (общий каталог, сеттер не нужен).
+fn sandbox_root_for(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(mobile)]
+    {
+        use tauri::Manager;
+        match app.path().app_data_dir() {
+            Ok(root) => Some(root),
+            Err(e) => {
+                log::error!(
+                    "cloud-routers: app_data_dir недоступен ({}), корень песочницы не получен",
+                    e
+                );
+                SANDBOX_ROOT.get().map(|p| p.as_ref().to_path_buf())
+            }
+        }
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        SANDBOX_ROOT.get().map(|p| p.as_ref().to_path_buf())
+    }
+}
+
 /// То же разрешение приоритетов, но с ЯВНЫМ корнем песочницы — без чтения
 /// глобального [`SANDBOX_ROOT`]. Продуктовый [`choose_router_dir`] — тонкая
 /// обёртка над этой функцией; тесты приоритетов зовут её напрямую с `None`,
@@ -499,7 +579,7 @@ pub fn choose_router_dir_from(
 pub fn router_dir(app: &AppHandle, router_id: RouterId) -> PathBuf {
     let cfg = load_config(app, router_id);
     let install_root = load_install_root(app);
-    choose_router_dir(cfg.dir.as_deref(), install_root.as_deref(), router_id)
+    choose_router_dir_for(app, cfg.dir.as_deref(), install_root.as_deref(), router_id)
 }
 
 /// Умолчательная папка установки: `install_root/<id>`, если хост передал
@@ -567,9 +647,15 @@ pub fn router_data_dir_from(root: Option<&Path>, router_id: RouterId) -> PathBuf
     }
 }
 
+/// То же, но с корнем из `AppHandle` — порядок инициализации не важен.
+pub fn router_data_dir_for(app: &AppHandle, router_id: RouterId) -> PathBuf {
+    let sandbox = sandbox_root_for(app);
+    router_data_dir_from(sandbox.as_deref(), router_id)
+}
+
 /// Путь к каталогу данных роутера: единый для всех приложений (`APPDATA/<id>`).
-pub fn router_data_dir(_app: &AppHandle, router_id: RouterId) -> PathBuf {
-    let data_dir = router_data_dir_from(SANDBOX_ROOT.get().map(|p| p.as_ref()), router_id);
+pub fn router_data_dir(app: &AppHandle, router_id: RouterId) -> PathBuf {
+    let data_dir = router_data_dir_for(app, router_id);
     if let Err(e) = fs::create_dir_all(&data_dir) {
         log::error!(
             "cloud-routers: не удалось создать {} ({}) — установка и запуск роутера невозможны",
