@@ -98,6 +98,9 @@ pub(crate) fn run_to_exit(args: &[String]) -> Exit {
         ),
         max_redirects: Some(5),
         user_agent: None,
+        // webfetch не выполняет SSRF-гард (как и раньше); поле добавлено в
+        // RequestOpts позже — без него agent-tools не собирался.
+        check_url: None,
     };
     let response =
         match web_tools::runtime().block_on(web_tools::http::request(&opts.url, &request_opts)) {
