@@ -112,6 +112,17 @@ fn print_help() {
 /// точки записи в журнал.
 struct StderrLogger;
 
+impl StderrLogger {
+    /// Строка журнала: `[WARN] 2026-12-04 21:43:12.345 сообщение`.
+    ///
+    /// Время — локальное, как колонка времени в дашборде (`ts_ms` события):
+    /// без него в файле нельзя сопоставить паузы и повторы по задачам.
+    fn line(level: log::Level, args: std::fmt::Arguments<'_>) -> String {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        format!("[{level}] {now} {args}")
+    }
+}
+
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::Level::Warn
@@ -119,7 +130,7 @@ impl log::Log for StderrLogger {
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            eprintln!("[{}] {}", record.level(), record.args());
+            eprintln!("{}", Self::line(record.level(), *record.args()));
         }
     }
 
@@ -134,9 +145,16 @@ async fn main() {
     log::set_max_level(log::LevelFilter::Warn);
 
     if let Err(e) = run().await {
-        // Пишем в stderr: stdout/stderr перенаправлены плагином в gateway.log,
-        // но при ручном запуске сообщение должно быть видно в терминале.
-        eprintln!("cloud-routers-gateway: {}", e);
+        // Пишем в stderr напрямую — сработает, даже если фасад не встал.
+        // Строка та же, что у журнала: с уровнем и временем в начале
+        // (плагин перенаправляет stderr в gateway.log).
+        eprintln!(
+            "{}",
+            StderrLogger::line(
+                log::Level::Error,
+                format_args!("cloud-routers-gateway: {e}")
+            )
+        );
         std::process::exit(1);
     }
 }
@@ -160,9 +178,16 @@ async fn run() -> Result<(), String> {
     }
     let problems = config.validate();
     if !problems.is_empty() {
+        // Формат журнала (уровень + время), без зависимости от фасада.
         eprintln!(
-            "cloud-routers-gateway: конфигурация содержит проблемы: {}",
-            problems.join("; ")
+            "{}",
+            StderrLogger::line(
+                log::Level::Warn,
+                format_args!(
+                    "cloud-routers-gateway: конфигурация содержит проблемы: {}",
+                    problems.join("; ")
+                )
+            )
         );
     }
 
@@ -320,5 +345,24 @@ mod tests {
         );
         assert!(help.contains("--data-dir"));
         assert!(help.contains("--port"));
+    }
+
+    #[test]
+    fn log_line_carries_level_and_local_time() {
+        // [WARN] 2026-12-04 21:43:12.345 cloud-routers-gateway: …
+        let line = StderrLogger::line(
+            log::Level::Warn,
+            format_args!("cloud-routers-gateway: [t_1] пауза"),
+        );
+        let (head, tail) = line
+            .split_once(" cloud-routers-gateway: ")
+            .expect("сообщение на месте");
+        assert!(head.starts_with("[WARN] "), "{head}");
+        assert_eq!(
+            head.len(),
+            "[WARN] ".len() + "2026-12-04 21:43:12.345".len(),
+            "уровень и локальное время с миллисекундами: {head}"
+        );
+        assert_eq!(tail, "[t_1] пауза");
     }
 }

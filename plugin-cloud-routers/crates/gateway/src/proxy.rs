@@ -166,6 +166,8 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     }
 
     let config = state.config();
+    // Метка запроса для gateway.log (заголовок `x-request-id`): см. `reqtag`.
+    let tag = crate::reqtag::from_headers(&headers);
     let known: Vec<String> = cloud_routers_core::models::list_all_combos(&config)
         .into_iter()
         .map(|c| c.name)
@@ -175,7 +177,11 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     // с форматом «провайдер/модель» (инвариант валидации конфига), а сама
     // связка — явное намерение пользователя, а не выведенный каталог.
     if let Some(combo) = resolve_user_combo(&config, &model) {
-        return route_user_combo(&state, &headers, &payload, &config, combo).await;
+        return crate::reqtag::with_tag(
+            tag,
+            route_user_combo(&state, &headers, &payload, &config, combo),
+        )
+        .await;
     }
 
     let resolved = resolve_combo(&config.providers, &model);
@@ -195,7 +201,7 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     };
 
     // Одиночный провайдер переходить «дальше» не может: любой исход — ответ.
-    match route_provider(
+    let response = route_provider(
         &state,
         &headers,
         &payload,
@@ -214,9 +220,10 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         // быть пойман пробой, иначе поток уйдёт клиенту как 200 и повтор
         // станет невозможен. Границы пути — `max_attempts` и отмена клиентом.
         RouteBudget::sole(),
-    )
-    .await
-    {
+    );
+    // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
+    // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
+    match crate::reqtag::with_tag(tag, response).await {
         AttemptOutcome::Final(r)
         | AttemptOutcome::Exhausted(r)
         | AttemptOutcome::Broken(r)

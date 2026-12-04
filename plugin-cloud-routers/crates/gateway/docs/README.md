@@ -30,7 +30,9 @@ cloud-routers-gateway --data-dir <каталог> [--port <порт>]
   gateway.json          провайдеры, ключи, модели, релей, порт
   presets_cache.json    кэш каталога провайдеров
   server.json           pid / порт / версия живого процесса
-  gateway.log           stdout + stderr процесса
+  gateway.log           stdout + stderr процесса; строки журнала с локальным
+                        временем: `[WARN] 2026-12-04 21:43:12.345 …`; заголовок
+                        запроса `x-request-id` добавляет префикс `[метка]`
 ```
 
 Записи атомарные (`json-store::write_atomic`): читатель никогда не увидит

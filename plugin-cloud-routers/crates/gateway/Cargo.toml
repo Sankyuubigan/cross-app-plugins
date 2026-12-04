@@ -33,6 +33,9 @@ cloud-routers-core = { path = "../core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# Время в строках `gateway.log` (лог-фасад в main.rs): без него в файле нельзя
+# сопоставить паузы и повторы по задачам.
+chrono = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 axum = { version = "0.7", features = ["json"] }

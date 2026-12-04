@@ -233,6 +233,9 @@ import { getStatus, getCombos, chatCompletion, onChunk } from '@my-tauri-plugins
   данных. Поле `version` добавлено с появлением шлюза; записи без него читаются
   корректно.
 - Журнал шлюза: `gateway.log` в каталоге данных (обрезается при каждом старте).
+  Строки вида `[WARN] 2026-12-04 21:43:12.345 cloud-routers-gateway: …`. Клиент
+  может передать заголовок `x-request-id` (fleet — id задачи): тогда события
+  его запроса идут с префиксом `[t_0057]`.
 - Конфиг роутеров: `APPDATA/cloud-routers/app_config.json` — файл САМОГО
   плагина, общий для всех проектов (как у `llama-engine`). При первом чтении
   секция `cloud_routers` переносится из старого per-app `app_config.json` хоста.

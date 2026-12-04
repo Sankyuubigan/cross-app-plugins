@@ -41,6 +41,7 @@ pub mod provider_stability;
 pub mod proxy;
 pub mod relay;
 pub mod relay_cf;
+pub mod reqtag;
 pub mod respawn;
 pub mod runner;
 pub mod server;

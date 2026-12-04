@@ -115,10 +115,13 @@ impl EventLog {
             message: message.into(),
         };
         // Тот же уровень дублируется в stdout: полный лог остаётся в gateway.log.
+        // Метка запроса (`x-request-id`) — только в этой строке: событие
+        // дашборда не меняется, у него время своей колонкой.
+        let line = format!("{}{}", crate::reqtag::log_prefix(), ev.message);
         match level {
-            "error" => log::error!("cloud-routers-gateway: {}", ev.message),
-            "warn" => log::warn!("cloud-routers-gateway: {}", ev.message),
-            _ => log::info!("cloud-routers-gateway: {}", ev.message),
+            "error" => log::error!("cloud-routers-gateway: {line}"),
+            "warn" => log::warn!("cloud-routers-gateway: {line}"),
+            _ => log::info!("cloud-routers-gateway: {line}"),
         }
         let mut buf = self.lock();
         buf.push(ev);
