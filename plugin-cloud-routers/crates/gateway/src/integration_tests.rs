@@ -2521,6 +2521,82 @@ async fn hard_quota_exhausts_all_keys_without_time_retries() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Тело ответа tokenharbor при исчерпанном бесплатном тарифе `:free`
+/// (из журнала шлюза, 04.12.2026): квота модели, а не ключа.
+const TOKENHARBOR_FREE_QUOTA: &str = r#"{"error":{"message":"Your free allowance for ':free' models is used up. It comes back on 9 Dec 2026 at 11:14 UTC.","code":"free_tier_limit_reached"}}"#;
+
+#[tokio::test]
+async fn model_quota_on_first_key_switches_to_second_at_once() {
+    // Сценарий владельца: первый ключ исчерпал бесплатный тариф, второй должен
+    // подхватить запрос сам — без пауз и ручного рестарта. До фикса тело не
+    // распознавалось (Unknown с эскалацией), и запрос «зависал» на кулдаунах.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(429, TOKENHARBOR_FREE_QUOTA),
+        1,
+    )
+    .await;
+    let keys = vec![key("k1", "sk-1", true), key("k2", "sk-2", true)];
+    let (state, dir) = state_for(&base, keys.clone());
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[]}),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "клиент не должен видеть 429 провайдера"
+    );
+    assert_eq!(mock.chat_count(), 2, "ожидались две попытки");
+    let auths = mock.auths();
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-2", "второй ключ взят сразу");
+
+    // Карантин — пары «ключ + модель», а не ключа: m2 на k1 по-прежнему доступна.
+    let rotation = state.rotation();
+    assert!(!rotation.is_available_for("mock", "k1", "m1"));
+    assert!(rotation.is_available_for("mock", "k1", "m2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn model_quota_on_all_keys_is_terminal_only_for_that_model() {
+    let (base, mock) = start_mock(MockBehavior::error(429, TOKENHARBOR_FREE_QUOTA)).await;
+    let keys = vec![key("k1", "sk-1", true), key("k2", "sk-2", true)];
+    let (state, dir) = state_for(&base, keys.clone());
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[]}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "квота модели не должна ждать временных ретраев: {elapsed:?}"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        2,
+        "по одному обращению на ключ, без повторов во времени"
+    );
+    assert_eq!(
+        r.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "исходный 429 сохранён"
+    );
+    let rotation = state.rotation();
+    assert!(
+        rotation.all_keys_terminal_for("mock", &keys, None, Some("m1")),
+        "для исчерпанной модели ждать бессмысленно"
+    );
+    // Ложного «все ключи исчерпаны» для другой модели того же ключа нет.
+    assert!(!rotation.all_keys_terminal_for("mock", &keys, None, Some("m2")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Глобальный `provider_until` удалён по вердикту эксперта Q4: два
 // transient-отказа теперь дают паузу только внутри текущего запроса, а
 // параллельные чаты не наследуют чужую ошибку. Проверять нечего — состояния,

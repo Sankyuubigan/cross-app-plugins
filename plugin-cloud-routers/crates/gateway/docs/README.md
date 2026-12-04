@@ -104,6 +104,7 @@ routing-заголовок.
 | `BadRequest` | `400/404/422` и прочие ошибки самого запроса | одиночный запрос — клиенту сразу; внутри связки (`has_alternatives`) `400` = `MemberUnavailable` → переход к следующему участнику (отказ одного апстрима не должен валить всю связку) |
 | `KeyDead` | `401/403` (ключ отклонён), конфиг ключа битый | ключ **выключается на диске**, кулдаун 1 ч |
 | `KeyExhausted` | квота/баланс: `insufficient_quota`, `用户额度不足` и маркеры из `retry.quota_error_markers` | кулдаун 6 ч, ключ не перебирать |
+| `ModelQuotaExhausted` | `429 free_tier_limit_reached` («free allowance»): бесплатный тариф одной модели, ключ здоров для остальных | кулдаун 6 ч, **скоуп `(provider, key, model)`**: сразу другой ключ; «все ключи исчерпаны» считается только по этой модели |
 | `KeyRateLimit` | `429`, `rate_limit_exceeded` | кулдаун `max(Retry-After, 60 с)`, потолок 1 ч |
 | `ProviderTransient` | `408/500/502/503/504/524/529`, обрыв, пустой `200`, `upstream_busy`/`overloaded` | кулдаун `max(Retry-After, 15 с)`, потолок 2 мин, **скоуп `(provider, key, model)`**: упавшая модель не блокирует другие модели того же ключа |
 | `Unknown` | нераспознанный отказ | эскалация серии: 60 с → 5 мин → 30 мин → 2 ч |
@@ -267,7 +268,7 @@ SSE-передаётся чанками через `Body::from_stream`, без �
 | `speed_gen_tok_min` | `60 · Σ completion_tokens / Σ gen_ms`; только стримы с валидным TTFT, `None` при `Σ gen < 100 мс` |
 | `ttft_ms_med` | медиана TTFT; якорь — замер вокруг пробы потока (`PassReason::Content`), иначе первый контентный кадр в observer'е |
 | `fail_rate` | `fails / attempts`; `attempts` — знаменатель по построению (только успехи и отказы провайдера) |
-| `key_fails` | `KeyDead`/`KeyExhausted` — отдельно, в `fail_rate` не входят: мёртвый ключ — свойство ключа, не канала |
+| `key_fails` | `KeyDead`/`KeyExhausted`/`ModelQuotaExhausted` — отдельно, в `fail_rate` не входят: мёртвый ключ — свойство ключа, не канала |
 | `cancelled`, `bad_request`, `model_unavailable` | отдельные поля, из обеих частей скоростной дроби исключены |
 | `no_usage` | успешные попытки без `usage` в ответе |
 | `cache_hit_ratio` | доля prompt-токенов из кэша (провайдер сообщил) |

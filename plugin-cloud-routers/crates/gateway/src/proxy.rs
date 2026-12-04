@@ -816,21 +816,22 @@ async fn route_provider_inner(
                 None => {
                     // Все подходящие ключи спят. Если причина — мёртвый
                     // ключ/квота, ждать бессмысленно: сразу честная ошибка.
-                    if state.rotation().all_keys_terminal(
+                    if state.rotation().all_keys_terminal_for(
                         &provider_id,
                         &provider.keys,
                         allowed_keys,
+                        Some(&upstream_model),
                     ) {
                         state.events().error(format!(
-                            "провайдер «{}»: все ключи исчерпаны/мертвы — без повторов",
-                            provider_id
+                            "провайдер «{}»: все ключи исчерпаны/мертвы для модели «{}» — без повторов",
+                            provider_id, upstream_model
                         ));
                         return AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::PAYMENT_REQUIRED,
                                 format!(
-                                    "У провайдера «{}» все ключи мертвы или исчерпали квоту",
-                                    provider_id
+                                    "У провайдера «{}» все ключи мертвы или исчерпали квоту для модели «{}»",
+                                    provider_id, upstream_model
                                 ),
                                 "insufficient_quota",
                             )
@@ -1286,6 +1287,16 @@ async fn route_provider_inner(
                         status.as_u16(),
                         cooldown.as_secs()
                     ));
+                } else if kind == FailureKind::ModelQuotaExhausted {
+                    state.events().error(format!(
+                        "ключ {} провайдера «{}» ({}): квота модели «{}» исчерпана (HTTP {}) — карантин {} с для этой модели, берём другой ключ",
+                        key_id,
+                        provider_id,
+                        route_note,
+                        upstream_model,
+                        status.as_u16(),
+                        cooldown.as_secs()
+                    ));
                 } else if kind == FailureKind::ProviderTransient {
                     // «Занято» статусом (503/529 с busy-кодом в теле): ключ не
                     // виноват, апстрим просит подождать — жёлтый уровень, как у
@@ -1334,7 +1345,9 @@ async fn route_provider_inner(
                 // Смешивать их с `Fail` нельзя: провайдер с тремя списанными
                 // ключами выглядел бы нестабильным, хотя сервис в порядке.
                 let outcome = match kind {
-                    FailureKind::KeyDead | FailureKind::KeyExhausted => AttemptOutcomeKind::KeyFail,
+                    FailureKind::KeyDead
+                    | FailureKind::KeyExhausted
+                    | FailureKind::ModelQuotaExhausted => AttemptOutcomeKind::KeyFail,
                     _ => AttemptOutcomeKind::Fail,
                 };
                 observed_attempt
@@ -2141,6 +2154,7 @@ fn openai_error_type(kind: FailureKind) -> &'static str {
         FailureKind::ModelUnavailable => "model_unavailable",
         FailureKind::KeyDead => "authentication_error",
         FailureKind::KeyExhausted => "insufficient_quota",
+        FailureKind::ModelQuotaExhausted => "insufficient_quota",
         FailureKind::KeyRateLimit => "rate_limit_error",
         FailureKind::ProviderTransient => "rate_limit_error",
         FailureKind::Unknown => "api_error",

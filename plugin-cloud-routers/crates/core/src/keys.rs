@@ -19,6 +19,7 @@
 //! | [`FailureKind::BadRequest`] | `400/404/413/422/431`, `403` + `content_filter` | здоров | сразу клиенту, без повторов |
 //! | [`FailureKind::KeyDead`] | `401/402`, `403` без content-маркеров | выключается на диске | сразу другой ключ |
 //! | [`FailureKind::KeyExhausted`] | квота/баланс/дневной лимит (`insufficient_quota`, `用户额度不足`, `PerDay`, `RPD`…) | длинный карантин | сразу другой ключ; все такие — сразу ошибка |
+//! | [`FailureKind::ModelQuotaExhausted`] | `free_tier_limit_reached` («free allowance»): бесплатный тариф одной модели | здоров для остальных моделей | карантин пары «ключ + модель»; сразу другой ключ |
 //! | [`FailureKind::KeyRateLimit`] | `429` RPM/TPM без маркеров квоты | кулдаун `max(Retry-After, 60с)` | другой ключ, иначе сон |
 //! | [`FailureKind::ProviderTransient`] | `5xx/408/520–524/529`, `upstream_busy`, transport, пустой `200` | короткий кулдаун | failover/backoff |
 //! | [`FailureKind::Unknown`] | всё остальное, включая непонятный `429` | эскалация 60с→5м→30м→2ч | другой ключ, затем backoff |
@@ -47,6 +48,11 @@ pub enum FailureKind {
     KeyDead,
     /// Кончилась квота/баланс/дневной лимит. Ключ жив, но не заработает сам.
     KeyExhausted,
+    /// Квота исчерпана только для конкретной модели (бесплатный тариф `:free`
+    /// у tokenharbor: «remove ':free' from the model name … to run on your
+    /// plan or balance»). Ключ здоров для других моделей, поэтому карантин —
+    /// на пару «ключ + модель», а не на ключ целиком.
+    ModelQuotaExhausted,
     /// Временный лимит RPM/TPM. Ключ оживёт после `Retry-After`.
     KeyRateLimit,
     /// Нестабильность самого провайдера: 5xx/408/529, busy, transport.
@@ -138,6 +144,30 @@ pub const QUOTA_MARKERS: &[&str] = &[
     "余额不足",
 ];
 
+/// Коды ошибок в теле ответа, означающие «исчерпан бесплатный/дневной лимит
+/// именно этой модели». Ключ остаётся рабочим для других моделей, поэтому
+/// класс — модельный ([`FailureKind::ModelQuotaExhausted`]).
+pub const MODEL_QUOTA_CODES: &[&str] = &["free_tier_limit_reached"];
+
+/// Текстовые маркеры той же корзины — запасной путь, когда кода в теле нет.
+pub const MODEL_QUOTA_MARKERS: &[&str] = &["free allowance", "free_tier_limit_reached"];
+
+/// Коды ошибок в теле ответа, означающие «исчерпана квота/баланс ключа».
+pub const KEY_QUOTA_CODES: &[&str] = &[
+    "insufficient_quota",
+    "insufficient_user_quota",
+    "quota_exceeded",
+    "free_tier_requests",
+];
+
+/// Коды временного лимита RPM/TPM — точное совпадение, без текста.
+pub const RATE_LIMIT_CODES: &[&str] = &[
+    "rate_limit_exceeded",
+    "rate_limit_error",
+    "rate_limit",
+    "too_many_requests",
+];
+
 /// Маркеры «временный лимит скорости» для `429`.
 pub const RATE_LIMIT_MARKERS: &[&str] = &[
     "rate_limit",
@@ -203,6 +233,34 @@ fn contains_extra(haystack: &str, extra: &[String]) -> bool {
     })
 }
 
+/// Коды ошибок из тела ответа: `error.code`, `error.type`, затем top-level
+/// `code`/`type`. Нижний регистр, без краевых пробелов, без повторов.
+/// Не-JSON и тела >64 КБ не парсим: остаётся текстовый fallback.
+fn body_error_codes(body: &str) -> Vec<String> {
+    if body.len() > 64 * 1024 {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut codes = Vec::new();
+    let error = value.get("error");
+    for source in [error, Some(&value)] {
+        let Some(obj) = source.and_then(|s| s.as_object()) else {
+            continue;
+        };
+        for field in ["code", "type"] {
+            if let Some(code) = obj.get(field).and_then(|v| v.as_str()) {
+                let code = code.trim().to_ascii_lowercase();
+                if !code.is_empty() && !codes.contains(&code) {
+                    codes.push(code);
+                }
+            }
+        }
+    }
+    codes
+}
+
 /// Классифицировать HTTP-статус ответа апстрима.
 ///
 /// `529` — «апстрим перегружен» (Anthropic и совместимые). Ошибка «занято»
@@ -239,10 +297,29 @@ pub fn classify_failure_with_body(
     let base = classify_failure(status)?;
     let lower = body.to_lowercase();
 
-    // Квота/баланс проверяется раньше прочих: `429 insufficient_quota` — это
-    // не временный лимит, и `400 credit balance` (Anthropic) — не BadRequest.
-    if contains_any(&lower, QUOTA_MARKERS) || contains_extra(&lower, quota_extra) {
+    // Точные коды — раньше текста: провайдер может упомянуть «quota» в
+    // сообщении о временном лимите (и наоборот), а код однозначен. Квотные
+    // коды имеют приоритет при любом статусе — как и текстовые квотные маркеры
+    // ниже (`429 insufficient_quota`, `400 credit balance`).
+    let codes = body_error_codes(body);
+    if codes.iter().any(|c| MODEL_QUOTA_CODES.contains(&c.as_str())) {
+        return Some(FailureKind::ModelQuotaExhausted);
+    }
+    if codes.iter().any(|c| KEY_QUOTA_CODES.contains(&c.as_str())) {
         return Some(FailureKind::KeyExhausted);
+    }
+    // Известный rate-код защищает от квотных слов в тексте: базовый класс 429
+    // уже `KeyRateLimit`, и «daily quota» в сообщении не должен его подменять.
+    let rate_code = base == FailureKind::KeyRateLimit
+        && codes.iter().any(|c| RATE_LIMIT_CODES.contains(&c.as_str()));
+    if !rate_code && contains_any(&lower, MODEL_QUOTA_MARKERS) {
+        return Some(FailureKind::ModelQuotaExhausted);
+    }
+    if !rate_code && (contains_any(&lower, QUOTA_MARKERS) || contains_extra(&lower, quota_extra)) {
+        return Some(FailureKind::KeyExhausted);
+    }
+    if rate_code {
+        return Some(FailureKind::KeyRateLimit);
     }
 
     // 403 с content-фильтром — ошибка запроса, а не мёртвый ключ: апстрим
@@ -343,7 +420,7 @@ impl FailureKind {
             // следующий выбор. Связка уходит к другому участнику.
             FailureKind::ModelUnavailable => Duration::ZERO,
             FailureKind::KeyDead => AUTH_COOLDOWN,
-            FailureKind::KeyExhausted => EXHAUSTED_COOLDOWN,
+            FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted => EXHAUSTED_COOLDOWN,
             FailureKind::KeyRateLimit => {
                 let ra = retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN);
                 std::cmp::max(ra, DEFAULT_RATE_LIMIT_COOLDOWN).min(Duration::from_secs(3600))
@@ -543,8 +620,12 @@ struct RotationState {
     /// Кулдаун ключа целиком (auth/quota/RPM/unknown). Модельные transient-отказы
     /// сюда не попадают — у них отдельная карта.
     cooldown: HashMap<CooldownKey, Instant>,
-    /// Кулдаун пары «ключ + модель» для [`FailureKind::ProviderTransient`].
+    /// Кулдаун пары «ключ + модель» для [`FailureKind::ProviderTransient`]
+    /// и [`FailureKind::ModelQuotaExhausted`].
     model_cooldown: HashMap<ModelCooldownKey, Instant>,
+    /// Последний класс отказа пары «ключ + модель» — отличает квотный карантин
+    /// модели (ждать бессмысленно) от transient-сна той же модели (секунды).
+    model_last_kind: HashMap<ModelCooldownKey, FailureKind>,
     /// Подряд идущие провалы ключа без единого успеха — для эскалации Unknown.
     failures: HashMap<CooldownKey, u32>,
     /// Последний класс отказа ключа — нужен, чтобы отличить «все мёртвые»
@@ -639,6 +720,17 @@ fn rebind_away(state: &mut RotationState, provider_id: &str, key_id: &str) {
         .retain(|(p, _), b| !(p == provider_id && b.key_id == key_id));
 }
 
+/// Вытеснить истёкшие модельные кулдауны. Обе карты чистятся вместе: запись
+/// о классе пары не переживает запись о её кулдауне.
+fn prune_model_cooldowns(state: &mut RotationState, now: Instant) {
+    if state.model_cooldown.len() <= 256 {
+        return;
+    }
+    state.model_cooldown.retain(|_, until| *until > now);
+    let live: Vec<_> = state.model_cooldown.keys().cloned().collect();
+    state.model_last_kind.retain(|mk, _| live.contains(mk));
+}
+
 impl KeyRotation {
     pub fn new() -> Self {
         Self {
@@ -698,10 +790,11 @@ impl KeyRotation {
 
     /// Отметить отказ с привязкой к модели.
     ///
-    /// `ProviderTransient` при известной модели — **модельный** кулдаун
-    /// `(provider, key, model)`: одна сломанная модель не должна прятать
-    /// остальные модели того же ключа (вердикт эксперта Q4). Остальные классы
-    /// (auth/quota/RPM/unknown) — свойство ключа целиком.
+    /// `ProviderTransient` и `ModelQuotaExhausted` при известной модели —
+    /// **модельный** кулдаун `(provider, key, model)`: одна сломанная или
+    /// исчерпанная модель не должна прятать остальные модели того же ключа
+    /// (вердикт эксперта Q4). Остальные классы (auth/квота ключа/RPM/unknown) —
+    /// свойство ключа целиком.
     pub fn mark_failure_for(
         &self,
         provider_id: &str,
@@ -718,28 +811,54 @@ impl KeyRotation {
         if kind == FailureKind::ModelUnavailable {
             return;
         }
+        // Модель неизвестна (админ-проверка без модели): консервативно считаем
+        // квоту ключевой — лучше подождать, чем долбить исчерпанный ключ.
+        let kind = if kind == FailureKind::ModelQuotaExhausted && model.is_none() {
+            FailureKind::KeyExhausted
+        } else {
+            kind
+        };
         let ck = (provider_id.to_string(), key_id.to_string());
         let now = Instant::now();
         let mut state = self.lock();
         if kind == FailureKind::ProviderTransient {
             if let Some(model) = model {
-                let cooldown = kind.cooldown(retry_after);
-                state.model_cooldown.insert(
-                    (
-                        provider_id.to_string(),
-                        key_id.to_string(),
-                        model.to_string(),
-                    ),
-                    now + cooldown,
+                let mk = (
+                    provider_id.to_string(),
+                    key_id.to_string(),
+                    model.to_string(),
                 );
+                state
+                    .model_cooldown
+                    .insert(mk.clone(), now + kind.cooldown(retry_after));
+                // Класс пары перезаписывается вместе с её кулдауном: иначе
+                // устаревший «квотный» класс сделал бы терминалом этот сон.
+                state.model_last_kind.insert(mk, kind);
                 // Сессия, прибитая к упавшей модели на этом ключе, должна
                 // получить другой ключ, а не ждать кулдаун.
                 rebind_away(&mut state, provider_id, key_id);
-                if state.model_cooldown.len() > 256 {
-                    state.model_cooldown.retain(|_, until| *until > now);
-                }
+                prune_model_cooldowns(&mut state, now);
                 return;
             }
+        }
+        // Квота модели — свойство пары «ключ + модель», а не ключа целиком:
+        // бесплатный тариф `:free` исчерпывается отдельно от платных моделей
+        // того же ключа. Серия провалов ключа при этом не растёт.
+        if let (FailureKind::ModelQuotaExhausted, Some(model)) = (kind, model) {
+            let mk = (
+                provider_id.to_string(),
+                key_id.to_string(),
+                model.to_string(),
+            );
+            state
+                .model_cooldown
+                .insert(mk.clone(), now + kind.cooldown(retry_after));
+            state.model_last_kind.insert(mk, kind);
+            // Сессия, прибитая к исчерпанной паре «ключ + модель», уходит на
+            // другой ключ, а не ждёт карантин.
+            rebind_away(&mut state, provider_id, key_id);
+            prune_model_cooldowns(&mut state, now);
+            return;
         }
         let streak = state.failures.entry(ck.clone()).or_insert(0);
         *streak = streak.saturating_add(1);
@@ -768,15 +887,20 @@ impl KeyRotation {
         state.last_kind.remove(&ck);
         match model {
             Some(model) => {
-                state.model_cooldown.remove(&(
+                let mk = (
                     provider_id.to_string(),
                     key_id.to_string(),
                     model.to_string(),
-                ));
+                );
+                state.model_cooldown.remove(&mk);
+                state.model_last_kind.remove(&mk);
             }
             None => {
                 state
                     .model_cooldown
+                    .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
+                state
+                    .model_last_kind
                     .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
             }
         }
@@ -794,6 +918,9 @@ impl KeyRotation {
         state.last_kind.remove(&ck);
         state
             .model_cooldown
+            .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
+        state
+            .model_last_kind
             .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
     }
 
@@ -919,6 +1046,18 @@ impl KeyRotation {
         keys: &[crate::AccountKey],
         allowed: Option<&[String]>,
     ) -> bool {
+        self.all_keys_terminal_for(provider_id, keys, allowed, None)
+    }
+
+    /// То же с учётом модели: квотный карантин модели на ключе считается
+    /// терминальным только для этой модели, не для остальных моделей ключа.
+    pub fn all_keys_terminal_for(
+        &self,
+        provider_id: &str,
+        keys: &[crate::AccountKey],
+        allowed: Option<&[String]>,
+        model: Option<&str>,
+    ) -> bool {
         let eligible = self.eligible(keys, allowed);
         if eligible.is_empty() {
             return true;
@@ -927,16 +1066,32 @@ impl KeyRotation {
         let state = self.lock();
         eligible.iter().all(|k| {
             let ck = (provider_id.to_string(), k.id.clone());
-            let sleeping = state
+            let key_sleeping = state
                 .cooldown
                 .get(&ck)
                 .map(|until| now < *until)
                 .unwrap_or(false);
-            let terminal = matches!(
+            let key_terminal = matches!(
                 state.last_kind.get(&ck),
                 Some(FailureKind::KeyDead | FailureKind::KeyExhausted)
             );
-            sleeping && terminal
+            let model_terminal = match model {
+                Some(model) => {
+                    let mk = (provider_id.to_string(), k.id.clone(), model.to_string());
+                    let sleeping = state
+                        .model_cooldown
+                        .get(&mk)
+                        .map(|until| now < *until)
+                        .unwrap_or(false);
+                    sleeping
+                        && matches!(
+                            state.model_last_kind.get(&mk),
+                            Some(FailureKind::ModelQuotaExhausted)
+                        )
+                }
+                None => false,
+            };
+            (key_sleeping && key_terminal) || model_terminal
         })
     }
 
@@ -1099,6 +1254,26 @@ mod tests {
                 &[]
             ),
             Some(FailureKind::KeyExhausted)
+        );
+        // tokenharbor: квота только бесплатного тарифа `:free` — модель, не ключ.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"Your free allowance for ':free' models is used up. It comes back on 9 Dec 2026 at 11:14 UTC.","code":"free_tier_limit_reached"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        // Смешанный текст: точный rate-код важнее квотных слов в сообщении.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"rate limit exceeded; quota_exceeded docs"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyRateLimit)
         );
         // Пустой 429 — Unknown с эскалацией.
         assert_eq!(
@@ -1440,6 +1615,68 @@ mod tests {
         rot.mark_failure("groq", "a", FailureKind::KeyDead, None);
         rot.mark_failure("groq", "b", FailureKind::KeyExhausted, None);
         assert!(rot.all_keys_terminal("groq", &keys, None));
+    }
+
+    #[test]
+    fn model_quota_is_scoped_to_model() {
+        assert!(!FailureKind::ModelQuotaExhausted.deactivates_key());
+        assert!(!FailureKind::ModelQuotaExhausted.is_retryable());
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        assert_eq!(
+            rot.pick_key_for("th", &keys, None, Some(":free"), KeyMode::FillFirst, None),
+            Some("a".to_string())
+        );
+        rot.mark_failure_for(
+            "th",
+            "a",
+            FailureKind::ModelQuotaExhausted,
+            None,
+            Some(":free"),
+        );
+        // Платная модель на том же ключе жива; free-модель уходит на b.
+        assert!(rot.is_available_for("th", "a", "paid"));
+        assert!(!rot.is_available_for("th", "a", ":free"));
+        assert_eq!(
+            rot.pick_key_for("th", &keys, None, Some(":free"), KeyMode::FillFirst, None),
+            Some("b".to_string())
+        );
+        assert!(!rot.all_keys_terminal_for("th", &keys, None, Some(":free")));
+        assert!(!rot.all_keys_terminal_for("th", &keys, None, Some("paid")));
+        rot.mark_failure_for(
+            "th",
+            "b",
+            FailureKind::ModelQuotaExhausted,
+            None,
+            Some(":free"),
+        );
+        assert!(rot.all_keys_terminal_for("th", &keys, None, Some(":free")));
+        // Ложного «все ключи исчерпаны» для платной модели нет.
+        assert!(!rot.all_keys_terminal_for("th", &keys, None, Some("paid")));
+    }
+
+    #[test]
+    fn transient_after_model_quota_is_not_terminal() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true)];
+        rot.mark_failure_for(
+            "th",
+            "a",
+            FailureKind::ModelQuotaExhausted,
+            None,
+            Some(":free"),
+        );
+        assert!(rot.all_keys_terminal_for("th", &keys, None, Some(":free")));
+        // Карантин той же пары истёк, и её срезал transient-отказ: это сон на
+        // секунды, а не терминал — класс пары перезаписан вместе с кулдауном.
+        rot.mark_failure_for(
+            "th",
+            "a",
+            FailureKind::ProviderTransient,
+            None,
+            Some(":free"),
+        );
+        assert!(!rot.all_keys_terminal_for("th", &keys, None, Some(":free")));
     }
 
     #[test]
