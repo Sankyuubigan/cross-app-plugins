@@ -1,0 +1,18 @@
+[package]
+name = "astro-tools"
+version = "0.1.0"
+edition = "2021"
+description = "SSOT-ядро ведической астрологии: время/ΔT, Vondrák-прецессия, айанамша, асцендент, эфемериды"
+license = "MIT"
+
+[lib]
+name = "astro_tools"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Эфемериды (VSOP87 для планет, ELP2000 для Луны) — чистый Rust, без C.
+astro = "2"
+# ISO-8601 с миллисекундами для даш (`new Date(ms).toISOString()` в эталоне).
+chrono = { workspace = true }

@@ -15,8 +15,10 @@ pub mod cache;
 pub mod engines;
 pub mod http;
 pub mod search;
+pub mod searxng;
 pub mod stats;
 
 pub use search::{
     parse_limit, resolve_engines, runtime, search, search_blocking, SearchError, SearchOpts,
 };
+pub use searxng::search_searxng;

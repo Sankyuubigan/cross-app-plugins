@@ -1,0 +1,19 @@
+[package]
+name = "fetch-tools"
+version = "0.1.0"
+edition = "2021"
+description = "SSOT-ядро тулов чтения веб-страниц: WebFetch / батч / статьи сайтов / README GitHub + SSRF-гард"
+license = "MIT"
+
+[lib]
+name = "fetch_tools"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# HTTP-слой — ОДИН на репозиторий (порт web_http.ts), включая хук checkUrl
+# для SSRF-проверки каждого хопа.
+web-tools = { path = "../web-tools" }
+regex = "1"
+url = "2"

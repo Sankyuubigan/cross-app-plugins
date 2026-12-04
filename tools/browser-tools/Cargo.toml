@@ -1,0 +1,27 @@
+[package]
+name = "browser-tools"
+version = "0.1.0"
+edition = "2021"
+description = "SSOT-ядро браузерных тулов: JS-рендер через Chrome/CDP, поиск с рендером, PDF, скачивание"
+license = "MIT"
+
+[lib]
+name = "browser_tools"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# HTTP «быстрый путь» (без браузера) — общий SSOT-слой ядра поиска.
+web-tools = { path = "../web-tools" }
+# SSRF-гард (публичные адреса, DNS-резолв) и общие HTML-утилиты.
+fetch-tools = { path = "../fetch-tools" }
+# CDP — WebSocket-протокол Chrome (ws://127.0.0.1, без TLS).
+tungstenite = { workspace = true }
+# PDF из CDP приходит base64.
+base64 = "0.22"
+# Разбор DOM для конвертации HTML → markdown (порт elementToText).
+scraper = "0.24"
+url = "2"
+regex = "1"
+log = { workspace = true }

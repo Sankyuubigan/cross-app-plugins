@@ -1,0 +1,20 @@
+[package]
+name = "research-tools"
+version = "0.1.0"
+edition = "2021"
+description = "SSOT-ядро вертикальных исследовательских тулов: GitHub, OpenAlex+Crossref, YouTube, Wikipedia+погода"
+license = "MIT"
+
+[lib]
+name = "research_tools"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# HTTP-слой — ОДИН на репозиторий: берём у web-tools (порт web_http.ts хоста),
+# своего клиента не заводим (правило «одна возможность — одна реализация»).
+web-tools = { path = "../web-tools" }
+# Детект consent-страницы YouTube (порт `/<form[^>]*name=["']consent/i`).
+# Версия та же, что у web-tools — новых пакетов в lock не добавляет.
+regex = "1"

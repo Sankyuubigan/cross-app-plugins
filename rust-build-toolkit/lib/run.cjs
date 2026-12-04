@@ -15,7 +15,20 @@ function quoteArg(a) {
 }
 
 function buildCmd(cmd, args) {
-    const c = Array.isArray(cmd) ? cmd.join(' ') : String(cmd);
+    // Команда квотится тем же quoteArg, что и аргументы. Без этого путь к
+    // исполняемому файлу с пробелом разваливался на границе cmd.exe.
+    //
+    // Дефект 04.12.2026 (пойман живым release.bat, не рассуждением):
+    // `android.cjs::buildApk` зовёт `run(cfg, process.execPath, ...)`, а
+    // process.execPath на этой машине = `C:\Program Files\nodejs\node.exe`.
+    // Строка уходила в cmd как `C:\Program Files\nodejs\node.exe script.cjs`,
+    // cmd.exe резал её по пробелу и пытался выполнить `C:\Program`:
+    // «"C:\Program" не является внутренней или внешней командой».
+    // «Сломалась Android-сборка» — не причина: сломаться мог любой вызов
+    // тулкита, чья команда лежит в пути с пробелом (а node в Program Files на
+    // Windows — это норма). Поэтому фикс здесь, на единой границе spawn'а, а не
+    // в конкретном вызове.
+    const c = Array.isArray(cmd) ? cmd.map(quoteArg).join(' ') : quoteArg(cmd);
     return args && args.length ? `${c} ${args.map(quoteArg).join(' ')}` : c;
 }
 

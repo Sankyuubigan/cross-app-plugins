@@ -18,6 +18,9 @@ futures-util = { workspace = true }
 json-store = { path = "../../json-store" }
 # Метки времени lastOkTs/lastFailTs в сводке статистики.
 chrono = { workspace = true }
+# Диагностика модуля searxng (порт console.error → log::debug): сам модуль
+# пишет только в лог потребителя, stdout не трогает.
+log = { workspace = true }
 
 # Регулярки выдачи (порт JS-регулярок); \p{L}/\p{N} поддерживаются.
 regex = "1"

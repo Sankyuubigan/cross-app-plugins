@@ -57,12 +57,44 @@ async function runCargoInstaller(cfg) {
 // «старый shadow_worker отвечает в чате»). tauri.conf.json остаётся единым SSOT
 // без захардкоженной версии — версия подставляется здесь.
 //
+// Tauri мержит платформенный конфиг ПОВЕРХ базового, и ресурсы живут в ДВУХ
+// местах: базовый `tauri.conf.json` и `tauri.windows.conf.json` (для NSIS
+// платформа всегда windows — установщик существует только там).
+//
+// Дефект 04.12.2026: читался только базовый конфиг, поэтому ресурсы, объявленные
+// ТОЛЬКО в платформенном (`mcp_servers/*`), не версионировались и уезжали в
+// корень `$INSTDIR`. Гейт `assertVersionedLayout` ловил это как «агентов-призраков»
+// и ронял релиз. Причина не в гейте и не в конфиге, а в том, что стейджер читал
+// НЕ ТО, что реально увидит tauri build.
+const PLATFORM_CONF = 'tauri.windows.conf.json';
+
+/**
+ * Ресурсы, которые РЕАЛЬНО попадут в бандл: объединение базового
+ * `tauri.conf.json` и платформенного `tauri.windows.conf.json`.
+ *
+ * Слияние плоское по ключам источника — ровно так Tauri мержит JSON-объекты
+ * конфига. Платформенное значение побеждает при совпадении ключа.
+ *
+ * Вынесено отдельной функцией ради теста на реальных файлах: регресс был не в
+ * логике версионирования, а в источнике входных данных.
+ */
+function mergedBundleResources(projectRoot) {
+    const basePath = path.join(projectRoot, 'src-tauri', 'tauri.conf.json');
+    const base = JSON.parse(fs.readFileSync(basePath, 'utf8'));
+    const merged = { ...((base.bundle && base.bundle.resources) || {}) };
+
+    const platformPath = path.join(projectRoot, 'src-tauri', PLATFORM_CONF);
+    if (fs.existsSync(platformPath)) {
+        const platform = JSON.parse(fs.readFileSync(platformPath, 'utf8'));
+        Object.assign(merged, (platform.bundle && platform.bundle.resources) || {});
+    }
+    return merged;
+}
+
 // Возвращает путь к временному конфигу или null (выключено).
 function stageVersionedResources(cfg) {
     if (cfg.versionedResources !== true) return null;
 
-    const confPath = path.join(cfg.projectRoot, 'src-tauri', 'tauri.conf.json');
-    const conf = JSON.parse(fs.readFileSync(confPath, 'utf8'));
     const tauriVersion = readVersion(cfg);
     const cargoVersion = readCargoVersion(cfg.crateDir);
 
@@ -77,7 +109,7 @@ function stageVersionedResources(cfg) {
         );
     }
 
-    const resources = (conf.bundle && conf.bundle.resources) || {};
+    const resources = mergedBundleResources(cfg.projectRoot);
     const rootKeys = new Set(cfg.rootResources || []);
     const override = {};
     const versioned = [];
@@ -241,4 +273,4 @@ async function run(cfg) {
     return installer;
 }
 
-module.exports = { run, buildNsisInstaller };
+module.exports = { run, buildNsisInstaller, mergedBundleResources };

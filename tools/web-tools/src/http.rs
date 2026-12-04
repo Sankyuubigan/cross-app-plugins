@@ -67,7 +67,8 @@ impl std::fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 /// Опции запроса — порт `RequestOptions` TS.
-#[derive(Debug, Clone, Default)]
+/// `Debug` не выводится: поле `check_url` — замыкание (не `Debug`).
+#[derive(Clone, Default)]
 pub struct RequestOpts {
     /// Метод ("GET" | "POST"); дефолт GET.
     pub method: Option<String>,
@@ -83,16 +84,26 @@ pub struct RequestOpts {
     pub max_redirects: Option<usize>,
     /// Перекрыть User-Agent.
     pub user_agent: Option<String>,
+    /// Проверка URL на КАЖДОМ хопе (SSRF-гард): `(url, номер хопа)` → `Err(причина)`.
+    /// Порт `checkUrl` из `web_http.ts` (хоп нумеруется с нуля, как в TS).
+    /// `Arc`, а не `Box` — чтобы `RequestOpts` оставался `Clone`.
+    #[allow(clippy::type_complexity)]
+    pub check_url: Option<std::sync::Arc<dyn Fn(&str, usize) -> Result<(), String> + Send + Sync>>,
 }
 
-/// Ответ: статус, декодированный текст, финальный URL после редиректов.
+/// Ответ: статус, декодированный текст, финальный URL после редиректов,
+/// заголовки финального ответа.
 /// `url` не читается web_search движками — понадобится этапу 2 (searxng).
+/// `headers` — порт возврата TS (`res.headers`): потребителям нужен
+/// `x-ratelimit-remaining` (GithubSearch) и `content-type` (FetchArticle).
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub text: String,
     #[allow(dead_code)]
     pub url: String,
+    /// Заголовки финального ответа: (имя в lower-case, значение).
+    pub headers: Vec<(String, String)>,
 }
 
 fn client() -> &'static Client {
@@ -261,6 +272,17 @@ pub async fn request(url: &str, opts: &RequestOpts) -> Result<HttpResponse, Http
     let mut current = rewrite_for_tests(url);
     let mut hop = 0usize;
     loop {
+        // Порт `if (opts.checkUrl) await opts.checkUrl(current, hop)` — в самом
+        // начале хопа, до любого соединения (SSRF-гард не должен пропустить
+        // приватный адрес даже на первом хопе).
+        if let Some(check) = opts.check_url.as_ref() {
+            if let Err(message) = check(&current, hop) {
+                return Err(HttpError {
+                    message,
+                    phase: Phase::Http,
+                });
+            }
+        }
         let parsed = match Url::parse(&current) {
             Ok(u) => u,
             Err(e) => {
@@ -396,6 +418,17 @@ pub async fn request(url: &str, opts: &RequestOpts) -> Result<HttpResponse, Http
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_lowercase();
+        // Заголовки финального ответа — до `bytes_stream()` (тот забирает resp).
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_ascii_lowercase(),
+                    v.to_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
         let mut stream = resp.bytes_stream();
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -424,6 +457,7 @@ pub async fn request(url: &str, opts: &RequestOpts) -> Result<HttpResponse, Http
             status,
             text,
             url: current,
+            headers,
         });
     }
 }
@@ -634,6 +668,73 @@ pub fn form_urlencoded(pairs: &[(&str, &str)]) -> String {
     ser.finish()
 }
 
+/// Порт `normalizeText`: \\r\\n → \n, неразрывный пробел → пробел, схлопывание
+/// пустых строк и хвостовых пробелов, trimmed-строки без пустых.
+pub fn normalize_text(text: &str) -> String {
+    static TRAILING: OnceLock<Regex> = OnceLock::new();
+    let trailing = TRAILING.get_or_init(|| Regex::new(r"[ \t]+\n").expect("константная регулярка"));
+    let compact = text
+        .replace("\r\n", "\n")
+        .replace('\u{00a0}', " ");
+    let compact = trailing.replace_all(&compact, "\n");
+    let mut out: Vec<&str> = Vec::new();
+    for line in compact.split('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
+    }
+    // Порт `\n{3,}` → `\n\n`: после отбрасывания пустых строк их быть не может,
+    // поэтому результат склеивается одиночными \n (поведение совпадает на
+    // непустых строках; пустые в TS всё равно удалялись финальным filter).
+    out.join("\n")
+}
+
+/// Порт `extractTagContent`: содержимое первого сбалансированного блока тега.
+pub fn extract_tag_content(html: &str, tag: &str) -> Option<String> {
+    let open_re = Regex::new(&format!("(?i)<{tag}\\b[^>]*>")).ok()?;
+    let m = open_re.find(html)?;
+    let (_block_start, block_end) = find_balanced_block(html, tag, m.start())?;
+    let tag_re = Regex::new(r"</?[^>]+>").expect("константная регулярка");
+    let open_len = tag_re
+        .find(&html[m.start()..])
+        .map(|t| t.as_str().len())
+        .unwrap_or(0);
+    let close_len = format!("</{tag}>").len();
+    let end = block_end.checked_sub(close_len)?;
+    let start = m.start() + open_len;
+    if start > end || end > html.len() {
+        return None;
+    }
+    Some(html[start..end].to_string())
+}
+
+/// Порт `findTagsByAttr`: все теги с `attr="value"` (значение — список через пробел).
+pub fn find_tags_by_attr(html: &str, attr: &str, value: &str) -> Vec<(String, usize)> {
+    let Ok(re) = Regex::new(&format!(
+        r#"(?i)<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*{attr}\s*=\s*["']([^"']*)["'][^>]*>"#
+    )) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for caps in re.captures_iter(html) {
+        let (Some(tag), Some(raw)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        let list: Vec<String> = raw
+            .as_str()
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .collect();
+        if !value.is_empty() && !list.contains(&value.to_lowercase()) {
+            continue;
+        }
+        let index = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        out.push((tag.as_str().to_lowercase(), index));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +876,43 @@ mod tests {
             form_urlencoded(&[("query", "rust tokio"), ("cat", "web")]),
             "query=rust+tokio&cat=web"
         );
+    }
+
+    // ─── Порты HTML-утилит (этап fetch-tools, 04.12.26) ───
+
+    #[test]
+    fn normalize_text_compacts_lines() {
+        let raw = "  первая  \r\n\r\n\r\n вторая\u{00a0}строка\t\n   \nтретья   ";
+        assert_eq!(normalize_text(raw), "первая\nвторая строка\nтретья");
+        assert_eq!(normalize_text(""), "");
+    }
+
+    #[test]
+    fn extract_tag_content_takes_inner_of_first_block() {
+        let html = "<div class=\"x\">внешний <div>внутренний</div> хвост</div>";
+        assert_eq!(
+            extract_tag_content(html, "div").as_deref(),
+            Some("внешний <div>внутренний</div> хвост")
+        );
+        assert_eq!(extract_tag_content("<p>нет div</p>", "div"), None);
+    }
+
+    #[test]
+    fn find_tags_by_attr_matches_class_lists_and_is_case_insensitive() {
+        let html = "<div class=\"a content b\">1</div><div class=\"content\">2</div><span class=\"other\">3</span>";
+        let found = find_tags_by_attr(html, "class", "content");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, "div");
+        assert_eq!(found[1].0, "div");
+        assert!(found[0].1 < found[1].1, "позиции по возрастанию");
+        // Неполное совпадение токена — не матч.
+        assert!(find_tags_by_attr(html, "class", "cont").is_empty());
+    }
+
+    #[test]
+    fn find_tags_by_attr_handles_role_attribute() {
+        let html = "<main role=\"main\">x</main>";
+        let found = find_tags_by_attr(html, "role", "main");
+        assert_eq!(found, vec![("main".to_string(), 0)]);
     }
 }

@@ -52,6 +52,15 @@ members = [
     "tools/excel-tools",
     "tools/diag-tools",
     "tools/web-tools",
+    # Вертикальные исследовательские тулы (порт Deno MCP-серверов хост-приложения,
+    # 04.12.26): GithubSearch / AcademicSearch / YoutubeSearch / Wikipedia+Weather.
+    "tools/research-tools",
+    # Тулы чтения веб-страниц (порт docs_fetcher.ts): WebFetch/батч/статьи/README + SSRF.
+    "tools/fetch-tools",
+    # Браузерные тулы (порт browser.ts): Chrome как процесс + CDP по WebSocket.
+    "tools/browser-tools",
+    # Ядро ведической астрологии (порт agents/astrologist/tools/*.ts).
+    "tools/astro-tools",
     "tools/agent-tools",
 ]
 
