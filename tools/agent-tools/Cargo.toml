@@ -31,6 +31,10 @@ json-store = { path = "../../json-store" }
 # единый обработчик `search`; этот крейт — только CLI/MCP-обёртка над ним.
 web-tools = { path = "../web-tools" }
 
+# SSOT упаковки выбранных файлов в markdown (тот же крейт, что у VibeBridge):
+# скан/структура/<<<FILE>>>-блоки + дописывание к отчёту. Здесь — только CLI.
+context-pack-tools = { path = "../context-pack-tools" }
+
 # Инструмент codemap: карта проекта (AST -> лексика -> граф) на чистом Rust.
 # Все парсеры проверены на отсутствие C-компиляции во всём графе зависимостей.
 syn = { workspace = true }

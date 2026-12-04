@@ -13,6 +13,7 @@ pub mod anim;
 pub mod code;
 pub mod codemap;
 pub mod consult;
+pub mod pack;
 pub mod ui;
 pub mod vision;
 pub mod webfetch;
@@ -28,6 +29,7 @@ pub const ALL: &[Tool] = &[
     Tool::Anim,
     Tool::Vision,
     Tool::Webfetch,
+    Tool::Pack,
     Tool::Ui,
 ];
 
@@ -48,6 +50,8 @@ pub enum Tool {
     Vision,
     /// Загрузить URL и отдать тело/текст страницы агенту (HTML → текст по умолчанию).
     Webfetch,
+    /// Упаковать выбранные файлы проекта в markdown: отчёт агента + код одним файлом.
+    Pack,
     /// Фоновое тестирование GUI без системного ввода (Zero-Hijack): adb/CDP/headless/test-bridge.
     Ui,
 }
@@ -63,6 +67,7 @@ impl Tool {
             Tool::Anim => "anim",
             Tool::Vision => "vision",
             Tool::Webfetch => "webfetch",
+            Tool::Pack => "pack",
             Tool::Ui => "ui",
         }
     }
@@ -91,6 +96,9 @@ impl Tool {
             Tool::Webfetch => {
                 "Загрузить URL: тело или текст страницы (HTML → текст), с лимитом вывода"
             }
+            Tool::Pack => {
+                "Упаковать выбранные файлы проекта в markdown: отчёт + код одним файлом (SSOT)"
+            }
             Tool::Ui => {
                 "Фоновое GUI-тестирование без системного ввода: android (ADB), tauri (CDP), gpui (test-bridge), godot (headless)"
             }
@@ -110,6 +118,7 @@ impl Tool {
             Some("anim") => Some(Tool::Anim),
             Some("vision") => Some(Tool::Vision),
             Some("webfetch") => Some(Tool::Webfetch),
+            Some("pack") => Some(Tool::Pack),
             Some("ui") => Some(Tool::Ui),
             _ => None,
         }
@@ -126,6 +135,7 @@ impl Tool {
             Tool::Anim => anim::run(args),
             Tool::Vision => vision::run(args),
             Tool::Webfetch => webfetch::run(args),
+            Tool::Pack => pack::run(args),
             Tool::Ui => ui::run(args),
         }
     }
@@ -149,6 +159,7 @@ mod tests {
             Some(Tool::Websearch)
         );
         assert_eq!(Tool::from_args(&args(&["vision"])), Some(Tool::Vision));
+        assert_eq!(Tool::from_args(&args(&["pack"])), Some(Tool::Pack));
         assert_eq!(Tool::from_args(&args(&["ui"])), Some(Tool::Ui));
     }
 
@@ -173,6 +184,8 @@ mod tests {
         assert!(!Tool::Vision.about().is_empty());
         assert_eq!(Tool::Webfetch.name(), "webfetch");
         assert!(!Tool::Webfetch.about().is_empty());
+        assert_eq!(Tool::Pack.name(), "pack");
+        assert!(!Tool::Pack.about().is_empty());
         assert_eq!(Tool::Ui.name(), "ui");
         assert!(!Tool::Ui.about().is_empty());
     }
@@ -189,6 +202,7 @@ mod tests {
                 Tool::Anim,
                 Tool::Vision,
                 Tool::Webfetch,
+                Tool::Pack,
                 Tool::Ui
             ],
             "новый инструмент обязан попасть в ALL"

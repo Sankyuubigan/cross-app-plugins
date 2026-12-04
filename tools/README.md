@@ -13,7 +13,7 @@
   path-зависимостями в `src-tauri/Cargo.toml` и оборачивает в тонкие L3-адаптеры
   (`src-tauri/src/infra/tools/*`).
 - Исключение — **`agent-tools` (L0)**: CLI-бинарь для самого агента (codemap, vision,
-  websearch, consult), а не lib-крейт; в path-зависимостях хоста отсутствует и
+  websearch, consult, pack), а не lib-крейт; в path-зависимостях хоста отсутствует и
   вызывается агентом/скриптами. Это единственный крейт папки, где есть `unsafe`.
 
 ## Крейты: что делают и кто потребляет
@@ -22,6 +22,7 @@
 |---|---|---|---|---|
 | `astro-tools` | L1 | Ведическая астрология: время/ΔT, прецессия, айанамша, асцендент, эфемериды, D1/D9, Вимшоттари, чаракараки, йоги, парсер `.jhd`, досье из markdown-БД | L4 `domain/agent_tools/astrologist.rs` → граф `agents/astrologist/` (L3-адаптера нет) | 102 |
 | `code-tools` | L1 | Файлы, поиск, правки кода (exact/строки/fuzzy), lint-откат, `bash`/`run_tests` с убийством дерева процессов | L3 `infra/tools/mod.rs` (`adapter_tool!`), CLI `agent-tools` (`SyntaxGate`), агенты `agents/coder/*` | 78 |
+| `context-pack-tools` | L1 | Упаковка выбранных файлов проекта в markdown: скан `ignore`-каскадом, `<file_map>`, блоки `<<<FILE>>>`, append к отчёту | VibeBridge `agent-core` (`tree::{scanner,structure,prompt}` — реэкспорты), L0 `agent-tools` (`pack`) | 27 |
 | `excel-tools` | L1 | Декларативный движок операций над `.xlsx`, QA-гейты формул, recalc/PDF через LibreOffice, CSV/TSV | L3 `infra/tools/excel/mod.rs` (6 тулов), агент `agents/excel/` | 53 |
 | `diag-tools` | L1 | Диагностика Windows: снапшот (sysinfo/реестр/PowerShell), криминалистика дампов и журнала, «чёрный ящик» | L3 `infra/tools/diag/mod.rs` (3 тула), агент `agents/diagnostics/` | 31 |
 | `web-tools` | L1 | Мульти-движковый keyless-поиск (11 универсальных + 6 адресных), цепочка/parallel/multi-query, диск-кеш, статистика, SearXNG-метапоиск, собственный HTTP-слой и tokio-рантайм | L3 `infra/tools/websearch.rs`; L0 `agent-tools` (websearch/webfetch) | 108 |

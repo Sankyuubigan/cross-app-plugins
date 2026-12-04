@@ -1,0 +1,19 @@
+[package]
+name = "context-pack-tools"
+version = "0.1.0"
+edition = "2021"
+description = "SSOT упаковки выбранных файлов проекта в markdown: отчёт агента + код файлов"
+license = "MIT"
+
+[lib]
+name = "context_pack_tools"
+path = "src/lib.rs"
+
+# Лёгкое ядро без Tauri/UI: сканер (ignore), структура <file_map>, сборка
+# <<<FILE>>>-блоков и запись markdown. Потребители — agent-core (VibeBridge)
+# и CLI agent-tools; реализация ровно одна.
+[dependencies]
+ignore = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

@@ -48,6 +48,7 @@ members = [
     # (webkit2gtk =2.0.1) несовместимы с wry 0.54.x tauri-плагинов (=2.0.2) в
     # одном lock. Кит — отдельный workspace (gpui-kit/Cargo.lock), ядра
     # log-collector-core/llama-engine-core он path-депит с наследованием из этого корня.
+    "tools/context-pack-tools",
     "tools/code-tools",
     "tools/excel-tools",
     "tools/diag-tools",
