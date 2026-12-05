@@ -9,7 +9,6 @@ import {
   openDashboard,
   reinstall,
   rollbackGateway,
-  ROUTER_IDS,
   setApiKey,
   setRouterDir,
   setStartOnLaunch,
@@ -19,6 +18,7 @@ import {
   type RouterId,
   type RouterStatus,
 } from './index'
+import { NATIVE_GATEWAY, parseRouterAllowlist } from './router-allowlist'
 import { checkUpdate, getUpdateState, onUpdateState, setUpdateState, type PluginUpdateState } from './updates'
 import { onLoginState } from './login_events'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
@@ -548,24 +548,21 @@ const ROUTER_LABELS: Record<RouterId, string> = {
   gateway: 'Gateway',
 }
 
-const NATIVE_GATEWAY: RouterId = 'gateway'
 const isNativeGateway = (r: RouterId): boolean => r === NATIVE_GATEWAY
 
 /**
  * 9Router требует node.exe — на Android его нет (G5 PRP Android-gateway).
  * Хост ставит `body.platform-mobile` до первого рендера; плагин не должен
  * знать про хостовые capability-снимки, поэтому маркер — единый SSOT.
- * Возвращаем хотя бы один роутер: пустой массив сломал бы панель.
  */
-function visibleRouterIds(): readonly RouterId[] {
-  const mobile = typeof document !== 'undefined'
+function isMobilePlatform(): boolean {
+  return typeof document !== 'undefined'
     && document.body.classList.contains('platform-mobile')
-  const ids = ROUTER_IDS.filter((id) => !(mobile && !isNativeGateway(id)))
-  return ids.length ? ids : [NATIVE_GATEWAY]
 }
 
+/** Дефолтный роутер до чтения атрибута `routers` (см. connectedCallback). */
 function defaultRouterId(): RouterId {
-  return visibleRouterIds()[0]
+  return parseRouterAllowlist(null, isMobilePlatform())[0]
 }
 
 type RouterState =
@@ -575,6 +572,13 @@ type RouterState =
 
 export class CloudRoutersPanel extends HTMLElement {
   private router: RouterId = defaultRouterId()
+  /**
+   * Разрешённые роутеры панели (атрибут `routers` + мобильный фильтр).
+   * `null` — ещё не прочитано: атрибуты выставляются ПОСЛЕ инициализации полей,
+   * поэтому читаем их в `connectedCallback` (и перечитываем в
+   * `attributeChangedCallback`).
+   */
+  private allowlist: RouterId[] | null = null
   private states = new Map<RouterId, RouterState>()
   private combosByRouter = new Map<RouterId, ComboInfo[]>()
   private offProgress: (() => void) | null = null
@@ -622,6 +626,37 @@ export class CloudRoutersPanel extends HTMLElement {
     this.root = this.attachShadow({ mode: 'open' })
   }
 
+  /** Атрибут `routers` меняется на живой панели — пересобрать список и перерисовать. */
+  static get observedAttributes(): string[] {
+    return ['routers']
+  }
+
+  /**
+   * Смена `routers`: пересобрать список и, если активный роутер из него выпал,
+   * переключиться на первый разрешённый. До вставки в документ (парсер выставил
+   * атрибут раньше `connectedCallback`) только запоминаем список — рендер и
+   * refresh сделает `connectedCallback`.
+   */
+  attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
+    if (name !== 'routers' || oldValue === newValue) return
+    this.syncAllowlist()
+    if (!this.isConnected) return
+    if (!this.visibleRouterIds.includes(this.router)) this.router = this.visibleRouterIds[0]
+    this.render()
+    void this.refresh()
+  }
+
+  /** Перечитать атрибут `routers` (единственное место, где он читается). */
+  private syncAllowlist(): readonly RouterId[] {
+    this.allowlist = parseRouterAllowlist(this.getAttribute('routers'), isMobilePlatform())
+    return this.allowlist
+  }
+
+  /** Роутеры, которые панель имеет право показывать (вкладки, refresh, combos). */
+  private get visibleRouterIds(): readonly RouterId[] {
+    return this.allowlist ?? this.syncAllowlist()
+  }
+
   private stateOf(router: RouterId): RouterState {
     return this.states.get(router) ?? { kind: 'loading' }
   }
@@ -640,6 +675,10 @@ export class CloudRoutersPanel extends HTMLElement {
   }
 
   connectedCallback() {
+    // Атрибут читаем здесь: поле `router` уже инициализировано дефолтом, а
+    // `routers` мог быть выставлен парсером до вставки в документ.
+    this.syncAllowlist()
+    if (!this.visibleRouterIds.includes(this.router)) this.router = this.visibleRouterIds[0]
     this.render()
     this.unsubUpdate = onUpdateState(() => this.renderUpdateState(getUpdateState(this.router)))
     void this.refresh()
@@ -712,6 +751,9 @@ export class CloudRoutersPanel extends HTMLElement {
   }
 
   private async refresh(target: RouterId = this.router) {
+    // Скрытый фильтром роутер не опрашиваем: его вкладки нет, статус никому не
+    // нужен, а лишний IPC-вызов на мобильном ещё и будил бы node-роутер.
+    if (!this.visibleRouterIds.includes(target)) return
     if (!this.states.has(target)) {
       this.states.set(target, { kind: 'loading' })
       this.render()
@@ -1176,7 +1218,7 @@ export class CloudRoutersPanel extends HTMLElement {
   private switchRouter(router: RouterId) {
     // Скрытый на mobile роутер не должен активироваться stale-событием
     // (например, поздно пришедшим кликом по уже перерисованной вкладке).
-    if (!visibleRouterIds().includes(router)) return
+    if (!this.visibleRouterIds.includes(router)) return
     if (router === this.router) return
     this.disarmReinstallArm()
     this.disarmRollbackArm()
@@ -1291,7 +1333,7 @@ export class CloudRoutersPanel extends HTMLElement {
 
       <!-- Табы -->
       <div class="tabs-nav">
-        ${visibleRouterIds().map(
+        ${this.visibleRouterIds.map(
       (id) => `<button class="${this.router === id ? 'active' : ''}" data-router="${id}">${ROUTER_LABELS[id]}</button>`,
     ).join('')}
       </div>

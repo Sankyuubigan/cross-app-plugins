@@ -1,3 +1,4 @@
+import type { RouterId } from './router-allowlist';
 /**
  * Плагин `plugin-cloud-routers` — шлюз облачных LLM.
  *
@@ -19,10 +20,8 @@ export interface OpenDashboardPayload {
 }
 export { LOGIN_STATE_EVENT, onLoginState } from './login_events';
 export type { LoginStatePayload } from './login_events';
-/** Идентификаторы роутеров — единственный источник истины (тип выводится из списка). */
-export declare const ROUTER_IDS: readonly ["9router", "gateway"];
-/** Идентификатор роутера. */
-export type RouterId = (typeof ROUTER_IDS)[number];
+export { ROUTER_IDS } from './router-allowlist';
+export type { RouterId } from './router-allowlist';
 /** Вид роутера: node-бандл из npm либо наш собственный бинарь шлюза. */
 export type RouterKind = 'node-bundle' | 'native-gateway';
 export interface RouterStatus {
