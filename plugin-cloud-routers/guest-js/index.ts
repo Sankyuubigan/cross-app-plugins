@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import type { RouterId } from './router-allowlist'
 
 /**
  * Плагин `plugin-cloud-routers` — шлюз облачных LLM.
@@ -29,11 +30,11 @@ export interface OpenDashboardPayload {
 export { LOGIN_STATE_EVENT, onLoginState } from './login_events'
 export type { LoginStatePayload } from './login_events'
 
-/** Идентификаторы роутеров — единственный источник истины (тип выводится из списка). */
-export const ROUTER_IDS = ['9router', 'gateway'] as const
-
-/** Идентификатор роутера. */
-export type RouterId = (typeof ROUTER_IDS)[number]
+// SSOT списка роутеров переехал в ./router-allowlist — модуль без зависимостей
+// (ни DOM, ни @tauri-apps/*): его импортирует node:test без jsdom. Реэкспорт
+// сохраняет внешнее API пакета (`ROUTER_IDS`, `RouterId`).
+export { ROUTER_IDS } from './router-allowlist'
+export type { RouterId } from './router-allowlist'
 
 /** Вид роутера: node-бандл из npm либо наш собственный бинарь шлюза. */
 export type RouterKind = 'node-bundle' | 'native-gateway'

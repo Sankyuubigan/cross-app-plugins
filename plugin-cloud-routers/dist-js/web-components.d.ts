@@ -3,6 +3,13 @@ import { type PluginUpdateState } from './updates';
 export declare function updateStateLabel(s: PluginUpdateState): string;
 export declare class CloudRoutersPanel extends HTMLElement {
     private router;
+    /**
+     * Разрешённые роутеры панели (атрибут `routers` + мобильный фильтр).
+     * `null` — ещё не прочитано: атрибуты выставляются ПОСЛЕ инициализации полей,
+     * поэтому читаем их в `connectedCallback` (и перечитываем в
+     * `attributeChangedCallback`).
+     */
+    private allowlist;
     private states;
     private combosByRouter;
     private offProgress;
@@ -45,6 +52,19 @@ export declare class CloudRoutersPanel extends HTMLElement {
      */
     private hostMsgListener;
     constructor();
+    /** Атрибут `routers` меняется на живой панели — пересобрать список и перерисовать. */
+    static get observedAttributes(): string[];
+    /**
+     * Смена `routers`: пересобрать список и, если активный роутер из него выпал,
+     * переключиться на первый разрешённый. До вставки в документ (парсер выставил
+     * атрибут раньше `connectedCallback`) только запоминаем список — рендер и
+     * refresh сделает `connectedCallback`.
+     */
+    attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
+    /** Перечитать атрибут `routers` (единственное место, где он читается). */
+    private syncAllowlist;
+    /** Роутеры, которые панель имеет право показывать (вкладки, refresh, combos). */
+    private get visibleRouterIds();
     private stateOf;
     private get status();
     private setStatus;

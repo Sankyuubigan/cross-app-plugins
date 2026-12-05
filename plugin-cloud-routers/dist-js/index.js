@@ -17,8 +17,10 @@ export const OPEN_DASHBOARD_EVENT = 'cloud-routers-open-dashboard';
 // (SSOT-модуль без цикла: док-контракт там же). Реэкспорт сохраняет внешнее
 // API пакета. Причина переезда — TDZ-кейс 18.10.2026 (см. login_events.ts).
 export { LOGIN_STATE_EVENT, onLoginState } from './login_events';
-/** Идентификаторы роутеров — единственный источник истины (тип выводится из списка). */
-export const ROUTER_IDS = ['9router', 'gateway'];
+// SSOT списка роутеров переехал в ./router-allowlist — модуль без зависимостей
+// (ни DOM, ни @tauri-apps/*): его импортирует node:test без jsdom. Реэкспорт
+// сохраняет внешнее API пакета (`ROUTER_IDS`, `RouterId`).
+export { ROUTER_IDS } from './router-allowlist';
 // ─────────────────────────────── Команды ───────────────────────────────
 /** Статус шлюза (для индикатора). Сервер НЕ запускает. */
 export function getStatus(router) {
