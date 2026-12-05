@@ -2,6 +2,8 @@
 //!
 //! `check` — `--check-only` с разбором stdout/stderr на `Parse Error` /
 //! `SCRIPT ERROR` (exit 0 у Godot не гарантирует отсутствие ошибок скрипта).
+//! `script` для `check` обязателен: без него Godot игнорирует `--check-only`
+//! и зависает (B10).
 //! `script` — headless-прогон зонда/GdUnit4. `screenshot` — запуск с
 //! `--position 10000,10000 --audio-driver Dummy --write-movie`, окно вне
 //! экрана; готовый кадр копируется в PNG для `vision`.
@@ -150,16 +152,16 @@ fn project_path(args: &Args) -> Result<&str, UiError> {
 
 fn check(exe: &Path, args: &Args) -> Result<Value, UiError> {
     let path = project_path(args)?;
-    let mut argv = vec![
+    // B10: без `--script` Godot игнорирует `--check-only` и висит до таймаута.
+    let script = args.require("script")?;
+    let argv = vec![
         "--headless".to_string(),
         "--path".to_string(),
         path.to_string(),
         "--check-only".to_string(),
+        "--script".to_string(),
+        script.to_string(),
     ];
-    if let Some(script) = args.flag("script") {
-        argv.push("--script".to_string());
-        argv.push(script.to_string());
-    }
     let out = run_capture(
         exe,
         &argv,

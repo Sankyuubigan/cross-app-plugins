@@ -160,7 +160,7 @@ fn print_help() {
            --serial --id --text --desc --x --y --x2 --y2 --ms --key --out --lines\n\
          tauri:   launch | targets | tree | click | type | key | screenshot | eval | logs | stop\n\
            --exe --port --cwd --args --target-id --selector --text --key --js --out --pid\n\
-         godot:   check | script | screenshot\n\
+         godot:   check (--script обязателен) | script | screenshot\n\
            --path --scene --script --frames --out\n\
          gpui:    launch | tree | action | screenshot | stop\n\
            --exe --port --cwd --args --payload --name --text --selector --out --pid\n\n\
