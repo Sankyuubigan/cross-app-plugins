@@ -1,0 +1,29 @@
+Gemma 4 tokenizer — сторонние данные
+====================================
+
+Источник:
+  https://huggingface.co/google/gemma-4-E2B-it
+  ревизия 4adf15748de9e1a0097b6274cee9c15836c41c37
+  файл tokenizer.json
+
+Лицензия: Apache License 2.0
+  https://www.apache.org/licenses/LICENSE-2.0
+
+Правообладатель: Google DeepMind / Google LLC.
+
+В этом крейте файл хранится сжатым (gzip):
+  assets/gemma4-tokenizer.json.gz
+
+Перед сжатием JSON перезаписан компактно (без отступов, UTF-8 без экранирования):
+13 588 021 байт против 32 155 733 в исходном файле HF — словарь и merges те же,
+меняется только формат сериализации (4.65 МБ вместо 5.14 МБ в репо).
+
+Контрольные суммы:
+  tokenizer.json (HF)        sha256 ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2
+  компактный json            sha256 69c30d1b80d09ffadcf36e67cec3c2a08b106c56822366e7d50e73ef18823d86
+  .json.gz (в репо)          sha256 5bc224b3e2357beb0911eca3e6a405535f3d95e4e3a3dcc76824d52d3317a43b
+
+Назначение: офлайн-токенизация текста тем же 262k SentencePiece/BPE-словарём,
+что используется семейством Gemini (Google: «Gemma 3 utilizes the same tokenizer
+as Gemini»). Счёт не является официальным API Gemini; для гарантированно точного
+значения используйте models.countTokens.

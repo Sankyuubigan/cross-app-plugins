@@ -49,6 +49,9 @@ members = [
     # одном lock. Кит — отдельный workspace (gpui-kit/Cargo.lock), ядра
     # log-collector-core/llama-engine-core он path-депит с наследованием из этого корня.
     "tools/context-pack-tools",
+    # Офлайн-подсчёт токенов контекста токенизатором Gemma 4 (262k, словарь
+    # семейства Gemini): встроенный gzip-токенизатор, сеть не нужна.
+    "tools/token-count-tools",
     "tools/code-tools",
     "tools/excel-tools",
     "tools/diag-tools",

@@ -35,6 +35,10 @@ web-tools = { path = "../web-tools" }
 # скан/структура/<<<FILE>>>-блоки + дописывание к отчёту. Здесь — только CLI.
 context-pack-tools = { path = "../context-pack-tools" }
 
+# SSOT подсчёта токенов: офлайн-токенизатор Gemma 4 (262k, словарь семейства
+# Gemini) встроен в крейт. Здесь — только CLI `tokens`.
+token-count-tools = { path = "../token-count-tools" }
+
 # Инструмент codemap: карта проекта (AST -> лексика -> граф) на чистом Rust.
 # Все парсеры проверены на отсутствие C-компиляции во всём графе зависимостей.
 syn = { workspace = true }
