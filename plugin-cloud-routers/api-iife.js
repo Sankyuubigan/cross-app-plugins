@@ -28,6 +28,16 @@
     return listen(LOGIN_STATE_EVENT, (e) => cb(e.payload));
   }
 
+  // guest-js/router-allowlist.ts
+  var ROUTER_IDS = ["9router", "gateway"];
+  var NATIVE_GATEWAY = "gateway";
+  function parseRouterAllowlist(attr, mobile) {
+    const known = ROUTER_IDS.filter((id) => !(mobile && id !== NATIVE_GATEWAY));
+    const requested = (attr ?? "").split(",").map((part) => part.trim().toLowerCase()).filter((part) => ROUTER_IDS.includes(part));
+    const ids = requested.length ? known.filter((id) => requested.includes(id)) : known;
+    return ids.length ? ids : [NATIVE_GATEWAY];
+  }
+
   // guest-js/updates.ts
   var states = /* @__PURE__ */ new Map();
   var subs = /* @__PURE__ */ new Set();
@@ -589,20 +599,24 @@
     "9router": "9Router",
     gateway: "Gateway"
   };
-  var NATIVE_GATEWAY = "gateway";
   var isNativeGateway = (r) => r === NATIVE_GATEWAY;
-  function visibleRouterIds() {
-    const mobile = typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
-    const ids = ROUTER_IDS.filter((id) => !(mobile && !isNativeGateway(id)));
-    return ids.length ? ids : [NATIVE_GATEWAY];
+  function isMobilePlatform() {
+    return typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
   }
   function defaultRouterId() {
-    return visibleRouterIds()[0];
+    return parseRouterAllowlist(null, isMobilePlatform())[0];
   }
   var CloudRoutersPanel = class extends HTMLElement {
     constructor() {
       super();
       this.router = defaultRouterId();
+      /**
+       * Разрешённые роутеры панели (атрибут `routers` + мобильный фильтр).
+       * `null` — ещё не прочитано: атрибуты выставляются ПОСЛЕ инициализации полей,
+       * поэтому читаем их в `connectedCallback` (и перечитываем в
+       * `attributeChangedCallback`).
+       */
+      this.allowlist = null;
       this.states = /* @__PURE__ */ new Map();
       this.combosByRouter = /* @__PURE__ */ new Map();
       this.offProgress = null;
@@ -644,6 +658,33 @@
       this.hostMsgListener = null;
       this.root = this.attachShadow({ mode: "open" });
     }
+    /** Атрибут `routers` меняется на живой панели — пересобрать список и перерисовать. */
+    static get observedAttributes() {
+      return ["routers"];
+    }
+    /**
+     * Смена `routers`: пересобрать список и, если активный роутер из него выпал,
+     * переключиться на первый разрешённый. До вставки в документ (парсер выставил
+     * атрибут раньше `connectedCallback`) только запоминаем список — рендер и
+     * refresh сделает `connectedCallback`.
+     */
+    attributeChangedCallback(name, oldValue, newValue) {
+      if (name !== "routers" || oldValue === newValue) return;
+      this.syncAllowlist();
+      if (!this.isConnected) return;
+      if (!this.visibleRouterIds.includes(this.router)) this.router = this.visibleRouterIds[0];
+      this.render();
+      void this.refresh();
+    }
+    /** Перечитать атрибут `routers` (единственное место, где он читается). */
+    syncAllowlist() {
+      this.allowlist = parseRouterAllowlist(this.getAttribute("routers"), isMobilePlatform());
+      return this.allowlist;
+    }
+    /** Роутеры, которые панель имеет право показывать (вкладки, refresh, combos). */
+    get visibleRouterIds() {
+      return this.allowlist ?? this.syncAllowlist();
+    }
     stateOf(router) {
       return this.states.get(router) ?? { kind: "loading" };
     }
@@ -658,6 +699,8 @@
       this.combosByRouter.set(router, combos);
     }
     connectedCallback() {
+      this.syncAllowlist();
+      if (!this.visibleRouterIds.includes(this.router)) this.router = this.visibleRouterIds[0];
       this.render();
       this.unsubUpdate = onUpdateState(() => this.renderUpdateState(getUpdateState(this.router)));
       void this.refresh();
@@ -721,6 +764,7 @@
       this.visibilityObserver.observe(host, { attributes: true, attributeFilter: ["class"] });
     }
     async refresh(target = this.router) {
+      if (!this.visibleRouterIds.includes(target)) return;
       if (!this.states.has(target)) {
         this.states.set(target, { kind: "loading" });
         this.render();
@@ -1115,7 +1159,7 @@
       this.render();
     }
     switchRouter(router) {
-      if (!visibleRouterIds().includes(router)) return;
+      if (!this.visibleRouterIds.includes(router)) return;
       if (router === this.router) return;
       this.disarmReinstallArm();
       this.disarmRollbackArm();
@@ -1208,7 +1252,7 @@
 
       <!-- \u0422\u0430\u0431\u044B -->
       <div class="tabs-nav">
-        ${visibleRouterIds().map(
+        ${this.visibleRouterIds.map(
         (id) => `<button class="${this.router === id ? "active" : ""}" data-router="${id}">${ROUTER_LABELS[id]}</button>`
       ).join("")}
       </div>
@@ -1371,7 +1415,6 @@
   var PROGRESS_EVENT = "cloud-routers-progress";
   var CHUNK_EVENT = "cloud-routers-chunk";
   var OPEN_DASHBOARD_EVENT = "cloud-routers-open-dashboard";
-  var ROUTER_IDS = ["9router", "gateway"];
   function getStatus(router) {
     return invoke("plugin:cloud-routers|get_status", { router });
   }
