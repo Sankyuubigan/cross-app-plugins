@@ -193,6 +193,8 @@ enum ProviderAuthDto {
 
 #[derive(Debug, Serialize)]
 struct KeyDto {
+    /// Неизменяемая идентичность ключа — по ней дашборд адресует действия.
+    uid: String,
     id: String,
     /// Имя, заданное пользователем при добавлении (`mihael2`), если было.
     name: Option<String>,
@@ -202,6 +204,9 @@ struct KeyDto {
 
 #[derive(Debug, Serialize)]
 struct KeyCooldownDto {
+    /// Неизменяемая идентичность ключа — по ней дашборд сопоставляет паузу
+    /// со строкой ключа (id может совпасть у двух ключей старого конфига).
+    uid: String,
     key_id: String,
     remaining_sec: u64,
 }
@@ -261,6 +266,7 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
             .keys
             .iter()
             .map(|k| KeyDto {
+                uid: k.uid.clone(),
                 id: k.id.clone(),
                 name: k.name.clone(),
                 masked: mask_secret(&k.key),
@@ -280,6 +286,7 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
                     .rotation()
                     .cooldown_remaining(&p.id, &k.id)
                     .map(|d| KeyCooldownDto {
+                        uid: k.uid.clone(),
                         key_id: k.id.clone(),
                         remaining_sec: d.as_secs(),
                     })
@@ -484,11 +491,8 @@ enum KeySpec {
 /// Единственная точка сборки ключей. Раньше модалка провайдера и «Добавить
 /// ключи» делали это дублирующим кодом — при любом новом правиле (нормализация,
 /// дедуп) пришлось бы править два места; правило живёт здесь одно.
-fn keyspecs_into_account_keys(
-    specs: &[KeySpec],
-    existing: &mut Vec<AccountKey>,
-    mut next_index: usize,
-) -> usize {
+fn keyspecs_into_account_keys(specs: &[KeySpec], existing: &mut Vec<AccountKey>) -> usize {
+    let mut added = 0;
     for spec in specs {
         let (secret, name) = match spec {
             KeySpec::Named { name, secret } => (secret.as_str(), Some(name.clone())),
@@ -503,20 +507,25 @@ fn keyspecs_into_account_keys(
         if existing.iter().any(|k| k.key == secret) {
             continue;
         }
-        next_index += 1;
+        // id — максимум числового суффикса существующих + 1, а НЕ `len()`:
+        // после удаления `k3` из `k1..k4` длина 3 давала новый `k4` и дубль
+        // (живой баг: два `k4` у sandbase). Уникальность проверяет сам
+        // генератор циклом.
+        let id = cloud_routers_core::config::next_key_id(existing);
         existing.push(cloud_routers_core::config::account_key(
-            format!("k{next_index}"),
+            id,
             secret.to_string(),
             name,
         ));
+        added += 1;
     }
-    next_index
+    added
 }
 
-/// Список ключей для события: `<имя> (<маска>)`. Секреты никогда не попадают
-/// в журнал целиком — только через `mask_secret`.
+/// Список ключей для события: `<id> «<имя>» uid=<uid> (<маска>)`. Секреты
+/// никогда не попадают в журнал целиком — только через `mask_secret`.
 fn key_brief_list(keys: &[AccountKey]) -> String {
-    keys.iter().map(key_brief).collect::<Vec<_>>().join(", ")
+    keys.iter().map(key_log_brief).collect::<Vec<_>>().join(", ")
 }
 
 /// Тело добавления провайдера.
@@ -592,7 +601,7 @@ async fn add_provider(
     // Ключи собирает SSOT-хелпер: нумерация k1…, трим, пустые отброшены,
     // дубликаты схлопнуты. Имя ключа (если задано) живёт в AccountKey.name.
     let mut keys: Vec<AccountKey> = Vec::new();
-    keyspecs_into_account_keys(&body.keys, &mut keys, 0);
+    keyspecs_into_account_keys(&body.keys, &mut keys);
 
     // Подсказки из пресета НЕ попадают в список моделей: он означает «модели,
     // которые провайдер отдал на реальный /models». Пока этого не случилось,
@@ -913,8 +922,8 @@ async fn add_keys(
                 .provider_mut(&id)
                 .ok_or_else(|| format!("Провайдер «{}» исчез между проверкой и записью", id))?;
             let start = p.keys.len();
-            let next = keyspecs_into_account_keys(&body.keys, &mut p.keys, start);
-            Ok((next - start, p.keys[start..].to_vec()))
+            let added = keyspecs_into_account_keys(&body.keys, &mut p.keys);
+            Ok((added, p.keys[start..].to_vec()))
         })
         .map_err(internal)?;
 
@@ -955,42 +964,97 @@ async fn add_keys(
     })))
 }
 
-/// Один ключ для списка добавленных: `<имя> (<маска>)` или маска.
+/// Один ключ для списка добавленных: `<id> «<имя>» (<маска>)` или `<id> (<маска>)`.
 fn key_brief(key: &AccountKey) -> String {
     match key.name.as_deref() {
-        Some(n) => format!("{n} ({})", mask_secret(&key.key)),
-        None => mask_secret(&key.key),
+        Some(n) => format!("{} «{n}» ({})", key.id, mask_secret(&key.key)),
+        None => format!("{} ({})", key.id, mask_secret(&key.key)),
+    }
+}
+
+/// Один ключ для журнала и метрик: `uid` + `id`/имя + маска секрета.
+///
+/// `uid` обязателен именно в журнале: при дубле `id` (до миграции) строка
+/// «удалён ключ k4» не позволяла понять, какой из двух ключей ушёл.
+fn key_log_brief(key: &AccountKey) -> String {
+    format!("{} uid={}", key_brief(key), key.uid)
+}
+
+/// Найти ключ по ссылке из URL: сначала по неизменяемому `uid`, затем — по
+/// человекочитаемому `id`.
+///
+/// Совместимость: старый маршрут `/keys/{id}` работает, только если `id`
+/// однозначен. При дубле — `409` с перечнем кандидатов, а не «первый
+/// попавшийся» ключ: молчаливое попадание не в тот ключ и было багом.
+fn resolve_key_index(
+    provider_id: &str,
+    keys: &[AccountKey],
+    key_ref: &str,
+) -> ApiResult<usize> {
+    if let Some(i) = keys.iter().position(|k| k.uid == key_ref) {
+        return Ok(i);
+    }
+    let matches: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| k.id == key_ref)
+        .map(|(i, _)| i)
+        .collect();
+    match matches.len() {
+        0 => Err(not_found(format!(
+            "Ключ «{}» у провайдера «{}» не найден",
+            key_ref, provider_id
+        ))),
+        1 => Ok(matches[0]),
+        n => Err(conflict(format!(
+            "Ключ «{}» у провайдера «{}» неоднозначен: {} ключей с таким id ({}). Действие адресуется по uid — обновите страницу дашборда.",
+            key_ref,
+            provider_id,
+            n,
+            matches
+                .iter()
+                .map(|i| key_log_brief(&keys[*i]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
     }
 }
 
 async fn delete_key(
     State(state): State<AppState>,
-    Path((id, key_id)): Path<(String, String)>,
+    Path((id, key_ref)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let provider = require_provider(&state, &id)?;
-    if !provider.keys.iter().any(|k| k.id == key_id) {
-        return Err(not_found(format!(
-            "Ключ «{}» у провайдера «{}» не найден",
-            key_id, id
-        )));
-    }
+    let index = resolve_key_index(&id, &provider.keys, &key_ref)?;
+    let target = provider.keys[index].clone();
     state
         .update_config(|c| {
             let p = c
                 .provider_mut(&id)
                 .ok_or_else(|| format!("Провайдер «{}» исчез между проверкой и записью", id))?;
-            let before = p.keys.len();
-            p.keys.retain(|k| k.id != key_id);
-            if p.keys.len() == before {
-                return Err(format!("Ключ «{}» у провайдера «{}» не найден", key_id, id));
-            }
+            // Удаляем ровно один ключ — по неизменяемому uid. `retain` по `id`
+            // сносил ВСЕ ключи с одинаковым id (живой баг: два `k4` у sandbase).
+            let pos = p
+                .keys
+                .iter()
+                .position(|k| k.uid == target.uid)
+                .ok_or_else(|| {
+                    format!(
+                        "Ключ {} у провайдера «{}» исчез между проверкой и записью",
+                        key_log_brief(&target),
+                        id
+                    )
+                })?;
+            p.keys.remove(pos);
             Ok(())
         })
         .map_err(internal)?;
-    state.rotation().clear_cooldown(&id, &key_id);
-    state
-        .events()
-        .warn(format!("удалён ключ {} провайдера «{}»", key_id, id));
+    state.rotation().clear_cooldown(&id, &target.id);
+    state.events().warn(format!(
+        "удалён ключ {} провайдера «{}»",
+        key_log_brief(&target),
+        id
+    ));
     notify_host(&state, "keys-changed");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1002,33 +1066,35 @@ async fn delete_key(
 /// и перевыпущен».
 async fn reset_key(
     State(state): State<AppState>,
-    Path((id, key_id)): Path<(String, String)>,
+    Path((id, key_ref)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let provider = require_provider(&state, &id)?;
-    if !provider.keys.iter().any(|k| k.id == key_id) {
-        return Err(not_found(format!(
-            "Ключ «{}» у провайдера «{}» не найден",
-            key_id, id
-        )));
-    }
+    let index = resolve_key_index(&id, &provider.keys, &key_ref)?;
+    let target = provider.keys[index].clone();
     state
         .update_config(|c| {
             let p = c
                 .provider_mut(&id)
                 .ok_or_else(|| format!("Провайдер «{}» исчез между проверкой и записью", id))?;
-            let k = p
-                .keys
-                .iter_mut()
-                .find(|k| k.id == key_id)
-                .ok_or_else(|| format!("Ключ «{}» у провайдера «{}» не найден", key_id, id))?;
+            // Включаем ровно один ключ — по uid: `.find(|k| k.id == …)` попадал
+            // только в первый из двух ключей с одинаковым id.
+            let k = p.keys.iter_mut().find(|k| k.uid == target.uid).ok_or_else(|| {
+                format!(
+                    "Ключ {} у провайдера «{}» исчез между проверкой и записью",
+                    key_log_brief(&target),
+                    id
+                )
+            })?;
             k.is_active = true;
             Ok(())
         })
         .map_err(internal)?;
-    state.rotation().clear_cooldown(&id, &key_id);
-    state
-        .events()
-        .info(format!("ключ {} провайдера «{}» снова включён", key_id, id));
+    state.rotation().clear_cooldown(&id, &target.id);
+    state.events().info(format!(
+        "ключ {} провайдера «{}» снова включён",
+        key_log_brief(&target),
+        id
+    ));
     notify_host(&state, "keys-changed");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -2926,6 +2992,7 @@ mod tests {
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "sk-1".into(),
                 is_active: true,
@@ -3002,6 +3069,7 @@ mod tests {
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "sk-existing".into(),
                 is_active: true,
@@ -3113,6 +3181,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
             relay_id: Some("vercel".into()),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "AQ.Ab8RN6-secret-value".into(),
                 is_active: true,
@@ -3192,6 +3261,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk_supersecretvalue123".into(),
                 is_active: true,
@@ -3631,6 +3701,7 @@ mod tests {
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "sk-1".into(),
                 is_active: true,
@@ -3918,6 +3989,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: true,
@@ -3965,6 +4037,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-secret".into(),
                 is_active: true,
@@ -4010,6 +4083,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: true,
@@ -4090,6 +4164,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: true,
@@ -4158,6 +4233,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-same".into(),
                 is_active: true,
@@ -4607,6 +4683,7 @@ mod tests {
             name: "Mock".into(),
             base_url: "https://upstream.example/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "sk-1".into(),
                 is_active: true,
@@ -5039,5 +5116,97 @@ mod tests {
             ["b", "a", "c"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (а) Живой баг: после удаления k3 новый ключ получал k4 (нумерация от
+    /// `len()`). Теперь id = максимум суффикса + 1, коллизии нет.
+    #[tokio::test]
+    async fn add_key_after_delete_does_not_collide() {
+        let dir = tmp("addafterdel");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "sandbase".into(),
+            name: "Sandbase".into(),
+            base_url: "https://api.sandbase.dev/v1".into(),
+            keys: vec![
+                AccountKey { uid: "uid-k1".into(), id: "k1".into(), key: "sk-1".into(), is_active: true, name: None },
+                AccountKey { uid: "uid-k2".into(), id: "k2".into(), key: "sk-2".into(), is_active: true, name: None },
+                AccountKey { uid: "uid-k3".into(), id: "k3".into(), key: "sk-3".into(), is_active: true, name: None },
+                AccountKey { uid: "uid-k4".into(), id: "k4".into(), key: "sk-4".into(), is_active: true, name: None },
+            ],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+
+        delete_key(State(state.clone()), Path(("sandbase".into(), "uid-k3".into())))
+            .await
+            .expect("delete k3");
+        add_keys(
+            State(state),
+            Path("sandbase".into()),
+            Json(NewKeys { keys: vec![KeySpec::Plain("sk-new".into())] }),
+        )
+        .await
+        .expect("add key");
+
+        let keys = core_store::load(&dir).providers[0].keys.clone();
+        let ids: Vec<&str> = keys.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(keys.len(), 4, "k3 удалён, новый добавлен");
+        assert!(ids.contains(&"k5"), "новый id — максимум+1, а не len(): {ids:?}");
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "id уникальны: {ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (б) Удаление по uid сносит ровно один ключ, а не все с тем же id.
+    #[tokio::test]
+    async fn delete_key_by_uid_removes_exactly_one() {
+        let dir = tmp("delone");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "sandbase".into(),
+            name: "Sandbase".into(),
+            base_url: "https://api.sandbase.dev/v1".into(),
+            keys: vec![
+                AccountKey { uid: "uid-k1".into(), id: "k1".into(), key: "sk-1".into(), is_active: true, name: None },
+                AccountKey { uid: "uid-k2".into(), id: "k2".into(), key: "sk-2".into(), is_active: true, name: None },
+                AccountKey { uid: "uid-k4".into(), id: "k4".into(), key: "sk-4".into(), is_active: true, name: None },
+            ],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+
+        delete_key(State(state), Path(("sandbase".into(), "uid-k4".into())))
+            .await
+            .expect("delete k4");
+
+        let keys = core_store::load(&dir).providers[0].keys.clone();
+        assert_eq!(keys.len(), 2, "удалён ровно один ключ");
+        assert!(keys.iter().all(|k| k.id != "k4"), "k4 удалён");
+        assert!(keys.iter().any(|k| k.id == "k1") && keys.iter().any(|k| k.id == "k2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (г) Неоднозначный id (два k4) — 409, а не «первый попавшийся».
+    #[test]
+    fn resolve_key_index_rejects_ambiguous_id_with_409() {
+        let keys = vec![
+            AccountKey { uid: "uid-a".into(), id: "k4".into(), key: "sk-a".into(), is_active: true, name: None },
+            AccountKey { uid: "uid-b".into(), id: "k4".into(), key: "sk-b".into(), is_active: true, name: None },
+        ];
+        // По uid — однозначно.
+        assert_eq!(resolve_key_index("sandbase", &keys, "uid-b").expect("uid"), 1);
+        // По дублю id — 409.
+        let err = resolve_key_index("sandbase", &keys, "k4").expect_err("ambiguous");
+        assert_eq!(err.status(), StatusCode::CONFLICT, "дубль id → 409");
+        // Неизвестный — 404.
+        let err = resolve_key_index("sandbase", &keys, "zzz").expect_err("unknown");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
     }
 }

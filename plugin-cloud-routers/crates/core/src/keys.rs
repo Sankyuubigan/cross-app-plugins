@@ -1174,6 +1174,7 @@ mod tests {
 
     fn key(id: &str, active: bool) -> AccountKey {
         AccountKey {
+            uid: format!("uid-{id}"),
             id: id.to_string(),
             key: format!("sk-{id}"),
             is_active: active,

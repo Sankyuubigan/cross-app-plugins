@@ -142,6 +142,7 @@ mod tests {
             keys: keys
                 .iter()
                 .map(|k| AccountKey {
+                    uid: format!("uid-{k}"),
                     id: k.to_string(),
                     key: format!("sk-{k}"),
                     is_active: true,

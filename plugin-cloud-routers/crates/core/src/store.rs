@@ -145,6 +145,17 @@ pub fn load(data_dir: &Path) -> GatewayConfig {
                     );
                 }
             }
+            // 12.11.2026: идентичность ключей. Ключам без `uid` выдаётся uid,
+            // дубли `id` внутри провайдера переименовываются (`k4` + `k4` →
+            // `k4` + `k5`). Без этого старый конфиг продолжал бы сливать ключи
+            // при удалении/включении. В памяти, идемпотентно: файл перепишется
+            // при следующем сохранении.
+            if cfg.migrate_key_identities() {
+                log::info!(
+                    "cloud-routers: {}: идентичность ключей мигрирована (uid выдан, дубли id переименованы)",
+                    path.display()
+                );
+            }
             cfg
         }
         Err(e) => {
@@ -307,6 +318,7 @@ mod tests {
             is_enabled: true,
             use_relay: false,
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk_test".into(),
                 is_active: true,
@@ -593,6 +605,63 @@ mod tests {
             "битый файл — не падение"
         );
         assert!(oauth_sessions_path(&d).exists(), "битый файл не перетираем");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (в) Старый `gateway.json` с двумя ключами `k4` и без `uid` при загрузке
+    /// мигрирует: дубль переименовывается в `k5`, обоим выдаётся uid, и
+    /// результат сохраняется на диск без потери идентичности.
+    #[test]
+    fn legacy_duplicate_key_ids_migrate_on_load_and_persist() {
+        let d = tmp_dir("legacydup");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let raw = r#"{
+            "providers": [{
+                "id": "sandbase",
+                "name": "Sandbase",
+                "base_url": "https://api.sandbase.dev/v1",
+                "keys": [
+                    {"id": "k4", "key": "sk-mihael", "is_active": true},
+                    {"id": "k4", "key": "sk-smart", "is_active": true}
+                ]
+            }]
+        }"#;
+        std::fs::write(config_path(&d), raw).expect("write legacy");
+
+        let cfg = load(&d);
+        let keys = &cfg.providers[0].keys;
+        assert_eq!(keys.len(), 2, "оба ключа на месте");
+        assert_eq!(keys[0].id, "k4", "первый сохраняет id");
+        assert_eq!(keys[1].id, "k5", "дубль переименован детерминированно");
+        assert!(!keys[0].uid.is_empty(), "uid выдан первому");
+        assert!(!keys[1].uid.is_empty(), "uid выдан второму");
+        assert_ne!(keys[0].uid, keys[1].uid, "uid уникальны");
+        assert!(
+            cfg.validate().is_empty(),
+            "после миграции конфиг валиден: {:?}",
+            cfg.validate()
+        );
+
+        // Сохранение обязано пройти (validate) и зафиксировать uid на диске.
+        save(&d, &cfg).expect("save migrated");
+        let reloaded = load(&d);
+        let rk = &reloaded.providers[0].keys;
+        assert_eq!(rk[0].uid, keys[0].uid, "uid первого пережил save/load");
+        assert_eq!(rk[1].uid, keys[1].uid, "uid второго пережил save/load");
+        assert_eq!(rk[1].id, "k5", "переименование сохранилось");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (д) uid переживает сохранение и загрузку без изменений.
+    #[test]
+    fn uid_survives_save_and_load() {
+        let d = tmp_dir("uidsurvive");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let cfg = sample();
+        let uid = cfg.providers[0].keys[0].uid.clone();
+        save(&d, &cfg).expect("save");
+        let back = load(&d);
+        assert_eq!(back.providers[0].keys[0].uid, uid, "uid не меняется");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

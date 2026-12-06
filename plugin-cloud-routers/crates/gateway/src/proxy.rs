@@ -3132,6 +3132,7 @@ mod tests {
             name: "Groq".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: false,
@@ -3181,6 +3182,7 @@ mod tests {
             base_url: "https://api.groq.com/openai/v1".into(),
             relay_id: Some("vercel".into()),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: true,

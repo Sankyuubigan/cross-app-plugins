@@ -437,6 +437,7 @@ mod tests {
             is_enabled: true,
             use_relay: false,
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: true,

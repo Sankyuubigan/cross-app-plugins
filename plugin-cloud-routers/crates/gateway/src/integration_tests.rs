@@ -336,6 +336,7 @@ fn tmp_dir(tag: &str) -> std::path::PathBuf {
 
 fn key(id: &str, secret: &str, active: bool) -> AccountKey {
     AccountKey {
+        uid: format!("uid-{id}"),
         id: id.to_string(),
         key: secret.to_string(),
         is_active: active,

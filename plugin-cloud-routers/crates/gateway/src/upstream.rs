@@ -447,6 +447,7 @@ mod tests {
             base_url: base.into(),
             relay_id: relay_id.map(|s| s.to_string()),
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "gsk-1".into(),
                 is_active: true,
