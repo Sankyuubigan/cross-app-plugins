@@ -99,6 +99,11 @@ pub fn fetch_channels(
         cmd.arg("--proxy").arg(proxy);
     }
     no_window_command(&mut cmd);
+    log::info!(
+        "[YTDLP] Подписки: запрос feed/channels (cookies: {}, proxy: {})",
+        cookies.is_some(),
+        proxy.is_some()
+    );
 
     let output = cmd
         .output()
@@ -107,27 +112,43 @@ pub fn fetch_channels(
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let err = err.trim();
-        return Err(format!(
+        let mut msg = format!(
             "yt-dlp не смог получить подписки: {}",
             if err.is_empty() {
                 format!("код {}", output.status)
             } else {
                 err.to_string()
             }
-        ));
+        );
+        let lower = err.to_lowercase();
+        if lower.contains("failed to resolve url")
+            || lower.contains("cookies are no longer valid")
+            || lower.contains("sign in")
+        {
+            msg.push_str(
+                "\n\nПохоже, в сохранённых кукисах нет валидного входа в YouTube. \
+                 Открой youtube.com в браузере, войди в аккаунт, закрой браузер и нажми \
+                 «Забрать кукисы» (нужен профиль, где выполнен вход). Без авторизации \
+                 лента подписок недоступна.",
+            );
+        }
+        log::error!("[YTDLP] Подписки: {msg}");
+        return Err(msg);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let value: serde_json::Value = serde_json::from_str(&stdout)
-        .map_err(|e| format!("Ошибка разбора ответа yt-dlp: {e}"))?;
-    let entries = value
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            "yt-dlp не вернул список каналов: проверьте авторизацию («Забрать кукисы») \
-             и прокси."
-                .to_string()
-        })?;
+    let value: serde_json::Value = serde_json::from_str(&stdout).map_err(|e| {
+        let msg = format!("Ошибка разбора ответа yt-dlp: {e}");
+        log::error!("[YTDLP] Подписки: {msg}");
+        msg
+    })?;
+    let entries = value.get("entries").and_then(|v| v.as_array()).ok_or_else(|| {
+        let msg = "yt-dlp не вернул список каналов: проверьте авторизацию \
+                   («Забрать кукисы») и прокси."
+            .to_string();
+        log::error!("[YTDLP] Подписки: {msg}");
+        msg
+    })?;
 
     let mut channels = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -166,11 +187,11 @@ pub fn fetch_channels(
     }
 
     if channels.is_empty() {
-        return Err(
-            "Список подписок пуст: проверьте, что кукисы актуальны (кнопка «Забрать кукисы») \
-             и прокси работает."
-                .to_string(),
-        );
+        let msg = "Список подписок пуст: проверьте, что кукисы актуальны \
+                   (кнопка «Забрать кукисы») и прокси работает.";
+        log::warn!("[YTDLP] Подписки: {msg}");
+        return Err(msg.to_string());
     }
+    log::info!("[YTDLP] Подписки: получено {} каналов", channels.len());
     Ok(channels)
 }

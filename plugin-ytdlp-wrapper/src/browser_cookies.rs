@@ -94,6 +94,18 @@ pub fn grab_and_save(
         ));
     }
     let text = cookies_to_netscape(&cookies);
+    if !cookies.iter().any(|c| c.name == "LOGIN_INFO") {
+        notes.push(
+            "Внимание: в кукисах нет LOGIN_INFO — похоже, вход в YouTube в этом профиле \
+             не выполнен. Войди в youtube.com, закрой браузер и повтори захват, иначе \
+             список подписок недоступен."
+                .to_string(),
+        );
+        log::warn!(
+            "[YTDLP] Кукисы: {count} шт. (источник: {source}), но LOGIN_INFO отсутствует — \
+             вход в YouTube не подтверждён"
+        );
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Не удалось создать директорию: {e}"))?;
@@ -187,22 +199,31 @@ fn grab_from_dir(
         );
     }
     let key = key_path.to_string_lossy().into_owned();
-    let mut cookies: Vec<SavedCookie> = Vec::new();
+    // Если это User Data целиком (не конкретный профиль) — НЕ смешиваем кукисы
+    // всех профилей: старый неактивный профиль иначе перетирает свежую сессию.
+    // Выбираем один профиль: сначала с LOGIN_INFO, затем с SID, затем по числу.
+    let mut best: Option<Vec<SavedCookie>> = None;
+    let mut best_rank = 0usize;
+    let mut best_file: Option<PathBuf> = None;
     let mut fails: Vec<String> = Vec::new();
     for cf in &cookie_files {
         match rookie::any_browser(&cf.to_string_lossy(), Some(doms.to_vec()), Some(&key)) {
-            Ok(list) => cookies.extend(filter_fresh(&list)),
-            Err(e) => fails.push(format!(
-                "{}: {e}",
-                cf.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            )),
+            Ok(list) => {
+                let fresh = filter_fresh(&list);
+                let rank = cookie_rank(&fresh);
+                if best.is_none() || rank > best_rank {
+                    best = Some(fresh);
+                    best_rank = rank;
+                    best_file = Some(cf.clone());
+                }
+            }
+            Err(e) => fails.push(format!("{}: {e}", profile_name_from_cookie_file(cf))),
         }
     }
+    let cookies = best.unwrap_or_default();
     // Метка источника: имя родительской папки («Thorium», «YandexBrowser») —
     // сама папка обычно называется «User Data»; без родителя — имя папки.
-    let label = format!(
+    let mut label = format!(
         "Папка: {}",
         base.parent()
             .and_then(|p| p.file_name())
@@ -210,7 +231,44 @@ fn grab_from_dir(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| base.to_string_lossy().into_owned())
     );
+    if let Some(p) = &best_file {
+        label.push_str(&format!(" / {}", profile_name_from_cookie_file(p)));
+    }
+    if cookie_files.len() > 1 {
+        fails.push(format!(
+            "Профилей найдено: {} — выбран один ({}), кукисы профилей не смешиваются.",
+            cookie_files.len(),
+            label
+        ));
+    }
     Ok((cookies, label, fails))
+}
+
+/// Имя профиля Chromium из пути `<profile>/Network/Cookies` (или `<profile>/Cookies`).
+fn profile_name_from_cookie_file(path: &Path) -> String {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if let Some(name) = dir.file_name() {
+            let name = name.to_string_lossy();
+            if name == "Default" || name.starts_with("Profile ") {
+                return name.into_owned();
+            }
+        }
+        cur = dir.parent();
+    }
+    String::new()
+}
+
+/// Приоритет профиля: свежий LOGIN_INFO важнее всего, затем SID-кукисы, затем объём.
+fn cookie_rank(list: &[SavedCookie]) -> usize {
+    let has_login = list.iter().any(|c| c.name == "LOGIN_INFO");
+    let has_sid = list.iter().any(|c| {
+        matches!(
+            c.name.as_str(),
+            "SID" | "SAPISID" | "__Secure-3PSID" | "__Secure-3PAPISID"
+        )
+    });
+    (has_login as usize) * 1_000_000 + (has_sid as usize) * 1_000 + list.len()
 }
 
 /// Cookies-базы Chromium в папке User Data: Default и Profile * (старый
