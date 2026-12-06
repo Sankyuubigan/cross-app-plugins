@@ -33,8 +33,8 @@ use axum::response::{IntoResponse, Response};
 use cloud_routers_core::config::RetryConfig;
 use cloud_routers_core::config::{trim_base_url, ComboConfig, GatewayConfig, ProviderConfig};
 use cloud_routers_core::keys::{
-    backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, daily_quota_reset_in,
-    parse_retry_after, positive_jitter, FailureKind,
+    backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, parse_retry_after,
+    positive_jitter, FailureKind,
 };
 use cloud_routers_core::models::{resolve_combo, resolve_user_combo};
 use futures_util::StreamExt;
@@ -1251,35 +1251,16 @@ async fn route_provider_inner(
                     true,
                 );
                 let is_oauth = key_id == "oauth";
-                // Срок карантина исчерпанной квоты решается здесь и только
-                // здесь: названный в теле срок сброса (`resets at 00:00 UTC`)
-                // сильнее плоских 6 часов и НЕ подменяется `Retry-After` —
-                // для дневной квоты минутный заголовок дал бы ровно тот
-                // цикл из 20 попыток, что чинится (06.12.2026, sandbase).
-                let quota_term = quota_reset_term(&state, kind, &detail);
-                let cooldown_term = if matches!(
-                    kind,
-                    FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted
-                ) {
-                    quota_term
-                } else {
-                    retry_after
-                };
-                let reset_note = if quota_term.is_some() {
-                    " (до сброса дневной квоты)"
-                } else {
-                    ""
-                };
                 if !is_oauth {
                     state.rotation().mark_failure_for(
                         &provider_id,
                         &key_id,
                         kind,
-                        cooldown_term,
+                        retry_after,
                         Some(&upstream_model),
                     );
                 }
-                let cooldown = kind.cooldown(cooldown_term);
+                let cooldown = kind.cooldown(retry_after);
                 if kind == FailureKind::ProviderTransient {
                     provider_transient_streak = provider_transient_streak.saturating_add(1);
                 } else {
@@ -1306,24 +1287,22 @@ async fn route_provider_inner(
                     ));
                 } else if kind == FailureKind::KeyExhausted {
                     state.events().error(format!(
-                        "ключ {} провайдера «{}» ({}): квота/баланс исчерпаны (HTTP {}) — карантин {} с{}, берём другой ключ",
+                        "ключ {} провайдера «{}» ({}): квота/баланс исчерпаны (HTTP {}) — карантин {} с, берём другой ключ",
                         key_id,
                         provider_id,
                         route_note,
                         status.as_u16(),
-                        cooldown.as_secs(),
-                        reset_note
+                        cooldown.as_secs()
                     ));
                 } else if kind == FailureKind::ModelQuotaExhausted {
                     state.events().error(format!(
-                        "ключ {} провайдера «{}» ({}): квота модели «{}» исчерпана (HTTP {}) — карантин {} с{} для этой модели, берём другой ключ",
+                        "ключ {} провайдера «{}» ({}): квота модели «{}» исчерпана (HTTP {}) — карантин {} с для этой модели, берём другой ключ",
                         key_id,
                         provider_id,
                         route_note,
                         upstream_model,
                         status.as_u16(),
-                        cooldown.as_secs(),
-                        reset_note
+                        cooldown.as_secs()
                     ));
                 } else if kind == FailureKind::ProviderTransient {
                     // «Занято» статусом (503/529 с busy-кодом в теле): ключ не
@@ -2294,36 +2273,6 @@ fn retry_wait(
             .min(max_delay),
         None => backoff,
     }
-}
-
-/// Срок карантина исчерпанной квоты из тела ответа.
-///
-/// `Some(term)` — апстрим сам назвал, когда лимит отпустит (`resets at 00:00
-/// UTC`); тогда ключ ждёт ровно до сброса, а не плоские шесть часов.
-/// `None` — срок не назван (или класс не про квоту): действует
-/// `FailureKind::cooldown(..)` без надбавки.
-///
-/// Решение о сроке принимается только здесь: и постановка кулдауна, и лог
-/// используют одно и то же значение, поэтому разъехаться они не могут.
-fn quota_reset_term(state: &AppState, kind: FailureKind, body: &str) -> Option<Duration> {
-    if !matches!(
-        kind,
-        FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted
-    ) {
-        return None;
-    }
-    let now_secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(since) => since.as_secs(),
-        Err(e) => {
-            // Часы раньше Unix-эпохи — срок сброса не посчитать. Молчать нельзя:
-            // иначе плоские 6 часов выглядели бы как настоящий срок квоты.
-            state.events().warn(format!(
-                "системные часы раньше Unix-эпохи ({e}) — срок сброса дневной квоты не вычислен, карантин по умолчанию"
-            ));
-            return None;
-        }
-    };
-    daily_quota_reset_in(body, now_secs)
 }
 
 /// Диагностическая строка для 4xx: кто, что и в какой форме прислал.

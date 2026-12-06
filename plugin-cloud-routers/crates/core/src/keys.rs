@@ -144,44 +144,13 @@ pub const QUOTA_MARKERS: &[&str] = &[
     "余额不足",
 ];
 
-/// Маркеры **суточного** лимита в теле ответа.
-///
-/// Отличаются от [`QUOTA_MARKERS`] тем, что не могут означать временный лимит
-/// скорости: лимит, который отпускает раз в сутки (или раз в день по тарифу),
-/// минутной паузой не лечится. Поэтому эти маркеры сильнее любого rate-кода
-/// в теле — см. [`classify_failure_with_body`].
-///
-/// Живой случай 06.12.2026 (sandbase): дневная квота бесплатной модели пришла
-/// с `"type":"rate_limit_error"`, и правило «код важнее текста» отправило её
-/// в `KeyRateLimit` — ключ просыпался через минуту на тот же 429, клиент ждал
-/// 20 попыток за 8 минут. Суточный текст здесь однозначен.
-pub const DAY_QUOTA_MARKERS: &[&str] = &[
-    "per day",
-    "per_day",
-    "perday",
-    "daily limit",
-    "daily_limit",
-    "daily quota",
-    "daily_quota",
-    "requests per day",
-    "requests_per_day",
-    "tokens per day",
-    "tokens_per_day",
-    "free_tier_requests",
-];
-
 /// Коды ошибок в теле ответа, означающие «исчерпан бесплатный/дневной лимит
 /// именно этой модели». Ключ остаётся рабочим для других моделей, поэтому
 /// класс — модельный ([`FailureKind::ModelQuotaExhausted`]).
 pub const MODEL_QUOTA_CODES: &[&str] = &["free_tier_limit_reached"];
 
 /// Текстовые маркеры той же корзины — запасной путь, когда кода в теле нет.
-///
-/// `free model` — случай sandbase (06.12.2026): исчерпан именно бесплатный
-/// вариант модели, а платный на том же ключе работает и оплачивается с баланса.
-/// Значит, карантин должен накрыть пару «ключ + модель», а не выключить ключ.
-pub const MODEL_QUOTA_MARKERS: &[&str] =
-    &["free allowance", "free_tier_limit_reached", "free model"];
+pub const MODEL_QUOTA_MARKERS: &[&str] = &["free allowance", "free_tier_limit_reached"];
 
 /// Коды ошибок в теле ответа, означающие «исчерпана квота/баланс ключа».
 pub const KEY_QUOTA_CODES: &[&str] = &[
@@ -339,20 +308,6 @@ pub fn classify_failure_with_body(
     if codes.iter().any(|c| KEY_QUOTA_CODES.contains(&c.as_str())) {
         return Some(FailureKind::KeyExhausted);
     }
-    // Суточный лимит сильнее rate-кода. Живой случай 06.12.2026 (sandbase):
-    // дневная квота пришла с `error.type = "rate_limit_error"`, и защита ниже
-    // («код важнее текста») отправила её в `KeyRateLimit`: ключ просыпался
-    // через `max(Retry-After, 60 с)` на тот же 429, а клиент ждал, пока
-    // кончатся 20 попыток (~8 минут). Лимит, измеряемый сутками, минутной
-    // паузой не лечится — поэтому однозначно суточный текст проверяется ДО
-    // rate-кода и накрывает его. Несуточные тексты («requests per minute»,
-    // `quota` без срока в сутках) остаются в прежней ветке `KeyRateLimit`.
-    if base == FailureKind::KeyRateLimit && contains_any(&lower, DAY_QUOTA_MARKERS) {
-        if contains_any(&lower, MODEL_QUOTA_MARKERS) {
-            return Some(FailureKind::ModelQuotaExhausted);
-        }
-        return Some(FailureKind::KeyExhausted);
-    }
     // Известный rate-код защищает от квотных слов в тексте: базовый класс 429
     // уже `KeyRateLimit`, и «daily quota» в сообщении не должен его подменять.
     let rate_code = base == FailureKind::KeyRateLimit
@@ -415,44 +370,6 @@ pub fn classify_failure_with_body(
     }
 }
 
-/// Запас сверх названного срока сброса квоты: апстрим отпускает лимит «в 00:00
-/// UTC», но часы апстрима и наши не совпадают до секунды.
-const QUOTA_RESET_MARGIN: Duration = Duration::from_secs(300);
-
-/// Время до сброса дневной квоты, названного в теле ответа: `resets at 00:00
-/// UTC` / `reset at 00:00 UTC` (регистр не важен).
-///
-/// Возвращает время до следующего наступления этого времени суток UTC плюс
-/// [`QUOTA_RESET_MARGIN`], но не больше [`EXHAUSTED_COOLDOWN`]: длиннее суток
-/// квота не восстанавливается, и держать ключ дольше — простой.
-///
-/// `now_secs` — секунды Unix; функция чистая (без часов), поэтому проверяется
-/// в тестах. `None` — срок в теле не назван (или назван не временем суток):
-/// вызывающий берёт плоский [`EXHAUSTED_COOLDOWN`].
-pub fn daily_quota_reset_in(body: &str, now_secs: u64) -> Option<Duration> {
-    let lower = body.to_lowercase();
-    // Обе формы (`resets`/`reset`) в одном поиске: апстримы пишут по-разному.
-    let after_marker = ["resets at", "reset at"]
-        .iter()
-        .filter_map(|m| lower.find(m).map(|i| i + m.len()))
-        .min()?;
-    let clock = lower[after_marker..].split_whitespace().next()?;
-    let (hh, mm) = clock.split_once(':')?;
-    let hours: u64 = hh.parse().ok()?;
-    let minutes: u64 = mm.parse().ok()?;
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-    let target = hours * 3600 + minutes * 60;
-    let now_of_day = now_secs % 86_400;
-    let until = if target > now_of_day {
-        target - now_of_day
-    } else {
-        86_400 - now_of_day + target
-    };
-    Some((Duration::from_secs(until) + QUOTA_RESET_MARGIN).min(EXHAUSTED_COOLDOWN))
-}
-
 /// Классифицировать код ошибки из тела ответа как «апстрим занят».
 ///
 /// Сравнение без учёта регистра и краевых пробелов. `None` — код не про
@@ -503,14 +420,7 @@ impl FailureKind {
             // следующий выбор. Связка уходит к другому участнику.
             FailureKind::ModelUnavailable => Duration::ZERO,
             FailureKind::KeyDead => AUTH_COOLDOWN,
-            // Исчерпанная квота/баланс: `retry_after` здесь — не пауза из
-            // `Retry-After`, а **явно названный срок** («квота вернётся в
-            // 00:00 UTC», см. [`daily_quota_reset_in`]). Он сильнее плоских
-            // часов, но не длиннее потолка: сутки квота не стоит.
-            FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted => match retry_after {
-                Some(term) => term.min(EXHAUSTED_COOLDOWN),
-                None => EXHAUSTED_COOLDOWN,
-            },
+            FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted => EXHAUSTED_COOLDOWN,
             FailureKind::KeyRateLimit => {
                 let ra = retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN);
                 std::cmp::max(ra, DEFAULT_RATE_LIMIT_COOLDOWN).min(Duration::from_secs(3600))
@@ -1292,87 +1202,6 @@ mod tests {
         assert_eq!(classify_failure(524), Some(FailureKind::ProviderTransient));
         assert_eq!(classify_failure(529), Some(FailureKind::ProviderTransient));
         assert_eq!(classify_failure(200), None);
-    }
-
-    /// Дословный ответ sandbase с живого инцидента 06.12.2026: дневная квота
-    /// бесплатной модели, но с `error.type = "rate_limit_error"`.
-    const SANDBASE_DAILY_QUOTA_BODY: &str = r#"{"error":{"code":null,"message":"Free model daily limit reached: deepseek/deepseek-v4.1-flash:free allows 200 requests per day (UTC) on your account tier; it resets at 00:00 UTC. You have $1.00 in credits: switch to deepseek/deepseek-v4.1-flash to keep going now; the paid model is not subject to this limit and is billed from your balance. Top up $10 or more to raise it to 2000 per day (https://www.sandbase.ai/console/billing/credits).","param":null,"type":"rate_limit_error"}}"#;
-
-    #[test]
-    fn sandbase_daily_quota_429_is_model_quota_not_rate_limit() {
-        // Раньше этот ответ уходил в KeyRateLimit и ключ просыпался через 60 с
-        // на тот же 429 — 20 попыток за 8 минут. Теперь — карантин модели.
-        assert_eq!(
-            classify_failure_with_body(429, SANDBASE_DAILY_QUOTA_BODY, &[], &[]),
-            Some(FailureKind::ModelQuotaExhausted)
-        );
-    }
-
-    #[test]
-    fn daily_quota_without_free_model_is_key_exhausted() {
-        // Суточный текст без привязки к бесплатной модели — квота ключа.
-        let body = r#"{"error":{"type":"rate_limit_error","message":"Daily limit reached: 200 requests per day"}}"#;
-        assert_eq!(
-            classify_failure_with_body(429, body, &[], &[]),
-            Some(FailureKind::KeyExhausted)
-        );
-    }
-
-    #[test]
-    fn per_minute_rate_limit_stays_rate_limit() {
-        // Старое правило живо: 429 + rate-код + текст про минуту — KeyRateLimit.
-        let body = r#"{"error":{"type":"rate_limit_error","message":"Rate limit exceeded: 60 requests per minute"}}"#;
-        assert_eq!(
-            classify_failure_with_body(429, body, &[], &[]),
-            Some(FailureKind::KeyRateLimit)
-        );
-    }
-
-    #[test]
-    fn insufficient_quota_code_still_exhausts_key() {
-        let body = r#"{"error":{"code":"insufficient_quota","message":"rate limit ..."}}"#;
-        assert_eq!(
-            classify_failure_with_body(429, body, &[], &[]),
-            Some(FailureKind::KeyExhausted)
-        );
-    }
-
-    #[test]
-    fn daily_quota_reset_term_is_parsed_and_capped() {
-        let body = r#"Daily limit reached; it resets at 00:00 UTC."#;
-        // 23:58:00 UTC — до сброса 2 минуты + 5 минут запаса.
-        assert_eq!(
-            daily_quota_reset_in(body, 23 * 3600 + 58 * 60),
-            Some(Duration::from_secs(7 * 60))
-        );
-        // 00:01:00 UTC — до сброса почти сутки, но потолок EXHAUSTED_COOLDOWN.
-        assert_eq!(daily_quota_reset_in(body, 60), Some(EXHAUSTED_COOLDOWN));
-        // Срок не назван — решения нет, действует плоский карантин.
-        assert_eq!(daily_quota_reset_in("Daily limit reached", 0), None);
-        // Форма `reset at` и верхний регистр тоже читаются.
-        assert_eq!(
-            daily_quota_reset_in("RESET AT 00:00 UTC", 23 * 3600 + 58 * 60),
-            Some(Duration::from_secs(7 * 60))
-        );
-        // Не время суток — не повод гадать.
-        assert_eq!(daily_quota_reset_in("resets at midnight UTC", 0), None);
-    }
-
-    #[test]
-    fn exhausted_cooldown_honours_named_reset_term() {
-        // Названный срок сброса сильнее плоских часов, но не длиннее потолка.
-        assert_eq!(
-            FailureKind::KeyExhausted.cooldown(Some(Duration::from_secs(7 * 60))),
-            Duration::from_secs(7 * 60)
-        );
-        assert_eq!(
-            FailureKind::ModelQuotaExhausted.cooldown(Some(Duration::from_secs(99 * 3600))),
-            EXHAUSTED_COOLDOWN
-        );
-        assert_eq!(
-            FailureKind::ModelQuotaExhausted.cooldown(None),
-            EXHAUSTED_COOLDOWN
-        );
     }
 
     #[test]
