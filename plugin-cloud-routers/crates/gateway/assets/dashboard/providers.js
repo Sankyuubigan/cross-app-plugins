@@ -67,9 +67,9 @@ function keyLine(p, k, cd) {
     label +
     badges +
     `<span class="gw-spacer"></span>` +
-    `<button class="gw-ghost gw-btn-key-reset" data-provider="${esc(p.id)}" data-key="${esc(k.id)}"` +
+    `<button class="gw-ghost gw-btn-key-reset" data-provider="${esc(p.id)}" data-key="${esc(k.uid)}"` +
     `${k.is_active && cd ? '' : ' hidden'}>Снять паузу</button>` +
-    `<button class="gw-danger gw-btn-key-del" data-provider="${esc(p.id)}" data-key="${esc(k.id)}">Удалить</button>` +
+    `<button class="gw-danger gw-btn-key-del" data-provider="${esc(p.id)}" data-key="${esc(k.uid)}">Удалить</button>` +
     `</div>`
   );
 }
@@ -227,9 +227,9 @@ function providerCard(p, isFirst, isLast) {
                 : (p.keys.some(k => k.is_active)
                     ? '<span class="gw-badge gw-warn">нажмите «Обновить модели»</span>'
                     : '<span class="gw-badge gw-err">все ключи выключены</span>'))));
-  const cooldownByKey = new Map(p.cooldowns.map(c => [c.key_id, c.remaining_sec]));
+  const cooldownByKey = new Map(p.cooldowns.map(c => [c.uid, c.remaining_sec]));
 
-  const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.id))).join('');
+  const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.uid))).join('');
 
   // Полный список моделей здесь НЕ рисуется (запрос владельца 02.12.2026):
   // он уже есть на вкладке «Модели», а в карточке провайдера достаточно

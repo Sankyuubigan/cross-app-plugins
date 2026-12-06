@@ -11,6 +11,9 @@
 //! живого провайдера. Разделение делает такое невозможным конструктивно.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -459,7 +462,80 @@ impl ProviderConfig {
                 problems.push(format!("у провайдера «{}» OAuth без session_id", self.id));
             }
         }
+        // Идентичность ключей: `uid` — то, по чему ключ адресуют API и журнал,
+        // `id` — человекочитаемая метка. Дубль любого из них снова включает
+        // класс бага «два k4»: удаление/включение попадает не в тот ключ.
+        let mut seen_uids: Vec<&str> = Vec::new();
+        let mut seen_ids: Vec<&str> = Vec::new();
+        for k in &self.keys {
+            if k.uid.trim().is_empty() {
+                problems.push(format!(
+                    "у провайдера «{}» ключ «{}» без uid — идентичность не задана",
+                    self.id, k.id
+                ));
+            } else if seen_uids.contains(&k.uid.as_str()) {
+                problems.push(format!(
+                    "у провайдера «{}» дубликат uid ключа «{}»",
+                    self.id, k.uid
+                ));
+            }
+            seen_uids.push(&k.uid);
+            if k.id.trim().is_empty() {
+                problems.push(format!("у провайдера «{}» ключ с пустым id", self.id));
+            } else if seen_ids.contains(&k.id.as_str()) {
+                problems.push(format!(
+                    "у провайдера «{}» дубликат id ключа «{}»",
+                    self.id, k.id
+                ));
+            }
+            seen_ids.push(&k.id);
+        }
         problems
+    }
+
+    /// Миграция идентичности ключей: выдать `uid` ключам старых конфигов и
+    /// сделать `id` уникальными внутри провайдера.
+    ///
+    /// Идемпотентно, в памяти (файл перепишется при следующем сохранении — как
+    /// `migrate_relay_slots`). Дубли `id` переименовываются детерминированно:
+    /// первый остаётся как есть, второй получает следующий свободный номер
+    /// (`k4` → `k5`), в журнал — `warn` с обоими id и uid. Без этого старый
+    /// конфиг с двумя `k4` продолжал бы сливать ключи после загрузки.
+    pub fn migrate_key_identities(&mut self) -> bool {
+        let mut changed = false;
+        for k in &mut self.keys {
+            if k.uid.trim().is_empty() {
+                k.uid = new_key_uid();
+                changed = true;
+                log::warn!(
+                    "cloud-routers: провайдер «{}»: ключу «{}» выдан uid {} (конфиг без uid)",
+                    self.id,
+                    k.id,
+                    k.uid
+                );
+            }
+        }
+        let mut taken: Vec<String> = self.keys.iter().map(|k| k.id.clone()).collect();
+        let mut seen: Vec<String> = Vec::new();
+        for i in 0..self.keys.len() {
+            let id = self.keys[i].id.clone();
+            if !id.trim().is_empty() && !seen.contains(&id) {
+                seen.push(id);
+                continue;
+            }
+            let new_id = next_key_id_from_ids(&taken);
+            taken.push(new_id.clone());
+            log::warn!(
+                "cloud-routers: провайдер «{}»: ключ с id «{}» (uid {}) переименован в «{}» — id ключей должны быть уникальны",
+                self.id,
+                id,
+                self.keys[i].uid,
+                new_id
+            );
+            self.keys[i].id = new_id;
+            changed = true;
+        }
+        changed
     }
 
     /// Ключи, готовые к использованию (включённые). Кулдаун учитывается
@@ -495,6 +571,19 @@ impl ProviderConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountKey {
+    /// Неизменяемая идентичность ключа внутри провайдера.
+    ///
+    /// Генерируется один раз при добавлении и больше не меняется. `id` —
+    /// человекочитаемая метка (её можно переименовать), а `uid` — то, по чему
+    /// ключ адресуют API, журнал и метрики. Без отдельной идентичности два
+    /// ключа с одинаковым `id` (живой кейс: два `k4` у sandbase) сливались в
+    /// один: удаление через `retain(|k| k.id != …)` сносило оба, а включение
+    /// через `.find()` попадало только в первый.
+    ///
+    /// `#[serde(default)]` на структуре: у конфигов, записанных до появления
+    /// поля, `uid` пуст — его выдаёт [`GatewayConfig::migrate_key_identities`]
+    /// при загрузке.
+    pub uid: String,
     /// Идентификатор ключа внутри провайдера. Генерируется при добавлении.
     pub id: String,
     /// Секрет (`gsk_...`, `sk-...`).
@@ -510,6 +599,7 @@ pub struct AccountKey {
 impl Default for AccountKey {
     fn default() -> Self {
         Self {
+            uid: String::new(),
             id: String::new(),
             key: String::new(),
             is_active: true,
@@ -527,10 +617,132 @@ impl Default for AccountKey {
 pub fn account_key(id: String, secret: String, name: Option<String>) -> AccountKey {
     let trimmed_name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     AccountKey {
+        uid: new_key_uid(),
         id,
         key: secret.trim().to_string(),
         is_active: true,
         name: trimmed_name,
+    }
+}
+
+/// Сколько байт энтропии в [`AccountKey::uid`].
+const KEY_UID_BYTES: usize = 12;
+
+/// Запасной счётчик uid на случай недоступного CSPRNG.
+static KEY_UID_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// Сгенерировать неизменяемую идентичность ключа ([`AccountKey::uid`]).
+///
+/// 12 байт CSPRNG → 24 hex-символа: коллизия внутри одного провайдера
+/// невозможна на практике. `uid` не показывается пользователю как метка (для
+/// этого есть `id`), поэтому его длина ни на что не влияет.
+///
+/// Сбой энтропии не глотается: пишется `error!`, а uid собирается из
+/// монотонного счётчика и времени — ключ всё равно получит идентичность, но
+/// поломка CSPRNG будет видна в журнале.
+pub fn new_key_uid() -> String {
+    let mut bytes = [0u8; KEY_UID_BYTES];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => {
+            let mut out = String::with_capacity(KEY_UID_BYTES * 2);
+            for b in bytes {
+                // Форматирование не может упасть: write! в String с
+                // зарезервированной ёмкостью (тот же приём, что в
+                // `relay_token::generate_relay_token`).
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
+        Err(e) => {
+            let seq = KEY_UID_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos(),
+                Err(e) => {
+                    log::warn!(
+                        "cloud-routers: системные часы раньше UNIX_EPOCH ({}), uid ключа собран только из счётчика",
+                        e
+                    );
+                    0
+                }
+            };
+            log::error!(
+                "cloud-routers: CSPRNG недоступен ({}), uid ключа сгенерирован из счётчика",
+                e
+            );
+            format!("u-{nanos:x}-{seq:x}")
+        }
+    }
+}
+
+/// Числовой суффикс id ключа: `k4` → 4, `key12` → 12, `mihael` → `None`.
+fn key_id_suffix(id: &str) -> Option<u64> {
+    let digits: String = id
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    match digits.parse::<u64>() {
+        Ok(n) => Some(n),
+        Err(e) => {
+            log::warn!(
+                "cloud-routers: числовой суффикс id ключа «{}» не разобран ({}), в нумерации не участвует",
+                id,
+                e
+            );
+            None
+        }
+    }
+}
+
+/// Следующий свободный id ключа: максимум числового суффикса существующих + 1.
+///
+/// Раньше нумерация шла от `keys.len()` — после удаления `k3` из `k1..k4` длина
+/// становилась 3, и новый ключ снова получал `k4` (живой баг: два `k4` у
+/// sandbase). Максимум суффикса + 1 такой коллизии не даёт, а цикл проверки
+/// уникальности закрывает дыры в нумерации (`k1`, `k5` → `k6`).
+pub fn next_key_id(keys: &[AccountKey]) -> String {
+    let ids: Vec<String> = keys.iter().map(|k| k.id.clone()).collect();
+    next_key_id_from_ids(&ids)
+}
+
+/// То же по голому списку id — для миграции, где новый `AccountKey` ещё не
+/// собран.
+pub fn next_key_id_from_ids(ids: &[String]) -> String {
+    let mut max = 0u64;
+    for id in ids {
+        if let Some(n) = key_id_suffix(id) {
+            max = max.max(n);
+        }
+    }
+    let mut candidate = match max.checked_add(1) {
+        Some(n) => n,
+        None => {
+            log::warn!(
+                "cloud-routers: числовой суффикс id ключа переполнен, id собран из uid"
+            );
+            return format!("k-{}", new_key_uid());
+        }
+    };
+    loop {
+        let id = format!("k{candidate}");
+        if !ids.iter().any(|existing| *existing == id) {
+            return id;
+        }
+        candidate = match candidate.checked_add(1) {
+            Some(n) => n,
+            None => {
+                log::warn!(
+                    "cloud-routers: свободный id ключа не найден перебором, id собран из uid"
+                );
+                return format!("k-{}", new_key_uid());
+            }
+        };
     }
 }
 
@@ -829,6 +1041,22 @@ impl GatewayConfig {
         changed
     }
 
+    /// Миграция идентичности ключей всех провайдеров — см.
+    /// [`ProviderConfig::migrate_key_identities`].
+    ///
+    /// Вызывается при загрузке конфига (`store::load`), поэтому старый
+    /// `gateway.json` с дублем `k4` приходит в память уже с `k4` + `k5` и
+    /// выданными uid.
+    pub fn migrate_key_identities(&mut self) -> bool {
+        let mut changed = false;
+        for p in &mut self.providers {
+            if p.migrate_key_identities() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Базовый URL шлюза для подключения IDE.
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
@@ -955,6 +1183,7 @@ mod tests {
             use_relay: false,
             relay_id: None,
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "sk-1".into(),
                 is_active: true,
@@ -1602,12 +1831,14 @@ mod tests {
     fn active_keys_skips_deactivated_and_blank() {
         let mut p = provider("groq", "https://a.dev");
         p.keys.push(AccountKey {
+            uid: "uid-k2".into(),
             id: "k2".into(),
             key: "sk-2".into(),
             is_active: false,
             name: None,
         });
         p.keys.push(AccountKey {
+            uid: "uid-k3".into(),
             id: "k3".into(),
             key: "   ".into(),
             is_active: true,

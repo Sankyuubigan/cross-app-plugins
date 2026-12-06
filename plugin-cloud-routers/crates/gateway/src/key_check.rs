@@ -61,6 +61,9 @@ const DETAIL_MAX_CHARS: usize = 300;
 /// Итог проверки одного ключа по одной модели.
 #[derive(Debug, Clone, Serialize)]
 pub struct KeyCheckResult {
+    /// Неизменяемая идентичность ключа — по ней дашборд сопоставляет строку
+    /// результата с ключом даже при дубле `id`.
+    pub uid: String,
     pub key_id: String,
     /// Имя, заданное пользователем (может отсутствовать — см. `AccountKey`).
     pub name: Option<String>,
@@ -443,6 +446,13 @@ pub async fn run_plan(
                 }
             };
             let masked = mask_secret(&item.key);
+            // Лейбл ключа в журнале: uid + id/имя + маска секрета. Без uid
+            // строка «ключ k4» не говорит, какой из двух ключей с одинаковым
+            // id проверялся (живой баг: два `k4` у sandbase).
+            let key_label = match item.name.as_deref() {
+                Some(n) => format!("{} «{n}» uid={} ({masked})", item.id, item.uid),
+                None => format!("{} uid={} ({masked})", item.id, item.uid),
+            };
             // Лейбл цели в журнале: у Gemini это модель, у OpenRouter —
             // ключевой эндпоинт с тиром («модель key» вводило бы в заблуждение).
             let target_label = match plan.kind {
@@ -470,29 +480,27 @@ pub async fn run_plan(
             // где оно объясняет причину (запрос 25.10.2026).
             let _ = match verdict {
                 CheckVerdict::Valid => state.events().host_info(format!(
-                    "ключ {} {}: {target_label}: валиден (HTTP {})",
+                    "ключ {} {key_label}: {target_label}: валиден (HTTP {})",
                     provider.id,
-                    &masked,
                     status.unwrap_or(0)
                 )),
                 CheckVerdict::ValidLimited => state.events().host_info(format!(
-                    "ключ {} {}: {target_label}: валиден, сейчас в лимите (HTTP 429)",
-                    provider.id, &masked
+                    "ключ {} {key_label}: {target_label}: валиден, сейчас в лимите (HTTP 429)",
+                    provider.id
                 )),
                 CheckVerdict::Invalid => state.events().host_warn(format!(
-                    "ключ {} {}: {target_label}: отвергнут (HTTP {}) — {detail}",
+                    "ключ {} {key_label}: {target_label}: отвергнут (HTTP {}) — {detail}",
                     provider.id,
-                    &masked,
                     status.unwrap_or(0)
                 )),
                 CheckVerdict::Unknown => state.events().host_error(format!(
-                    "ключ {} {}: {target_label}: непонятный ответ (HTTP {}) — ключ не осуждён — {detail}",
+                    "ключ {} {key_label}: {target_label}: непонятный ответ (HTTP {}) — ключ не осуждён — {detail}",
                     provider.id,
-                    &masked,
                     status.unwrap_or(0)
                 )),
             };
             results.push(KeyCheckResult {
+                uid: item.uid.clone(),
                 key_id: item.id.clone(),
                 name: item.name.clone(),
                 masked,
@@ -651,6 +659,7 @@ mod tests {
             is_enabled: true,
             relay_id: None,
             keys: vec![AccountKey {
+                uid: "uid-k1".into(),
                 id: "k1".into(),
                 key: "AQ.Ab8RN6-test".into(),
                 is_active: true,
