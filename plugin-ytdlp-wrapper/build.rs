@@ -9,6 +9,11 @@ const COMMANDS: &[&str] = &[
     "fetch_video_info",
     "download_video",
     "cancel_download",
+    "set_ytdlp_proxy",
+    "grab_ytdlp_cookies",
+    "prepare_transcript",
+    "get_transcript_chunk",
+    "fetch_subscription_channels",
 ];
 
 fn main() {

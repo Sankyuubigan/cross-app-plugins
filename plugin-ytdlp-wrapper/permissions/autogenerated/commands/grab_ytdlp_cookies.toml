@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-grab-ytdlp-cookies"
+description = "Enables the grab_ytdlp_cookies command without any pre-configured scope."
+commands.allow = ["grab_ytdlp_cookies"]
+
+[[permission]]
+identifier = "deny-grab-ytdlp-cookies"
+description = "Denies the grab_ytdlp_cookies command without any pre-configured scope."
+commands.deny = ["grab_ytdlp_cookies"]

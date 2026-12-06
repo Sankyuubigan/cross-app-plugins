@@ -26,6 +26,10 @@ export function grabYtdlpCookies(browser, profileDir) {
         profileDir,
     });
 }
+/** Каналы подписок аккаунта (yt-dlp feed/channels, кукисы + прокси из конфига). */
+export function fetchSubscriptionChannels() {
+    return invoke('plugin:ytdlp|fetch_subscription_channels');
+}
 export function installDeno() {
     return invoke('plugin:ytdlp|install_deno');
 }

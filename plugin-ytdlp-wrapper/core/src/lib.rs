@@ -9,6 +9,7 @@
 
 pub mod downloader;
 pub mod net_errors;
+pub mod subscriptions;
 pub mod subtitles;
 pub mod ytdlp_manager;
 

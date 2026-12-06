@@ -1,4 +1,4 @@
-import { cancelDownload, checkYtdlpUpdate, downloadVideo, getYtdlpStatus, grabYtdlpCookies, installDeno, installYtdlp, installYtdlpUpdate, setFfmpegPath, setYtdlpDir, setYtdlpProxy, } from './index';
+import { cancelDownload, checkYtdlpUpdate, downloadVideo, fetchSubscriptionChannels, getYtdlpStatus, grabYtdlpCookies, installDeno, installYtdlp, installYtdlpUpdate, setFfmpegPath, setYtdlpDir, setYtdlpProxy, } from './index';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
@@ -588,10 +588,137 @@ class YtdlpDownloadPanel extends HTMLElement {
         }
     }
 }
+// ─────────────────────────────────────────────────────────────────────────────
+// <ytdlp-subscriptions-panel> — каналы подписок аккаунта + поиск по названию
+// ─────────────────────────────────────────────────────────────────────────────
+class YtdlpSubscriptionsPanel extends HTMLElement {
+    constructor() {
+        super(...arguments);
+        this.channels = [];
+        this.loading = false;
+        this.query = '';
+    }
+    connectedCallback() {
+        if (this.root)
+            return;
+        this.root = this.attachShadow({ mode: 'open' });
+        this.root.innerHTML = `
+      <style>${STYLE}
+        .subs-list { margin-top: 10px; border: 1px solid var(--border, #333); border-radius: 8px; overflow: hidden; }
+        .subs-scroll { max-height: 420px; overflow-y: auto; }
+        .subs-item { display: flex; align-items: center; gap: 10px; padding: 6px 10px;
+                     border-top: 1px solid var(--border, #2c2c2c); }
+        .subs-item:first-child { border-top: none; }
+        .subs-item img, .subs-avatar { width: 32px; height: 32px; border-radius: 50%;
+                     object-fit: cover; background: #222; flex: 0 0 auto; }
+        .subs-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                     white-space: nowrap; cursor: pointer; color: var(--primary, #4a90d9); }
+        .subs-item .name:hover { text-decoration: underline; }
+        .subs-empty { padding: 14px; color: var(--text-muted, #999); }
+        .subs-count { color: var(--text-muted, #999); font-size: 12px; }
+      </style>
+      <div>
+        <h3 class="section-title">Подписки YouTube</h3>
+        <div class="row">
+          <button id="load" class="primary">Загрузить подписки</button>
+          <input type="text" id="search" placeholder="Поиск по названию канала…"
+                 style="flex:1; min-width:220px;" disabled>
+          <span id="count" class="subs-count"></span>
+        </div>
+        <div id="status" class="hint" style="margin-top:8px;">
+          Кукисы — кнопкой «Забрать кукисы» выше; прокси — поле «Прокси» выше (применяется и к подпискам).
+        </div>
+        <div id="listWrap" class="subs-list" style="display:none;">
+          <div id="list" class="subs-scroll"></div>
+        </div>
+      </div>`;
+        this.root.getElementById('load').addEventListener('click', () => this.onLoad());
+        this.root.getElementById('search').addEventListener('input', () => this.onSearch());
+    }
+    onSearch() {
+        const input = this.root.getElementById('search');
+        this.query = input.value.trim().toLowerCase();
+        this.renderList();
+    }
+    async onLoad() {
+        if (this.loading)
+            return;
+        this.loading = true;
+        const btn = this.root.getElementById('load');
+        const status = this.root.getElementById('status');
+        btn.disabled = true;
+        btn.textContent = 'Загружаю…';
+        status.textContent = 'Запрашиваю feed/channels через yt-dlp…';
+        try {
+            this.channels = await fetchSubscriptionChannels();
+            this.root.getElementById('search').disabled = false;
+            status.textContent = '';
+            this.renderList();
+        }
+        catch (e) {
+            this.channels = [];
+            status.innerHTML = `<span class="badge-err">${esc(String(e))}</span>`;
+            this.renderList();
+        }
+        finally {
+            this.loading = false;
+            btn.disabled = false;
+            btn.textContent = 'Загрузить подписки';
+        }
+    }
+    renderList() {
+        const wrap = this.root.getElementById('listWrap');
+        const list = this.root.getElementById('list');
+        const count = this.root.getElementById('count');
+        if (!this.channels.length) {
+            wrap.style.display = 'none';
+            list.innerHTML = '';
+            count.textContent = '';
+            return;
+        }
+        const filtered = this.query
+            ? this.channels.filter((c) => c.title.toLowerCase().includes(this.query))
+            : this.channels;
+        count.textContent = `${filtered.length} из ${this.channels.length}`;
+        wrap.style.display = 'block';
+        if (!filtered.length) {
+            list.innerHTML = `<div class="subs-empty">Ничего не найдено по запросу «${esc(this.query)}»</div>`;
+            return;
+        }
+        list.innerHTML = filtered
+            .map((c) => {
+            const avatar = c.thumbnail
+                ? `<img src="${esc(c.thumbnail)}" alt="" loading="lazy">`
+                : `<div class="subs-avatar"></div>`;
+            return `<div class="subs-item">${avatar}<a class="name" href="${esc(c.url)}" data-url="${esc(c.url)}" title="${esc(c.title)}">${esc(c.title)}</a></div>`;
+        })
+            .join('');
+        list.querySelectorAll('a.name').forEach((a) => {
+            a.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                this.openUrl(a.dataset.url ?? '');
+            });
+        });
+    }
+    openUrl(url) {
+        if (!url)
+            return;
+        const tauri = window.__TAURI__;
+        if (tauri?.shell?.open) {
+            void tauri.shell.open(url).catch((e) => toast(`Не удалось открыть ссылку: ${e}`, 'error'));
+        }
+        else {
+            window.open(url, '_blank');
+        }
+    }
+}
 if (!customElements.get('ytdlp-panel')) {
     customElements.define('ytdlp-panel', YtdlpPanel);
 }
 if (!customElements.get('ytdlp-download-panel')) {
     customElements.define('ytdlp-download-panel', YtdlpDownloadPanel);
+}
+if (!customElements.get('ytdlp-subscriptions-panel')) {
+    customElements.define('ytdlp-subscriptions-panel', YtdlpSubscriptionsPanel);
 }
 export { esc, formatBytes, toast };

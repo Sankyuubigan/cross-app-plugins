@@ -260,3 +260,30 @@ pub async fn get_transcript_chunk(
     .map_err(|e| format!("Ошибка чтения чанка транскрипта: {e}"))?
     .map_err(|e| e.to_string())
 }
+
+// ===== Подписки YouTube (SSOT-механика — engine::subscriptions) =====
+
+/// Каналы подписок аккаунта: `yt-dlp https://www.youtube.com/feed/channels`.
+/// Кукисы — только сохранённые кнопкой «Забрать кукисы» (без них лента пустая),
+/// прокси — из конфига загрузчика (поле «Прокси» на вкладке Ютуб).
+#[tauri::command]
+pub async fn fetch_subscription_channels(
+    app: AppHandle,
+) -> Result<Vec<engine::subscriptions::SubscriptionChannel>, String> {
+    let dir = ytdlp_dir(&app);
+    let cfg = engine::load_config(&app);
+    let proxy = cfg.proxy;
+    let cookies = crate::browser_cookies::saved_cookies_path(&app);
+    if !cookies.is_file() {
+        return Err(
+            "Кукисы из браузера не сохранены: на вкладке Ютуб нажми «Забрать кукисы», \
+             затем повтори загрузку подписок."
+                .to_string(),
+        );
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        engine::subscriptions::fetch_channels(&dir, Some(cookies.as_path()), proxy.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Ошибка получения подписок: {e}"))?
+}

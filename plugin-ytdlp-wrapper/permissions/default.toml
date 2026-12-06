@@ -60,6 +60,11 @@ identifier = "allow-grab-ytdlp-cookies"
 description = "Allow grabbing YouTube cookies from a browser/profile dir (anti-bot)."
 commands.allow = ["grab_ytdlp_cookies"]
 
+[[permission]]
+identifier = "allow-fetch-subscription-channels"
+description = "Allow fetching the account's YouTube subscription channels via yt-dlp."
+commands.allow = ["fetch_subscription_channels"]
+
 [default]
 description = "Default permissions for the ytdlp plugin."
 permissions = [
@@ -75,4 +80,5 @@ permissions = [
   "allow-download-video",
   "allow-cancel-download",
   "allow-grab-ytdlp-cookies",
+  "allow-fetch-subscription-channels",
 ]

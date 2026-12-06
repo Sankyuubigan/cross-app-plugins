@@ -16,6 +16,7 @@ Default permissions for the ytdlp plugin.
 - `allow-download-video`
 - `allow-cancel-download`
 - `allow-grab-ytdlp-cookies`
+- `allow-fetch-subscription-channels`
 
 ## Permission Table
 
@@ -107,6 +108,32 @@ Denies the download_video command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-ytdlp-wrapper:allow-fetch-subscription-channels`
+
+</td>
+<td>
+
+Enables the fetch_subscription_channels command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-fetch-subscription-channels`
+
+</td>
+<td>
+
+Denies the fetch_subscription_channels command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-ytdlp-wrapper:allow-fetch-video-info`
 
 </td>
@@ -133,6 +160,32 @@ Denies the fetch_video_info command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-ytdlp-wrapper:allow-get-transcript-chunk`
+
+</td>
+<td>
+
+Enables the get_transcript_chunk command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-get-transcript-chunk`
+
+</td>
+<td>
+
+Denies the get_transcript_chunk command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-ytdlp-wrapper:allow-get-ytdlp-status`
 
 </td>
@@ -152,6 +205,32 @@ Enables the get_ytdlp_status command without any pre-configured scope.
 <td>
 
 Denies the get_ytdlp_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:allow-grab-ytdlp-cookies`
+
+</td>
+<td>
+
+Enables the grab_ytdlp_cookies command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-grab-ytdlp-cookies`
+
+</td>
+<td>
+
+Denies the grab_ytdlp_cookies command without any pre-configured scope.
 
 </td>
 </tr>
@@ -237,6 +316,32 @@ Denies the install_ytdlp_update command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-ytdlp-wrapper:allow-prepare-transcript`
+
+</td>
+<td>
+
+Enables the prepare_transcript command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-prepare-transcript`
+
+</td>
+<td>
+
+Denies the prepare_transcript command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-ytdlp-wrapper:allow-set-ffmpeg-path`
 
 </td>
@@ -282,6 +387,32 @@ Enables the set_ytdlp_dir command without any pre-configured scope.
 <td>
 
 Denies the set_ytdlp_dir command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:allow-set-ytdlp-proxy`
+
+</td>
+<td>
+
+Enables the set_ytdlp_proxy command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-set-ytdlp-proxy`
+
+</td>
+<td>
+
+Denies the set_ytdlp_proxy command without any pre-configured scope.
 
 </td>
 </tr>
@@ -438,6 +569,19 @@ Allow cancelling active yt-dlp download.
 <td>
 
 Allow grabbing YouTube cookies from a browser/profile dir (anti-bot).
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:allow-fetch-subscription-channels`
+
+</td>
+<td>
+
+Allow fetching the account's YouTube subscription channels via yt-dlp.
 
 </td>
 </tr>

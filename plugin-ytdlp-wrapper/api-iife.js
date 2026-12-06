@@ -547,11 +547,123 @@
       }
     }
   };
+  var YtdlpSubscriptionsPanel = class extends HTMLElement {
+    constructor() {
+      super(...arguments);
+      this.channels = [];
+      this.loading = false;
+      this.query = "";
+    }
+    connectedCallback() {
+      if (this.root) return;
+      this.root = this.attachShadow({ mode: "open" });
+      this.root.innerHTML = `
+      <style>${STYLE}
+        .subs-list { margin-top: 10px; border: 1px solid var(--border, #333); border-radius: 8px; overflow: hidden; }
+        .subs-scroll { max-height: 420px; overflow-y: auto; }
+        .subs-item { display: flex; align-items: center; gap: 10px; padding: 6px 10px;
+                     border-top: 1px solid var(--border, #2c2c2c); }
+        .subs-item:first-child { border-top: none; }
+        .subs-item img, .subs-avatar { width: 32px; height: 32px; border-radius: 50%;
+                     object-fit: cover; background: #222; flex: 0 0 auto; }
+        .subs-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                     white-space: nowrap; cursor: pointer; color: var(--primary, #4a90d9); }
+        .subs-item .name:hover { text-decoration: underline; }
+        .subs-empty { padding: 14px; color: var(--text-muted, #999); }
+        .subs-count { color: var(--text-muted, #999); font-size: 12px; }
+      </style>
+      <div>
+        <h3 class="section-title">\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 YouTube</h3>
+        <div class="row">
+          <button id="load" class="primary">\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438</button>
+          <input type="text" id="search" placeholder="\u041F\u043E\u0438\u0441\u043A \u043F\u043E \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044E \u043A\u0430\u043D\u0430\u043B\u0430\u2026"
+                 style="flex:1; min-width:220px;" disabled>
+          <span id="count" class="subs-count"></span>
+        </div>
+        <div id="status" class="hint" style="margin-top:8px;">
+          \u041A\u0443\u043A\u0438\u0441\u044B \u2014 \u043A\u043D\u043E\u043F\u043A\u043E\u0439 \xAB\u0417\u0430\u0431\u0440\u0430\u0442\u044C \u043A\u0443\u043A\u0438\u0441\u044B\xBB \u0432\u044B\u0448\u0435; \u043F\u0440\u043E\u043A\u0441\u0438 \u2014 \u043F\u043E\u043B\u0435 \xAB\u041F\u0440\u043E\u043A\u0441\u0438\xBB \u0432\u044B\u0448\u0435 (\u043F\u0440\u0438\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F \u0438 \u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0430\u043C).
+        </div>
+        <div id="listWrap" class="subs-list" style="display:none;">
+          <div id="list" class="subs-scroll"></div>
+        </div>
+      </div>`;
+      this.root.getElementById("load").addEventListener("click", () => this.onLoad());
+      this.root.getElementById("search").addEventListener("input", () => this.onSearch());
+    }
+    onSearch() {
+      const input = this.root.getElementById("search");
+      this.query = input.value.trim().toLowerCase();
+      this.renderList();
+    }
+    async onLoad() {
+      if (this.loading) return;
+      this.loading = true;
+      const btn = this.root.getElementById("load");
+      const status = this.root.getElementById("status");
+      btn.disabled = true;
+      btn.textContent = "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u044E\u2026";
+      status.textContent = "\u0417\u0430\u043F\u0440\u0430\u0448\u0438\u0432\u0430\u044E feed/channels \u0447\u0435\u0440\u0435\u0437 yt-dlp\u2026";
+      try {
+        this.channels = await fetchSubscriptionChannels();
+        this.root.getElementById("search").disabled = false;
+        status.textContent = "";
+        this.renderList();
+      } catch (e) {
+        this.channels = [];
+        status.innerHTML = `<span class="badge-err">${esc(String(e))}</span>`;
+        this.renderList();
+      } finally {
+        this.loading = false;
+        btn.disabled = false;
+        btn.textContent = "\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438";
+      }
+    }
+    renderList() {
+      const wrap = this.root.getElementById("listWrap");
+      const list = this.root.getElementById("list");
+      const count = this.root.getElementById("count");
+      if (!this.channels.length) {
+        wrap.style.display = "none";
+        list.innerHTML = "";
+        count.textContent = "";
+        return;
+      }
+      const filtered = this.query ? this.channels.filter((c) => c.title.toLowerCase().includes(this.query)) : this.channels;
+      count.textContent = `${filtered.length} \u0438\u0437 ${this.channels.length}`;
+      wrap.style.display = "block";
+      if (!filtered.length) {
+        list.innerHTML = `<div class="subs-empty">\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E \u043F\u043E \u0437\u0430\u043F\u0440\u043E\u0441\u0443 \xAB${esc(this.query)}\xBB</div>`;
+        return;
+      }
+      list.innerHTML = filtered.map((c) => {
+        const avatar = c.thumbnail ? `<img src="${esc(c.thumbnail)}" alt="" loading="lazy">` : `<div class="subs-avatar"></div>`;
+        return `<div class="subs-item">${avatar}<a class="name" href="${esc(c.url)}" data-url="${esc(c.url)}" title="${esc(c.title)}">${esc(c.title)}</a></div>`;
+      }).join("");
+      list.querySelectorAll("a.name").forEach((a) => {
+        a.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          this.openUrl(a.dataset.url ?? "");
+        });
+      });
+    }
+    openUrl(url) {
+      if (!url) return;
+      const tauri = window.__TAURI__;
+      if (tauri?.shell?.open) {
+        void tauri.shell.open(url).catch((e) => toast(`\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u0441\u044B\u043B\u043A\u0443: ${e}`, "error"));
+      } else {
+        window.open(url, "_blank");
+      }
+    }
+  };
   if (!customElements.get("ytdlp-panel")) {
     customElements.define("ytdlp-panel", YtdlpPanel);
   }
   if (!customElements.get("ytdlp-download-panel")) {
     customElements.define("ytdlp-download-panel", YtdlpDownloadPanel);
+  }
+  if (!customElements.get("ytdlp-subscriptions-panel")) {
+    customElements.define("ytdlp-subscriptions-panel", YtdlpSubscriptionsPanel);
   }
 
   // guest-js/index.ts
@@ -581,6 +693,9 @@
       browser,
       profileDir
     });
+  }
+  function fetchSubscriptionChannels() {
+    return invoke("plugin:ytdlp|fetch_subscription_channels");
   }
   function installDeno() {
     return invoke("plugin:ytdlp|install_deno");

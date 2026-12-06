@@ -69,6 +69,18 @@ export function grabYtdlpCookies(
   })
 }
 
+export interface SubscriptionChannel {
+  id: string
+  title: string
+  url: string
+  thumbnail?: string | null
+}
+
+/** Каналы подписок аккаунта (yt-dlp feed/channels, кукисы + прокси из конфига). */
+export function fetchSubscriptionChannels(): Promise<SubscriptionChannel[]> {
+  return invoke<SubscriptionChannel[]>('plugin:ytdlp|fetch_subscription_channels')
+}
+
 export function installDeno(): Promise<YtdlpStatus> {
   return invoke<YtdlpStatus>('plugin:ytdlp|install_deno')
 }

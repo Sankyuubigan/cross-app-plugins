@@ -331,6 +331,18 @@
           "markdownDescription": "Denies the download_video command without any pre-configured scope."
         },
         {
+          "description": "Enables the fetch_subscription_channels command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-fetch-subscription-channels",
+          "markdownDescription": "Enables the fetch_subscription_channels command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_subscription_channels command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-fetch-subscription-channels",
+          "markdownDescription": "Denies the fetch_subscription_channels command without any pre-configured scope."
+        },
+        {
           "description": "Enables the fetch_video_info command without any pre-configured scope.",
           "type": "string",
           "const": "allow-fetch-video-info",
@@ -343,6 +355,18 @@
           "markdownDescription": "Denies the fetch_video_info command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_transcript_chunk command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-transcript-chunk",
+          "markdownDescription": "Enables the get_transcript_chunk command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_transcript_chunk command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-transcript-chunk",
+          "markdownDescription": "Denies the get_transcript_chunk command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_ytdlp_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-ytdlp-status",
@@ -353,6 +377,18 @@
           "type": "string",
           "const": "deny-get-ytdlp-status",
           "markdownDescription": "Denies the get_ytdlp_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the grab_ytdlp_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-grab-ytdlp-cookies",
+          "markdownDescription": "Enables the grab_ytdlp_cookies command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the grab_ytdlp_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-grab-ytdlp-cookies",
+          "markdownDescription": "Denies the grab_ytdlp_cookies command without any pre-configured scope."
         },
         {
           "description": "Enables the install_deno command without any pre-configured scope.",
@@ -391,6 +427,18 @@
           "markdownDescription": "Denies the install_ytdlp_update command without any pre-configured scope."
         },
         {
+          "description": "Enables the prepare_transcript command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-prepare-transcript",
+          "markdownDescription": "Enables the prepare_transcript command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the prepare_transcript command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-prepare-transcript",
+          "markdownDescription": "Denies the prepare_transcript command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_ffmpeg_path command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-ffmpeg-path",
@@ -415,10 +463,22 @@
           "markdownDescription": "Denies the set_ytdlp_dir command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the ytdlp plugin.\n#### This default permission set includes:\n\n- `allow-get-ytdlp-status`\n- `allow-install-ytdlp`\n- `allow-check-ytdlp-update`\n- `allow-install-ytdlp-update`\n- `allow-set-ytdlp-dir`\n- `allow-set-ffmpeg-path`\n- `allow-set-ytdlp-proxy`\n- `allow-install-deno`\n- `allow-fetch-video-info`\n- `allow-download-video`\n- `allow-cancel-download`\n- `allow-grab-ytdlp-cookies`",
+          "description": "Enables the set_ytdlp_proxy command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-ytdlp-proxy",
+          "markdownDescription": "Enables the set_ytdlp_proxy command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_ytdlp_proxy command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-ytdlp-proxy",
+          "markdownDescription": "Denies the set_ytdlp_proxy command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for the ytdlp plugin.\n#### This default permission set includes:\n\n- `allow-get-ytdlp-status`\n- `allow-install-ytdlp`\n- `allow-check-ytdlp-update`\n- `allow-install-ytdlp-update`\n- `allow-set-ytdlp-dir`\n- `allow-set-ffmpeg-path`\n- `allow-set-ytdlp-proxy`\n- `allow-install-deno`\n- `allow-fetch-video-info`\n- `allow-download-video`\n- `allow-cancel-download`\n- `allow-grab-ytdlp-cookies`\n- `allow-fetch-subscription-channels`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the ytdlp plugin.\n#### This default permission set includes:\n\n- `allow-get-ytdlp-status`\n- `allow-install-ytdlp`\n- `allow-check-ytdlp-update`\n- `allow-install-ytdlp-update`\n- `allow-set-ytdlp-dir`\n- `allow-set-ffmpeg-path`\n- `allow-set-ytdlp-proxy`\n- `allow-install-deno`\n- `allow-fetch-video-info`\n- `allow-download-video`\n- `allow-cancel-download`\n- `allow-grab-ytdlp-cookies`"
+          "markdownDescription": "Default permissions for the ytdlp plugin.\n#### This default permission set includes:\n\n- `allow-get-ytdlp-status`\n- `allow-install-ytdlp`\n- `allow-check-ytdlp-update`\n- `allow-install-ytdlp-update`\n- `allow-set-ytdlp-dir`\n- `allow-set-ffmpeg-path`\n- `allow-set-ytdlp-proxy`\n- `allow-install-deno`\n- `allow-fetch-video-info`\n- `allow-download-video`\n- `allow-cancel-download`\n- `allow-grab-ytdlp-cookies`\n- `allow-fetch-subscription-channels`"
         },
         {
           "description": "Allow reading yt-dlp status (installed, version, path, ffmpeg, deno).",
@@ -491,6 +551,12 @@
           "type": "string",
           "const": "allow-grab-ytdlp-cookies",
           "markdownDescription": "Allow grabbing YouTube cookies from a browser/profile dir (anti-bot)."
+        },
+        {
+          "description": "Allow fetching the account's YouTube subscription channels via yt-dlp.",
+          "type": "string",
+          "const": "allow-fetch-subscription-channels",
+          "markdownDescription": "Allow fetching the account's YouTube subscription channels via yt-dlp."
         }
       ]
     }

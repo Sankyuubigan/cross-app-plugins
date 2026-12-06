@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-fetch-subscription-channels"
+description = "Enables the fetch_subscription_channels command without any pre-configured scope."
+commands.allow = ["fetch_subscription_channels"]
+
+[[permission]]
+identifier = "deny-fetch-subscription-channels"
+description = "Denies the fetch_subscription_channels command without any pre-configured scope."
+commands.deny = ["fetch_subscription_channels"]

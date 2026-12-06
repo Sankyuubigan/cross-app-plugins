@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use tauri::Manager;
 
-pub use ytdlp_core::{net_errors, subtitles};
+pub use ytdlp_core::{net_errors, subscriptions, subtitles};
 pub use ytdlp_core::{YtdlpConfig, YtdlpStatus};
 
 pub mod downloader {

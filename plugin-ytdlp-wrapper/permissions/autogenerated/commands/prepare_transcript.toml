@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-prepare-transcript"
+description = "Enables the prepare_transcript command without any pre-configured scope."
+commands.allow = ["prepare_transcript"]
+
+[[permission]]
+identifier = "deny-prepare-transcript"
+description = "Denies the prepare_transcript command without any pre-configured scope."
+commands.deny = ["prepare_transcript"]

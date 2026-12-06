@@ -34,6 +34,14 @@ export interface GrabCookiesStatus {
     file: string;
 }
 export declare function grabYtdlpCookies(browser: string | null, profileDir: string | null): Promise<GrabCookiesStatus>;
+export interface SubscriptionChannel {
+    id: string;
+    title: string;
+    url: string;
+    thumbnail?: string | null;
+}
+/** Каналы подписок аккаунта (yt-dlp feed/channels, кукисы + прокси из конфига). */
+export declare function fetchSubscriptionChannels(): Promise<SubscriptionChannel[]>;
 export declare function installDeno(): Promise<YtdlpStatus>;
 export declare function fetchVideoInfo(url: string): Promise<VideoInfo>;
 export interface DownloadParams {
