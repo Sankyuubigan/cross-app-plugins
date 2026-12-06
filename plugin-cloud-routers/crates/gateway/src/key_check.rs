@@ -80,6 +80,13 @@ pub struct KeyCheckResult {
     /// Данные ключа OpenRouter (тир, расход, лимиты) — только для
     /// [`KeyCheckKind::OpenRouterKeyInfo`], иначе `None`.
     pub openrouter: Option<crate::openrouter_check::OpenRouterKeyInfo>,
+    /// Остаток бесплатной квоты TokenHarbor — только для
+    /// [`KeyCheckKind::TokenHarborAllowance`], иначе `None`.
+    ///
+    /// Лежит в результате ключа (а не в сводке), потому что дашборд рисует
+    /// полосу рядом со строкой ключа. Значение аккаунтное: у нескольких ключей
+    /// одного аккаунта блоки совпадут — суммировать нельзя.
+    pub allowance: Option<crate::tokenharbor_check::TokenHarborAllowanceDto>,
 }
 
 /// Вердикт по ключу.
@@ -143,6 +150,9 @@ pub enum KeyCheckKind {
     GeminiCountTokens,
     /// OpenRouter: `GET /key` с `Authorization: Bearer` (см. [`crate::openrouter_check`]).
     OpenRouterKeyInfo,
+    /// TokenHarbor: `GET /api/cli/free-tier` с `Authorization: Bearer`
+    /// (см. [`crate::tokenharbor_check`]) — остаток бесплатной квоты.
+    TokenHarborAllowance,
 }
 
 impl KeyCheckKind {
@@ -151,6 +161,7 @@ impl KeyCheckKind {
         match self {
             KeyCheckKind::GeminiCountTokens => "gemini",
             KeyCheckKind::OpenRouterKeyInfo => "openrouter",
+            KeyCheckKind::TokenHarborAllowance => "tokenharbor",
         }
     }
 }
@@ -162,6 +173,8 @@ pub fn key_check_kind(p: &ProviderConfig) -> Option<KeyCheckKind> {
         Some(KeyCheckKind::GeminiCountTokens)
     } else if crate::openrouter_check::is_openrouter_provider(p) {
         Some(KeyCheckKind::OpenRouterKeyInfo)
+    } else if crate::tokenharbor_check::is_tokenharbor_provider(p) {
+        Some(KeyCheckKind::TokenHarborAllowance)
     } else {
         None
     }
@@ -277,8 +290,11 @@ pub fn build_check_plan(
         Some(KeyCheckKind::OpenRouterKeyInfo) => {
             crate::openrouter_check::build_openrouter_plan(provider, config)
         }
+        Some(KeyCheckKind::TokenHarborAllowance) => {
+            crate::tokenharbor_check::build_tokenharbor_plan(provider, config)
+        }
         None => Err(format!(
-            "«{}» — проверка ключей для этого апстрима не поддерживается (нужен Gemini или OpenRouter)",
+            "«{}» — проверка ключей для этого апстрима не поддерживается (нужен Gemini, OpenRouter или TokenHarbor)",
             provider.name
         )),
     }
@@ -414,6 +430,7 @@ pub async fn run_plan(
             Some(GEMINI_CHECK_BODY),
         ),
         KeyCheckKind::OpenRouterKeyInfo => (reqwest::Method::GET, CheckAuth::Bearer, None),
+        KeyCheckKind::TokenHarborAllowance => (reqwest::Method::GET, CheckAuth::Bearer, None),
     };
 
     let mut results = Vec::with_capacity(keys.len() * plan.models.len());
@@ -437,12 +454,25 @@ pub async fn run_plan(
             .await;
             let openrouter_info = match plan.kind {
                 KeyCheckKind::OpenRouterKeyInfo => crate::openrouter_check::parse_key_info(&body),
-                KeyCheckKind::GeminiCountTokens => None,
+                KeyCheckKind::GeminiCountTokens | KeyCheckKind::TokenHarborAllowance => None,
+            };
+            // Остаток квоты TokenHarbor: сырой ответ + серверный срез времени
+            // на момент разбора (по нему дашборд считает тикающий отсчёт).
+            let allowance_info = match plan.kind {
+                KeyCheckKind::TokenHarborAllowance => {
+                    crate::tokenharbor_check::parse_allowance(&body).map(|raw| {
+                        crate::tokenharbor_check::allowance_dto(&raw, chrono::Utc::now())
+                    })
+                }
+                KeyCheckKind::GeminiCountTokens | KeyCheckKind::OpenRouterKeyInfo => None,
             };
             let verdict = match plan.kind {
                 KeyCheckKind::GeminiCountTokens => classify_key_check(status, &body),
                 KeyCheckKind::OpenRouterKeyInfo => {
                     crate::openrouter_check::classify_openrouter(status, &body)
+                }
+                KeyCheckKind::TokenHarborAllowance => {
+                    crate::tokenharbor_check::classify_tokenharbor(status, &body)
                 }
             };
             let masked = mask_secret(&item.key);
@@ -465,16 +495,27 @@ pub async fn run_plan(
                         .unwrap_or("неизвестен");
                     format!("/key, тир {tier}")
                 }
+                KeyCheckKind::TokenHarborAllowance => match allowance_info.as_ref() {
+                    Some(a) => format!(
+                        "/api/cli/free-tier, осталось {}% (сброс через {})",
+                        a.remaining_pct, a.time_left_text
+                    ),
+                    None => "/api/cli/free-tier".to_string(),
+                },
             };
-            // Для валидного ключа OpenRouter тело 200 — распарсенный JSON:
-            // в detail его не тащим (структурные поля показывает дашборд);
-            // Invalid/Unknown оставляют тело — там объяснение причины.
-            let detail =
-                if plan.kind == KeyCheckKind::OpenRouterKeyInfo && verdict == CheckVerdict::Valid {
-                    String::new()
-                } else {
-                    truncate_detail(&body)
-                };
+            // Для валидного ключа структурированных проверок (OpenRouter,
+            // TokenHarbor) тело 200 — распарсенный JSON: в detail его не тащим
+            // (структурные поля показывает дашборд); Invalid/Unknown оставляют
+            // тело — там объяснение причины.
+            let structured = matches!(
+                plan.kind,
+                KeyCheckKind::OpenRouterKeyInfo | KeyCheckKind::TokenHarborAllowance
+            );
+            let detail = if structured && verdict == CheckVerdict::Valid {
+                String::new()
+            } else {
+                truncate_detail(&body)
+            };
             // Тело ошибки апстрима (например, 404 «model … is no longer
             // available») обязано доживать в журнале — только по вердиктам,
             // где оно объясняет причину (запрос 25.10.2026).
@@ -509,6 +550,7 @@ pub async fn run_plan(
                 verdict,
                 detail,
                 openrouter: openrouter_info,
+                allowance: allowance_info,
             });
         }
     }
@@ -538,7 +580,7 @@ pub async fn run_plan(
                 limit: q.limit,
                 remaining: q.remaining,
             }),
-        KeyCheckKind::GeminiCountTokens => None,
+        KeyCheckKind::GeminiCountTokens | KeyCheckKind::TokenHarborAllowance => None,
     };
 
     Ok(KeyCheckSummary {
@@ -689,6 +731,39 @@ mod tests {
         assert!(
             !is_gemini_provider(&provider("", &[])),
             "пустая база не Gemini"
+        );
+    }
+
+    /// `key_check_kind` — SSOT: от него зависит и род проверки в хендлере, и
+    /// появление кнопки в дашборде (`ProviderDto.key_check`). Три провайдера с
+    /// проверкой и чужой апстрим без неё.
+    #[test]
+    fn key_check_kind_picks_provider_specific_check() {
+        assert_eq!(
+            key_check_kind(&provider(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                &[]
+            )),
+            Some(KeyCheckKind::GeminiCountTokens)
+        );
+        assert_eq!(
+            key_check_kind(&provider("https://openrouter.ai/api/v1", &[])),
+            Some(KeyCheckKind::OpenRouterKeyInfo)
+        );
+        assert_eq!(
+            key_check_kind(&provider("https://tokenharbor.ai/v1", &[])),
+            Some(KeyCheckKind::TokenHarborAllowance)
+        );
+        assert_eq!(
+            key_check_kind(&provider("https://tokenharbor.ai/v1", &[]))
+                .map(KeyCheckKind::as_str),
+            Some("tokenharbor"),
+            "строка DTO совпадает с веткой дашборда"
+        );
+        assert_eq!(
+            key_check_kind(&provider("https://api.groq.com/openai/v1", &[])),
+            None,
+            "у остальных проверки ключей нет — кнопки быть не должно"
         );
     }
 

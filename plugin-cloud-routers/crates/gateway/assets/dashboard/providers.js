@@ -63,7 +63,7 @@ function keyLine(p, k, cd) {
     cd ? `<span class="gw-badge gw-warn">пауза ${cd} с</span>` : '',
   ].join(' ');
   return (
-    `<div class="gw-key ${k.is_active ? '' : 'gw-off'}">` +
+    `<div class="gw-key ${k.is_active ? '' : 'gw-off'}" data-uid="${esc(k.uid)}">` +
     label +
     badges +
     `<span class="gw-spacer"></span>` +
@@ -259,10 +259,15 @@ function providerCard(p, isFirst, isLast) {
 
   // Кнопка «Проверить ключи» — по `key_check` (род проверки решает бэкенд,
   // дашборд не дублирует эвристику по host'у). Без активных ключей
-  // проверять нечего — кнопка заблокирована.
+  // проверять нечего — кнопка заблокирована. У TokenHarbor та же кнопка
+  // показывает остаток бесплатной квоты, поэтому подпись тултипа иная.
+  const checkTitle = p.key_check === 'tokenharbor'
+    ? 'Остаток бесплатной квоты и время до сброса'
+    : 'Проверить ключи';
   const checkKeysBtn = p.key_check
     ? `<button class="gw-ghost gw-btn-keys-check" data-provider="${esc(p.id)}"` +
-      ` data-kind="${esc(p.key_check)}"${p.keys.length ? '' : ' disabled'}>Проверить ключи</button>`
+      ` data-kind="${esc(p.key_check)}" title="${esc(checkTitle)}"` +
+      `${p.keys.length ? '' : ' disabled'}>Проверить ключи</button>`
     : '';
 
   // Режим ключей — только при ≥2 ключах: при одном различие не наблюдаемо.
@@ -277,7 +282,7 @@ function providerCard(p, isFirst, isLast) {
     : '';
 
   return (
-    `<div class="gw-card ${p.is_enabled ? '' : 'gw-off'}">` +
+    `<div class="gw-card ${p.is_enabled ? '' : 'gw-off'}" data-provider="${esc(p.id)}">` +
     `<div class="gw-card-head">` +
     `<span class="gw-name">${esc(p.name)}</span>` +
     `<span class="gw-id">${esc(p.id)}</span>` +
@@ -348,9 +353,10 @@ function bindProviderButtons() {
   $$('.gw-btn-move').forEach(el => el.addEventListener('click', () => void moveProvider(el)));
   $$('.gw-btn-test').forEach(el => el.addEventListener('click', () => testProvider(el)));
   $$('.gw-btn-keys-check').forEach(el => el.addEventListener('click', () => {
-    // OpenRouter проверяется сразу без модалки: эндпоинт ключевой, моделей
-    // выбирать не из чего; Gemini открывает выбор моделей.
+    // OpenRouter и TokenHarbor проверяются сразу без модалки: эндпоинт
+    // ключевой, моделей выбирать не из чего; Gemini открывает выбор моделей.
     if (el.dataset.kind === 'openrouter') runOpenRouterCheck(el.dataset.provider);
+    else if (el.dataset.kind === 'tokenharbor') runTokenHarborCheck(el.dataset.provider);
     else openCheckKeysModal(el.dataset.provider);
   }));
   $$('.gw-btn-prov-del').forEach(el => el.addEventListener('click', () => deleteProvider(el)));
@@ -448,15 +454,20 @@ function closeCheckKeysModal() {
   checkKeysFor = null;
 }
 
-/** Бейдж вердикта и строка результата (общие для всех секций моделей). */
-function checkRowHtml(x) {
-  const badge = x.verdict === 'valid'
+/** Бейдж вердикта ключа (общий для строк проверки и инлайн-плашек). */
+function checkBadge(verdict) {
+  return verdict === 'valid'
     ? '<span class="gw-badge gw-ok">валиден</span>'
-    : x.verdict === 'invalid'
+    : verdict === 'invalid'
       ? '<span class="gw-badge gw-err">невалиден</span>'
-      : x.verdict === 'valid_limited'
+      : verdict === 'valid_limited'
         ? '<span class="gw-badge gw-warn">в лимите</span>'
         : '<span class="gw-badge gw-warn">неизвестно</span>';
+}
+
+/** Бейдж вердикта и строка результата (общие для всех секций моделей). */
+function checkRowHtml(x) {
+  const badge = checkBadge(x.verdict);
   const label = x.name ? `${esc(x.name)} — ${esc(x.masked)}` : esc(x.masked);
   return `<div class="gw-key"><span class="gw-val">${label}</span>${badge}</div>` +
     (x.detail ? `<div class="gw-hint gw-check-detail">${esc(x.detail)}</div>` : '');
@@ -571,6 +582,143 @@ async function runOpenRouterCheck(id) {
     );
   } catch (e) {
     fail('Проверка ключей не удалась', e);
+    if (out) { out.innerHTML = ''; out.hidden = true; }
+  } finally { busy(btn, false); }
+}
+
+// ──────────────────── остаток квоты ключей TokenHarbor ────────────────────
+//
+// Платформа отдаёт `GET /api/cli/free-tier` (см. бэкенд tokenharbor_check.rs):
+// только проценты (used_pct) и ISO-время сброса окна. Главная величина для
+// пользователя — обратный отсчёт до возврата квоты, поэтому он идёт ПЕРВОЙ
+// строкой, а полоса used_pct — вторично. Квота аккаунтная: у нескольких
+// ключей одного аккаунта блок одинаков (не суммируем — свойство платформы).
+
+/** «2 дн 5 ч» из миллисекунд. Логика — как в `format_time_left_from` бэкенда. */
+function fmtTimeLeft(ms) {
+  if (ms <= 0) return 'сброс наступил';
+  const secs = Math.floor(ms / 1000);
+  const days = Math.floor(secs / 86400);
+  const hours = Math.floor((secs % 86400) / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  if (days > 0) return `${days} дн ${hours} ч`;
+  if (hours > 0) return `${hours} ч ${mins} мин`;
+  // Хотя бы минута: «0 мин» при оставшихся секундах читается как «сброшено».
+  return `${Math.max(mins, 1)} мин`;
+}
+
+/**
+ * Инлайн-плашка одного ключа: полоса used_pct + остаток % + отсчёт до сброса.
+ * Вставляется ПРЯМО В СТРОКУ КЛЮЧА, справа от имени/маски, — второй
+ * вертикали под ключами не появляется.
+ *
+ * Отсчёт тикает от **серверного** среза: `deadline = «локальное сейчас» +
+ * (reset_at − server_now)`. Так расхождение часов машины и платформы не
+ * сдвигает цифру.
+ *
+ * Квоты в ответе нет (401/мусор/сеть) — рисуем вердикт и причину текстом:
+ * пустое место вместо объяснения было бы хуже ошибки.
+ */
+function tokenharborInlineHtml(x) {
+  const a = x.allowance;
+  if (!a) {
+    const why = x.detail ? `: ${esc(x.detail)}` : '';
+    return `<span class="gw-th-inline">` + checkBadge(x.verdict) +
+      `<span class="gw-th-note">квота не прочитана${why}</span></span>`;
+  }
+  const used = Math.max(0, Math.min(100, Number(a.used_pct) || 0));
+  const resetMs = a.reset_at ? Date.parse(a.reset_at) : NaN;
+  const nowMs = a.server_now ? Date.parse(a.server_now) : NaN;
+  const left = (a.activated && Number.isFinite(resetMs) && Number.isFinite(nowMs))
+    ? { deadline: Date.now() + Math.max(0, resetMs - nowMs) }
+    : null;
+  const countdown = left
+    ? `<span class="gw-th-countdown${a.exhausted ? ' gw-th-exhausted' : ''}"` +
+      ` data-deadline="${left.deadline}">до сброса ${esc(fmtTimeLeft(left.deadline - Date.now()))}</span>`
+    : `<span class="gw-th-countdown gw-th-idle">окно квоты ещё не начато</span>`;
+  const title = `бесплатная квота TokenHarbor: использовано ${used}% из 100%`
+    + (a.models && a.models.length ? `, :free моделей ${a.models.length}` : '')
+    + (a.models_enabled ? '' : ', :free-модели на аккаунте выключены');
+  return `<span class="gw-th-inline" title="${esc(title)}">` +
+    `<span class="gw-th-bar"><span class="gw-th-fill${a.exhausted ? ' gw-th-fill--err' : ''}"` +
+    ` style="width:${used}%"></span></span>` +
+    `<span class="gw-th-pct${a.exhausted ? ' gw-th-pct--err' : ''}">${esc(String(a.remaining_pct))}% квоты</span>` +
+    countdown +
+    `</span>`;
+}
+
+/** Единый тикер отсчётов: пересчёт раз в 30 с от локальных часов. */
+let thTicker = null;
+function startThTicker() {
+  if (thTicker) return;
+  thTicker = setInterval(() => {
+    $$('.gw-th-countdown[data-deadline]').forEach((el) => {
+      const deadline = Number(el.dataset.deadline);
+      if (!Number.isFinite(deadline)) return;
+      el.textContent = `до сброса ${fmtTimeLeft(deadline - Date.now())}`;
+    });
+  }, 30000);
+}
+
+/**
+ * Проверить квоту ключей TokenHarbor: `POST …/keys/check` без тела (эндпоинт
+ * ключевой, список моделей не принимается). Плашки ложатся в сами строки
+ * ключей (по `uid`), блок результатов остаётся для шапки, кнопки «Обновить»
+ * и сирот — результатов, которым строка не нашлась.
+ */
+async function runTokenHarborCheck(id) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const btn = document.querySelector(`.gw-btn-keys-check[data-provider="${CSS.escape(id)}"]`);
+  busy(btn, true);
+  if (out) {
+    out.hidden = false;
+    out.innerHTML = '<div class="gw-hint">запрашиваем остаток бесплатной квоты…</div>';
+  }
+  try {
+    const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
+    const byUid = new Map(r.results.map(x => [x.uid, x]));
+    let placed = 0;
+    if (card) {
+      card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
+        const stale = row.querySelector('.gw-th-inline');
+        if (stale) stale.remove();
+        const x = byUid.get(row.dataset.uid);
+        if (!x) return;
+        // Разметку отдаёт tokenharborInlineHtml — контейнер ей не нужен:
+        // вложенный `.gw-th-inline` дублировал бы класс и ломал поиск «старой».
+        const holder = document.createElement('span');
+        holder.innerHTML = tokenharborInlineHtml(x);
+        // До распорки: кнопки «Снять паузу»/«Удалить» остаются у правого края.
+        row.insertBefore(holder, row.querySelector('.gw-spacer') || null);
+        placed += 1;
+      });
+    }
+    startThTicker();
+    if (out) {
+      const orphans = r.results.filter(x => !placed || !card
+        || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
+      out.innerHTML =
+        `<div class="gw-row"><span class="gw-hint">Квота аккаунта: у ключей одного аккаунта ` +
+        `показания одинаковы — проценты и сброс справа от ключа.</span><span class="gw-spacer"></span>` +
+        `<button class="gw-ghost gw-btn-th-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
+        (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
+        orphans.map(checkRowHtml).join('');
+      const rb = out.querySelector('.gw-btn-th-refresh');
+      if (rb) rb.addEventListener('click', () => void runTokenHarborCheck(id));
+    }
+    const nValid = r.results.filter(x => x.verdict === 'valid').length;
+    const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
+    const nBad = r.results.filter(x => x.verdict === 'invalid').length;
+    const nUnknown = r.results.filter(x => x.verdict === 'unknown').length;
+    toast(
+      `Квота TokenHarbor (${r.results.length} ${plural(r.results.length, 'ключ', 'ключа', 'ключей')}): ` +
+      `валидных ${nValid}, невалидных ${nBad}, в лимите ${nLimited}, неизвестно ${nUnknown}` +
+      `${r.via_relay ? ' (через релей)' : ''}`,
+      (nValid + nLimited) === r.results.length ? 'ok' : 'err',
+    );
+  } catch (e) {
+    fail('Проверка квоты не удалась', e);
     if (out) { out.innerHTML = ''; out.hidden = true; }
   } finally { busy(btn, false); }
 }

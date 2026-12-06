@@ -48,6 +48,7 @@ pub mod server;
 pub mod streamguard;
 pub mod streamprobe;
 pub mod streamrewrite;
+pub mod tokenharbor_check;
 pub mod upstream;
 
 #[cfg(test)]

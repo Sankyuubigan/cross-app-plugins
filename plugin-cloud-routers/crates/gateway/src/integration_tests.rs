@@ -3126,6 +3126,182 @@ async fn openrouter_key_check_rejects_relay_without_secret() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ─────────────────────── проверка квоты ключей TokenHarbor ───────────────────────
+
+/// Эхо-апстрим проверки квоты: запоминает (метод, путь, Authorization) и отдаёт
+/// заранее заданный статус/тело. Сеть до tokenharbor.ai из теста недопустима —
+/// проверяются доставка запроса на origin-эндпоинт и разбор ответа.
+struct AllowanceEcho {
+    hits: Mutex<Vec<(String, String, String)>>,
+    reply: Mutex<(u16, String)>,
+}
+
+impl AllowanceEcho {
+    fn new(status: u16, body: &str) -> Self {
+        AllowanceEcho {
+            hits: Mutex::new(Vec::new()),
+            reply: Mutex::new((status, body.to_string())),
+        }
+    }
+
+    /// (метод, путь, Authorization) каждого запроса.
+    fn hits(&self) -> Vec<(String, String, String)> {
+        self.hits.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+async fn allowance_echo(
+    State(s): State<Arc<AllowanceEcho>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let (status, body) = s.reply.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    s.hits.lock().unwrap_or_else(|p| p.into_inner()).push((
+        method.as_str().to_ascii_uppercase(),
+        uri.path().to_string(),
+        auth,
+    ));
+    (
+        StatusCode::from_u16(status).expect("статус"),
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// Поднять эхо-апстрим квоты на свободном порту, вернуть базовый URL.
+async fn allowance_echo_serve(echo: Arc<AllowanceEcho>) -> String {
+    let router = Router::<Arc<AllowanceEcho>>::new()
+        .fallback(allowance_echo)
+        .with_state(echo.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind allowance echo");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+/// Тело живого ответа квоты: окно стартовало, использовано 12% из 100%,
+/// остаток 88%; `reset_at` — на 2 дня 5 часов вперёд от «сейчас» теста
+/// (статичная дата сделала бы отсчёт недетерминированным).
+fn tokenharbor_allowance_body() -> String {
+    let reset = chrono::Utc::now() + chrono::Duration::days(2) + chrono::Duration::hours(5);
+    let reset = reset.to_rfc3339();
+    format!(
+        r#"{{"on_plan":false,"plan_name":null,"used_pct":12,"exhausted":false,
+            "activated":true,"period_started_at":"{reset}",
+            "reset_at":"{reset}","period_ends_at":"{reset}",
+            "models":["deepseek-v4.1-flash:free","mimo-v2.6-flash:free"],
+            "models_enabled":true}}"#
+    )
+}
+
+/// 200 с блоком квоты → DTO заполнен: остаток %, исчерпание, время сброса и
+/// ГЛАВНОЕ — готовый отсчёт «2 дн …» плюс серверный срез для тиканья в UI.
+/// Запрос уходит GET'ом на origin-эндпоинт (не под `/v1`) с ключом в Bearer.
+#[tokio::test]
+async fn tokenharbor_key_check_fills_allowance_dto() {
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+    let base = allowance_echo_serve(echo.clone()).await;
+
+    let (state, dir) = state_for(&base, vec![key("k1", "th-secret-1", true)]);
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let config = state.config();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &config).expect("план");
+    assert_eq!(plan.kind, crate::key_check::KeyCheckKind::TokenHarborAllowance);
+    assert!(!plan.via_relay, "без релея проверка идёт напрямую");
+
+    let summary = crate::key_check::run_plan(&state, &provider, plan)
+        .await
+        .expect("run plan");
+
+    // Доставка: GET на origin-эндпоинт, ключ — Bearer-токеном.
+    let hits = echo.hits();
+    assert_eq!(hits.len(), 1, "один ключ — один запрос: {hits:?}");
+    assert_eq!(hits[0].0, "GET", "квота читается GET'ом");
+    assert_eq!(
+        hits[0].1, "/api/cli/free-tier",
+        "эндпоинт живёт на origin, а не под /v1"
+    );
+    assert_eq!(hits[0].2, "Bearer th-secret-1", "ключ уходит Bearer'ом");
+
+    // Разбор: вердикт валиден, тело 200 в detail не тащим (структурные поля в DTO).
+    let r0 = &summary.results[0];
+    assert_eq!(r0.verdict, crate::key_check::CheckVerdict::Valid);
+    assert_eq!(r0.model, "allowance", "маркер ключевой цели");
+    assert!(
+        r0.detail.is_empty(),
+        "JSON валидного ответа в detail не нужен: {}",
+        r0.detail
+    );
+    let a = r0
+        .allowance
+        .as_ref()
+        .expect("блок квоты заполняется из ответа");
+    assert_eq!(a.used_pct, 12);
+    assert_eq!(a.remaining_pct, 88, "остаток = 100 - used_pct");
+    assert!(!a.exhausted);
+    assert!(a.activated);
+    assert!(a.models_enabled);
+    assert_eq!(a.models.len(), 2);
+    assert!(a.reset_at.is_some(), "время сброса обязано дожить до UI");
+    // Серверный срез: по нему UI считает тикающий отсчёт без сдвига часов.
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&a.server_now).is_ok(),
+        "server_now — ISO8601: {}",
+        a.server_now
+    );
+    // Главная величина для пользователя — отсчёт в днях и часах.
+    assert!(
+        a.time_left_text.starts_with("2 дн") && a.time_left_text.ends_with('ч'),
+        "отсчёт до сброса в днях/часах: {}",
+        a.time_left_text
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 401 (ключ отвергнут) → вердикт Invalid, блока квоты нет, тело-причина
+/// доживает до UI в detail.
+#[tokio::test]
+async fn tokenharbor_key_check_401_is_invalid_without_allowance() {
+    let echo = Arc::new(AllowanceEcho::new(401, r#"{"error":"unauthorized"}"#));
+    let base = allowance_echo_serve(echo.clone()).await;
+
+    let (state, dir) = state_for(&base, vec![key("k1", "bad-key", true)]);
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let config = state.config();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &config).expect("план");
+
+    let summary = crate::key_check::run_plan(&state, &provider, plan)
+        .await
+        .expect("run plan");
+
+    let r0 = &summary.results[0];
+    assert_eq!(r0.verdict, crate::key_check::CheckVerdict::Invalid);
+    assert!(
+        r0.allowance.is_none(),
+        "при ошибке квоты быть не может: {:?}",
+        r0.allowance
+    );
+    assert!(
+        r0.detail.contains("unauthorized"),
+        "причина отказа видна текстом: {}",
+        r0.detail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ──────────────────────────── дамп тел запрос/ответ ────────────────────────────
 
 /// Все записи дампа каталога как JSON-объекты (части после ротации — тоже).

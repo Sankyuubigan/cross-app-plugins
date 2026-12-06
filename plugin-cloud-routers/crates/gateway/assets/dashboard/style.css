@@ -266,6 +266,42 @@ textarea { font-family: var(--mono); resize: vertical; }
   word-break: break-word;
 }
 
+/* ── Остаток бесплатной квоты TokenHarbor (в строке ключа) ────────────────
+ * Плашка стоит ПРЯМО В СТРОКЕ КЛЮЧА, справа от имени/маски: полоса
+ * использованной квоты, остаток % и отсчёт до сброса окна. Отсчёт — главное
+ * для пользователя, поэтому он подписан явно («до сброса»), а исчерпанная
+ * квота (`exhausted`) красится красным: :free-модели откажут до сброса. */
+.gw-th-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.gw-th-bar {
+  display: inline-block;
+  width: 96px;
+  height: 8px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.gw-th-fill {
+  display: block;
+  height: 100%;
+  background: var(--success);
+  transition: width .3s ease;
+}
+.gw-th-fill.gw-th-fill--err { background: var(--danger); }
+.gw-th-pct { color: var(--muted); }
+.gw-th-pct.gw-th-pct--err { color: var(--danger); }
+.gw-th-countdown { color: var(--text); font-weight: 600; }
+.gw-th-countdown.gw-th-exhausted { color: var(--danger); }
+.gw-th-countdown.gw-th-idle { font-weight: 400; color: var(--muted); }
+.gw-th-note { color: var(--muted); }
+
 /* ── Выбор моделей проверки ключей (gw-check-models) ────────────────── */
 .gw-check-models {
   display: flex;
