@@ -36,6 +36,8 @@
 
 pub mod config;
 pub mod keys;
+// Карантин участника комбо-связки: память отказов, не привязанных к ключу.
+pub mod member_health;
 pub mod models;
 pub mod presets;
 pub mod protocol;
@@ -49,6 +51,7 @@ pub use config::{
     AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,
 };
 pub use keys::{FailureKind, KeyRotation};
+pub use member_health::MemberFailure;
 pub use models::{combo_id, list_all_combos, resolve_combo, resolve_user_combo};
 pub use presets::{ProviderPreset, ProviderPresetsCatalog};
 pub use protocol::{OAuthMethod, OAuthSession, OAuthSessionDto, ProviderAuth, VendorProtocol};

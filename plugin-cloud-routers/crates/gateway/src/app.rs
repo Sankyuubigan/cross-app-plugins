@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use cloud_routers_core::config::GatewayConfig;
 use cloud_routers_core::keys::KeyRotation;
+use cloud_routers_core::member_health::MemberHealth;
 use cloud_routers_core::store as core_store;
 
 use crate::logbuf::EventLog;
@@ -72,6 +73,17 @@ struct Inner {
     /// Сериализует read-modify-write конфигурации.
     write_lock: Mutex<()>,
     rotation: KeyRotation,
+    /// Кулдаун **участника** связки — пары «провайдер + модель».
+    ///
+    /// Кулдауны ключей покрывают `429`/`402`/`5xx`, но отказы «не про ключ»
+    /// (`404` модели, `400` формы запроса, «все ключи спят») в `KeyRotation`
+    /// памяти не оставляют вовсе — без этого поля нездоровый участник сверху
+    /// списка получал бы ровно один запрос к апстриму на **каждый** запрос
+    /// клиента, вечно.
+    ///
+    /// RAM-only, как кулдауны ключей: TTL по классу отказа (60 с … 30 мин),
+    /// перезапуск шлюза карантин переживать не должен.
+    member_health: MemberHealth,
     /// Семафоры «не больше N одновременных запросов на один ключ».
     ///
     /// Анти-бан мера: бесплатные ключи провайдеров банятся за очередь
@@ -174,8 +186,9 @@ impl AppState {
         }
         let http = build_http_client()?;
         // Метрики и учёт строятся вместе: воронка [`ObserveSink`] держит оба,
-        // и состояние обязано отдавать ровно те же `Arc`.
-        let metrics = std::sync::Arc::new(crate::metrics::Metrics::new());
+        // и состояние обязано отдавать ровно те же `Arc`. История метрик
+        // поднимается с диска: окно «7 суток» обязано переживать перезапуск.
+        let metrics = crate::metrics::Metrics::load(data_dir);
         let usage = crate::usage_store::UsageStore::load(data_dir);
         let observe_sink = std::sync::Arc::new(crate::observe::ObserveSink::new(
             std::sync::Arc::clone(&metrics),
@@ -188,6 +201,7 @@ impl AppState {
                 config: RwLock::new(config),
                 write_lock: Mutex::new(()),
                 rotation: KeyRotation::new(),
+                member_health: MemberHealth::new(),
                 inflight: Mutex::new(std::collections::HashMap::new()),
                 http,
                 proxy_clients: Mutex::new(std::collections::BTreeMap::new()),
@@ -312,6 +326,11 @@ impl AppState {
 
     pub fn rotation(&self) -> &KeyRotation {
         &self.inner.rotation
+    }
+
+    /// Карантин участников связок: «этот провайдер + эта модель сейчас не работают».
+    pub fn member_health(&self) -> &MemberHealth {
+        &self.inner.member_health
     }
 
     pub fn http(&self) -> &reqwest::Client {

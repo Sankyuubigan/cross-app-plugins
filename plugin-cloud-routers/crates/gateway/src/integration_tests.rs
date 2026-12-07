@@ -1352,6 +1352,300 @@ async fn user_combo_skips_member_whose_model_is_unavailable() {
 }
 
 #[tokio::test]
+async fn combo_member_in_quarantine_is_not_probed_again() {
+    // До карантина участника отказ «модель недоступна» (404) не оставлял памяти
+    // ВООБЩЕ: `KeyRotation::mark_failure_for` выходит рано для `ModelUnavailable`
+    // и `BadRequest`. Первый участник с мёртвой моделью получал ровно один запрос
+    // к апстриму на КАЖДЫЙ запрос клиента — бесконечно.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        404,
+        r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let first = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK, "ответ дал второй участник");
+    assert_eq!(mock_a.chat_count(), 1, "первый запрос дошёл до мёртвой модели");
+    let cooling = state
+        .member_health()
+        .cooling("a", "m1")
+        .expect("отказ участника поставлен в карантин");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ModelUnavailable
+    );
+    assert_eq!(cooling.streak, 1, "первый отказ — первая ступень");
+    assert!(
+        state.rotation().is_available("a", "ka1"),
+        "карантин участника — не про ключ: ключ остаётся живым"
+    );
+
+    let second = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "участник в карантине не получает запросов к апстриму"
+    );
+    assert_eq!(mock_b.chat_count(), 2, "оба запроса обслужил второй участник");
+    assert_eq!(
+        state
+            .member_health()
+            .cooling("a", "m1")
+            .expect("карантин ещё идёт")
+            .skips,
+        1,
+        "пропуск участника посчитан для дашборда"
+    );
+    // Пропуск обязан быть виден в журнале: молчаливый карантин выглядел бы как
+    // «связка игнорирует участника без причины».
+    assert!(
+        state
+            .events()
+            .tail(30)
+            .iter()
+            .any(|e| e.message.contains("в карантине ещё")),
+        "журнал содержит warn о пропуске участника"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn metrics_endpoint_shows_member_quarantine_beside_success_rate() {
+    // Шаг 4 PRP: дашборд обязан видеть карантин ОТДЕЛЬНО от процента успешности
+    // (процент показывается всегда — требование владельца 07.12.26). Карантины
+    // идут полем `members`, а `404` модели — счётчиком `model_unavailable` в
+    // серии модели: в дробь успешности он не входит, поэтому без счётчика
+    // мёртвая модель выглядела бы как «100% успешных» по старым попыткам.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        404,
+        r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+    ))
+    .await;
+    let (base_b, _mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let first = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK, "ответ дал второй участник");
+    assert_eq!(mock_a.chat_count(), 1);
+
+    let app = crate::server::build(state.clone());
+    let r = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+
+    assert_eq!(v["window_days"], 7, "окно подписано честно");
+    let members = v["members"].as_array().expect("members — массив");
+    assert_eq!(members.len(), 1, "ровно один карантин: {members:?}");
+    assert_eq!(members[0]["provider_id"], "a");
+    assert_eq!(members[0]["model_id"], "m1");
+    assert_eq!(members[0]["class"], "model_unavailable");
+    assert_eq!(members[0]["reason"], "модель недоступна");
+    assert_eq!(members[0]["streak"], 1);
+    assert!(
+        members[0]["remaining_sec"].as_u64().expect("remaining_sec") >= 1,
+        "остаток карантина нужен для обратного отсчёта в дашборде"
+    );
+
+    // Серия модели участника: 404 не входит ни в числитель, ни в знаменатель,
+    // но счётчик `model_unavailable` обязан быть — иначе процент «залипает».
+    let model = v["providers"]
+        .as_object()
+        .expect("providers")
+        .values()
+        .flat_map(|p| p["models"].as_array().cloned().unwrap_or_default())
+        .find(|m| m["model"] == "m1")
+        .expect("серия модели m1 есть в метриках");
+    assert_eq!(model["attempts"], 0, "404 не попытка для дроби");
+    assert_eq!(model["model_unavailable"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_member_quarantine_expires_and_member_is_probed_again() {
+    // Карантин — временный, а не приговор: по истечении TTL участник снова
+    // получает запрос, и только новый отказ продлевает карантин.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        404,
+        r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+    ))
+    .await;
+    let (base_b, _mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    // Масштаб времени: база карантина «модель недоступна» 60 с → 1,2 с. Тест
+    // прогоняет тот же код, что бой, только ждёт секунду вместо минуты.
+    state.member_health().set_time_scale(0.02);
+
+    let _ = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(mock_a.chat_count(), 1);
+    assert!(
+        state.member_health().cooling("a", "m1").is_some(),
+        "отказ поставил карантин"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_400)).await;
+    assert!(
+        state.member_health().cooling("a", "m1").is_none(),
+        "TTL истёк — участник свободен"
+    );
+
+    let again = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(
+        mock_a.chat_count(),
+        2,
+        "после истечения TTL участник снова получает запрос к апстриму"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lone_quarantined_member_is_still_probed_and_success_clears_quarantine() {
+    // Связка из одного участника: пропускать его некуда, поэтому карантин
+    // уступает — клиент получает ответ или честную ошибку, а не «нет пригодных
+    // участников». Это аналог `max_ejection_percent` в Envoy: выбросить всех
+    // нельзя. Успех участника карантин снимает и обнуляет серию.
+    let (base_a, mock_a) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        None,
+        vec![],
+        None,
+        None,
+    );
+    state.member_health().mark_failure(
+        "a",
+        "m1",
+        cloud_routers_core::member_health::MemberFailure::ModelUnavailable,
+    );
+    assert!(state.member_health().cooling("a", "m1").is_some());
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "единственного участника пробуем, а не пропускаем"
+    );
+    assert!(
+        state.member_health().cooling("a", "m1").is_none(),
+        "успех снял карантин"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn repeated_member_failures_escalate_member_quarantine() {
+    // Повторные отказы удлиняют карантин — как `base_ejection_time × число
+    // выбросов` в Envoy. Связка здесь из одного участника: только там он
+    // гарантированно пробуется снова и вторая ошибка действительно его.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        404,
+        r#"{"error":{"message":"The requested model is unavailable.","code":"model_unavailable"}}"#,
+    ))
+    .await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        None,
+        vec![],
+        None,
+        None,
+        // Попытки берём как в бою: иначе счётчик `MODEL_UNAVAILABLE_RETRIES`
+        // не включится, и тест перестанет проверять реальный путь 404.
+        20,
+    );
+    let _ = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    let first = state.member_health().cooling("a", "m1").expect("карантин");
+    assert_eq!(first.streak, 1);
+
+    let _ = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    let second = state.member_health().cooling("a", "m1").expect("карантин");
+    assert_eq!(second.streak, 2, "серия отказов выросла");
+    assert!(
+        second.remaining > first.remaining,
+        "серия удлинила карантин: {:?} → {:?}",
+        first.remaining,
+        second.remaining
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        6,
+        "два запроса по одному участнику: 404 повторяется дважды в каждом"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn single_provider_model_unavailable_is_reported_honestly() {
     // Без связки переходить некуда: клиент получает честный 404 апстрима с
     // типом `model_unavailable`, а не выдуманный успех.

@@ -371,7 +371,7 @@ impl<S> AttemptObserver<S> {
             .first_frame_at
             .map(|first| Instant::now().saturating_duration_since(first).as_millis() as u64);
         let record = AttemptRecord {
-            at: Instant::now(),
+            at_ms: crate::metrics::now_ms(),
             outcome: self.observed.outcome(self.ctx.inspectable),
             ttft_ms,
             gen_ms,
@@ -440,7 +440,7 @@ impl<S> Drop for AttemptObserver<S> {
                 .map(|t| t.saturating_duration_since(self.ctx.started).as_millis() as u64)
         });
         let record = AttemptRecord {
-            at: Instant::now(),
+            at_ms: crate::metrics::now_ms(),
             outcome,
             ttft_ms,
             gen_ms: None,
@@ -478,7 +478,7 @@ impl ObserveCtx {
             }
         }
         let record = AttemptRecord {
-            at: Instant::now(),
+            at_ms: crate::metrics::now_ms(),
             outcome: if state.error_frame {
                 AttemptOutcomeKind::Fail
             } else {

@@ -1142,9 +1142,16 @@ async fn reset_key(
         .map_err(internal)?;
     state.rotation().clear_cooldown(&id, &target.id);
     state.events().info(format!(
-        "ключ {} провайдера «{}» снова включён",
+        "ключ {} провайдера «{}» снова включён{}",
         key_log_brief(&target),
-        id
+        id,
+        // Ручной сброс ключа — заявление владельца «провайдер снова рабочий»,
+        // поэтому вместе с кулдауном ключа снимаем и карантин участников этого
+        // провайдера: иначе включённый ключ не получил бы запроса до истечения TTL.
+        match state.member_health().clear_provider(&id) {
+            0 => String::new(),
+            n => format!(", карантинов участников снято: {n}"),
+        }
     ));
     notify_host(&state, "keys-changed");
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -2379,8 +2386,10 @@ async fn get_events(
 /// Скорость/стабильность провайдеров для дашборда (`GET /api/metrics`).
 ///
 /// Только чтение: ни одна цифра отсюда не влияет на выбор ключа или ретраи.
-/// Окно — RAM-кольцо с запуска шлюза; подпись «с запуска ЧЧ:ММ» строится
-/// дашбордом из `started_unix`, чтобы не выдавать кольцо за историю.
+/// Окно — последние [`crate::metrics::RETENTION_DAYS`] суток; история лежит на
+/// диске (`provider_series.json`) и переживает перезапуск шлюза. Граница окна
+/// отдаётся явно (`window_days`, `window_since_ms`), чтобы дашборд подписывал
+/// агрегат честно.
 ///
 /// Провайдеры, по которым ещё не было попыток, в ответе отсутствуют — это
 /// честнее нулей: «нет данных» и «ноль токенов» разные вещи (последнее —
@@ -2407,6 +2416,11 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
                     "is_dead": s.is_dead(),
                     "is_usage_unknown": s.is_usage_unknown(),
                     "last_age_ms": s.last_age_ms,
+                    // Без этих двух счётчиков подсказка участника связки врёт:
+                    // 404 и отмены в дробь успешности не входят, поэтому
+                    // мёртвая модель выглядела бы как «100% успешных».
+                    "model_unavailable": s.model_unavailable,
+                    "cancelled": s.cancelled,
                 })
             })
             .collect();
@@ -2432,11 +2446,34 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
             }),
         );
     }
+    // Активные карантины участников: дашборд показывает их меткой РЯДОМ с
+    // процентом успешности (процент выводится всегда — требование владельца).
+    // Это состояние памяти процесса: ровно как кулдауны ключей, перезапуск его
+    // не сохраняет (в отличие от истории попыток ниже).
+    let members: Vec<serde_json::Value> = state
+        .member_health()
+        .snapshot()
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "provider_id": c.provider_id,
+                "model_id": c.model_id,
+                "class": c.class.key(),
+                "reason": c.class.label(),
+                "remaining_sec": c.remaining.as_secs().max(1),
+                "streak": c.streak,
+                "skips": c.skips,
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "started_unix": state.started_unix(),
         "uptime_sec": state.uptime().as_secs(),
-        "window": crate::metrics::WINDOW,
+        "window_days": crate::metrics::RETENTION_DAYS,
+        "window_since_ms": crate::metrics::now_ms()
+            .saturating_sub(crate::metrics::RETENTION_MS),
         "providers": providers,
+        "members": members,
     }))
     .into_response()
 }

@@ -5,14 +5,23 @@
 //! паузами до 120 с; если считать «скорость запроса», ретраи исказят картину:
 //! успех после пяти отказов выглядел бы медленным, хотя виновата стабильность.
 //!
-//! Кольцо на пару «провайдер + модель» хранит последние [`WINDOW`] попыток.
-//! Минутное окно здесь неприменимо: трафик редкий (7–37 запросов в день) и
-//! «отказов в минуту» большую часть времени означало бы пустоту.
-//! `WINDOW = 50` выбран так, чтобы один полный ретрай-цикл (`max_attempts = 20`)
-//! не вытеснял всю предыдущую историю провайдера.
+//! Окно — **последние [`RETENTION_DAYS`] суток** на пару «провайдер + модель».
+//! Сутки, а не число попыток: вопрос владельца звучит «что было за неделю», а
+//! «последние 50 вызовов» на редком трафике (7–37 запросов в день) покрывали
+//! непредсказуемый отрезок времени — от часа до месяца.
 //!
-//! Хранение — RAM-only, как [`crate::logbuf::EventLog`]: дашборд честно
-//! подписывает окно «с запуска шлюза ЧЧ:ММ», а не выдаёт его за историю.
+//! История **переживает перезапуск шлюза**: [`Metrics::load`] поднимает её из
+//! `<data_dir>/provider_series.json`, а [`Metrics::record`] сбрасывает на диск
+//! не чаще [`FLUSH_EVERY`] и при штатном завершении (тот же приём, что в
+//! [`crate::usage_store`]). Битый или отсутствующий файл — пустая история, а не
+//! падение: метрики не влияют на маршрутизацию, терять из-за них шлюз нельзя.
+//!
+//! Время попытки хранится как миллисекунды эпохи (`AttemptRecord::at_ms`), а не
+//! как `Instant`: `Instant` после перезапуска невосстановим, а без него окно
+//! «7 суток» не переживёт рестарт. Честный трейд-офф: перевод системных часов
+//! искажает окно (`Instant` был бы монотонным) — поэтому возраст и промежуток
+//! считаются с клампом снизу.
+//!
 //! Агрегаты считаются на чтение, а не инкрементально: дрейфа между счётчиками
 //! и выборкой не существует по построению.
 //!
@@ -20,20 +29,53 @@
 //! ретраи или маршрутизацию.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Размер кольца на пару «провайдер + модель».
+/// Сколько суток покрывает окно статистики.
 ///
-/// Вердикт эксперта (Q3): 50, а не 20 — иначе один запрос, прогнавший все
-/// 20 ретраев, вытеснит всю предыдущую историю провайдера.
-pub const WINDOW: usize = 50;
+/// Сутки, а не число попыток: владелец спрашивает «что было за неделю», а
+/// «последние 50 вызовов» на редком трафике покрывали случайный отрезок.
+/// Совпадает с окном по умолчанию в `/api/usage`.
+pub const RETENTION_DAYS: u64 = 7;
 
-/// Потолок числа колец (провайдер × модель): защита от роста карты.
+/// То же окно в миллисекундах — с ним сравнивается время попытки.
+pub const RETENTION_MS: u64 = RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+/// Потолок записей на серию — предохранитель от буйного дня.
+///
+/// При реальном трафике (7–37 запросов в день) за неделю набирается ~250
+/// попыток, поэтому потолок не рабочий режим, а защита памяти.
+pub const MAX_RECORDS_PER_SERIES: usize = 500;
+
+/// Потолок числа серий (провайдер × модель): защита от роста карты.
 pub const MAX_SERIES: usize = 200;
 
+/// Файл истории в каталоге данных.
+const FILE_NAME: &str = "provider_series.json";
+
+/// Версия формата файла. Несовпадение → история начинается заново: читать
+/// чужой формат «как получится» хуже, чем начать с чистого листа.
+const FILE_VERSION: u32 = 1;
+
+/// Как часто максимум сбрасывать историю на диск.
+///
+/// Тот же приём, что в [`crate::usage_store`]: файл на каждый ответ превратил
+/// бы метрики в узкое место, а потеря последних секунд при аварийном убийстве
+/// процесса — шум.
+pub const FLUSH_EVERY: Duration = Duration::from_secs(10);
+
+/// Текущее время в миллисекундах эпохи.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// Исход попытки в терминах метрик.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttemptOutcomeKind {
     /// Успех: апстрим отдал содержимое. Токены могут отсутствовать (`usage`
     /// не пришёл) — это отдельное поле, а не другой исход.
@@ -71,10 +113,15 @@ impl AttemptOutcomeKind {
 }
 
 /// Одна попытка — единица учёта.
-#[derive(Debug, Clone)]
+///
+/// Сериализуется целиком: это и есть запись истории на диске.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AttemptRecord {
-    /// Момент завершения попытки (для возраста окна и сортировки).
-    pub at: Instant,
+    /// Момент завершения попытки, миллисекунды эпохи (для окна и сортировки).
+    ///
+    /// Эпоха, а не `Instant`: история обязана переживать перезапуск шлюза, а
+    /// `Instant` после него невосстановим.
+    pub at_ms: u64,
     pub outcome: AttemptOutcomeKind,
     /// Время до первого содержательного кадра. `None` — не дошло до контента.
     pub ttft_ms: Option<u64>,
@@ -97,7 +144,7 @@ impl AttemptRecord {
     /// Попытка без данных о токенах (отказ на любой стадии).
     pub fn failure(outcome: AttemptOutcomeKind, wall_ms: u64, wait_ms: u64) -> Self {
         Self {
-            at: Instant::now(),
+            at_ms: now_ms(),
             outcome,
             ttft_ms: None,
             gen_ms: None,
@@ -168,19 +215,136 @@ struct Series {
 }
 
 impl Series {
+    /// Добавить попытку и подрезать историю: окно [`RETENTION_MS`] и потолок
+    /// [`MAX_RECORDS_PER_SERIES`].
+    ///
+    /// Записи приходят в порядке времени (попытка завершается «сейчас»),
+    /// поэтому вытесняется всегда начало очереди.
     fn push(&mut self, rec: AttemptRecord) {
-        if self.records.len() >= WINDOW {
+        self.records.push_back(rec);
+        let cutoff = now_ms().saturating_sub(RETENTION_MS);
+        while self.records.front().is_some_and(|r| r.at_ms < cutoff) {
             self.records.pop_front();
         }
-        self.records.push_back(rec);
+        while self.records.len() > MAX_RECORDS_PER_SERIES {
+            self.records.pop_front();
+        }
+    }
+
+    /// Записи в пределах окна — ровно то, что попадает в агрегат.
+    ///
+    /// Фильтр нужен и на чтение: серия, в которую давно не писали, держит
+    /// старые записи в памяти до следующего `push` (или до перезапуска).
+    fn windowed(&self) -> Vec<AttemptRecord> {
+        let cutoff = now_ms().saturating_sub(RETENTION_MS);
+        self.records
+            .iter()
+            .filter(|r| r.at_ms >= cutoff)
+            .cloned()
+            .collect()
     }
 }
 
 /// Процесс-wide хранилище метрик.
-#[derive(Default)]
 pub struct Metrics {
     /// Ключ — `provider\u{1f}model`.
     series: Mutex<HashMap<String, Series>>,
+    /// Каталог данных. `None` — чистая RAM-история (юнит-тесты, инструменты):
+    /// тогда на диск ничего не пишется и читать нечего.
+    data_dir: Option<PathBuf>,
+    /// Момент последнего флаша (throttle), как в [`crate::usage_store`].
+    /// Отдельный mutex, чтобы не держать карту серий во время записи файла.
+    last_flush: Mutex<Instant>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Файл истории: серии «провайдер + модель» с попытками за окно.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedFile {
+    version: u32,
+    series: Vec<PersistedSeries>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedSeries {
+    provider: String,
+    model: String,
+    records: Vec<AttemptRecord>,
+}
+
+fn series_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(FILE_NAME)
+}
+
+/// Читать историю с диска. Любая проблема (нет файла, битый JSON, чужая
+/// версия) — пустая история: метрики не стоят падения шлюза.
+fn load_file(data_dir: &Path) -> HashMap<String, Series> {
+    let path = series_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let parsed: PersistedFile = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!(
+                "cloud-routers: история метрик {} не прочитана ({e}) — начинаю заново",
+                path.display()
+            );
+            return HashMap::new();
+        }
+    };
+    if parsed.version != FILE_VERSION {
+        log::warn!(
+            "cloud-routers: история метрик {} версии {} — ожидалась {FILE_VERSION}, начинаю заново",
+            path.display(),
+            parsed.version
+        );
+        return HashMap::new();
+    }
+    let cutoff = now_ms().saturating_sub(RETENTION_MS);
+    let mut out = HashMap::new();
+    for s in parsed.series {
+        let mut series = Series::default();
+        for rec in s.records.into_iter().filter(|r| r.at_ms >= cutoff) {
+            series.records.push_back(rec);
+        }
+        if series.records.len() > MAX_RECORDS_PER_SERIES {
+            let extra = series.records.len() - MAX_RECORDS_PER_SERIES;
+            series.records.drain(..extra);
+        }
+        if !series.records.is_empty() {
+            out.insert(series_key(&s.provider, &s.model), series);
+        }
+    }
+    out
+}
+
+/// Записать историю на диск (атомарно). Возвращает человекочитаемую ошибку:
+/// вызывающий пишет её в журнал и живёт дальше.
+fn save_file(data_dir: &Path, map: &HashMap<String, Series>) -> Result<(), String> {
+    let file = PersistedFile {
+        version: FILE_VERSION,
+        series: map
+            .iter()
+            .map(|(key, series)| {
+                let (provider, model) = split_key(key);
+                PersistedSeries {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    records: series.records.iter().cloned().collect(),
+                }
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string(&file).map_err(|e| e.to_string())?;
+    let path = series_path(data_dir);
+    cloud_routers_core::store::write_atomic(&path, &json)
+        .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))
 }
 
 /// Ключ серии. `\u{1f}` (unit separator) не встречается в id провайдеров и
@@ -197,41 +361,71 @@ fn split_key(key: &str) -> (&str, &str) {
 }
 
 impl Metrics {
+    /// История только в памяти: на диск не пишется. Так живут юнит-тесты и
+    /// инструменты, которым файл ни к чему.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            series: Mutex::new(HashMap::new()),
+            data_dir: None,
+            last_flush: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Поднять историю из каталога данных: шлюз обязан видеть неделю и после
+    /// перезапуска (обновление, падение, ручной стоп).
+    pub fn load(data_dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            series: Mutex::new(load_file(data_dir)),
+            data_dir: Some(data_dir.to_path_buf()),
+            last_flush: Mutex::new(Instant::now()),
+        })
+    }
+
+    /// Сколько серий сейчас в памяти (для диагностики и тестов).
+    pub fn series_count(&self) -> usize {
+        self.series.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Принудительный флаш на диск (мимо throttle). Для тестов и завершения.
+    pub fn flush(&self) -> Result<(), String> {
+        self.flush_inner()
     }
 
     /// Записать попытку. Никогда не паникует и не блокирует вызывающего
-    /// надолго: критическая секция — только вставка в кольцо.
+    /// надолго: критическая секция — только вставка в очередь.
     pub fn record(&self, provider: &str, model: &str, rec: AttemptRecord) {
-        let mut map = self.series.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&series_key(provider, model)) && map.len() >= MAX_SERIES {
-            // Эвикция самой «старой» серии: у неё самая давняя последняя
-            // попытка. O(n) по 200 ключам — незначимо.
-            if let Some(victim) = map
-                .iter()
-                .min_by_key(|(_, s)| s.records.back().map(|r| r.at))
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&victim);
+        {
+            let mut map = self.series.lock().unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(&series_key(provider, model)) && map.len() >= MAX_SERIES {
+                // Эвикция самой «старой» серии: у неё самая давняя последняя
+                // попытка. O(n) по 200 ключам — незначимо.
+                if let Some(victim) = map
+                    .iter()
+                    .min_by_key(|(_, s)| s.records.back().map(|r| r.at_ms))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&victim);
+                }
             }
+            map.entry(series_key(provider, model))
+                .or_default()
+                .push(rec);
         }
-        map.entry(series_key(provider, model))
-            .or_default()
-            .push(rec);
+        self.maybe_flush();
     }
 
-    /// Снапшот одной серии.
+    /// Снапшот одной серии (в пределах окна).
     pub fn series(&self, provider: &str, model: &str) -> SeriesSnapshot {
         let map = self.series.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&series_key(provider, model))
-            .map(|s| snapshot(s.records.iter().cloned().collect()))
+            .map(|s| snapshot(s.windowed()))
             .unwrap_or_default()
     }
 
-    /// Снапшот по провайдеру: слияние колец всех его моделей, последние
-    /// [`WINDOW`] по времени (а не сумма всех колец — иначе провайдер с
-    /// десятью моделями имел бы в десять раз более «длинную» историю).
+    /// Снапшот по провайдеру: слияние всех его моделей в пределах окна.
+    ///
+    /// Окно — общее время (7 суток) для всех участников, поэтому провайдер с
+    /// десятью моделями не получает в десять раз более длинную историю.
     pub fn provider(&self, provider: &str) -> (SeriesSnapshot, Vec<(String, SeriesSnapshot)>) {
         let map = self.series.lock().unwrap_or_else(|e| e.into_inner());
         let mut merged: Vec<AttemptRecord> = Vec::new();
@@ -241,14 +435,14 @@ impl Metrics {
             if prov != provider {
                 continue;
             }
-            let records: Vec<AttemptRecord> = series.records.iter().cloned().collect();
+            let records = series.windowed();
+            if records.is_empty() {
+                continue;
+            }
             models.push((model.to_string(), snapshot(records.clone())));
             merged.extend(records);
         }
-        merged.sort_by_key(|r| r.at);
-        if merged.len() > WINDOW {
-            merged.drain(..merged.len() - WINDOW);
-        }
+        merged.sort_by_key(|r| r.at_ms);
         models.sort_by(|a, b| a.0.cmp(&b.0));
         (snapshot(merged), models)
     }
@@ -266,9 +460,43 @@ impl Metrics {
         out
     }
 
-    /// Сколько серий в памяти (для диагностики/тестов).
-    pub fn series_count(&self) -> usize {
-        self.series.lock().unwrap_or_else(|e| e.into_inner()).len()
+    /// Сбросить историю на диск, если с прошлого раза прошло [`FLUSH_EVERY`].
+    fn maybe_flush(&self) {
+        let due = {
+            let mut last = self.last_flush.lock().unwrap_or_else(|e| e.into_inner());
+            if last.elapsed() < FLUSH_EVERY {
+                false
+            } else {
+                *last = Instant::now();
+                true
+            }
+        };
+        if due {
+            if let Err(e) = self.flush_inner() {
+                log::warn!("cloud-routers: история метрик не сохранена: {e}");
+            }
+        }
+    }
+
+    /// Записать историю целиком. RAM-only хранилище молча ничего не делает.
+    fn flush_inner(&self) -> Result<(), String> {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return Ok(());
+        };
+        let map = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        save_file(data_dir, &map)
+    }
+}
+
+impl Drop for Metrics {
+    fn drop(&mut self) {
+        // Штатное завершение (в т.ч. выключение через API): терять последние
+        // секунды истории незачем.
+        if self.data_dir.is_some() {
+            if let Err(e) = self.flush_inner() {
+                log::warn!("cloud-routers: финальный флаш метрик не удался: {e}");
+            }
+        }
     }
 }
 
@@ -360,17 +588,19 @@ fn snapshot(records: Vec<AttemptRecord>) -> SeriesSnapshot {
     if prompt > 0 {
         s.cache_hit_ratio = Some(cached as f64 / prompt as f64);
     }
+    // Промежуток и возраст — от миллисекунд эпохи. Кламп снизу: при переводе
+    // системных часов назад «отрицательный» возраст хуже, чем нулевой.
     if let (Some(first), Some(last)) = (
-        records.iter().map(|r| r.at).min(),
-        records.iter().map(|r| r.at).max(),
+        records.iter().map(|r| r.at_ms).min(),
+        records.iter().map(|r| r.at_ms).max(),
     ) {
-        s.span_ms = last.saturating_duration_since(first).as_millis() as u64;
+        s.span_ms = last.saturating_sub(first);
     }
     s.last_age_ms = records
         .iter()
-        .map(|r| r.at)
+        .map(|r| r.at_ms)
         .max()
-        .map(|t| t.elapsed().as_millis() as u64);
+        .map(|at| now_ms().saturating_sub(at));
     s
 }
 
@@ -389,7 +619,7 @@ mod tests {
 
     fn ok(tokens: u64, gen_ms: u64, ttft_ms: u64, wall_ms: u64, wait_ms: u64) -> AttemptRecord {
         AttemptRecord {
-            at: Instant::now(),
+            at_ms: crate::metrics::now_ms(),
             outcome: AttemptOutcomeKind::Success,
             ttft_ms: Some(ttft_ms),
             gen_ms: Some(gen_ms),
@@ -406,14 +636,14 @@ mod tests {
     fn no_usage_is_excluded_from_both_parts_of_the_ratio() {
         // Один ответ с usage (100 токенов за 1 с) и три без usage.
         // Скорость обязана быть 6000/мин, а не 1500/мин.
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         m.record("p", "m", ok(100, 900, 100, 1000, 0));
         for _ in 0..3 {
             m.record(
                 "p",
                 "m",
                 AttemptRecord {
-                    at: Instant::now(),
+                    at_ms: now_ms(),
                     outcome: AttemptOutcomeKind::Success,
                     ttft_ms: Some(50),
                     gen_ms: Some(500),
@@ -434,7 +664,7 @@ mod tests {
 
     #[test]
     fn cancels_and_bad_requests_do_not_touch_denominator() {
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         m.record("p", "m", ok(60, 1000, 100, 1000, 0));
         m.record(
             "p",
@@ -456,10 +686,10 @@ mod tests {
     #[test]
     fn waits_make_provider_slower() {
         // Те же 60 токенов за 1 с, но с ожиданием 9 с: скорость падает в 10 раз.
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         m.record("p", "m", ok(60, 1000, 100, 1000, 0));
         let fast = m.series("p", "m").speed_eff_tok_min.unwrap();
-        let mut m2 = Metrics::new();
+        let m2 = Metrics::new();
         m2.record("p", "m", ok(60, 1000, 100, 1000, 9000));
         let slow = m2.series("p", "m").speed_eff_tok_min.unwrap();
         assert!((fast / slow - 10.0).abs() < 0.1);
@@ -467,7 +697,7 @@ mod tests {
 
     #[test]
     fn key_fails_do_not_pollute_fail_rate() {
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         for _ in 0..4 {
             m.record("p", "m", ok(10, 500, 50, 600, 0));
         }
@@ -484,7 +714,7 @@ mod tests {
 
     #[test]
     fn dead_provider_is_not_usage_unknown() {
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         for _ in 0..3 {
             m.record(
                 "p",
@@ -504,13 +734,13 @@ mod tests {
 
     #[test]
     fn answering_provider_without_usage_is_unknown_not_zero() {
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         for _ in 0..3 {
             m.record(
                 "p",
                 "m",
                 AttemptRecord {
-                    at: Instant::now(),
+                    at_ms: now_ms(),
                     outcome: AttemptOutcomeKind::Success,
                     ttft_ms: Some(80),
                     gen_ms: Some(400),
@@ -531,20 +761,20 @@ mod tests {
     #[test]
     fn short_generation_does_not_produce_absurd_speed() {
         // Ответ одним чанком: gen = 0 мс. speed_gen обязан быть None.
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         m.record("p", "m", ok(50, 0, 20, 20, 0));
         assert_eq!(m.series("p", "m").speed_gen_tok_min, None);
         // 50 мс генерации — тоже ниже порога 100 мс.
-        let mut m2 = Metrics::new();
+        let m2 = Metrics::new();
         m2.record("p", "m", ok(50, 50, 20, 70, 0));
         assert_eq!(m2.series("p", "m").speed_gen_tok_min, None);
     }
 
     #[test]
-    fn ring_keeps_last_n_and_survives_retry_storm() {
-        // 30 хороших попыток, затем шторм из 20 отказов: кольцо N=50
-        // сохраняет все 30 хороших и 20 отказов.
-        let mut m = Metrics::new();
+    fn window_keeps_recent_history_and_ignores_stale_records() {
+        // 30 хороших попыток, затем шторм из 20 отказов: окно 7 суток держит
+        // всё, что случилось в эти сутки, то есть всю историю теста.
+        let m = Metrics::new();
         for _ in 0..30 {
             m.record("p", "m", ok(10, 200, 50, 250, 0));
         }
@@ -563,17 +793,21 @@ mod tests {
     }
 
     #[test]
-    fn window_is_capped() {
-        let mut m = Metrics::new();
-        for _ in 0..WINDOW + 25 {
+    fn series_is_capped_by_record_limit() {
+        // Предохранитель памяти: даже если все записи внутри окна, в серии не
+        // может быть больше MAX_RECORDS_PER_SERIES записей.
+        let m = Metrics::new();
+        for _ in 0..MAX_RECORDS_PER_SERIES + 25 {
             m.record("p", "m", ok(1, 200, 50, 250, 0));
         }
-        assert_eq!(m.series("p", "m").attempts, WINDOW);
+        assert_eq!(m.series("p", "m").attempts, MAX_RECORDS_PER_SERIES);
     }
 
     #[test]
-    fn provider_merge_takes_last_n_by_time() {
-        let mut m = Metrics::new();
+    fn provider_merge_covers_all_models_within_window() {
+        // Окно — общее время для всех моделей: агрегат провайдера складывает
+        // выборки моделей, ограничивает их только 7 суток.
+        let m = Metrics::new();
         for _ in 0..40 {
             m.record("p", "a", ok(1, 200, 50, 250, 0));
         }
@@ -581,13 +815,102 @@ mod tests {
             m.record("p", "b", ok(1, 200, 50, 250, 0));
         }
         let (snap, models) = m.provider("p");
-        assert_eq!(snap.attempts, WINDOW, "слияние моделей ограничено WINDOW");
+        assert_eq!(snap.attempts, 80);
         assert_eq!(models.len(), 2);
     }
 
     #[test]
+    fn records_older_than_window_are_excluded() {
+        let m = Metrics::new();
+        let mut old = ok(10, 200, 50, 250, 0);
+        old.at_ms = now_ms().saturating_sub(RETENTION_MS + 60_000);
+        m.record("p", "m", old);
+        m.record("p", "m", ok(10, 200, 50, 250, 0));
+        assert_eq!(
+            m.series("p", "m").attempts,
+            1,
+            "запись старше 7 суток в агрегат не входит"
+        );
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cr_gw_metrics_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог теста");
+        dir
+    }
+
+    #[test]
+    fn history_survives_restart_via_disk() {
+        let dir = tmp_dir("roundtrip");
+        {
+            let m = Metrics::load(&dir);
+            m.record("p", "m", ok(100, 900, 100, 1000, 0));
+            m.record(
+                "p",
+                "m",
+                AttemptRecord::failure(AttemptOutcomeKind::Fail, 500, 0),
+            );
+            m.flush().expect("флаш истории");
+            assert_eq!(m.series("p", "m").attempts, 2);
+        }
+        // Новый процесс читает то же, что записал прошлый.
+        let m2 = Metrics::load(&dir);
+        let s2 = m2.series("p", "m");
+        assert_eq!(s2.attempts, 2, "история пережила перезапуск");
+        assert_eq!(s2.fails, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_history_file_is_not_fatal() {
+        let dir = tmp_dir("broken");
+        std::fs::write(series_path(&dir), "{это не json").unwrap();
+        let m = Metrics::load(&dir);
+        assert_eq!(m.series_count(), 0, "битый файл — пустая история, не паника");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_version_starts_empty() {
+        let dir = tmp_dir("version");
+        std::fs::write(series_path(&dir), r#"{"version":999,"series":[]}"#).unwrap();
+        let m = Metrics::load(&dir);
+        assert_eq!(m.series_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_records_are_dropped_on_load() {
+        let dir = tmp_dir("stale");
+        let json = serde_json::json!({
+            "version": FILE_VERSION,
+            "series": [{
+                "provider": "p",
+                "model": "m",
+                "records": [{
+                    "at_ms": now_ms().saturating_sub(RETENTION_MS + 3_600_000),
+                    "outcome": "Fail",
+                    "ttft_ms": null,
+                    "gen_ms": null,
+                    "wall_ms": 10,
+                    "wait_ms": 0,
+                    "completion_tokens": null,
+                    "prompt_tokens": null,
+                    "cached_tokens": null,
+                    "reasoning_tokens": null
+                }]
+            }]
+        });
+        std::fs::write(series_path(&dir), json.to_string()).unwrap();
+        let m = Metrics::load(&dir);
+        assert_eq!(m.series_count(), 0, "записи старше окна не грузятся");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cache_hit_ratio_uses_cached_over_prompt() {
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         m.record("p", "m", ok(10, 500, 50, 600, 0));
         let s = m.series("p", "m");
         assert!((s.cache_hit_ratio.unwrap() - 0.8).abs() < 0.001);
@@ -595,7 +918,7 @@ mod tests {
 
     #[test]
     fn series_cap_evicts_oldest() {
-        let mut m = Metrics::new();
+        let m = Metrics::new();
         for i in 0..MAX_SERIES + 5 {
             m.record("p", &format!("m{i}"), ok(1, 200, 50, 250, 0));
         }

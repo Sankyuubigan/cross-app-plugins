@@ -208,7 +208,7 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-kv b { font-weight: 500; word-break: break-all; }
 
 /* ── Капсулы метрик (скорость/отказы провайдера) ──────────────────────
- * Данные — RAM-кольцо шлюза (`GET /api/metrics`, окно 50 попыток).
+ * Данные — история шлюза за 7 суток (`GET /api/metrics`, на диске).
  * Серая капсула — «мало данных» (`~`) или «скорость неизвестна» (`—`),
  * красная — мёртвый канал (`0/min`) или большинство попыток отказали;
  * жёлтая — отказы ниже половины и отказы ключей. Тултип несёт подробности
@@ -491,6 +491,18 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-combo-stat.gw-warn { color: var(--warning); }
 .gw-combo-stat.gw-err { color: var(--danger); }
 .gw-combo-stat.gw-muted { color: var(--muted); }
+/* Метка карантина участника: ДОПОЛНИТЕЛЬНА к проценту (процент виден всегда,
+   требование владельца 07.12.26). Тон — предупреждение, не ошибка: карантин
+   лечится сам по TTL. Появляется и исчезает по поллингу метрик — новых
+   таймеров в дашборде нет. */
+.gw-combo-quar {
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--warning);
+  white-space: nowrap;
+  cursor: help;
+}
 .gw-combo-arrow { color: var(--muted); }
 .gw-combo-num {
   color: var(--muted);

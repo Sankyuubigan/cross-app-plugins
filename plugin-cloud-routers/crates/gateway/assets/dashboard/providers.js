@@ -94,9 +94,10 @@ function checkResultsBlock(p) {
 
 // ───────────────────── метрики скорости и стабильности ─────────────────────
 //
-// Источник — `GET /api/metrics` (RAM-кольцо N=50 попыток на provider+model,
-// см. src/metrics.rs). Кольцо живёт с запуска шлюза и сбрасывается при его
-// перезапуске, поэтому все подписи говорят «с запуска ЧЧ:ММ», а не «за сутки».
+// Источник — `GET /api/metrics` (история попыток на provider+model за
+// последние 7 суток, см. src/metrics.rs). История лежит на диске и переживает
+// перезапуск шлюза, поэтому все подписи говорят «за 7 суток», а не «с запуска
+// ЧЧ:ММ» (окно RAM-кольца отменено владельцем 07.12.26).
 //
 // Правила честности (вердикт эксперта 01.12.26):
 //  - 1..4 попыток — цифра ориентировочная: серая капсула и `~` в подписи;
@@ -113,12 +114,11 @@ function fmtSpeed(v) {
   return `${Math.round(v)}/min`;
 }
 
-/** «С запуска ЧЧ:ММ» — общая подпись окна метрик. */
-function startedLabel() {
+/** «За 7 суток (на диске)» — общая подпись окна метрик. */
+function windowLabel() {
   const m = state.metrics;
-  if (!m || typeof m.started_unix !== 'number') return '';
-  const d = new Date(m.started_unix * 1000);
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const days = m && typeof m.window_days === 'number' ? m.window_days : 7;
+  return `за ${days} суток (на диске)`;
 }
 
 /** Подробности снимка — в тултип капсулы (видны при наведении). */
@@ -141,7 +141,7 @@ function cap(cls, title, text) {
 }
 
 /**
- * Капсулы одной карточки. `null`-снимок — попыток с запуска не было:
+ * Капсулы одной карточки. `null`-снимок — попыток за окно не было:
  * у обычного провайдера метрику прячем, у Kiro показываем честный прочерк
  * (его usage в ответах не приходит). Элемент обновляется на месте —
  * карточки при поллинге не перерисовываются.
@@ -160,7 +160,7 @@ function renderMetricsCapsule(el, p, m) {
     return;
   }
 
-  const head = `с запуска ${startedLabel()}, окно ${state.metrics.window} попыток (RAM). `;
+  const head = `${windowLabel()}. `;
   const few = m.attempts < 5;
   const details = metricsDetails(m);
   const caps = [];
@@ -205,10 +205,7 @@ export function applyMetrics() {
   if (!state.metrics || !state.config) return;
   const caption = $('#metrics-caption');
   if (caption) {
-    const st = startedLabel();
-    caption.textContent = st
-      ? `⚡ метрики: с запуска ${st} · окно ${state.metrics.window} попыток · RAM`
-      : '';
+    caption.textContent = state.metrics ? `⚡ метрики: ${windowLabel()}` : '';
   }
   for (const p of state.config.providers || []) {
     const el = document.getElementById(`metrics-${p.id}`);
@@ -226,7 +223,7 @@ export async function refreshMetrics() {
 
 // ───────────────── токены по ключам за UTC-сутки (`/api/usage`) ─────────────────
 //
-// Метрики выше — скорость и стабильность с запуска шлюза (RAM). Здесь —
+// Метрики выше — скорость и стабильность за 7 суток (история на диске). Здесь —
 // израсходованные токены из персистентной книги `token_usage.json`: она
 // переживает перезапуск и отвечает на вопрос «влезает ли ключ в дневную
 // квоту». Подпись `1,7К из 21,8К` строит сервер (`display.line`): первое —

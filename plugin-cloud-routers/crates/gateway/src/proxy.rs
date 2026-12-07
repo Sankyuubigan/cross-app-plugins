@@ -36,6 +36,7 @@ use cloud_routers_core::keys::{
     backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, parse_retry_after,
     positive_jitter, FailureKind,
 };
+use cloud_routers_core::member_health::MemberFailure;
 use cloud_routers_core::models::{resolve_combo, resolve_user_combo};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -223,15 +224,23 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     );
     // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
     // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
-    match crate::reqtag::with_tag(tag, response).await {
-        AttemptOutcome::Final(r)
-        | AttemptOutcome::Exhausted(r)
-        | AttemptOutcome::Broken(r)
-        | AttemptOutcome::MemberUnavailable(r) => r,
-    }
+    crate::reqtag::with_tag(tag, response).await.into_response()
 }
 
 /// Итог одной попытки маршрутизации на провайдера (по набору его ключей).
+///
+/// Кроме вида исхода попытка несёт **вердикт об участнике** ([`MemberVerdict`]):
+/// именно он решает, ставить ли участнику карантин. Знание обязано жить в исходе,
+/// а не выводиться вызывающим кодом из HTTP-кода: классификация отказа уже
+/// сделана внутри (`keys::FailureKind`), и второй её вариант снаружи разъехался
+/// бы с первым при первой же правке.
+struct AttemptOutcome {
+    kind: AttemptKind,
+    verdict: MemberVerdict,
+    response: Response,
+}
+
+/// Вид исхода: что связка делает с ответом.
 ///
 /// Различает «ответ отдан клиенту» от «участник исчерпан»: цепочка связки
 /// переходит к следующему участнику только при исчерпании ключей, при
@@ -239,20 +248,100 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
 /// Повтор после передачи байтов клиенту невозможен по определению (инвариант
 /// модуля), а 4xx-ошибки запроса легли бы одинаково на любого участника —
 /// переход к нему только задержал бы честный ответ.
-enum AttemptOutcome {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptKind {
     /// Ответ апстрима передан клиенту (успех или честная ошибка запроса).
-    Final(Response),
+    Final,
     /// Все кандидаты ключей отказали — связка идёт к следующему участнику;
     /// ответ здесь — последняя ошибка (её же получает клиент, если участников
     /// больше нет).
-    Exhausted(Response),
+    Exhausted,
     /// Провайдер не готов маршрутизировать (ошибка построения запроса —
     /// конфигурация провайдера, а не запроса) — связка идёт дальше.
-    Broken(Response),
+    Broken,
     /// Модель недоступна у ЭТОГО провайдера (`404 model is unavailable`).
     /// Ключ жив, запрос валиден — ответ даст только другой участник связки,
     /// поэтому для связки это исчерпание, а не финальный ответ.
-    MemberUnavailable(Response),
+    MemberUnavailable,
+}
+
+/// Что попытка сообщает о самом участнике связки.
+///
+/// Три состояния, а не `Option`: «сбой не про участника» и «участник не смог» —
+/// разные вещи, и разница решает, ставить карантин или нет. Явный `Neutral`
+/// заставляет каждую ветку выбрать состояние осознанно, а не забыть его.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberVerdict {
+    /// Сбой не про участника: клиентская ошибка, конфигурация, отмена,
+    /// keep-alive-ответ, исчерпанный бюджет перехода. Памяти не оставляем.
+    Neutral,
+    /// Участник отдал ответ клиенту — карантин снимается, серия обнуляется.
+    Served,
+    /// Участник не смог принять запрос — класс для карантина участника.
+    Failed(MemberFailure),
+}
+
+impl AttemptOutcome {
+    /// Ответ отдан клиенту; об участнике ничего не утверждаем.
+    fn settled(response: Response) -> Self {
+        Self {
+            kind: AttemptKind::Final,
+            verdict: MemberVerdict::Neutral,
+            response,
+        }
+    }
+
+    /// Участник отдал ответ: единственная точка, где снимается карантин.
+    fn served(response: Response) -> Self {
+        Self {
+            kind: AttemptKind::Final,
+            verdict: MemberVerdict::Served,
+            response,
+        }
+    }
+
+    /// Участник исчерпан без причины, относимой к участнику (нет доступных
+    /// ключей по конфигурации, исчерпан бюджет перехода, отмена клиентом).
+    fn exhausted(response: Response) -> Self {
+        Self {
+            kind: AttemptKind::Exhausted,
+            verdict: MemberVerdict::Neutral,
+            response,
+        }
+    }
+
+    /// Участник исчерпан по конкретной причине — она и ставит карантин.
+    fn exhausted_by(reason: MemberFailure, response: Response) -> Self {
+        Self {
+            kind: AttemptKind::Exhausted,
+            verdict: MemberVerdict::Failed(reason),
+            response,
+        }
+    }
+
+    /// Конфигурация провайдера сломана (нет URL релея, сломан маршрут):
+    /// участник ни при чём, и запроса к апстриму не было.
+    fn broken(response: Response) -> Self {
+        Self {
+            kind: AttemptKind::Broken,
+            verdict: MemberVerdict::Neutral,
+            response,
+        }
+    }
+
+    /// Участник не отдаёт эту модель или эту форму запроса.
+    fn member_unavailable_by(reason: MemberFailure, response: Response) -> Self {
+        Self {
+            kind: AttemptKind::MemberUnavailable,
+            verdict: MemberVerdict::Failed(reason),
+            response,
+        }
+    }
+
+    /// Ответ наружу — единственный способ достать `Response` из исхода.
+    fn into_response(self) -> Response {
+        self.response
+    }
 }
 
 /// Бюджет маршрутизации **одного запроса клиента**, общий для участников
@@ -368,6 +457,42 @@ async fn route_user_combo(
             ));
             continue;
         }
+        // Карантин участника проверяется ДО обращения к апстриму: смысл карантина
+        // в том, чтобы нездоровый участник не получал трафика вовсе, а не в том,
+        // чтобы «быстро отдавать его ошибку». Единственное исключение — последний
+        // участник, когда выше никто даже не попытался: связка обязана отдать
+        // клиенту ответ или честную ошибку, а не «нет пригодных участников».
+        // Это аналог `max_ejection_percent` в Envoy — выбросить всех нельзя.
+        let last_resort = idx + 1 == total && last.is_none();
+        match state
+            .member_health()
+            .cooling(&member.provider_id, &member.model_id)
+        {
+            Some(cooling) if !last_resort => {
+                state
+                    .member_health()
+                    .note_skip(&member.provider_id, &member.model_id);
+                state.events().warn(format!(
+                    "связка «{}»: участник {}/{} («{}») в карантине ещё {} с ({}) — к апстриму не обращаемся",
+                    combo.name,
+                    idx + 1,
+                    total,
+                    member.provider_id,
+                    cooling.remaining.as_secs().max(1),
+                    cooling.class.label()
+                ));
+                continue;
+            }
+            Some(cooling) => {
+                state.events().info(format!(
+                    "связка «{}»: выше все участники в карантине — идём в последнего («{}»), он ближе всех к возврату ({})",
+                    combo.name,
+                    member.provider_id,
+                    cooling.class.label()
+                ));
+            }
+            None => {}
+        }
         // Разрешённое подмножество ключей — ДО первой попытки: диагностика
         // «какие ключи были разрешены» не должна восстанавливаться по косвенным
         // признакам после отказа.
@@ -407,21 +532,66 @@ async fn route_user_combo(
             },
         )
         .await;
-        match outcome {
-            AttemptOutcome::Final(r) => return r,
-            AttemptOutcome::Exhausted(r)
-            | AttemptOutcome::Broken(r)
-            | AttemptOutcome::MemberUnavailable(r) => {
-                if idx + 1 < total {
-                    state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») не принял запрос — переход к следующему",
+        // Единственная точка маппинга «вердикт попытки → память участника»:
+        // успех снимает карантин и обнуляет серию, отказ с классом — ставит
+        // карантин. Именно здесь, а не в цикле попыток: карантин — свойство
+        // участника связки, а не отдельного ключа, и решение о пропуске
+        // принимается тоже в этой функции (см. выше).
+        match outcome.verdict {
+            MemberVerdict::Served => {
+                if state
+                    .member_health()
+                    .note_success(&member.provider_id, &member.model_id)
+                {
+                    state.events().info(format!(
+                        "связка «{}»: участник {}/{} («{}») ответил — карантин снят, серия отказов обнулена",
                         combo.name,
                         idx + 1,
                         total,
                         member.provider_id
                     ));
                 }
-                last = Some(r);
+            }
+            MemberVerdict::Failed(class) => {
+                let len = state.member_health().mark_failure(
+                    &member.provider_id,
+                    &member.model_id,
+                    class,
+                );
+                state.events().warn(format!(
+                    "связка «{}»: участник {}/{} («{}») — {}: карантин {} с",
+                    combo.name,
+                    idx + 1,
+                    total,
+                    member.provider_id,
+                    class.label(),
+                    len.as_secs().max(1)
+                ));
+            }
+            MemberVerdict::Neutral => {}
+        }
+        match outcome.kind {
+            AttemptKind::Final => return outcome.response,
+            AttemptKind::Exhausted | AttemptKind::Broken | AttemptKind::MemberUnavailable => {
+                // Причина отказа участника — из вердикта попытки, а не из
+                // HTTP-кода: классификация сделана внутри цикла, и здесь она
+                // только читается. Без причины в журнале «переход к следующему»
+                // не отличить от «провайдер не отдаёт модель».
+                let why = match outcome.verdict {
+                    MemberVerdict::Failed(reason) => format!(" ({})", reason.label()),
+                    MemberVerdict::Neutral | MemberVerdict::Served => String::new(),
+                };
+                if idx + 1 < total {
+                    state.events().warn(format!(
+                        "связка «{}»: участник {}/{} («{}») не принял запрос{} — переход к следующему",
+                        combo.name,
+                        idx + 1,
+                        total,
+                        member.provider_id,
+                        why
+                    ));
+                }
+                last = Some(outcome.response);
             }
         }
     }
@@ -517,7 +687,7 @@ async fn route_provider_inner(
         // маршрут) — запрос ни при чём: другой участник связки может быть
         // настроен верно. У одиночного провайдера Broken — просто ответ.
         Err(e) => {
-            return AttemptOutcome::Broken(openai_error(
+            return AttemptOutcome::broken(openai_error(
                 StatusCode::BAD_GATEWAY,
                 e,
                 "configuration_error",
@@ -539,7 +709,7 @@ async fn route_provider_inner(
             match credential_for(&state, &provider).await {
                 Ok(c) => Some(("oauth".to_string(), c)),
                 Err(e) => {
-                    return AttemptOutcome::Exhausted(openai_error(
+                    return AttemptOutcome::exhausted(openai_error(
                         StatusCode::SERVICE_UNAVAILABLE,
                         e,
                         "insufficient_quota",
@@ -578,7 +748,7 @@ async fn route_provider_inner(
                 provider_id, total, active
             ),
         };
-        return AttemptOutcome::Exhausted(openai_error(
+        return AttemptOutcome::exhausted(openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             reason,
             "insufficient_quota",
@@ -622,7 +792,7 @@ async fn route_provider_inner(
                     "запрос {}: бюджет failover {} с исчерпан до возобновления ретраев — отдаём ошибку",
                     requested_model, config.retry.max_total_secs
                 ));
-                return AttemptOutcome::Exhausted(openai_error(
+                return AttemptOutcome::exhausted(openai_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!(
                         "Запрос «{}» не уложился в бюджет failover {} с",
@@ -641,7 +811,7 @@ async fn route_provider_inner(
             ));
             if !sleep_with_notify(wait, wait_notify.as_ref(), attempts_used + 1, max_attempts).await
             {
-                return AttemptOutcome::Exhausted(cancelled_response(requested_model));
+                return AttemptOutcome::exhausted(cancelled_response(requested_model));
             }
         }
     }
@@ -697,7 +867,7 @@ async fn route_provider_inner(
                         provider_id,
                         wait.as_secs().max(1)
                     ));
-                    return AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
+                    return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
                         openai_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             format!(
@@ -745,7 +915,7 @@ async fn route_provider_inner(
                     )
                     .await
                     {
-                        return AttemptOutcome::Exhausted(cancelled_response(requested_model));
+                        return AttemptOutcome::exhausted(cancelled_response(requested_model));
                     }
                     current_wait_ms = wait.as_millis() as u64;
                     attempts_used += 1;
@@ -785,7 +955,7 @@ async fn route_provider_inner(
                     provider_id,
                     wait.as_secs().max(1)
                 ));
-                return AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
+                return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
                     openai_error(
                         StatusCode::SERVICE_UNAVAILABLE,
                         format!(
@@ -838,7 +1008,7 @@ async fn route_provider_inner(
                             "провайдер «{}»: все ключи исчерпаны/мертвы для модели «{}» — без повторов",
                             provider_id, upstream_model
                         ));
-                        return AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
+                        return AttemptOutcome::exhausted_by(MemberFailure::KeysExhausted, last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::PAYMENT_REQUIRED,
                                 format!(
@@ -858,7 +1028,7 @@ async fn route_provider_inner(
                             "провайдер «{}»: все ключи в кулдауне, но в связке есть следующий участник — не ждём",
                             provider_id
                         ));
-                        return AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
+                        return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 format!(
@@ -882,7 +1052,7 @@ async fn route_provider_inner(
                         state.rotation().next_seed(),
                     );
                     if wait.is_zero() {
-                        return AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
+                        return AttemptOutcome::exhausted(last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 format!("У провайдера «{}» нет доступных ключей", provider_id),
@@ -932,7 +1102,7 @@ async fn route_provider_inner(
                     )
                     .await
                     {
-                        return AttemptOutcome::Exhausted(cancelled_response(requested_model));
+                        return AttemptOutcome::exhausted(cancelled_response(requested_model));
                     }
                     // Ожидание проснувшегося ключа — такая же попытка бюджета:
                     // иначе при длинном кулдауне цикл ждал бы бесконечно и
@@ -967,7 +1137,7 @@ async fn route_provider_inner(
             // релея, сломан маршрут), а не на запросе клиента: конфигурация
             // провайдера не починится следующим ключом — выход из цикла.
             Err(e) => {
-                return AttemptOutcome::Broken(openai_error(
+                return AttemptOutcome::broken(openai_error(
                     StatusCode::BAD_GATEWAY,
                     e,
                     "configuration_error",
@@ -979,7 +1149,7 @@ async fn route_provider_inner(
             // Сборка запроса упала на конфигурации сервера (битый прокси-клиент),
             // а не на запросе клиента: ретраи другим ключом не починят её.
             Err(e) => {
-                return AttemptOutcome::Broken(openai_error(
+                return AttemptOutcome::broken(openai_error(
                     StatusCode::BAD_GATEWAY,
                     e,
                     "configuration_error",
@@ -1180,7 +1350,7 @@ async fn route_provider_inner(
                         )
                         .await
                         {
-                            return AttemptOutcome::Exhausted(cancelled_response(requested_model));
+                            return AttemptOutcome::exhausted(cancelled_response(requested_model));
                         }
                         last = Some(response);
                         continue;
@@ -1198,7 +1368,7 @@ async fn route_provider_inner(
                             String::new()
                         }
                     ));
-                    return AttemptOutcome::MemberUnavailable(response);
+                    return AttemptOutcome::member_unavailable_by(MemberFailure::ModelUnavailable, response);
                 }
                 // Ошибка запроса: другой ключ даст тот же ответ — сразу клиенту.
                 if kind == FailureKind::BadRequest {
@@ -1237,7 +1407,7 @@ async fn route_provider_inner(
                     // (разные имена моделей/параметры). Вердикт эксперта Q3:
                     // 400 внутри связки — MemberUnavailable, одиночный — Final.
                     if budget.has_alternatives {
-                        return AttemptOutcome::MemberUnavailable(upstream_error_response(
+                        return AttemptOutcome::member_unavailable_by(MemberFailure::BadRequest, upstream_error_response(
                             status,
                             &provider_id,
                             &key_id,
@@ -1245,7 +1415,7 @@ async fn route_provider_inner(
                             kind,
                         ));
                     }
-                    return AttemptOutcome::Final(upstream_error_response(
+                    return AttemptOutcome::settled(upstream_error_response(
                         status,
                         &provider_id,
                         &key_id,
@@ -1746,7 +1916,7 @@ async fn route_provider_inner(
                 state
                     .rotation()
                     .mark_success_for(&provider_id, &key_id, Some(&upstream_model));
-                return AttemptOutcome::Final(attach_permit(passthrough.response, permit));
+                return AttemptOutcome::served(attach_permit(passthrough.response, permit));
             }
         }
     }
@@ -1758,7 +1928,12 @@ async fn route_provider_inner(
         provider_id,
         attempted.join(", ")
     ));
-    AttemptOutcome::Exhausted(last.unwrap_or_else(|| {
+    // Конец цикла без явного исхода: попытки были, но участник так и не отдал
+    // ответ (лимит попыток, бюджет перехода, пауза провайдера). Это факт об
+    // участнике — связка запомнит его отказ. Если обращений к апстриму не было
+    // вовсе (например, сломана конфигурация ключей), вердикт нейтральный:
+    // участник тут ни при чём.
+    let response = last.unwrap_or_else(|| {
         openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
@@ -1767,7 +1942,12 @@ async fn route_provider_inner(
             ),
             "insufficient_quota",
         )
-    }))
+    });
+    if attempted.is_empty() {
+        AttemptOutcome::exhausted(response)
+    } else {
+        AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, response)
+    }
 }
 
 /// Что-то, что удалось отдать клиенту, плюс короткая выжимка для журнала.
@@ -2514,7 +2694,7 @@ async fn keepalive_retry_response(
         initial_wait.as_secs().max(1)
     );
     if tx.send(Bytes::from(first)).await.is_err() {
-        return AttemptOutcome::Exhausted(cancelled_response(requested_model));
+        return AttemptOutcome::exhausted(cancelled_response(requested_model));
     }
 
     let state_cloned = state.clone();
@@ -2543,12 +2723,7 @@ async fn keepalive_retry_response(
             budget,
         )
         .await;
-        let response = match outcome {
-            AttemptOutcome::Final(r)
-            | AttemptOutcome::Exhausted(r)
-            | AttemptOutcome::Broken(r)
-            | AttemptOutcome::MemberUnavailable(r) => r,
-        };
+        let response = outcome.into_response();
         let is_sse = response
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
@@ -2608,7 +2783,7 @@ async fn keepalive_retry_response(
                 "gateway_error",
             )
         });
-    AttemptOutcome::Final(response)
+    AttemptOutcome::settled(response)
 }
 
 /// Реальный опрос списка моделей провайдера через его адаптер, без хардкода.///

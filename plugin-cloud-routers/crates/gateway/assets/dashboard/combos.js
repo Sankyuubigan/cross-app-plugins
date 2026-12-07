@@ -25,9 +25,10 @@ export async function renderCombos() {
     fail('Не удалось загрузить связки', e);
     return;
   }
-  // Успешность участников берётся из RAM-метрик шлюза: если вкладку открыли
-  // первым делом, снимка ещё нет — читаем его один раз (ошибка не критична:
-  // карточки покажут «нет данных», а поллинг метрик догонит).
+  // Успешность участников берётся из истории метрик шлюза (7 суток, на диске;
+  // см. src/metrics.rs): если вкладку открыли первым делом, снимка ещё нет —
+  // читаем его один раз (ошибка не критична: карточки покажут «нет данных»,
+  // а поллинг метрик догонит).
   if (!state.metrics) {
     try { state.metrics = await api('/api/metrics'); } catch { /* без цифр */ }
   }
@@ -36,7 +37,8 @@ export async function renderCombos() {
   if (hint) {
     hint.textContent = combos.length
       ? `${combos.length} ${plural(combos.length, 'связка', 'связки', 'связок')}` +
-        ' · успешность участников: с запуска шлюза, окно 50 попыток (RAM)'
+        ' · успешность участников: последние 7 суток (история на диске,' +
+        ' переживает перезапуск) · метка ⛔ — участник в карантине'
       : 'связок нет';
   }
   if (!combos.length) {
@@ -69,8 +71,31 @@ function metricFor(providerId, modelId) {
   return bare ? (pm.models.find(x => x.model === bare) || null) : null;
 }
 
-/** Обновить цифры успешности в карточках связок без перерисовки списка.
- *  Вызывается поллингом метрик, пока вкладка «Комбо» видима, и после рендера. */
+/** Активный карантин участника из `/api/metrics`.`members` (или null).
+ *
+ *  Ключ карантина — ровно пара «провайдер + модель» участника, как в шлюзе
+ *  (`MemberHealth`), поэтому подстановок/префиксов тут не нужно. */
+function quarantineFor(providerId, modelId) {
+  const list = (state.metrics && state.metrics.members) || [];
+  return list.find(x => x.provider_id === providerId && x.model_id === modelId) || null;
+}
+
+/** «45 с» / «4 мин» / «1 ч 5 мин» — остаток карантина для метки. */
+function fmtLeft(sec) {
+  if (sec < 60) return `${sec} с`;
+  const m = Math.round(sec / 60);
+  if (m < 60) return `${m} мин`;
+  return `${Math.floor(m / 60)} ч ${m % 60} мин`;
+}
+
+/** Обновить цифры успешности и метки карантина в карточках связок без
+ *  перерисовки списка. Вызывается поллингом метрик, пока вкладка «Комбо»
+ *  видима, и после рендера.
+ *
+ *  Процент успешности показывается ВСЕГДА (требование владельца 07.12.26):
+ *  карантин — дополнительная метка ⛔ рядом, а не замена цифры. Причина —
+ *  история метрик тоже живёт на диске, поэтому процент за 7 суток не пропадает
+ *  ни при перезапуске, ни во время карантина. */
 export function applyComboStats() {
   $$('#combos-list [data-combo-stat]').forEach((el) => {
     el.classList.remove('gw-ok', 'gw-warn', 'gw-err', 'gw-muted');
@@ -78,21 +103,47 @@ export function applyComboStats() {
     if (!m || !m.attempts) {
       el.textContent = 'нет данных';
       el.classList.add('gw-muted');
-      el.title = 'С запуска шлюза запросов к этой модели не было ' +
-        '(метрики RAM, окно 50 попыток)';
+      el.title = 'За последние 7 суток запросов к этой модели не было ' +
+        '(история на диске, переживает перезапуск шлюза)';
+    } else {
+      const fails = m.fails || 0;
+      const okPct = Math.round(((m.attempts - fails) / m.attempts) * 100);
+      el.textContent = `${okPct}% успешных`;
+      el.classList.add(okPct >= 90 ? 'gw-ok' : okPct >= 60 ? 'gw-warn' : 'gw-err');
+      const parts = [
+        `попыток ${m.attempts}`,
+        `отказов провайдера ${fails}`,
+        'окно — последние 7 суток (история на диске, переживает перезапуск)',
+      ];
+      if (m.key_fails) parts.push(`отказов ключей ${m.key_fails}`);
+      // 404 модели в долю отказов НЕ входит (metrics.rs): без этого счётчика
+      // мёртвая модель выглядела бы как «100% успешных» по старым попыткам.
+      if (m.model_unavailable) parts.push(`модель недоступна ${m.model_unavailable}`);
+      if (m.cancelled) parts.push(`отменено ${m.cancelled}`);
+      el.title = parts.join(' · ');
+    }
+    // Метка карантина — соседний элемент в той же строке: она не трогает
+    // саму цифру и исчезает сама, когда шлюз перестаёт отдавать карантин.
+    const quar = el.parentElement &&
+      el.parentElement.querySelector('[data-combo-quar]');
+    if (!quar) return;
+    const q = quarantineFor(el.dataset.provider, el.dataset.model);
+    if (!q) {
+      quar.hidden = true;
+      quar.textContent = '';
+      quar.removeAttribute('title');
       return;
     }
-    const fails = m.fails || 0;
-    const okPct = Math.round(((m.attempts - fails) / m.attempts) * 100);
-    el.textContent = `${okPct}% успешных`;
-    el.classList.add(okPct >= 90 ? 'gw-ok' : okPct >= 60 ? 'gw-warn' : 'gw-err');
-    const parts = [
-      `попыток ${m.attempts}`,
-      `отказов ${fails}`,
-      'окно 50 попыток с запуска шлюза (RAM: перезапуск обнуляет)',
+    quar.hidden = false;
+    quar.textContent = `⛔ ${fmtLeft(q.remaining_sec)}`;
+    const qparts = [
+      `Участник в карантине: ${q.reason}`,
+      `отказов подряд ${q.streak}`,
+      `осталось ${fmtLeft(q.remaining_sec)}`,
     ];
-    if (m.key_fails) parts.push(`отказов ключей ${m.key_fails}`);
-    el.title = parts.join(' · ');
+    if (q.skips) qparts.push(`пропущено запросов ${q.skips}`);
+    qparts.push('к апстриму не обращаемся, пока есть участник ниже');
+    quar.title = qparts.join(' · ');
   });
 }
 
@@ -116,7 +167,11 @@ function comboCard(c) {
       `<span class="gw-mono">${esc(pName)} / ${esc(m.model_id)}</span>` +
       `<span class="gw-hint"> · ключи: ${esc(keysNote)}</span>` +
       `<span class="gw-combo-stat gw-muted" data-combo-stat` +
-      ` data-provider="${esc(m.provider_id)}" data-model="${esc(m.model_id)}">—</span></div>`;
+      ` data-provider="${esc(m.provider_id)}" data-model="${esc(m.model_id)}">—</span>` +
+      // Метка карантина — ДОПОЛНИТЕЛЬНО к проценту (требование владельца):
+      // видна только пока шлюз отдаёт участника в `/api/metrics`.`members`.
+      // Класс тона ставит applyComboStats, в шаблоне только базовый вид.
+      `<span class="gw-combo-quar" data-combo-quar hidden></span></div>`;
   }).join('');
   return (
     `<div class="gw-card">` +
