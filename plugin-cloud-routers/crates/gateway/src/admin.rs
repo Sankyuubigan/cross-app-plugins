@@ -2625,13 +2625,14 @@ async fn check_provider_keys(
     let Some(provider) = state.config().provider(&id).cloned() else {
         return Err(not_found(format!("Провайдер «{}» не найден", id)));
     };
-    // Список моделей осмыслен только для Gemini: OpenRouter и TokenHarbor
-    // проверяют ключ ключевым эндпоинтом. Молча игнорировать тело — прятать от
-    // пользователя его же ошибку, поэтому явный отказ.
+    // Список моделей осмыслен только для Gemini: OpenRouter, TokenHarbor и
+    // SandBase проверяют ключ ключевыми эндпоинтами. Молча игнорировать тело —
+    // прятать от пользователя его же ошибку, поэтому явный отказ.
     if requested.is_some() {
         let kind_name = match key_check::key_check_kind(&provider) {
             Some(key_check::KeyCheckKind::OpenRouterKeyInfo) => Some("OpenRouter"),
             Some(key_check::KeyCheckKind::TokenHarborAllowance) => Some("TokenHarbor"),
+            Some(key_check::KeyCheckKind::SandBaseFreeQuota) => Some("SandBase"),
             _ => None,
         };
         if let Some(name) = kind_name {

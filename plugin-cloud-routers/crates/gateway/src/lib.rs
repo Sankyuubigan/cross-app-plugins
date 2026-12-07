@@ -44,6 +44,7 @@ pub mod relay_cf;
 pub mod reqtag;
 pub mod respawn;
 pub mod runner;
+pub mod sandbase_check;
 pub mod server;
 pub mod streamguard;
 pub mod streamprobe;

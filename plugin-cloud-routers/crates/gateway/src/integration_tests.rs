@@ -3147,6 +3147,120 @@ async fn tokenharbor_key_check_401_is_invalid_without_allowance() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ──────────────── остаток free-запросов ключей SandBase ────────────────
+
+/// 200 с историей за сутки → DTO: used = `total`, лимит Bronze 200, остаток,
+/// сброс в ближайшую полночь UTC и серверный срез для тикающего отсчёта.
+#[tokio::test]
+async fn sandbase_key_check_reads_history_total_and_builds_quota() {
+    let body = r#"{"items":[],"total":37,"page":1,"page_size":1}"#;
+    let echo = Arc::new(AllowanceEcho::new(200, body));
+    let base = allowance_echo_serve(echo.clone()).await;
+
+    let (state, dir) = state_for(&base, vec![key("k1", "sb-secret-1", true)]);
+    // Каталог должен содержать free-модель: по ней строится фильтр истории.
+    state
+        .update_config(|c| {
+            if let Some(p) = c.provider_mut("mock") {
+                p.models.push(DiscoveredModel {
+                    id: "deepseek/x:free".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .expect("seed free model");
+
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let config = state.config();
+    let plan = crate::sandbase_check::build_sandbase_plan(&provider, &config).expect("план");
+    assert_eq!(plan.kind, crate::key_check::KeyCheckKind::SandBaseFreeQuota);
+    assert_eq!(plan.models, vec!["deepseek/x:free".to_string()]);
+
+    let summary = crate::key_check::run_plan(&state, &provider, plan)
+        .await
+        .expect("run plan");
+
+    // Доставка: GET на /v1/account/history (база теста без /v1 — дописан), Bearer.
+    let hits = echo.hits();
+    assert_eq!(hits.len(), 1, "один ключ — один запрос: {hits:?}");
+    assert_eq!(hits[0].0, "GET");
+    assert_eq!(hits[0].1, "/v1/account/history");
+    assert_eq!(hits[0].2, "Bearer sb-secret-1");
+
+    let r0 = &summary.results[0];
+    assert_eq!(r0.verdict, crate::key_check::CheckVerdict::Valid);
+    assert_eq!(r0.model, "deepseek/x:free");
+    assert!(r0.detail.is_empty(), "тело 200 в detail не тащим: {}", r0.detail);
+    let q = r0
+        .sandbase_quota
+        .as_ref()
+        .expect("остаток заполняется из total");
+    assert_eq!(q.used, 37);
+    assert_eq!(q.limit, crate::sandbase_check::DEFAULT_FREE_DAILY_LIMIT);
+    assert_eq!(q.remaining, 163);
+    assert!(q.limit_known);
+    assert!(!q.exhausted);
+    assert_eq!(q.models, vec!["deepseek/x:free".to_string()]);
+    assert!(
+        q.reset_at.ends_with("T00:00:00Z"),
+        "сброс — полночь UTC: {}",
+        q.reset_at
+    );
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&q.server_now).is_ok(),
+        "server_now — ISO8601: {}",
+        q.server_now
+    );
+    assert!(
+        !q.time_left_text.is_empty() && q.time_left_text != "сброс просрочен",
+        "отсчёт до сброса: {}",
+        q.time_left_text
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 401 (ключ отвергнут) → Invalid, остатка нет, причина — в detail.
+#[tokio::test]
+async fn sandbase_key_check_401_is_invalid_without_quota() {
+    let echo = Arc::new(AllowanceEcho::new(401, r#"{"error":"invalid API key"}"#));
+    let base = allowance_echo_serve(echo.clone()).await;
+
+    let (state, dir) = state_for(&base, vec![key("k1", "bad-key", true)]);
+    state
+        .update_config(|c| {
+            if let Some(p) = c.provider_mut("mock") {
+                p.models.push(DiscoveredModel {
+                    id: "deepseek/x:free".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .expect("seed free model");
+
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let config = state.config();
+    let plan = crate::sandbase_check::build_sandbase_plan(&provider, &config).expect("план");
+    let summary = crate::key_check::run_plan(&state, &provider, plan)
+        .await
+        .expect("run plan");
+
+    let r0 = &summary.results[0];
+    assert_eq!(r0.verdict, crate::key_check::CheckVerdict::Invalid);
+    assert!(
+        r0.sandbase_quota.is_none(),
+        "при ошибке остатка быть не может: {:?}",
+        r0.sandbase_quota
+    );
+    assert!(
+        r0.detail.contains("invalid API key"),
+        "причина отказа видна текстом: {}",
+        r0.detail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ──────────────────────────── дамп тел запрос/ответ ────────────────────────────
 
 /// Все записи дампа каталога как JSON-объекты (части после ротации — тоже).

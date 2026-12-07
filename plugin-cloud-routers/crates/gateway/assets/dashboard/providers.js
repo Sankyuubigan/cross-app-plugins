@@ -263,7 +263,9 @@ function providerCard(p, isFirst, isLast) {
   // показывает остаток бесплатной квоты, поэтому подпись тултипа иная.
   const checkTitle = p.key_check === 'tokenharbor'
     ? 'Остаток бесплатной квоты и время до сброса'
-    : 'Проверить ключи';
+    : p.key_check === 'sandbase'
+      ? 'Сколько free-запросов сделано за сегодня (UTC) и сколько осталось'
+      : 'Проверить ключи';
   const checkKeysBtn = p.key_check
     ? `<button class="gw-ghost gw-btn-keys-check" data-provider="${esc(p.id)}"` +
       ` data-kind="${esc(p.key_check)}" title="${esc(checkTitle)}"` +
@@ -357,6 +359,7 @@ function bindProviderButtons() {
     // ключевой, моделей выбирать не из чего; Gemini открывает выбор моделей.
     if (el.dataset.kind === 'openrouter') runOpenRouterCheck(el.dataset.provider);
     else if (el.dataset.kind === 'tokenharbor') runTokenHarborCheck(el.dataset.provider);
+    else if (el.dataset.kind === 'sandbase') runSandBaseCheck(el.dataset.provider);
     else openCheckKeysModal(el.dataset.provider);
   }));
   $$('.gw-btn-prov-del').forEach(el => el.addEventListener('click', () => deleteProvider(el)));
@@ -719,6 +722,111 @@ async function runTokenHarborCheck(id) {
     );
   } catch (e) {
     fail('Проверка квоты не удалась', e);
+    if (out) { out.innerHTML = ''; out.hidden = true; }
+  } finally { busy(btn, false); }
+}
+
+// ─────────────── остаток free-запросов ключей SandBase ───────────────
+//
+// Бэкенд (sandbase_check.rs) читает `GET /v1/account/history` за текущие
+// UTC-сутки: `total` = сколько free-запросов уже сделано. Лимит — 200/сутки
+// на ОРГАНИЗАЦИЮ, а каждый ключ SandBase — отдельная org, поэтому показания у
+// ключей разные (в отличие от TokenHarbor, где блок одинаков). Сброс 00:00 UTC.
+// Плашка ставится ПРЯМО В СТРОКУ КЛЮЧА, как у TokenHarbor; отсчёт тикает от
+// серверного среза (`reset_at − server_now`).
+
+/** Инлайн-плашка одного ключа SandBase: полоса used/limit + остаток + отсчёт. */
+function sandbaseInlineHtml(x) {
+  const q = x.sandbase_quota;
+  if (!q) {
+    const why = x.detail ? `: ${esc(x.detail)}` : '';
+    return `<span class="gw-th-inline gw-sb-inline">` + checkBadge(x.verdict) +
+      `<span class="gw-th-note">остаток не прочитан${why}</span></span>`;
+  }
+  const limit = Math.max(0, Number(q.limit) || 0);
+  const used = Math.max(0, Number(q.used) || 0);
+  const pct = limit > 0 ? Math.min(100, Math.round((used * 100) / limit)) : 0;
+  const resetMs = q.reset_at ? Date.parse(q.reset_at) : NaN;
+  const nowMs = q.server_now ? Date.parse(q.server_now) : NaN;
+  const left = (Number.isFinite(resetMs) && Number.isFinite(nowMs))
+    ? { deadline: Date.now() + Math.max(0, resetMs - nowMs) }
+    : null;
+  const countdown = left
+    ? `<span class="gw-th-countdown${q.exhausted ? ' gw-th-exhausted' : ''}"` +
+      ` data-deadline="${left.deadline}">до сброса ${esc(fmtTimeLeft(left.deadline - Date.now()))}</span>`
+    : `<span class="gw-th-countdown gw-th-idle">время сброса неизвестно</span>`;
+  // limit_known=false — использовано больше 200: тир выше Bronze, точный
+  // лимит API не отдаёт. Не выдумываем остаток, показываем факт использования.
+  const fact = q.limit_known
+    ? `осталось ${esc(String(q.remaining))} из ${esc(String(limit))}`
+    : `использовано ${esc(String(used))}, лимит выше ${esc(String(limit))}`;
+  const title = `Бесплатные запросы SandBase за сегодня (UTC): использовано ${used}`
+    + (q.limit_known ? ` из ${limit} (лимит Bronze), осталось ${q.remaining}` : `, лимит выше ${limit}`)
+    + (q.exhausted ? '. Квота исчерпана — free-модель откажет до 00:00 UTC' : '');
+  return `<span class="gw-th-inline gw-sb-inline" title="${esc(title)}">` +
+    `<span class="gw-th-bar"><span class="gw-th-fill${q.exhausted ? ' gw-th-fill--err' : ''}"` +
+    ` style="width:${pct}%"></span></span>` +
+    `<span class="gw-th-pct${q.exhausted ? ' gw-th-pct--err' : ''}">${fact}</span>` +
+    countdown +
+    `</span>`;
+}
+
+/**
+ * Проверить остаток free-запросов SandBase: `POST …/keys/check` без тела.
+ * Плашки — в строки ключей по `uid`; блок результатов — под шапку, «Обновить»
+ * и сирот-результаты (ключ удалили между запросом и отрисовкой).
+ */
+async function runSandBaseCheck(id) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const btn = document.querySelector(`.gw-btn-keys-check[data-provider="${CSS.escape(id)}"]`);
+  busy(btn, true);
+  if (out) {
+    out.hidden = false;
+    out.innerHTML = '<div class="gw-hint">читаем историю free-запросов за сегодня…</div>';
+  }
+  try {
+    const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
+    const byUid = new Map(r.results.map(x => [x.uid, x]));
+    let placed = 0;
+    if (card) {
+      card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
+        const stale = row.querySelector('.gw-sb-inline');
+        if (stale) stale.remove();
+        const x = byUid.get(row.dataset.uid);
+        if (!x) return;
+        const holder = document.createElement('span');
+        holder.innerHTML = sandbaseInlineHtml(x);
+        row.insertBefore(holder, row.querySelector('.gw-spacer') || null);
+        placed += 1;
+      });
+    }
+    startThTicker();
+    if (out) {
+      const orphans = r.results.filter(x => !placed || !card
+        || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
+      out.innerHTML =
+        `<div class="gw-row"><span class="gw-hint">Бесплатные запросы SandBase: лимит 200/сутки ` +
+        `на организацию (каждый ключ — отдельный аккаунт), сброс в 00:00 UTC.</span>` +
+        `<span class="gw-spacer"></span>` +
+        `<button class="gw-ghost gw-btn-sb-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
+        (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
+        orphans.map(checkRowHtml).join('');
+      const rb = out.querySelector('.gw-btn-sb-refresh');
+      if (rb) rb.addEventListener('click', () => void runSandBaseCheck(id));
+    }
+    const nValid = r.results.filter(x => x.verdict === 'valid').length;
+    const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
+    const nBad = r.results.filter(x => x.verdict === 'invalid').length;
+    const nUnknown = r.results.filter(x => x.verdict === 'unknown').length;
+    toast(
+      `Бесплатные запросы SandBase (${r.results.length} ${plural(r.results.length, 'ключ', 'ключа', 'ключей')}): ` +
+      `валидных ${nValid}, невалидных ${nBad}, в лимите ${nLimited}, неизвестно ${nUnknown}` +
+      `${r.via_relay ? ' (через релей)' : ''}`,
+      (nValid + nLimited) === r.results.length ? 'ok' : 'err',
+    );
+  } catch (e) {
+    fail('Проверка остатка не удалась', e);
     if (out) { out.innerHTML = ''; out.hidden = true; }
   } finally { busy(btn, false); }
 }

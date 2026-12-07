@@ -87,6 +87,12 @@ pub struct KeyCheckResult {
     /// полосу рядом со строкой ключа. Значение аккаунтное: у нескольких ключей
     /// одного аккаунта блоки совпадут — суммировать нельзя.
     pub allowance: Option<crate::tokenharbor_check::TokenHarborAllowanceDto>,
+    /// Остаток бесплатных запросов SandBase за сегодня (UTC) — только для
+    /// [`KeyCheckKind::SandBaseFreeQuota`], иначе `None`.
+    ///
+    /// Лежит в результате ключа, потому что показания **per-org**: каждый ключ
+    /// SandBase — отдельная организация со своим счётчиком 200/сутки.
+    pub sandbase_quota: Option<crate::sandbase_check::SandBaseFreeQuotaDto>,
 }
 
 /// Вердикт по ключу.
@@ -153,6 +159,9 @@ pub enum KeyCheckKind {
     /// TokenHarbor: `GET /api/cli/free-tier` с `Authorization: Bearer`
     /// (см. [`crate::tokenharbor_check`]) — остаток бесплатной квоты.
     TokenHarborAllowance,
+    /// SandBase: `GET /v1/account/history` за текущие UTC-сутки
+    /// (см. [`crate::sandbase_check`]) — использовано/осталось free-запросов.
+    SandBaseFreeQuota,
 }
 
 impl KeyCheckKind {
@@ -162,6 +171,7 @@ impl KeyCheckKind {
             KeyCheckKind::GeminiCountTokens => "gemini",
             KeyCheckKind::OpenRouterKeyInfo => "openrouter",
             KeyCheckKind::TokenHarborAllowance => "tokenharbor",
+            KeyCheckKind::SandBaseFreeQuota => "sandbase",
         }
     }
 }
@@ -175,6 +185,8 @@ pub fn key_check_kind(p: &ProviderConfig) -> Option<KeyCheckKind> {
         Some(KeyCheckKind::OpenRouterKeyInfo)
     } else if crate::tokenharbor_check::is_tokenharbor_provider(p) {
         Some(KeyCheckKind::TokenHarborAllowance)
+    } else if crate::sandbase_check::is_sandbase_provider(p) {
+        Some(KeyCheckKind::SandBaseFreeQuota)
     } else {
         None
     }
@@ -293,8 +305,11 @@ pub fn build_check_plan(
         Some(KeyCheckKind::TokenHarborAllowance) => {
             crate::tokenharbor_check::build_tokenharbor_plan(provider, config)
         }
+        Some(KeyCheckKind::SandBaseFreeQuota) => {
+            crate::sandbase_check::build_sandbase_plan(provider, config)
+        }
         None => Err(format!(
-            "«{}» — проверка ключей для этого апстрима не поддерживается (нужен Gemini, OpenRouter или TokenHarbor)",
+            "«{}» — проверка ключей для этого апстрима не поддерживается (нужен Gemini, OpenRouter, TokenHarbor или SandBase)",
             provider.name
         )),
     }
@@ -431,6 +446,7 @@ pub async fn run_plan(
         ),
         KeyCheckKind::OpenRouterKeyInfo => (reqwest::Method::GET, CheckAuth::Bearer, None),
         KeyCheckKind::TokenHarborAllowance => (reqwest::Method::GET, CheckAuth::Bearer, None),
+        KeyCheckKind::SandBaseFreeQuota => (reqwest::Method::GET, CheckAuth::Bearer, None),
     };
 
     let mut results = Vec::with_capacity(keys.len() * plan.models.len());
@@ -454,7 +470,9 @@ pub async fn run_plan(
             .await;
             let openrouter_info = match plan.kind {
                 KeyCheckKind::OpenRouterKeyInfo => crate::openrouter_check::parse_key_info(&body),
-                KeyCheckKind::GeminiCountTokens | KeyCheckKind::TokenHarborAllowance => None,
+                KeyCheckKind::GeminiCountTokens
+                | KeyCheckKind::TokenHarborAllowance
+                | KeyCheckKind::SandBaseFreeQuota => None,
             };
             // Остаток квоты TokenHarbor: сырой ответ + серверный срез времени
             // на момент разбора (по нему дашборд считает тикающий отсчёт).
@@ -465,6 +483,23 @@ pub async fn run_plan(
                     })
                 }
                 KeyCheckKind::GeminiCountTokens | KeyCheckKind::OpenRouterKeyInfo => None,
+                KeyCheckKind::SandBaseFreeQuota => None,
+            };
+            // Остаток free-запросов SandBase: `total` истории за UTC-сутки →
+            // DTO с лимитом и отсчётом до 00:00 UTC.
+            let sandbase_quota = match plan.kind {
+                KeyCheckKind::SandBaseFreeQuota => {
+                    crate::sandbase_check::parse_history_total(&body).map(|used| {
+                        crate::sandbase_check::quota_dto(
+                            used,
+                            plan.models.clone(),
+                            chrono::Utc::now(),
+                        )
+                    })
+                }
+                KeyCheckKind::GeminiCountTokens
+                | KeyCheckKind::OpenRouterKeyInfo
+                | KeyCheckKind::TokenHarborAllowance => None,
             };
             let verdict = match plan.kind {
                 KeyCheckKind::GeminiCountTokens => classify_key_check(status, &body),
@@ -473,6 +508,9 @@ pub async fn run_plan(
                 }
                 KeyCheckKind::TokenHarborAllowance => {
                     crate::tokenharbor_check::classify_tokenharbor(status, &body)
+                }
+                KeyCheckKind::SandBaseFreeQuota => {
+                    crate::sandbase_check::classify_sandbase(status, &body)
                 }
             };
             let masked = mask_secret(&item.key);
@@ -502,6 +540,17 @@ pub async fn run_plan(
                     ),
                     None => "/api/cli/free-tier".to_string(),
                 },
+                KeyCheckKind::SandBaseFreeQuota => match sandbase_quota.as_ref() {
+                    Some(q) if q.limit_known => format!(
+                        "free-запросы за сегодня: {}/{} (сброс через {})",
+                        q.used, q.limit, q.time_left_text
+                    ),
+                    Some(q) => format!(
+                        "free-запросы за сегодня: {} (лимит выше {}, сброс через {})",
+                        q.used, q.limit, q.time_left_text
+                    ),
+                    None => "/account/history".to_string(),
+                },
             };
             // Для валидного ключа структурированных проверок (OpenRouter,
             // TokenHarbor) тело 200 — распарсенный JSON: в detail его не тащим
@@ -509,7 +558,9 @@ pub async fn run_plan(
             // тело — там объяснение причины.
             let structured = matches!(
                 plan.kind,
-                KeyCheckKind::OpenRouterKeyInfo | KeyCheckKind::TokenHarborAllowance
+                KeyCheckKind::OpenRouterKeyInfo
+                    | KeyCheckKind::TokenHarborAllowance
+                    | KeyCheckKind::SandBaseFreeQuota
             );
             let detail = if structured && verdict == CheckVerdict::Valid {
                 String::new()
@@ -551,7 +602,36 @@ pub async fn run_plan(
                 detail,
                 openrouter: openrouter_info,
                 allowance: allowance_info,
+                sandbase_quota,
             });
+        }
+    }
+
+    // SandBase: при нескольких `:free`-моделях каталога план даёт по строке на
+    // модель, а дневной счётчик общий на организацию → суммируем `used` внутри
+    // uid ключа и оставляем одну строку на ключ (у ключей SandBase разные org,
+    // поэтому между ключами не суммируем).
+    if plan.kind == KeyCheckKind::SandBaseFreeQuota {
+        let mut sums: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for r in &results {
+            if let Some(q) = &r.sandbase_quota {
+                *sums.entry(r.uid.clone()).or_insert(0) += q.used;
+            }
+        }
+        let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut i = 0;
+        while i < results.len() {
+            let first = kept.insert(results[i].uid.clone());
+            if !first {
+                results.remove(i);
+                continue;
+            }
+            let uid = results[i].uid.clone();
+            if let Some(q) = results[i].sandbase_quota.as_mut() {
+                let total = sums.get(&uid).copied().unwrap_or(q.used);
+                q.set_used(total);
+            }
+            i += 1;
         }
     }
 
@@ -581,6 +661,7 @@ pub async fn run_plan(
                 remaining: q.remaining,
             }),
         KeyCheckKind::GeminiCountTokens | KeyCheckKind::TokenHarborAllowance => None,
+        KeyCheckKind::SandBaseFreeQuota => None,
     };
 
     Ok(KeyCheckSummary {
@@ -758,6 +839,17 @@ mod tests {
             key_check_kind(&provider("https://tokenharbor.ai/v1", &[]))
                 .map(KeyCheckKind::as_str),
             Some("tokenharbor"),
+            "строка DTO совпадает с веткой дашборда"
+        );
+        assert_eq!(
+            key_check_kind(&provider("https://api.sandbase.ai/v1", &[])),
+            Some(KeyCheckKind::SandBaseFreeQuota),
+            "SandBase — остаток free-запросов за UTC-сутки"
+        );
+        assert_eq!(
+            key_check_kind(&provider("https://api.sandbase.ai/v1", &[]))
+                .map(KeyCheckKind::as_str),
+            Some("sandbase"),
             "строка DTO совпадает с веткой дашборда"
         );
         assert_eq!(
