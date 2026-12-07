@@ -106,7 +106,10 @@ function checkResultsBlock(p) {
 //    красным: это факт, а не «мало данных»;
 //  - `is_usage_unknown` / Kiro — `—`: скорость НЕИЗВЕСТНА, а не нулевая;
 //  - отказы ключей (`key_fails`) — отдельная капсула: в `fail_rate` их нет
-//    по построению (мёртвый ключ — свойство ключа, не канала).
+//    по построению (мёртвый ключ — свойство ключа, не канала);
+//  - 404 «модель недоступна» (`model_unavailable`) в `fail_rate` ВХОДИТ
+//    (требование владельца 07.12.26: ошибка конфигурации — тоже стабильность
+//    модели), но в подписи называется отдельно, чтобы причина была видна.
 
 /** Скорость в токенах/мин: `850/min`, `1,2К/min`, `14К/min`. */
 function fmtSpeed(v) {
@@ -185,11 +188,18 @@ function renderMetricsCapsule(el, p, m) {
       '⚡ —'));
   }
 
-  if (m.fails > 0) {
+  // 404 модели — такой же отказ в статистике, поэтому капсула учитывает и его:
+  // иначе мёртвая модель с одним `model_unavailable` не получила бы метки.
+  const modelUnavailable = m.model_unavailable || 0;
+  const failures = (m.fails || 0) + modelUnavailable;
+  if (failures > 0) {
     const red = (m.fail_rate ?? 0) >= 0.5;
+    const what = modelUnavailable
+      ? `Отказы: ${failures} из ${m.attempts}, из них модель недоступна (404) ${modelUnavailable}`
+      : `Отказы провайдера: ${failures} из ${m.attempts}`;
     caps.push(cap(red ? 'gw-capsule--err' : 'gw-capsule--warn',
-      `${head}Отказы провайдера: ${m.fails} из ${m.attempts}. ${details}`,
-      `⚠ ${m.fails}/${m.attempts}`));
+      `${head}${what}. ${details}`,
+      `⚠ ${failures}/${m.attempts}`));
   }
   if (m.key_fails > 0) {
     caps.push(cap('gw-capsule--warn',

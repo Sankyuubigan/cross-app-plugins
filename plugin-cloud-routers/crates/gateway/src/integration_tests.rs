@@ -1505,8 +1505,9 @@ async fn metrics_endpoint_shows_member_quarantine_beside_success_rate() {
         "остаток карантина нужен для обратного отсчёта в дашборде"
     );
 
-    // Серия модели участника: 404 не входит ни в числитель, ни в знаменатель,
-    // но счётчик `model_unavailable` обязан быть — иначе процент «залипает».
+    // Серия модели участника: 404 — отказ для статистики (требование владельца
+    // 07.12.26: статистика отражает стабильность модели), поэтому он входит и
+    // в знаменатель, и в `fail_rate`; отдельный счётчик называет причину.
     let model = v["providers"]
         .as_object()
         .expect("providers")
@@ -1514,8 +1515,10 @@ async fn metrics_endpoint_shows_member_quarantine_beside_success_rate() {
         .flat_map(|p| p["models"].as_array().cloned().unwrap_or_default())
         .find(|m| m["model"] == "m1")
         .expect("серия модели m1 есть в метриках");
-    assert_eq!(model["attempts"], 0, "404 не попытка для дроби");
+    assert_eq!(model["attempts"], 1, "404 — попытка для дроби");
+    assert_eq!(model["fails"], 0, "канал связи не падал");
     assert_eq!(model["model_unavailable"], 1);
+    assert_eq!(model["fail_rate"].as_f64(), Some(1.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

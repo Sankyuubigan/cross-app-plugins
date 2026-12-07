@@ -106,19 +106,22 @@ export function applyComboStats() {
       el.title = 'За последние 7 суток запросов к этой модели не было ' +
         '(история на диске, переживает перезапуск шлюза)';
     } else {
-      const fails = m.fails || 0;
-      const okPct = Math.round(((m.attempts - fails) / m.attempts) * 100);
+      // Процент — только из `fail_rate` (SSOT, metrics.rs): дашборд не считает
+      // свою формулу, иначе цифра и подсказка разъедутся. В `fail_rate` входят
+      // 5xx и 404 «модели нет» (ошибки конфигурации — тоже стабильность).
+      const okPct = Math.round((1 - (m.fail_rate ?? 0)) * 100);
+      const fails = (m.fails || 0) + (m.model_unavailable || 0);
       el.textContent = `${okPct}% успешных`;
       el.classList.add(okPct >= 90 ? 'gw-ok' : okPct >= 60 ? 'gw-warn' : 'gw-err');
       const parts = [
         `попыток ${m.attempts}`,
-        `отказов провайдера ${fails}`,
+        `отказов ${fails}`,
         'окно — последние 7 суток (история на диске, переживает перезапуск)',
       ];
       if (m.key_fails) parts.push(`отказов ключей ${m.key_fails}`);
-      // 404 модели в долю отказов НЕ входит (metrics.rs): без этого счётчика
-      // мёртвая модель выглядела бы как «100% успешных» по старым попыткам.
-      if (m.model_unavailable) parts.push(`модель недоступна ${m.model_unavailable}`);
+      if (m.model_unavailable) {
+        parts.push(`из них модель недоступна (404) ${m.model_unavailable}`);
+      }
       if (m.cancelled) parts.push(`отменено ${m.cancelled}`);
       el.title = parts.join(' · ');
     }

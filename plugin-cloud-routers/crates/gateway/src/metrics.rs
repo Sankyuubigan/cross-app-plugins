@@ -99,10 +99,20 @@ pub enum AttemptOutcomeKind {
 
 impl AttemptOutcomeKind {
     /// Участвует ли попытка в знаменателе скорости и в доле отказов.
+    ///
+    /// `ModelUnavailable` входит: статистика должна отражать стабильность
+    /// МОДЕЛИ у провайдера (требование владельца 07.12.26), а 404 «модели
+    /// нет» — такая же недоступность, как 5xx. Скорость при этом не страдает:
+    /// у 404 нет `completion_tokens`, поэтому его время в `speed_eff` не идёт.
     fn in_denominator(self) -> bool {
-        matches!(self, Self::Success | Self::Fail)
+        matches!(
+            self,
+            Self::Success | Self::Fail | Self::ModelUnavailable
+        )
     }
 
+    /// Отказ канала связи (5xx/обрыв/пустой 200). Доля отказов считается как
+    /// `(fail + model_unavailable) / attempts`, поэтому 404 здесь не дублируется.
     pub(crate) fn is_fail(self) -> bool {
         matches!(self, Self::Fail)
     }
@@ -166,8 +176,10 @@ pub struct SeriesSnapshot {
     pub key_fails: usize,
     pub cancelled: usize,
     pub no_usage: usize,
-    /// Отказы «модель недоступна у этого провайдера». Не входят ни в скорость,
-    /// ни в `fail_rate`: канал может быть здоров, а модель снята с тарифа.
+    /// Отказы «модель недоступна у этого провайдера» (404). Входят в
+    /// `fail_rate` вместе с `fails` (требование владельца 07.12.26: ошибки
+    /// конфигурации — часть статистики стабильности модели), но считаются
+    /// отдельно, чтобы подсказка называла причину.
     pub model_unavailable: usize,
     /// Эффективная скорость: `60 * Σ completion_tokens / Σ(wall+wait)`.
     /// `None` — нет ни одной попытки, годной для расчёта.
@@ -184,15 +196,18 @@ pub struct SeriesSnapshot {
 }
 
 impl SeriesSnapshot {
-    /// Доля отказов провайдера: только `Fail` (не `KeyFail`, не `BadRequest`).
+    /// Доля отказов: `(fail + model_unavailable) / attempts`.
     ///
-    /// `attempts` — знаменатель по построению (успехи и отказы, прошедшие
-    /// фильтр `in_denominator`), поэтому отказы второй раз не прибавляются.
+    /// 404 «модель недоступна» — отказ для статистики: иначе снятая с тарифа
+    /// модель держит «100% успешных» по старым 2xx (живой случай 07.12.26).
+    /// `KeyFail`, `BadRequest`, `Cancelled` остаются вне дроби — это не
+    /// стабильность модели. `attempts` — знаменатель по построению (успехи и
+    /// отказы, прошедшие `in_denominator`), отказы второй раз не прибавляются.
     pub fn fail_rate(&self) -> Option<f64> {
         if self.attempts == 0 {
             return None;
         }
-        Some(self.fails as f64 / self.attempts as f64)
+        Some((self.fails + self.model_unavailable) as f64 / self.attempts as f64)
     }
 
     /// «Мёртв» ли провайдер прямо сейчас: токенов ноль, но отказы есть.
@@ -713,6 +728,41 @@ mod tests {
     }
 
     #[test]
+    fn model_unavailable_counts_as_failure_in_success_rate() {
+        let m = Metrics::new();
+        for _ in 0..2 {
+            m.record("p", "m", ok(10, 500, 50, 600, 0));
+        }
+        for _ in 0..2 {
+            m.record(
+                "p",
+                "m",
+                AttemptRecord::failure(AttemptOutcomeKind::ModelUnavailable, 100, 0),
+            );
+        }
+        let s = m.series("p", "m");
+        // 404 модели — ошибка конфигурации, но в статистике это отказ модели:
+        // 2 успеха + 2 недоступности = 50%, а не 100% (живой случай 07.12.26).
+        assert_eq!(s.attempts, 4);
+        assert_eq!(s.fails, 0); // канал связи не падал
+        assert_eq!(s.model_unavailable, 2);
+        assert_eq!(s.fail_rate(), Some(0.5));
+    }
+
+    #[test]
+    fn model_unavailable_only_is_zero_percent_not_no_data() {
+        let m = Metrics::new();
+        m.record(
+            "p",
+            "m",
+            AttemptRecord::failure(AttemptOutcomeKind::ModelUnavailable, 100, 0),
+        );
+        let s = m.series("p", "m");
+        assert_eq!(s.attempts, 1);
+        assert_eq!(s.fail_rate(), Some(1.0));
+    }
+
+    #[test]
     fn dead_provider_is_not_usage_unknown() {
         let m = Metrics::new();
         for _ in 0..3 {
@@ -867,7 +917,11 @@ mod tests {
         let dir = tmp_dir("broken");
         std::fs::write(series_path(&dir), "{это не json").unwrap();
         let m = Metrics::load(&dir);
-        assert_eq!(m.series_count(), 0, "битый файл — пустая история, не паника");
+        assert_eq!(
+            m.series_count(),
+            0,
+            "битый файл — пустая история, не паника"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
