@@ -171,21 +171,19 @@ pub fn lord_placements(planets: &[Value]) -> Result<Vec<LordPlacement>, String> 
             _ => {
                 return Err(format!(
                     "планета \"{name}\": дом house_d1 вне 1..12 ({})",
-                    p.get("house_d1").map(|v| v.to_string()).unwrap_or_else(|| "undefined".into())
+                    p.get("house_d1")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "undefined".into())
                 ))
             }
         };
         lords_count += 1;
         for h in ruled {
             let Some(h) = as_integer(Some(h)) else {
-                return Err(format!(
-                    "планета \"{name}\": дом владения вне 1..12 ({h})"
-                ));
+                return Err(format!("планета \"{name}\": дом владения вне 1..12 ({h})"));
             };
             if !(1..=12).contains(&h) {
-                return Err(format!(
-                    "планета \"{name}\": дом владения вне 1..12 ({h})"
-                ));
+                return Err(format!("планета \"{name}\": дом владения вне 1..12 ({h})"));
             }
             let h = h as usize;
             if seen.contains(&h) {
@@ -225,11 +223,7 @@ fn parse_dignity(name: &str, raw: Option<&Value>) -> Result<Option<Dignity>, Str
                 "own_sign" => Dignity::OwnSign,
                 "debilitated" => Dignity::Debilitated,
                 "neutral" => Dignity::Neutral,
-                _ => {
-                    return Err(format!(
-                        "планета \"{name}\": некорректное dignity ({s})"
-                    ))
-                }
+                _ => return Err(format!("планета \"{name}\": некорректное dignity ({s})")),
             };
             Ok(Some(d))
         }
@@ -253,7 +247,9 @@ pub fn to_detect_planets(planets: &[Value]) -> Result<Vec<DetectPlanet>, String>
         let Some(house) = as_integer(p.get("house_d1")) else {
             return Err(format!(
                 "планета \"{name}\": дом house_d1 вне 1..12 ({})",
-                p.get("house_d1").map(|v| v.to_string()).unwrap_or_else(|| "undefined".into())
+                p.get("house_d1")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "undefined".into())
             ));
         };
         if !(1..=12).contains(&house) {
@@ -268,9 +264,7 @@ pub fn to_detect_planets(planets: &[Value]) -> Result<Vec<DetectPlanet>, String>
                 let mut hs = Vec::with_capacity(arr.len());
                 for h in arr {
                     let Some(h) = as_integer(Some(h)) else {
-                        return Err(format!(
-                            "планета \"{name}\": дом владения вне 1..12 ({h})"
-                        ));
+                        return Err(format!("планета \"{name}\": дом владения вне 1..12 ({h})"));
                     };
                     hs.push(h as usize);
                 }
@@ -378,7 +372,10 @@ fn split_ascii_digits(s: &str) -> Option<(u32, &str)> {
 }
 
 /// Секции «управитель N-го дома в M-м доме» файла bhava_lords.
-fn parse_sections(md: &str, source_name: &str) -> Result<BTreeMap<String, SelectedSection>, String> {
+fn parse_sections(
+    md: &str,
+    source_name: &str,
+) -> Result<BTreeMap<String, SelectedSection>, String> {
     let mut map: BTreeMap<String, SelectedSection> = BTreeMap::new();
     let mut current: Option<(String, String, Vec<&str>)> = None;
     let mut flush = |current: &mut Option<(String, String, Vec<&str>)>,
@@ -474,7 +471,11 @@ pub fn select_bhava_sections(
     let mut selected: Vec<SelectedSection> = Vec::new();
     for p in placements {
         let key = format!("{}-{}", p.ruled, p.placed);
-        let section = if p.ruled <= 6 { low.get(&key) } else { high.get(&key) };
+        let section = if p.ruled <= 6 {
+            low.get(&key)
+        } else {
+            high.get(&key)
+        };
         match section {
             Some(s) => selected.push(s.clone()),
             None => missing.push(format!(
@@ -729,11 +730,7 @@ mod tests {
 
     fn bhava_md(rows: &[(usize, usize)]) -> String {
         rows.iter()
-            .map(|(r, p)| {
-                format!(
-                    "## Управитель {r}-го дома в {p}-м доме\n\nтекст {r}-{p}\n"
-                )
-            })
+            .map(|(r, p)| format!("## Управитель {r}-го дома в {p}-м доме\n\nтекст {r}-{p}\n"))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -741,7 +738,9 @@ mod tests {
     #[test]
     fn lagna_and_topic_files_resolve() {
         assert_eq!(lagna_file_for("Стрелец").unwrap(), "sagittarius.md");
-        assert!(lagna_file_for("Змееносец").unwrap_err().contains("неизвестный знак"));
+        assert!(lagna_file_for("Змееносец")
+            .unwrap_err()
+            .contains("неизвестный знак"));
         assert_eq!(topic_file_for(Some(&json!("health"))), "health.md");
         assert_eq!(topic_file_for(Some(&json!("нет такой"))), "general.md");
         assert_eq!(topic_file_for(None), "general.md");
@@ -765,7 +764,10 @@ mod tests {
         let arr = normalize_field(&json!("[1,2]"), "args").unwrap();
         assert_eq!(arr.as_array().unwrap().len(), 2);
         let err = normalize_field(&json!("не json"), "planets").unwrap_err();
-        assert!(err.contains("поле planets: строка не является JSON"), "{err}");
+        assert!(
+            err.contains("поле planets: строка не является JSON"),
+            "{err}"
+        );
         let err = normalize_field(&json!(5), "lagna").unwrap_err();
         assert!(err.contains("обязано быть объектом/массивом"), "{err}");
     }
@@ -778,8 +780,22 @@ mod tests {
         houses.sort_unstable();
         assert_eq!(houses, (1..=12).collect::<Vec<_>>());
         // Порядок — как идут грахи в карте: Солнце (5-й), Луна (4-й), Марс (1,8)…
-        assert_eq!(placements[0], LordPlacement { lord: "Солнце".into(), ruled: 5, placed: 1 });
-        assert_eq!(placements[1], LordPlacement { lord: "Луна".into(), ruled: 4, placed: 4 });
+        assert_eq!(
+            placements[0],
+            LordPlacement {
+                lord: "Солнце".into(),
+                ruled: 5,
+                placed: 1
+            }
+        );
+        assert_eq!(
+            placements[1],
+            LordPlacement {
+                lord: "Луна".into(),
+                ruled: 4,
+                placed: 4
+            }
+        );
     }
 
     #[test]
@@ -835,7 +851,10 @@ mod tests {
         let numbers: Vec<u64> = sections.iter().map(|s| first_number(&s.heading)).collect();
         let mut sorted = numbers.clone();
         sorted.sort_unstable();
-        assert_eq!(numbers, sorted, "секции обязаны идти по номеру дома: {numbers:?}");
+        assert_eq!(
+            numbers, sorted,
+            "секции обязаны идти по номеру дома: {numbers:?}"
+        );
         assert_eq!(numbers[0], 1);
         assert_eq!(numbers[11], 12);
     }
@@ -874,7 +893,10 @@ mod tests {
         let md = "## GajakesariYoga\n\nтекст\n";
         let ids = vec!["GajakesariYoga".to_string(), "HamsaYoga".to_string()];
         let err = select_id_sections(md, "yogas.md", &ids).unwrap_err();
-        assert!(err.contains("нет секций для детектированных записей: HamsaYoga"), "{err}");
+        assert!(
+            err.contains("нет секций для детектированных записей: HamsaYoga"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -958,8 +980,14 @@ mod tests {
             detected_dasha_rule_ids: &[],
         };
         let text = assemble_text(&input).unwrap();
-        assert!(text.contains("Детектируемых йог этого набора в карте не обнаружено."), "{text}");
-        assert!(text.contains("Транзитные секции гочары не выбраны"), "{text}");
+        assert!(
+            text.contains("Детектируемых йог этого набора в карте не обнаружено."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Транзитные секции гочары не выбраны"),
+            "{text}"
+        );
         assert!(text.contains("Правил периодов даш не выбрано."), "{text}");
     }
 }

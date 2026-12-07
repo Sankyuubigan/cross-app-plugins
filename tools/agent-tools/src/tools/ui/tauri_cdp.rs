@@ -88,8 +88,8 @@ fn ws_url(args: &Args) -> Result<String, UiError> {
 
 /// Один CDP-вызов по новому WebSocket-соединению (просто и достаточно).
 fn cdp_call(url: &str, method: &str, params: Value) -> Result<Value, UiError> {
-    let (mut ws, _) = connect(url)
-        .map_err(|e| UiError::backend(format!("CDP WebSocket {url}: {e}")))?;
+    let (mut ws, _) =
+        connect(url).map_err(|e| UiError::backend(format!("CDP WebSocket {url}: {e}")))?;
     let id = 1u64;
     let request = json!({ "id": id, "method": method, "params": params });
     ws.send(Message::text(request.to_string()))
@@ -497,7 +497,9 @@ mod tests {
             let args = Args {
                 driver: "tauri".into(),
                 action: "key".into(),
-                flags: [("key".to_string(), name.to_string())].into_iter().collect(),
+                flags: [("key".to_string(), name.to_string())]
+                    .into_iter()
+                    .collect(),
             };
             // ws_url недоступен без приложения — проверяем только разбор ключа.
             let known = matches!(

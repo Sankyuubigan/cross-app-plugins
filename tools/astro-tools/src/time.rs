@@ -33,8 +33,7 @@ pub fn julday(year: f64, month: f64, day: f64, hour: f64) -> f64 {
     if u1 < 4.0 {
         u1 += 12.0;
     }
-    let mut jd =
-        (u0 * 365.25).floor() + (30.6 * u1 + 0.000001).floor() + day + hour / 24.0 - 63.5;
+    let mut jd = (u0 * 365.25).floor() + (30.6 * u1 + 0.000001).floor() + day + hour / 24.0 - 63.5;
     // SE_GREG_CAL: поправка григорианского календаря.
     let mut u2 = (u.abs() / 100.0).floor() - (u.abs() / 400.0).floor();
     if u < 0.0 {

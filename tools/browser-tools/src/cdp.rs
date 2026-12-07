@@ -29,9 +29,17 @@ pub struct ChromeProcess {
 impl ChromeProcess {
     /// Запустить headless Chrome с `--remote-debugging-port=0` и дождаться
     /// файла `DevToolsActivePort` (первая строка — порт, вторая — ws-путь).
-    pub fn launch(chrome_exe: &Path, user_data_dir: &Path, extra_args: &[&str]) -> Result<Self, String> {
-        std::fs::create_dir_all(user_data_dir)
-            .map_err(|e| format!("Не удалось создать профиль {}: {e}", user_data_dir.display()))?;
+    pub fn launch(
+        chrome_exe: &Path,
+        user_data_dir: &Path,
+        extra_args: &[&str],
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(user_data_dir).map_err(|e| {
+            format!(
+                "Не удалось создать профиль {}: {e}",
+                user_data_dir.display()
+            )
+        })?;
         let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
 
         let mut cmd = Command::new(chrome_exe);
@@ -56,9 +64,12 @@ impl ChromeProcess {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить Chrome ({}): {e}", chrome_exe.display()))?;
+        let child = cmd.spawn().map_err(|e| {
+            format!(
+                "Не удалось запустить Chrome ({}): {e}",
+                chrome_exe.display()
+            )
+        })?;
 
         let port_file = user_data_dir.join("DevToolsActivePort");
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -113,10 +124,7 @@ impl Cdp {
         if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
         }
-        Ok(Cdp {
-            socket,
-            next_id: 0,
-        })
+        Ok(Cdp { socket, next_id: 0 })
     }
 
     /// Отправить команду и дождаться ответа с тем же `id`.

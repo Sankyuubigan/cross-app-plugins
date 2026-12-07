@@ -57,7 +57,10 @@ fn insert_path(root: &mut Node, rel: &str) {
         if i + 1 == segments.len() {
             node.files.push((*seg).to_string());
         } else {
-            node = node.dirs.entry((*seg).to_string()).or_insert_with(Node::new);
+            node = node
+                .dirs
+                .entry((*seg).to_string())
+                .or_insert_with(Node::new);
         }
     }
 }

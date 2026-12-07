@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use web_tools::http::{request, RequestOpts};
 
-use crate::cdp::{self, ChromeProcess, Cdp};
+use crate::cdp::{self, Cdp, ChromeProcess};
 use crate::markdown::html_to_markdown;
 use crate::{assert_public_url, is_challenge_page, truncate, BrowserConfig, BrowserError};
 
@@ -34,11 +34,10 @@ fn clamp(value: i64, min: i64, max: i64) -> i64 {
 // ─────────────────────────── быстрый путь (без браузера) ───────────────────────────
 
 fn html_kind(content_type: &str, text: &str) -> bool {
-    content_type.to_lowercase().contains("html")
-        || {
-            let head: String = text.chars().take(200).collect::<String>().to_lowercase();
-            head.trim_start().starts_with("<!doctype") || head.contains("<html")
-        }
+    content_type.to_lowercase().contains("html") || {
+        let head: String = text.chars().take(200).collect::<String>().to_lowercase();
+        head.trim_start().starts_with("<!doctype") || head.contains("<html")
+    }
 }
 
 fn try_fast_fetch(url: &str, timeout_ms: u64, max_chars: usize) -> Result<String, String> {
@@ -91,11 +90,7 @@ fn launch_for(cfg: &BrowserConfig, session: &str) -> Result<ChromeProcess, Brows
     ChromeProcess::launch(&cfg.chrome_exe, &profile, &[]).map_err(BrowserError::Runtime)
 }
 
-fn render_html(
-    cfg: &BrowserConfig,
-    url: &str,
-    timeout: Duration,
-) -> Result<String, BrowserError> {
+fn render_html(cfg: &BrowserConfig, url: &str, timeout: Duration) -> Result<String, BrowserError> {
     let chrome = launch_for(cfg, "default")?;
     let mut cdp = Cdp::connect(chrome.port, &chrome.ws_path).map_err(BrowserError::Runtime)?;
     let (target, session) = cdp::new_page(&mut cdp).map_err(BrowserError::Runtime)?;
@@ -170,10 +165,7 @@ fn render_to_pdf(
 
     let (html, pdf) = outcome.map_err(BrowserError::Runtime)?;
     std::fs::create_dir_all(&cfg.pdf_dir).map_err(|e| {
-        BrowserError::Runtime(format!(
-            "Не удалось создать {}: {e}",
-            cfg.pdf_dir.display()
-        ))
+        BrowserError::Runtime(format!("Не удалось создать {}: {e}", cfg.pdf_dir.display()))
     })?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -220,9 +212,7 @@ pub fn browser_fetch(args: &Value, cfg: &BrowserConfig) -> Result<String, Browse
         _ => match try_fast_fetch(&url, timeout_ms, max_chars) {
             Ok(text) => Ok(text),
             Err(reason) => render_to_markdown(cfg, &url, timeout, max_chars).map_err(|e| {
-                BrowserError::Runtime(format!(
-                    "Fast-fetch: {reason}; рендер тоже не удался: {e}"
-                ))
+                BrowserError::Runtime(format!("Fast-fetch: {reason}; рендер тоже не удался: {e}"))
             }),
         },
     }
@@ -256,8 +246,7 @@ fn engine_url(engine: &str, query: &str) -> Option<(String, String)> {
 /// JS, который выполняется ВНУТРИ страницы: разбор выдачи по селектору.
 /// Порт `page.evaluate` из TS; селектор подставляется JSON-литералом.
 fn search_extract_js(selector: &str) -> String {
-    let selector_literal =
-        serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let selector_literal = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r##"
 (() => {{
@@ -350,7 +339,9 @@ pub fn browser_search(args: &Value, cfg: &BrowserConfig) -> Result<String, Brows
     };
     let query = arg_str(args, "query").trim().to_string();
     if query.is_empty() {
-        return Err(BrowserError::Input("BrowserSearch: укажи 'query'.".to_string()));
+        return Err(BrowserError::Input(
+            "BrowserSearch: укажи 'query'.".to_string(),
+        ));
     }
     let max_results = clamp(arg_num(args, "maxResults").unwrap_or(8), 1, 20) as usize;
     let timeout_ms = clamp(arg_num(args, "timeout").unwrap_or(30_000), 5_000, 120_000) as u64;
@@ -366,7 +357,12 @@ pub fn browser_search(args: &Value, cfg: &BrowserConfig) -> Result<String, Brows
     let (target, session) = cdp::new_page(&mut cdp).map_err(BrowserError::Runtime)?;
 
     let outcome = (|| -> Result<(String, Vec<(String, String, String)>), String> {
-        cdp::navigate_and_wait(&mut cdp, &session, &search_url, Duration::from_millis(timeout_ms))?;
+        cdp::navigate_and_wait(
+            &mut cdp,
+            &session,
+            &search_url,
+            Duration::from_millis(timeout_ms),
+        )?;
         // waitForSelector: опрос до 8 с (как в TS).
         let probe = format!(
             "document.querySelector({}) !== null",
@@ -409,7 +405,10 @@ pub fn browser_search(args: &Value, cfg: &BrowserConfig) -> Result<String, Brows
         if title.chars().count() > 200 {
             continue;
         }
-        if title.contains("Включать") || title.contains("Block this site") || title.contains("Отправить отзыв") {
+        if title.contains("Включать")
+            || title.contains("Block this site")
+            || title.contains("Отправить отзыв")
+        {
             continue;
         }
         if !(raw_url.starts_with("http") || raw_url.starts_with('/')) {
@@ -470,10 +469,15 @@ pub fn browser_session(args: &Value, cfg: &BrowserConfig) -> Result<String, Brow
         };
         let dir = cfg.profiles_dir.join(&session);
         if !dir.exists() {
-            return Err(BrowserError::Input(format!("Профиль '{session}' не найден")));
+            return Err(BrowserError::Input(format!(
+                "Профиль '{session}' не найден"
+            )));
         }
         std::fs::remove_dir_all(&dir).map_err(|e| {
-            BrowserError::Runtime(format!("Не удалось удалить профиль '{}': {e}", dir.display()))
+            BrowserError::Runtime(format!(
+                "Не удалось удалить профиль '{}': {e}",
+                dir.display()
+            ))
         })?;
         return Ok(format!("Профиль '{session}' удалён."));
     }
@@ -612,8 +616,8 @@ pub fn browser_download(args: &Value, cfg: &BrowserConfig) -> Result<String, Bro
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use super::*;
+    use std::path::Path;
 
     fn cfg() -> BrowserConfig {
         BrowserConfig {
@@ -664,7 +668,10 @@ mod tests {
 
     #[test]
     fn clean_search_url_unwraps_google_redirect() {
-        let cleaned = clean_search_url("/url?q=https%3A%2F%2Fexample.test%2Fa", "https://www.google.com/search?q=x");
+        let cleaned = clean_search_url(
+            "/url?q=https%3A%2F%2Fexample.test%2Fa",
+            "https://www.google.com/search?q=x",
+        );
         assert_eq!(cleaned, "https://example.test/a");
         let cleaned = clean_search_url("/relative/path", "https://site.test/base");
         assert_eq!(cleaned, "https://site.test/relative/path");
@@ -677,7 +684,11 @@ mod tests {
             BrowserError::Input(_)
         ));
         assert!(matches!(
-            browser_download(&json!({"url": "https://a.test/f", "outputPath": ""}), &cfg()).unwrap_err(),
+            browser_download(
+                &json!({"url": "https://a.test/f", "outputPath": ""}),
+                &cfg()
+            )
+            .unwrap_err(),
             BrowserError::Input(_)
         ));
     }
@@ -690,7 +701,8 @@ mod tests {
 
     #[test]
     fn session_clear_missing_profile_is_input_error() {
-        let err = browser_session(&json!({"action": "clear", "session": "nope"}), &cfg()).unwrap_err();
+        let err =
+            browser_session(&json!({"action": "clear", "session": "nope"}), &cfg()).unwrap_err();
         assert!(matches!(err, BrowserError::Input(_)));
     }
 
@@ -706,9 +718,15 @@ mod tests {
     fn fetch_unknown_mode_falls_back_to_auto() {
         // Неизвестный режим не должен падать «неизвестный режим» — TS тоже
         // трактовал всё, кроме fast/render/pdf, как auto.
-        let err = browser_fetch(&json!({"url": "http://127.0.0.1/x", "mode": "weird"}), &cfg())
-            .unwrap_err();
-        assert!(matches!(err, BrowserError::Input(_)), "SSRF отсекается до режима");
+        let err = browser_fetch(
+            &json!({"url": "http://127.0.0.1/x", "mode": "weird"}),
+            &cfg(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BrowserError::Input(_)),
+            "SSRF отсекается до режима"
+        );
     }
 
     /// Живой прогон через НАСТОЯЩИЙ Chrome (нужен установленный Chrome-for-Testing).
@@ -726,8 +744,11 @@ mod tests {
             profiles_dir: root.join("profiles"),
             pdf_dir: root.join("pdf"),
         };
-        let out = browser_fetch(&json!({"url": "https://example.com", "mode": "render"}), &live)
-            .expect("рендер example.com обязан пройти");
+        let out = browser_fetch(
+            &json!({"url": "https://example.com", "mode": "render"}),
+            &live,
+        )
+        .expect("рендер example.com обязан пройти");
         assert!(
             out.to_lowercase().contains("example domain"),
             "нет текста страницы после рендера: {out}"

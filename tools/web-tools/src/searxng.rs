@@ -159,7 +159,11 @@ pub fn score_instance(info: &Value) -> i32 {
     }
 
     let net = info.get("network");
-    if net.and_then(|n| n.get("error")).map(|e| !e.is_null()).unwrap_or(false) {
+    if net
+        .and_then(|n| n.get("error"))
+        .map(|e| !e.is_null())
+        .unwrap_or(false)
+    {
         return 0;
     }
     if let Some(n) = net {
@@ -264,7 +268,10 @@ pub fn parse_instances_yaml(text: &str) -> Vec<String> {
     };
     text.lines()
         .filter_map(|line| re.captures(line))
-        .filter_map(|c| c.get(1).map(|m| format!("https://{}", m.as_str().trim_end_matches('/'))))
+        .filter_map(|c| {
+            c.get(1)
+                .map(|m| format!("https://{}", m.as_str().trim_end_matches('/')))
+        })
         .collect()
 }
 
@@ -279,8 +286,12 @@ fn discover_instances_yml() -> Result<Vec<String>, String> {
 }
 
 fn discover_noplagiarism() -> Result<Vec<String>, String> {
-    let text = get_text(NOPLAGIARISM_JSON_URL, DISCOVERY_TIMEOUT_MS, DISCOVERY_MAX_BYTES)
-        .map_err(|e| format!("NoPlagiarism {e}"))?;
+    let text = get_text(
+        NOPLAGIARISM_JSON_URL,
+        DISCOVERY_TIMEOUT_MS,
+        DISCOVERY_MAX_BYTES,
+    )
+    .map_err(|e| format!("NoPlagiarism {e}"))?;
     let json: Value =
         serde_json::from_str(&text).map_err(|_| "NoPlagiarism: невалидный JSON".to_string())?;
     let urls: Vec<String> = json
@@ -290,8 +301,7 @@ fn discover_noplagiarism() -> Result<Vec<String>, String> {
             arr.iter()
                 .filter_map(|d| {
                     let raw = format!("https://{}", d.as_str().unwrap_or("").trim());
-                    normalize_http_url(&raw, None)
-                        .map(|u| u.trim_end_matches('/').to_string())
+                    normalize_http_url(&raw, None).map(|u| u.trim_end_matches('/').to_string())
                 })
                 .collect()
         })
@@ -330,7 +340,10 @@ pub fn discover_candidates() -> Vec<String> {
         }
         let added_len = added.len();
         all.extend(added);
-        log::debug!("[SEARX] discovery: {name} → +{added_len} (всего {})", all.len());
+        log::debug!(
+            "[SEARX] discovery: {name} → +{added_len} (всего {})",
+            all.len()
+        );
         if primary != Some(name) && all.len() >= MAX_POOL_CANDIDATES {
             break;
         }
@@ -342,7 +355,10 @@ pub fn discover_candidates() -> Vec<String> {
         .collect();
     let seed_len = seed_added.len();
     all.extend(seed_added);
-    log::debug!("[SEARX] discovery: seed-лист → +{seed_len} (всего {})", all.len());
+    log::debug!(
+        "[SEARX] discovery: seed-лист → +{seed_len} (всего {})",
+        all.len()
+    );
     all.truncate(MAX_POOL_CANDIDATES);
     all
 }
@@ -445,7 +461,11 @@ fn build_attempt_list(st: &State) -> Vec<Attempt> {
     let mut seen: Vec<String> = Vec::new();
     let fresh = |x: &Working| now_ms() - x.last_ok_ms < CACHE_TTL_MS;
 
-    for w in st.working.iter().filter(|x| fresh(x) && x.mode == Mode::Html) {
+    for w in st
+        .working
+        .iter()
+        .filter(|x| fresh(x) && x.mode == Mode::Html)
+    {
         if !seen.contains(&w.url) {
             seen.push(w.url.clone());
             attempts.push(Attempt {
@@ -724,10 +744,7 @@ pub fn classify_http_failure(
     if token {
         return ("token".into(), "требует searxng_token (CSRF-флоу)".into());
     }
-    (
-        "index".into(),
-        "страница-форма (endpoint=index)".into(),
-    )
+    ("index".into(), "страница-форма (endpoint=index)".into())
 }
 
 #[derive(Debug, Default)]
@@ -799,7 +816,8 @@ async fn search_json_async(
 
 /// Парсер HTML-результатов SearXNG (`<article class="result ..."> … </article>`).
 pub fn parse_html_results(html: &str, base: &str) -> Vec<SxResult> {
-    let Ok(article_re) = Regex::new(r#"(?is)<article\b[^>]*class="[^"]*result[^"]*"[^>]*>[\s\S]*?</article>"#)
+    let Ok(article_re) =
+        Regex::new(r#"(?is)<article\b[^>]*class="[^"]*result[^"]*"[^>]*>[\s\S]*?</article>"#)
     else {
         return Vec::new();
     };
@@ -808,7 +826,8 @@ pub fn parse_html_results(html: &str, base: &str) -> Vec<SxResult> {
     else {
         return Vec::new();
     };
-    let Ok(desc_class_re) = Regex::new(r#"(?is)<p[^>]*class="[^"]*content[^"]*"[^>]*>([\s\S]*?)</p>"#)
+    let Ok(desc_class_re) =
+        Regex::new(r#"(?is)<p[^>]*class="[^"]*content[^"]*"[^>]*>([\s\S]*?)</p>"#)
     else {
         return Vec::new();
     };
@@ -1014,7 +1033,9 @@ fn classify_msg(msg: &str) -> &'static str {
     if lower.contains("451") || lower.contains("гео-блок") {
         return "geo";
     }
-    if lower.contains("403") || lower.contains("401") || lower.contains("запрещено")
+    if lower.contains("403")
+        || lower.contains("401")
+        || lower.contains("запрещено")
         || lower.contains("авторизован")
     {
         return "http-403";
@@ -1113,17 +1134,19 @@ fn run_chain(attempts: &[Attempt], query: &str, opts: &SearchOptsSx, data_dir: &
     out
 }
 
-fn run_fanout(attempts: &[Attempt], query: &str, opts: &SearchOptsSx, data_dir: &Path) -> RunResult {
+fn run_fanout(
+    attempts: &[Attempt],
+    query: &str,
+    opts: &SearchOptsSx,
+    data_dir: &Path,
+) -> RunResult {
     let pool: Vec<Attempt> = attempts.iter().take(MAX_ATTEMPTS).cloned().collect();
     if pool.is_empty() {
         return run_chain(attempts, query, opts, data_dir);
     }
     let results = crate::search::runtime().block_on(async {
-        futures_util::future::join_all(
-            pool.iter()
-                .map(|att| call_instance_async(att, query, opts)),
-        )
-        .await
+        futures_util::future::join_all(pool.iter().map(|att| call_instance_async(att, query, opts)))
+            .await
     });
     let mut out = RunResult::default();
     for (att, result) in pool.iter().zip(results.into_iter()) {
@@ -1176,7 +1199,8 @@ fn format_infobox(infobox: &Value) -> String {
                         .and_then(|v| v.as_str())
                         .unwrap_or(""),
                 );
-                let url = normalize_http_url(u.get("url").and_then(|v| v.as_str()).unwrap_or(""), None)?;
+                let url =
+                    normalize_http_url(u.get("url").and_then(|v| v.as_str()).unwrap_or(""), None)?;
                 Some(format!("- {label}: {url}"))
             })
             .filter(|l| l.contains("http"))
@@ -1227,7 +1251,11 @@ fn format_results(res: &RunResult, limit: usize, min_score: Option<f64>) -> Stri
             i + 1,
             r.title,
             r.url,
-            if r.snippet.is_empty() { "—" } else { &r.snippet }
+            if r.snippet.is_empty() {
+                "—"
+            } else {
+                &r.snippet
+            }
         ));
     }
     if !res.used.is_empty() {
@@ -1284,7 +1312,10 @@ pub fn search_searxng(args: &Value, data_dir: &Path) -> Result<String, crate::Se
         .unwrap_or("")
         .trim()
         .to_string();
-    let parallel = args.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false);
+    let parallel = args
+        .get("parallel")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     // Кеш результатов — общий с движками (тот же search_cache.json).
     let mode = if !explicit_instance.is_empty() {
@@ -1376,7 +1407,8 @@ mod tests {
 
     #[test]
     fn instances_yaml_lines_parsed() {
-        let yaml = "instances:\n  https://a.test:\n  https://b.test: {}\n  http://c.test:\n  junk\n";
+        let yaml =
+            "instances:\n  https://a.test:\n  https://b.test: {}\n  http://c.test:\n  junk\n";
         assert_eq!(
             parse_instances_yaml(yaml),
             vec!["https://a.test".to_string(), "https://b.test".to_string()]
@@ -1413,10 +1445,7 @@ mod tests {
             classify_http_failure(200, &[], "unusual traffic detected").0,
             "captcha"
         );
-        assert_eq!(
-            classify_http_failure(200, &[], "page with form").0,
-            "index"
-        );
+        assert_eq!(classify_http_failure(200, &[], "page with form").0, "index");
     }
 
     #[test]
@@ -1473,7 +1502,11 @@ mod tests {
             score,
             published: String::new(),
         };
-        let results = vec![with_score(Some(0.9)), with_score(Some(0.1)), with_score(None)];
+        let results = vec![
+            with_score(Some(0.9)),
+            with_score(Some(0.1)),
+            with_score(None),
+        ];
         assert_eq!(apply_min_score(results, Some(0.5)).len(), 2);
         assert_eq!(apply_min_score(vec![with_score(None)], Some(0.5)).len(), 1);
     }
@@ -1531,7 +1564,10 @@ mod tests {
         let retry = refresh_candidates_and_build_retry(vec!["http://127.0.0.1:9/".to_string()]);
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].url, "http://127.0.0.1:9/");
-        assert!(state().try_lock().is_ok(), "state()-лок удержан после сборки retry");
+        assert!(
+            state().try_lock().is_ok(),
+            "state()-лок удержан после сборки retry"
+        );
 
         let url = retry[0].url.clone();
         let (tx, rx) = std::sync::mpsc::channel();

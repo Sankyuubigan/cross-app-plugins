@@ -23,7 +23,8 @@ const PER_PAGE_MAX: i64 = 15;
 const TIMEOUT_MS: u64 = 15_000;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-const EMPTY: &str = "По запросу ничего не найдено. Попробуй другие ключевые слова или сократи запрос.";
+const EMPTY: &str =
+    "По запросу ничего не найдено. Попробуй другие ключевые слова или сократи запрос.";
 
 /// Разбор аргументов → (query, kind, per_page, sort).
 /// Повторяет семантику TS: `parseInt(...) || 8`, затем clamp 1..15;
@@ -66,7 +67,10 @@ pub fn github_search(args: &Value) -> Result<String, ResearchError> {
     let opts = RequestOpts {
         headers: vec![
             ("User-Agent".to_string(), UA.to_string()),
-            ("Accept".to_string(), "application/vnd.github+json".to_string()),
+            (
+                "Accept".to_string(),
+                "application/vnd.github+json".to_string(),
+            ),
         ],
         timeout_ms: Some(TIMEOUT_MS),
         max_bytes: Some(MAX_BYTES),
@@ -129,7 +133,10 @@ pub fn format_results(kind: &str, json: &Value) -> String {
 }
 
 fn format_repo(i: usize, r: &Value) -> String {
-    let stars = r.get("stargazers_count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let stars = r
+        .get("stargazers_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let language = non_empty_or(&field(r, "language"), "—");
     let license = r
         .get("license")
@@ -225,23 +232,30 @@ mod tests {
     #[test]
     fn args_defaults_match_ts() {
         let (q, kind, per_page, sort) = parse_args(&serde_json::json!({"query": "x"})).unwrap();
-        assert_eq!((q.as_str(), kind, per_page, sort), ("x", "repositories", 8, "best_match"));
+        assert_eq!(
+            (q.as_str(), kind, per_page, sort),
+            ("x", "repositories", 8, "best_match")
+        );
 
-        let (_, kind, per_page, sort) =
-            parse_args(&serde_json::json!({"query": "x", "type": "issues", "per_page": 3, "sort": "stars"}))
-                .unwrap();
+        let (_, kind, per_page, sort) = parse_args(
+            &serde_json::json!({"query": "x", "type": "issues", "per_page": 3, "sort": "stars"}),
+        )
+        .unwrap();
         assert_eq!((kind, per_page, sort), ("issues", 3, "stars"));
 
         // per_page=0 → дефолт 8; отрицательный → clamp 1; >15 → clamp 15.
         let (_, _, p0, _) = parse_args(&serde_json::json!({"query": "x", "per_page": 0})).unwrap();
         assert_eq!(p0, 8);
-        let (_, _, pneg, _) = parse_args(&serde_json::json!({"query": "x", "per_page": -5})).unwrap();
+        let (_, _, pneg, _) =
+            parse_args(&serde_json::json!({"query": "x", "per_page": -5})).unwrap();
         assert_eq!(pneg, 1);
-        let (_, _, pbig, _) = parse_args(&serde_json::json!({"query": "x", "per_page": 99})).unwrap();
+        let (_, _, pbig, _) =
+            parse_args(&serde_json::json!({"query": "x", "per_page": 99})).unwrap();
         assert_eq!(pbig, 15);
         // Неизвестный type/sort → дефолты.
         let (_, kind, _, sort) =
-            parse_args(&serde_json::json!({"query": "x", "type": "users", "sort": "forks"})).unwrap();
+            parse_args(&serde_json::json!({"query": "x", "type": "users", "sort": "forks"}))
+                .unwrap();
         assert_eq!((kind, sort), ("repositories", "best_match"));
     }
 
@@ -292,14 +306,23 @@ mod tests {
         }]});
         let out = format_results("commits", &json);
         assert!(out.contains("[1] fix: header\n"));
-        assert!(!out.contains("long body"), "в вывод идёт только первая строка");
+        assert!(
+            !out.contains("long body"),
+            "в вывод идёт только первая строка"
+        );
         assert!(out.contains("Автор: Ivan | Дата: 2026-09-09 | SHA: abcdef12"));
     }
 
     #[test]
     fn empty_and_missing_items_give_honest_text() {
-        assert_eq!(format_results("repositories", &serde_json::json!({"items": []})), EMPTY);
-        assert_eq!(format_results("repositories", &serde_json::json!({})), EMPTY);
+        assert_eq!(
+            format_results("repositories", &serde_json::json!({"items": []})),
+            EMPTY
+        );
+        assert_eq!(
+            format_results("repositories", &serde_json::json!({})),
+            EMPTY
+        );
         assert_eq!(format_results("repositories", &Value::Null), EMPTY);
     }
 

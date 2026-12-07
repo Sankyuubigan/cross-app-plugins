@@ -177,7 +177,10 @@ pub fn fetch_csdn_article(url_str: &str) -> Result<String, String> {
         ));
     }
     if !res.text.is_empty() && !has_html_tag(&res.text) {
-        return Ok(format!("Страница {} (HTTP {}): нет HTML-контента.", res.url, res.status));
+        return Ok(format!(
+            "Страница {} (HTTP {}): нет HTML-контента.",
+            res.url, res.status
+        ));
     }
     let html = res.text;
     let cleaned = strip_noise_tags(&html);
@@ -206,16 +209,27 @@ pub fn fetch_csdn_article(url_str: &str) -> Result<String, String> {
 pub fn fetch_juejin_article(url_str: &str) -> Result<String, String> {
     let res = fetch_url_safe(url_str, Some(UA_MOBILE), None)?;
     if anti_bot_status(res.status) {
-        return Err(format!("Juejin вернул HTTP {} (антибот-защита)", res.status));
+        return Err(format!(
+            "Juejin вернул HTTP {} (антибот-защита)",
+            res.status
+        ));
     }
     if !res.text.is_empty() && !has_html_tag(&res.text) {
-        return Ok(format!("Страница {} (HTTP {}): нет HTML-контента.", res.url, res.status));
+        return Ok(format!(
+            "Страница {} (HTTP {}): нет HTML-контента.",
+            res.url, res.status
+        ));
     }
     let html = res.text;
     let cleaned = strip_noise_tags(&html);
 
     let mut content: Option<String> = None;
-    for class in ["markdown-body", "article-content", "content", "bytemd-preview"] {
+    for class in [
+        "markdown-body",
+        "article-content",
+        "content",
+        "bytemd-preview",
+    ] {
         for (tag, index) in find_tags_by_attr(&cleaned, "class", class) {
             let Some((start, end)) = find_balanced_block(&cleaned, &tag, index) else {
                 continue;
@@ -307,7 +321,8 @@ pub fn fetch_article(args: &Value) -> Result<String, FetchError> {
             "FetchArticle: укажи 'url' и 'type' (csdn | juejin | linuxdo).".to_string(),
         ));
     }
-    let parsed = Url::parse(&url).map_err(|_| FetchError::Input("FetchArticle: невалидный URL".into()))?;
+    let parsed =
+        Url::parse(&url).map_err(|_| FetchError::Input("FetchArticle: невалидный URL".into()))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(FetchError::Input("FetchArticle: невалидный URL".into()));
     }
@@ -370,11 +385,7 @@ pub fn parse_github_repo(url_str: &str) -> Option<(String, String)> {
     if host != "github.com" && host != "www.github.com" {
         return None;
     }
-    let parts: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .filter(|p| !p.is_empty())
-        .collect();
+    let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
         return None;
     }
@@ -404,9 +415,7 @@ pub fn fetch_github_readme(args: &Value) -> Result<String, FetchError> {
 
     let mut last_error: Option<String> = None;
     for candidate in README_CANDIDATES {
-        let raw_url = format!(
-            "https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{candidate}"
-        );
+        let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{candidate}");
         let opts = RequestOpts {
             user_agent: Some("GitHub-README-Fetcher/1.0".to_string()),
             timeout_ms: Some(10_000),

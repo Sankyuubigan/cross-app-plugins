@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use cloud_routers_core::config::{GatewayConfig, ProviderConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::key_check::{CheckPlan, KeyCheckKind, CheckVerdict};
+use crate::key_check::{CheckPlan, CheckVerdict, KeyCheckKind};
 
 /// Провайдер — TokenHarbor? (base_url содержит `tokenharbor.ai`).
 ///
@@ -259,10 +259,18 @@ mod tests {
 
     #[test]
     fn detects_provider_by_base_url() {
-        assert!(is_tokenharbor_provider(&provider("https://tokenharbor.ai/v1")));
-        assert!(is_tokenharbor_provider(&provider("https://TokenHarbor.ai/v1")));
-        assert!(!is_tokenharbor_provider(&provider("https://openrouter.ai/api/v1")));
-        assert!(!is_tokenharbor_provider(&provider("https://tokenharbor.space/v1")));
+        assert!(is_tokenharbor_provider(&provider(
+            "https://tokenharbor.ai/v1"
+        )));
+        assert!(is_tokenharbor_provider(&provider(
+            "https://TokenHarbor.ai/v1"
+        )));
+        assert!(!is_tokenharbor_provider(&provider(
+            "https://openrouter.ai/api/v1"
+        )));
+        assert!(!is_tokenharbor_provider(&provider(
+            "https://tokenharbor.space/v1"
+        )));
     }
 
     #[test]
@@ -313,14 +321,23 @@ mod tests {
         assert!(dto.activated);
         assert!(dto.models_enabled);
         assert_eq!(dto.models.len(), 2);
-        assert_eq!(dto.reset_at.as_deref(), Some("2026-11-12T09:12:44.512+00:00"));
+        assert_eq!(
+            dto.reset_at.as_deref(),
+            Some("2026-11-12T09:12:44.512+00:00")
+        );
     }
 
     #[test]
     fn dto_clamps_out_of_range_percent() {
-        let raw = TokenHarborAllowance { used_pct: Some(140.0), ..Default::default() };
+        let raw = TokenHarborAllowance {
+            used_pct: Some(140.0),
+            ..Default::default()
+        };
         assert_eq!(allowance_dto(&raw, Utc::now()).used_pct, 100);
-        let raw = TokenHarborAllowance { used_pct: Some(-7.0), ..Default::default() };
+        let raw = TokenHarborAllowance {
+            used_pct: Some(-7.0),
+            ..Default::default()
+        };
         let dto = allowance_dto(&raw, Utc::now());
         assert_eq!(dto.used_pct, 0);
         assert_eq!(dto.remaining_pct, 100);
@@ -328,7 +345,11 @@ mod tests {
 
     #[test]
     fn dto_without_window_says_not_started() {
-        let raw = TokenHarborAllowance { used_pct: Some(0.0), activated: Some(false), ..Default::default() };
+        let raw = TokenHarborAllowance {
+            used_pct: Some(0.0),
+            activated: Some(false),
+            ..Default::default()
+        };
         let dto = allowance_dto(&raw, Utc::now());
         assert!(!dto.activated);
         assert_eq!(dto.reset_at, None);
@@ -339,15 +360,24 @@ mod tests {
     fn time_left_in_days_and_hours() {
         let now = dt("2026-12-06T19:00:00+00:00");
         // 2 дня 5 часов ровно.
-        assert_eq!(format_time_left("2026-12-09T00:00:00+00:00", now), "2 дн 5 ч");
+        assert_eq!(
+            format_time_left("2026-12-09T00:00:00+00:00", now),
+            "2 дн 5 ч"
+        );
         // 5 часов 30 минут.
-        assert_eq!(format_time_left("2026-12-07T00:30:00+00:00", now), "5 ч 30 мин");
+        assert_eq!(
+            format_time_left("2026-12-07T00:30:00+00:00", now),
+            "5 ч 30 мин"
+        );
         // 45 минут.
         assert_eq!(format_time_left("2026-12-06T19:45:00+00:00", now), "45 мин");
         // Меньше минуты — не «0 мин».
         assert_eq!(format_time_left("2026-12-06T19:00:20+00:00", now), "1 мин");
         // Прошедший сброс — честный текст, не отрицательные дни.
-        assert_eq!(format_time_left("2026-12-01T00:00:00+00:00", now), "сброс просрочен");
+        assert_eq!(
+            format_time_left("2026-12-01T00:00:00+00:00", now),
+            "сброс просрочен"
+        );
         // Невалидная дата.
         assert_eq!(format_time_left("не дата", now), "сброс неизвестен");
     }
@@ -373,9 +403,15 @@ mod tests {
             classify_tokenharbor(Some(429), r#"{"error":"rate_limit"}"#),
             CheckVerdict::ValidLimited
         );
-        assert_eq!(classify_tokenharbor(Some(500), r#"{"error":"lookup_failed"}"#), CheckVerdict::Unknown);
+        assert_eq!(
+            classify_tokenharbor(Some(500), r#"{"error":"lookup_failed"}"#),
+            CheckVerdict::Unknown
+        );
         // Мусорный 200 ключ не осуждает.
-        assert_eq!(classify_tokenharbor(Some(200), "<html></html>"), CheckVerdict::Unknown);
+        assert_eq!(
+            classify_tokenharbor(Some(200), "<html></html>"),
+            CheckVerdict::Unknown
+        );
         // Сеть упала.
         assert_eq!(classify_tokenharbor(None, "timeout"), CheckVerdict::Unknown);
     }

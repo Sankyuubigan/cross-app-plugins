@@ -100,12 +100,7 @@ impl EventLog {
         self.push_for(Audience::Host, level, message)
     }
 
-    fn push_for(
-        &self,
-        audience: Audience,
-        level: &'static str,
-        message: impl Into<String>,
-    ) -> u64 {
+    fn push_for(&self, audience: Audience, level: &'static str, message: impl Into<String>) -> u64 {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ev = Event {
             seq,

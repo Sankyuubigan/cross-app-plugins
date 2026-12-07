@@ -221,86 +221,27 @@ pub async fn grab_ytdlp_cookies(
     .map_err(|e| format!("Ошибка потока: {e}"))?
 }
 
-/// Импорт готового `cookies.txt` (Netscape), например из расширения
-/// «Get cookies.txt LOCALLY». Нужен, когда браузер открыт и Chromium держит
-/// свою базу кукисов залоченной — тогда `grab_ytdlp_cookies` не может её
-/// прочитать, а экспорт из расширения работает без закрытия браузера.
+/// Импорт готового `cookies.txt` (Netscape) — из нашего расширения
+/// LocalBookmarksHub Sender (`chrome.cookies`) или файла. Нужен, когда браузер
+/// открыт и Chromium держит свою базу кукисов залоченной.
 #[tauri::command]
 pub async fn import_ytdlp_cookies(
     app: AppHandle,
     content: String,
 ) -> Result<GrabCookiesStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut data = content;
-        if data.trim().is_empty() {
-            return Err("Файл cookies.txt пуст.".to_string());
-        }
-        if data.len() > 10 * 1024 * 1024 {
-            return Err("Файл cookies.txt слишком большой (больше 10 МБ).".to_string());
-        }
-
-        let mut count = 0usize;
-        let mut has_login_info = false;
-        let mut has_youtube = false;
-        for raw in data.lines() {
-            let line = raw.trim_end_matches('\r');
-            if line.is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
-                continue;
-            }
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() < 7 {
-                continue;
-            }
-            count += 1;
-            let domain = fields[0].trim_start_matches("#HttpOnly_");
-            if domain.contains("youtube.com") {
-                has_youtube = true;
-            }
-            if fields[5] == "LOGIN_INFO" {
-                has_login_info = true;
-            }
-        }
-        if count == 0 {
-            return Err(
-                "Не похоже на Netscape cookies.txt: нет строк с 7 полями через табуляцию. \
-                 Экспортируй кукисы расширением «Get cookies.txt LOCALLY» именно для youtube.com."
-                    .to_string(),
-            );
-        }
-        if !has_youtube {
-            return Err(
-                "В файле нет кукисов youtube.com — экспорт сделан не для того сайта. \
-                 Открой youtube.com и экспортируй кукисы ещё раз."
-                    .to_string(),
-            );
-        }
-
+        let (count, has_login_info) =
+            crate::browser_cookies::save_netscape_content(&app, &content)?;
         let path = crate::browser_cookies::saved_cookies_path(&app);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Не удалось создать папку для cookies.txt: {e}"))?;
-        }
-        if !data.ends_with('\n') {
-            data.push('\n');
-        }
-        std::fs::write(&path, data.as_bytes())
-            .map_err(|e| format!("Не удалось сохранить cookies.txt: {e}"))?;
-
         let mut notes = Vec::new();
         if !has_login_info {
             notes.push(
                 "В файле нет LOGIN_INFO — вход в YouTube не подтверждён. \
-                 Войди в youtube.com и экспортируй кукисы заново, иначе список подписок недоступен."
+                 Войди в youtube.com и повтори отправку кукисов из расширения, иначе \
+                 список подписок недоступен."
                     .to_string(),
             );
-            log::warn!(
-                "[YTDLP] Импорт кукисов: {count} шт., но LOGIN_INFO отсутствует — \
-                 вход в YouTube не подтверждён"
-            );
-        } else {
-            log::info!("[YTDLP] Кукисы импортированы: {count} шт. -> {}", path.display());
         }
-
         Ok(GrabCookiesStatus {
             count,
             source: "Импорт cookies.txt".to_string(),

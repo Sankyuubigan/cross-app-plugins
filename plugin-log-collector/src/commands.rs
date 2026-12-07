@@ -206,9 +206,7 @@ async fn share_impl(app: &tauri::AppHandle, content: &str) -> Result<String, Str
             Some("text/plain".to_string()),
             Some(len),
             None,
-            move || {
-                std::fs::File::open(&open_path).map(CustomFile::from_file)
-            },
+            move || std::fs::File::open(&open_path).map(CustomFile::from_file),
         )
         .map_err(|e| format!("не удалось подготовить файл к отправке: {e}"))?;
 

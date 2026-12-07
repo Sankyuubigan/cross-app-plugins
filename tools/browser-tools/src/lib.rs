@@ -68,17 +68,20 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     }
     let cut: String = text.chars().take(max_chars).collect();
     match cut.rfind(' ') {
-        Some(idx) if idx > max_chars / 2 * 7 / 10 => format!(
-            "{}\n… (обрезано, увеличьте maxLength)",
-            &cut[..idx]
-        ),
+        Some(idx) if idx > max_chars / 2 * 7 / 10 => {
+            format!("{}\n… (обрезано, увеличьте maxLength)", &cut[..idx])
+        }
         _ => format!("{cut}\n… (обрезано, увеличьте maxLength)"),
     }
 }
 
 /// Порт `isChallengePage`: детект защитных страниц Cloudflare/Anubis/капчи.
 pub fn is_challenge_page(html: &str) -> bool {
-    let probe: String = html.chars().take(200_000).collect::<String>().to_lowercase();
+    let probe: String = html
+        .chars()
+        .take(200_000)
+        .collect::<String>()
+        .to_lowercase();
     probe.contains("cf-challenge")
         || probe.contains("just a moment")
         || probe.contains("attention required")
@@ -100,11 +103,8 @@ pub fn assert_public_url(raw_url: &str, allow_private: bool) -> Result<String, B
     }
     if !allow_private {
         // Строже TS: резолвим DNS и отсекаем приватные диапазоны.
-        fetch_tools::ssrf::assert_public_url(raw_url, "URL").map_err(|e| {
-            BrowserError::Input(format!(
-                "{e} (allowPrivate=true для обхода)"
-            ))
-        })?;
+        fetch_tools::ssrf::assert_public_url(raw_url, "URL")
+            .map_err(|e| BrowserError::Input(format!("{e} (allowPrivate=true для обхода)")))?;
     }
     Ok(parsed.to_string())
 }

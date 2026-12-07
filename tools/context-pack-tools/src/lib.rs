@@ -23,9 +23,7 @@ pub mod scan;
 pub mod structure;
 pub mod write;
 
-pub use pack::{
-    build_prompt, pack, PackRequest, PackResult, PromptResult, StructureMode,
-};
+pub use pack::{build_prompt, pack, PackRequest, PackResult, PromptResult, StructureMode};
 pub use paths::{normalize_rel, resolve_under_root};
 pub use scan::*;
 pub use structure::{generate_all, generate_selected};

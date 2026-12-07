@@ -11,12 +11,10 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::analysis::{
-    build_chart_analysis, CharaKarakas, KarakaScheme, PlanetInput,
-};
+use crate::analysis::{build_chart_analysis, CharaKarakas, KarakaScheme, PlanetInput};
 use crate::ayanamsa::ayanamsa_lahiri;
 use crate::ephemeris::{
-    gast_deg, mean_node_tropical, true_obliquity_deg, tropical_longitude_deg, Body,
+    gast_deg, mean_node_tropical, tropical_longitude_deg, true_obliquity_deg, Body,
 };
 use crate::houses::tropical_ascendant;
 use crate::jhd::JhdInput;
@@ -24,7 +22,7 @@ use crate::time::{degnorm, jd_ut_to_jd_et, DEG_TO_RAD};
 use crate::vedic::{
     build_point_info, calculate_vimshottari, chain_to_plain, find_active_dasha_chain,
     find_upcoming_chain, generate_sub_periods, iso_from_ms, level_slices_of_chain, DashaPeriod,
-    PointInfo, HouseInfo, DASHA_YEAR_DAYS, MS_PER_DAY, SIGNS,
+    HouseInfo, PointInfo, DASHA_YEAR_DAYS, MS_PER_DAY, SIGNS,
 };
 
 /// Пресет ведической системы. В TS это `VEDIC_SYSTEM_CONFIG` из `vedic_system.ts`.
@@ -60,15 +58,51 @@ struct BodyDef {
 
 /// Порядок грах как в эталоне: Солнце..Сатурн, Раху, Кету.
 const BODIES: [BodyDef; 9] = [
-    BodyDef { key: "Sun", name: "Солнце", body: Some(Body::Sun) },
-    BodyDef { key: "Moon", name: "Луна", body: Some(Body::Moon) },
-    BodyDef { key: "Mars", name: "Марс", body: Some(Body::Mars) },
-    BodyDef { key: "Mercury", name: "Меркурий", body: Some(Body::Mercury) },
-    BodyDef { key: "Jupiter", name: "Юпитер", body: Some(Body::Jupiter) },
-    BodyDef { key: "Venus", name: "Венера", body: Some(Body::Venus) },
-    BodyDef { key: "Saturn", name: "Сатурн", body: Some(Body::Saturn) },
-    BodyDef { key: "Rahu", name: "Раху", body: None },
-    BodyDef { key: "Ketu", name: "Кету", body: None },
+    BodyDef {
+        key: "Sun",
+        name: "Солнце",
+        body: Some(Body::Sun),
+    },
+    BodyDef {
+        key: "Moon",
+        name: "Луна",
+        body: Some(Body::Moon),
+    },
+    BodyDef {
+        key: "Mars",
+        name: "Марс",
+        body: Some(Body::Mars),
+    },
+    BodyDef {
+        key: "Mercury",
+        name: "Меркурий",
+        body: Some(Body::Mercury),
+    },
+    BodyDef {
+        key: "Jupiter",
+        name: "Юпитер",
+        body: Some(Body::Jupiter),
+    },
+    BodyDef {
+        key: "Venus",
+        name: "Венера",
+        body: Some(Body::Venus),
+    },
+    BodyDef {
+        key: "Saturn",
+        name: "Сатурн",
+        body: Some(Body::Saturn),
+    },
+    BodyDef {
+        key: "Rahu",
+        name: "Раху",
+        body: None,
+    },
+    BodyDef {
+        key: "Ketu",
+        name: "Кету",
+        body: None,
+    },
 ];
 
 /// Скорость среднего узла (град/сут), всегда попятная — константа эталона.
@@ -86,7 +120,10 @@ pub fn r4(x: f64) -> f64 {
 /// Сидерическая долгота грахи + суточная скорость (град/сут) — порт `siderealPosition`.
 fn sidereal_position(body: &BodyDef, _jd_ut: f64, jd_et: f64, ayanamsa: f64) -> (f64, f64) {
     if body.key == "Rahu" {
-        return (degnorm(mean_node_tropical(jd_et) - ayanamsa), NODE_SPEED_DEG);
+        return (
+            degnorm(mean_node_tropical(jd_et) - ayanamsa),
+            NODE_SPEED_DEG,
+        );
     }
     if body.key == "Ketu" {
         // В TS здесь `NaN`: долгота досчитывается после Раху. Возвращаем
@@ -109,7 +146,13 @@ fn houses_for(from_sign: usize, planets: &[PointInfo], use_d9: bool) -> Vec<Hous
             let sign_idx = (from_sign + h - 1) % 12;
             let occupants: Vec<String> = planets
                 .iter()
-                .filter(|p| if use_d9 { p.house_d9 == h } else { p.house_d1 == h })
+                .filter(|p| {
+                    if use_d9 {
+                        p.house_d9 == h
+                    } else {
+                        p.house_d1 == h
+                    }
+                })
                 .map(|p| p.name.clone())
                 .collect();
             HouseInfo {
@@ -169,7 +212,13 @@ fn transit_of(body: &BodyDef, _jd_ut_now: f64, jd_et_now: f64, ayanamsa_now: f64
 /// Транзитная строка JSON — порт объекта из `transits` (дом считается по
 /// лагне натальной карты, поэтому `house_d1` перезаписывается после сборки).
 fn transit_json(info: &PointInfo, lagna_d1: usize, lagna_d9: usize) -> Map<String, Value> {
-    let info = build_point_info(&info.name, info.longitude, info.is_retrograde, lagna_d1, lagna_d9);
+    let info = build_point_info(
+        &info.name,
+        info.longitude,
+        info.is_retrograde,
+        lagna_d1,
+        lagna_d9,
+    );
     let mut m = Map::new();
     m.insert("name".into(), json!(info.name));
     m.insert("longitude".into(), json!(r4(info.longitude)));
@@ -220,7 +269,13 @@ pub fn calc_chart(
 
     let lagna_d1_sign = (lagna_lon / 30.0).floor() as usize;
     let lagna_d9_sign = (((lagna_lon * 108.0) / 360.0).floor() as usize) % 12;
-    let lagna = build_point_info("Лагна (Asc)", lagna_lon, false, lagna_d1_sign, lagna_d9_sign);
+    let lagna = build_point_info(
+        "Лагна (Asc)",
+        lagna_lon,
+        false,
+        lagna_d1_sign,
+        lagna_d9_sign,
+    );
 
     // ── Грахи ──
     let mut positions: Vec<(&'static str, f64, f64)> = Vec::with_capacity(9);
@@ -285,12 +340,7 @@ pub fn calc_chart(
     let analysis = build_chart_analysis(&analysis_input, lagna_d1_sign, scheme)?;
 
     // ── Вимшоттари: 9 махадаш + активная цепочка ──
-    let dasha_tree = calculate_vimshottari(
-        moon_lon,
-        input.birth_utc_ms,
-        3,
-        system.dasha_year_days,
-    );
+    let dasha_tree = calculate_vimshottari(moon_lon, input.birth_utc_ms, 3, system.dasha_year_days);
     let mut active_chain = find_active_dasha_chain(&dasha_tree, now_ms);
     let mut level_lists = level_slices_of_chain(&dasha_tree, &active_chain);
 
@@ -307,7 +357,8 @@ pub fn calc_chart(
         {
             Some(active_sd) => {
                 let sd_days = (active_sd.end_ms - active_sd.start_ms) as f64 / MS_PER_DAY;
-                let pads = generate_sub_periods(5, 5, active_sd.lord_idx, active_sd.start_ms, sd_days);
+                let pads =
+                    generate_sub_periods(5, 5, active_sd.lord_idx, active_sd.start_ms, sd_days);
                 let active_pad = pads
                     .iter()
                     .find(|p| now_ms >= p.start_ms && now_ms < p.end_ms)
@@ -323,10 +374,8 @@ pub fn calc_chart(
             }
             None => {
                 // Ветка эталона: дописать уже начавшиеся SD и обрезать до 3.
-                let started: Vec<DashaPeriod> = sds
-                    .into_iter()
-                    .filter(|p| now_ms >= p.start_ms)
-                    .collect();
+                let started: Vec<DashaPeriod> =
+                    sds.into_iter().filter(|p| now_ms >= p.start_ms).collect();
                 active_chain.extend(started);
                 active_chain.truncate(3);
             }
@@ -376,7 +425,10 @@ pub fn calc_chart(
     out.insert("lagna".into(), Value::Object(round_point(&lagna)));
 
     // Чаракараки: scheme + карака-ключи в порядке AK..DK.
-    out.insert("chara_karakas".into(), chara_karakas_json(&analysis.chara_karakas));
+    out.insert(
+        "chara_karakas".into(),
+        chara_karakas_json(&analysis.chara_karakas),
+    );
 
     // Грахи + аналитические поля (слияние без потери порядка).
     let planets_json: Vec<Value> = planets
@@ -482,8 +534,20 @@ mod tests {
 
     fn sample_jhd() -> String {
         [
-            "12", "4", "1985", "8.30", "-3.0", "-37.36", "55.45", "150", "0", "0", "0", "0",
-            "Москва^Сити", "Россия",
+            "12",
+            "4",
+            "1985",
+            "8.30",
+            "-3.0",
+            "-37.36",
+            "55.45",
+            "150",
+            "0",
+            "0",
+            "0",
+            "0",
+            "Москва^Сити",
+            "Россия",
         ]
         .join("\n")
     }
@@ -505,8 +569,16 @@ mod tests {
         let out = calc_chart(&input, DRIK, DEFAULT_KARAKA_SCHEME, fixed_now()).unwrap();
         assert_eq!(out["tool"], "calc_chart");
         for key in [
-            "birth", "system", "ayanamsha", "lagna", "chara_karakas", "planets", "houses_d1",
-            "houses_d9", "dasha", "transits",
+            "birth",
+            "system",
+            "ayanamsha",
+            "lagna",
+            "chara_karakas",
+            "planets",
+            "houses_d1",
+            "houses_d9",
+            "dasha",
+            "transits",
         ] {
             assert!(out.get(key).is_some(), "в выводе обязан быть ключ {key}");
         }
@@ -531,13 +603,24 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "Солнце", "Луна", "Марс", "Меркурий", "Юпитер", "Венера", "Сатурн", "Раху", "Кету"
+                "Солнце",
+                "Луна",
+                "Марс",
+                "Меркурий",
+                "Юпитер",
+                "Венера",
+                "Сатурн",
+                "Раху",
+                "Кету"
             ]
         );
         let rahu = out["planets"][7]["longitude"].as_f64().unwrap();
         let ketu = out["planets"][8]["longitude"].as_f64().unwrap();
         let diff = (ketu - rahu).rem_euclid(360.0);
-        assert!((diff - 180.0).abs() < 0.01, "Кету напротив Раху: {rahu} vs {ketu}");
+        assert!(
+            (diff - 180.0).abs() < 0.01,
+            "Кету напротив Раху: {rahu} vs {ketu}"
+        );
         assert_eq!(out["planets"][7]["retro"], true);
         assert_eq!(out["planets"][8]["retro"], true);
     }
@@ -578,8 +661,14 @@ mod tests {
         let input = parse_jhd(&sample_jhd()).unwrap();
         let out = calc_chart(&input, DRIK, DEFAULT_KARAKA_SCHEME, fixed_now()).unwrap();
         let lagna_sign = out["lagna"]["sign"].as_str().unwrap();
-        let sign_idx = crate::vedic::SIGNS.iter().position(|s| *s == lagna_sign).unwrap();
-        assert_eq!(out["houses_d1"][0]["sign_idx"].as_u64().unwrap() as usize, sign_idx);
+        let sign_idx = crate::vedic::SIGNS
+            .iter()
+            .position(|s| *s == lagna_sign)
+            .unwrap();
+        assert_eq!(
+            out["houses_d1"][0]["sign_idx"].as_u64().unwrap() as usize,
+            sign_idx
+        );
         for (i, h) in out["houses_d1"].as_array().unwrap().iter().enumerate() {
             let expected = (sign_idx + i) % 12;
             assert_eq!(h["sign_idx"].as_u64().unwrap() as usize, expected);

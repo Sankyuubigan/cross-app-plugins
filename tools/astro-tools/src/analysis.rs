@@ -194,12 +194,7 @@ pub fn dignity_of(planet_key: &str, sign_idx: usize, deg_in_sign: f64) -> Option
 }
 
 /// Сожжение: дуга до Солнца меньше орбиса (ретро-орбис для Меркурия/Венеры).
-pub fn is_combust(
-    planet_key: &str,
-    lon: f64,
-    sun_lon: f64,
-    is_retro: bool,
-) -> Option<bool> {
+pub fn is_combust(planet_key: &str, lon: f64, sun_lon: f64, is_retro: bool) -> Option<bool> {
     if planet_key == "Sun" {
         return Some(false);
     }
@@ -329,10 +324,9 @@ pub fn build_chart_analysis(
     lagna_sign_idx: usize,
     scheme: KarakaScheme,
 ) -> Result<ChartAnalysis, String> {
-    let sun = planets
-        .iter()
-        .find(|p| p.key == "Sun")
-        .ok_or_else(|| "buildChartAnalysis: в карте нет Солнца — сожжение не определяется".to_string())?;
+    let sun = planets.iter().find(|p| p.key == "Sun").ok_or_else(|| {
+        "buildChartAnalysis: в карте нет Солнца — сожжение не определяется".to_string()
+    })?;
     let mut per_planet: Vec<(String, PlanetAnalysis)> = Vec::with_capacity(planets.len());
     for p in planets {
         let houses = drishti_houses(&p.key, p.house_d1);
@@ -424,7 +418,10 @@ mod tests {
     #[test]
     fn moolatrikona_bounds_are_half_open() {
         assert_eq!(dignity_of("Mercury", 5, 15.0), Some(Dignity::Moolatrikona));
-        assert_eq!(dignity_of("Mercury", 5, 19.999), Some(Dignity::Moolatrikona));
+        assert_eq!(
+            dignity_of("Mercury", 5, 19.999),
+            Some(Dignity::Moolatrikona)
+        );
         // У Меркурия знак экзальтации = знак муллатриконы (Дева), поэтому за
         // верхней границей он «exalted», а не «own_sign» — ровно как в TS.
         assert_eq!(dignity_of("Mercury", 5, 20.0), Some(Dignity::Exalted));

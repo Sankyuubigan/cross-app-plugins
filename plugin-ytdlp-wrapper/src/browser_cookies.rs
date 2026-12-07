@@ -60,6 +60,77 @@ pub fn saved_cookies_path(app: &AppHandle) -> PathBuf {
         .join("ytdlp_cookies.txt")
 }
 
+/// Сохраняет готовый Netscape cookies.txt (из расширения или файла) в штатный
+/// путь плагина. Возвращает (количество кукисов, есть ли LOGIN_INFO).
+///
+/// Валидация и запись — здесь, чтобы команда UI и приём из расширения по
+/// WebSocket использовали один SSOT, а не две копии правил.
+pub fn save_netscape_content(app: &AppHandle, content: &str) -> Result<(usize, bool), String> {
+    if content.trim().is_empty() {
+        return Err("Файл cookies.txt пуст.".to_string());
+    }
+    if content.len() > 10 * 1024 * 1024 {
+        return Err("Файл cookies.txt слишком большой (больше 10 МБ).".to_string());
+    }
+
+    let mut count = 0usize;
+    let mut has_login_info = false;
+    let mut has_youtube = false;
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        count += 1;
+        let domain = fields[0].trim_start_matches("#HttpOnly_");
+        if domain.contains("youtube.com") {
+            has_youtube = true;
+        }
+        if fields[5] == "LOGIN_INFO" {
+            has_login_info = true;
+        }
+    }
+    if count == 0 {
+        return Err(
+            "Не похоже на Netscape cookies.txt: нет строк с 7 полями через табуляцию.".to_string(),
+        );
+    }
+    if !has_youtube {
+        return Err(
+            "В файле нет кукисов youtube.com — экспорт сделан не для того сайта.".to_string(),
+        );
+    }
+
+    let path = saved_cookies_path(app);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку для cookies.txt: {e}"))?;
+    }
+    let mut data = content.to_string();
+    if !data.ends_with('\n') {
+        data.push('\n');
+    }
+    std::fs::write(&path, data.as_bytes())
+        .map_err(|e| format!("Не удалось сохранить cookies.txt: {e}"))?;
+
+    if has_login_info {
+        log::info!(
+            "[YTDLP] Кукисы сохранены: {count} шт. -> {}",
+            path.display()
+        );
+    } else {
+        log::warn!(
+            "[YTDLP] Кукисы сохранены: {count} шт., но LOGIN_INFO отсутствует — \
+             вход в YouTube не подтверждён"
+        );
+    }
+    Ok((count, has_login_info))
+}
+
 /// Захват + запись cookies.txt. 0 кукисов → Ok с нотами, файл НЕ
 /// перезаписывается (чтобы не убить рабочий cookies.txt прошлой попытки).
 pub fn grab_and_save(
@@ -97,9 +168,8 @@ pub fn grab_and_save(
     if !cookies.iter().any(|c| c.name == "LOGIN_INFO") {
         notes.push(
             "Внимание: в кукисах нет LOGIN_INFO — похоже, вход в YouTube в этом профиле \
-             не выполнен. Войди в youtube.com и повтори захват (браузер закрыт), либо \
-             экспортируй cookies.txt расширением «Get cookies.txt LOCALLY» и импортируй \
-             его в приложении — браузер закрывать не нужно."
+             не выполнен. Войди в youtube.com и повтори захват, либо отправь кукисы из \
+             расширения LocalBookmarksHub Sender кнопкой «Забрать кукисы YouTube»."
                 .to_string(),
         );
         log::warn!(
@@ -225,9 +295,9 @@ fn grab_from_dir(
     if best_file.is_none() {
         fails.push(
             "Ни один профиль не прочитан: пока браузер открыт, Chromium держит базу \
-             кукисов залоченной. Закрой браузер и повтори «Забрать кукисы» ИЛИ \
-             экспортируй cookies.txt расширением «Get cookies.txt LOCALLY» и нажми \
-             «Импорт cookies.txt» — тогда браузер можно не закрывать."
+             кукисов залоченной. Закрой браузер и повтори «Забрать кукисы» ИЛИ нажми \
+             «Забрать кукисы YouTube» в расширении LocalBookmarksHub Sender — тогда \
+             браузер можно не закрывать."
                 .to_string(),
         );
     }

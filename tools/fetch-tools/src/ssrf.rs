@@ -32,7 +32,9 @@ pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
         (Ipv4Addr::new(224, 0, 0, 0), 4),    // multicast
         (Ipv4Addr::new(240, 0, 0, 0), 4),    // reserved
     ];
-    RANGES.iter().any(|(cidr, bits)| ipv4_in_cidr(ip, *cidr, *bits))
+    RANGES
+        .iter()
+        .any(|(cidr, bits)| ipv4_in_cidr(ip, *cidr, *bits))
 }
 
 /// Порт `isPrivateIpv6` (включая IPv4-mapped и link-local `fe80::/10`).

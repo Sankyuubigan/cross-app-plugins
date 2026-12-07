@@ -95,7 +95,11 @@ fn lagna_line(lagna: Option<&Value>) -> String {
 pub fn planet_line(p: &Value) -> String {
     let name = {
         let n = as_string(p.get("name"));
-        if n.is_empty() { "неизвестная граха".to_string() } else { n }
+        if n.is_empty() {
+            "неизвестная граха".to_string()
+        } else {
+            n
+        }
     };
     let mut parts: Vec<String> = Vec::new();
     if let Some(house) = as_number(p.get("house_d1")) {
@@ -134,7 +138,11 @@ pub fn planet_line(p: &Value) -> String {
     } else if ruled.len() > 1 {
         parts.push(format!(
             "управитель домов {}",
-            ruled.iter().map(|h| h.to_string()).collect::<Vec<_>>().join(", ")
+            ruled
+                .iter()
+                .map(|h| h.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     let dignity = as_string(p.get("dignity"));
@@ -148,7 +156,11 @@ pub fn planet_line(p: &Value) -> String {
 pub fn transit_line(t: &Value) -> String {
     let name = {
         let n = as_string(t.get("name"));
-        if n.is_empty() { "неизвестная граха".to_string() } else { n }
+        if n.is_empty() {
+            "неизвестная граха".to_string()
+        } else {
+            n
+        }
     };
     let mut parts: Vec<String> = Vec::new();
     let sign = as_string(t.get("sign"));
@@ -173,7 +185,11 @@ fn dasha_period_text(entry: &Value, tz_offset_minutes: i64) -> String {
     let level = as_number(entry.get("level")).unwrap_or(0.0);
     let lord = {
         let l = as_string(entry.get("lord"));
-        if l.is_empty() { "?".to_string() } else { l }
+        if l.is_empty() {
+            "?".to_string()
+        } else {
+            l
+        }
     };
     let start_iso = as_string(entry.get("startIso"));
     let end_iso = as_string(entry.get("endIso"));
@@ -194,7 +210,11 @@ fn dasha_upcoming_text(entry: &Value, tz_offset_minutes: i64) -> String {
     let level = as_number(entry.get("level")).unwrap_or(0.0);
     let lord = {
         let l = as_string(entry.get("lord"));
-        if l.is_empty() { "?".to_string() } else { l }
+        if l.is_empty() {
+            "?".to_string()
+        } else {
+            l
+        }
     };
     let start_iso = as_string(entry.get("startIso"));
     let end_iso = as_string(entry.get("endIso"));
@@ -331,13 +351,19 @@ mod tests {
     fn summary_contains_all_blocks() {
         let text = build_chart_summary(&chart());
         assert!(text.contains("СВОДКА ИСТИННОЙ КАРТЫ"), "{text}");
-        assert!(text.contains("Лагна: Стрелец (14°05', накшатра Мула)."), "{text}");
+        assert!(
+            text.contains("Лагна: Стрелец (14°05', накшатра Мула)."),
+            "{text}"
+        );
         assert!(text.contains("Грахи рождения (дом D1 от лагны):"), "{text}");
         assert!(text.contains("управитель дома 9"), "{text}");
         assert!(text.contains("управитель домов 2, 3"), "{text}");
         assert!(text.contains("экзальтация"), "{text}");
         assert!(text.contains("варготтама"), "{text}");
-        assert!(text.contains("Текущий период (Даши) на 01.01.2026:"), "{text}");
+        assert!(
+            text.contains("Текущий период (Даши) на 01.01.2026:"),
+            "{text}"
+        );
         assert!(text.contains("Махадаша Сатурн"), "{text}");
         assert!(text.contains("Следующие периоды после текущих:"), "{text}");
         assert!(text.contains("проходит дом 7 от лагны"), "{text}");
@@ -348,9 +374,15 @@ mod tests {
         let text = build_chart_summary(&json!({}));
         assert!(text.contains("Лагна: данные не переданы."), "{text}");
         assert!(text.contains("Грахи: данные не переданы."), "{text}");
-        assert!(text.contains("Текущий период: данные не переданы."), "{text}");
+        assert!(
+            text.contains("Текущий период: данные не переданы."),
+            "{text}"
+        );
         assert!(text.contains("Транзиты: данные не переданы."), "{text}");
-        assert!(!text.contains("Следующие периоды"), "нет данных — нет строки: {text}");
+        assert!(
+            !text.contains("Следующие периоды"),
+            "нет данных — нет строки: {text}"
+        );
     }
 
     #[test]
@@ -360,8 +392,14 @@ mod tests {
             fmt_date_time("2026-10-31T20:17:00.000Z", 120),
             "31.10.2026 22:17"
         );
-        assert_eq!(fmt_date_time("2026-10-31T20:17:00.000Z", 0), "31.10.2026 20:17");
-        assert_eq!(fmt_date_short("2026-10-31T20:17:00.000Z", 120), "31.10.2026");
+        assert_eq!(
+            fmt_date_time("2026-10-31T20:17:00.000Z", 0),
+            "31.10.2026 20:17"
+        );
+        assert_eq!(
+            fmt_date_short("2026-10-31T20:17:00.000Z", 120),
+            "31.10.2026"
+        );
         assert_eq!(fmt_date_time("не дата", 0), "");
     }
 

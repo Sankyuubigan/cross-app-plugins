@@ -40,11 +40,10 @@ pub fn normalize_rel(rel: &str) -> Result<String, String> {
 /// и вернуть канонизированный путь файла.
 pub fn resolve_under_root(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = normalize_rel(rel)?;
-    let root_canon = fs::canonicalize(root)
-        .map_err(|e| format!("корень {}: {e}", root.display()))?;
+    let root_canon =
+        fs::canonicalize(root).map_err(|e| format!("корень {}: {e}", root.display()))?;
     let joined = root_canon.join(Path::new(&rel));
-    let canon = fs::canonicalize(&joined)
-        .map_err(|e| format!("{}: {e}", joined.display()))?;
+    let canon = fs::canonicalize(&joined).map_err(|e| format!("{}: {e}", joined.display()))?;
     if !canon.starts_with(&root_canon) {
         return Err(format!("{}: путь вне корня проекта", canon.display()));
     }

@@ -52,7 +52,15 @@ pub const NAKSHATRAS: [&str; 27] = [
 ];
 
 pub const DASHA_LORDS: [&str; 9] = [
-    "Кету", "Венера", "Солнце", "Луна", "Марс", "Раху", "Юпитер", "Сатурн", "Меркурий",
+    "Кету",
+    "Венера",
+    "Солнце",
+    "Луна",
+    "Марс",
+    "Раху",
+    "Юпитер",
+    "Сатурн",
+    "Меркурий",
 ];
 
 pub const DASHA_YEARS: [f64; 9] = [7.0, 20.0, 6.0, 10.0, 7.0, 18.0, 16.0, 19.0, 17.0];
@@ -109,7 +117,9 @@ pub struct DashaPeriod {
 impl DashaPeriod {
     /// Идентичность периода для `indexOf`-семантики TS (те же три поля).
     fn same(&self, other: &DashaPeriod) -> bool {
-        self.level == other.level && self.lord_idx == other.lord_idx && self.start_ms == other.start_ms
+        self.level == other.level
+            && self.lord_idx == other.lord_idx
+            && self.start_ms == other.start_ms
     }
 }
 

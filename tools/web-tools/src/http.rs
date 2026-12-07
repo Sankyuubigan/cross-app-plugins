@@ -673,9 +673,7 @@ pub fn form_urlencoded(pairs: &[(&str, &str)]) -> String {
 pub fn normalize_text(text: &str) -> String {
     static TRAILING: OnceLock<Regex> = OnceLock::new();
     let trailing = TRAILING.get_or_init(|| Regex::new(r"[ \t]+\n").expect("константная регулярка"));
-    let compact = text
-        .replace("\r\n", "\n")
-        .replace('\u{00a0}', " ");
+    let compact = text.replace("\r\n", "\n").replace('\u{00a0}', " ");
     let compact = trailing.replace_all(&compact, "\n");
     let mut out: Vec<&str> = Vec::new();
     for line in compact.split('\n') {

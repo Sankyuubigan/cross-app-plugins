@@ -836,8 +836,7 @@ mod tests {
             Some(KeyCheckKind::TokenHarborAllowance)
         );
         assert_eq!(
-            key_check_kind(&provider("https://tokenharbor.ai/v1", &[]))
-                .map(KeyCheckKind::as_str),
+            key_check_kind(&provider("https://tokenharbor.ai/v1", &[])).map(KeyCheckKind::as_str),
             Some("tokenharbor"),
             "строка DTO совпадает с веткой дашборда"
         );
@@ -847,8 +846,7 @@ mod tests {
             "SandBase — остаток free-запросов за UTC-сутки"
         );
         assert_eq!(
-            key_check_kind(&provider("https://api.sandbase.ai/v1", &[]))
-                .map(KeyCheckKind::as_str),
+            key_check_kind(&provider("https://api.sandbase.ai/v1", &[])).map(KeyCheckKind::as_str),
             Some("sandbase"),
             "строка DTO совпадает с веткой дашборда"
         );

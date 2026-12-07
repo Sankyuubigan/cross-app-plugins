@@ -77,7 +77,9 @@ pub fn match_meta_description(html: &str) -> String {
         r#"(?is)<meta[^>]+(?:name|property)=["']og:description["'][^>]*>"#,
     ];
     for pattern in patterns {
-        let Ok(re) = Regex::new(pattern) else { continue };
+        let Ok(re) = Regex::new(pattern) else {
+            continue;
+        };
         let Some(m) = re.find(html) else { continue };
         if let Ok(content_re) = Regex::new(r#"(?is)content=["']([^"']*)["']"#) {
             if let Some(caps) = content_re.captures(m.as_str()) {
@@ -96,13 +98,17 @@ pub fn match_canonical_url(html: &str) -> Option<String> {
         r#"(?is)<meta[^>]+property=["']og:url["'][^>]*>"#,
     ];
     for pattern in patterns {
-        let Ok(re) = Regex::new(pattern) else { continue };
+        let Ok(re) = Regex::new(pattern) else {
+            continue;
+        };
         let Some(m) = re.find(html) else { continue };
         for value_re in [
             r#"(?is)href=["']([^"']*)["']"#,
             r#"(?is)content=["']([^"']*)["']"#,
         ] {
-            let Ok(vre) = Regex::new(value_re) else { continue };
+            let Ok(vre) = Regex::new(value_re) else {
+                continue;
+            };
             if let Some(caps) = vre.captures(m.as_str()) {
                 let value = caps.get(1).map(|c| c.as_str()).unwrap_or("");
                 let cleaned = unescape_html(value).trim().to_string();
@@ -157,9 +163,8 @@ pub fn block_to_text(block: &str) -> String {
         .to_string();
 
     let text = if has_paragraphs {
-        let blocks_re =
-            Regex::new(r"(?is)<(p|li|blockquote)[^>]*>([\s\S]*?)</(p|li|blockquote)>")
-                .expect("константная");
+        let blocks_re = Regex::new(r"(?is)<(p|li|blockquote)[^>]*>([\s\S]*?)</(p|li|blockquote)>")
+            .expect("константная");
         blocks_re
             .replace_all(&with_headings, |caps: &regex::Captures| {
                 format!(
@@ -169,8 +174,8 @@ pub fn block_to_text(block: &str) -> String {
             })
             .to_string()
     } else {
-        let breaks_re =
-            Regex::new(r"(?i)<(p|div|li|tr|br|blockquote|pre|ul|ol|table)[^>]*>").expect("константная");
+        let breaks_re = Regex::new(r"(?i)<(p|div|li|tr|br|blockquote|pre|ul|ol|table)[^>]*>")
+            .expect("константная");
         breaks_re.replace_all(&with_headings, "\n").to_string()
     };
 
@@ -304,13 +309,17 @@ mod tests {
             Some("https://a.test/article".to_string())
         );
         let html = r#"<meta property="og:url" content="https://b.test/x">"#;
-        assert_eq!(match_canonical_url(html), Some("https://b.test/x".to_string()));
+        assert_eq!(
+            match_canonical_url(html),
+            Some("https://b.test/x".to_string())
+        );
         assert_eq!(match_canonical_url("<html></html>"), None);
     }
 
     #[test]
     fn noise_tags_and_comments_removed() {
-        let html = "<body><script>var x=1;</script><style>a{}</style><!-- skip --><p>текст</p></body>";
+        let html =
+            "<body><script>var x=1;</script><style>a{}</style><!-- skip --><p>текст</p></body>";
         let out = strip_noise_tags(html);
         assert!(!out.contains("var x=1"));
         assert!(!out.contains("a{}"));

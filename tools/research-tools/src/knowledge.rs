@@ -60,7 +60,9 @@ fn wiki_api(lang: &str) -> String {
 pub fn wikipedia_search(args: &Value) -> Result<String, ResearchError> {
     let query = field(args, "query").trim().to_string();
     if query.is_empty() {
-        return Err(ResearchError::Input("WikipediaSearch: укажи 'query'.".into()));
+        return Err(ResearchError::Input(
+            "WikipediaSearch: укажи 'query'.".into(),
+        ));
     }
     let raw_lang = field(args, "lang");
     let lang = if lang_regex().is_match(&raw_lang) {
@@ -74,7 +76,8 @@ pub fn wikipedia_search(args: &Value) -> Result<String, ResearchError> {
         "{api}?action=query&list=search&srsearch={}&srlimit=5&format=json&utf8=1&origin=*",
         js_encode_uri_component(&query)
     );
-    let data = get_json(&search_url).map_err(|e| ResearchError::Network(format!("WikipediaSearch: {e}")))?;
+    let data = get_json(&search_url)
+        .map_err(|e| ResearchError::Network(format!("WikipediaSearch: {e}")))?;
     let hits: Vec<&Value> = data
         .get("query")
         .and_then(|q| q.get("search"))
@@ -82,7 +85,9 @@ pub fn wikipedia_search(args: &Value) -> Result<String, ResearchError> {
         .map(|arr| arr.iter().collect())
         .unwrap_or_default();
     if hits.is_empty() {
-        return Ok(format!("Ничего не найдено в Википедии по запросу \"{query}\"."));
+        return Ok(format!(
+            "Ничего не найдено в Википедии по запросу \"{query}\"."
+        ));
     }
 
     let titles = hits
@@ -94,8 +99,8 @@ pub fn wikipedia_search(args: &Value) -> Result<String, ResearchError> {
         "{api}?action=query&prop=extracts&exintro&explaintext&redirects=1&format=json&utf8=1&origin=*&titles={}",
         js_encode_uri_component(&titles)
     );
-    let ext_data =
-        get_json(&extracts_url).map_err(|e| ResearchError::Network(format!("WikipediaSearch: {e}")))?;
+    let ext_data = get_json(&extracts_url)
+        .map_err(|e| ResearchError::Network(format!("WikipediaSearch: {e}")))?;
     let empty = serde_json::Map::new();
     let pages = ext_data
         .get("query")
@@ -110,7 +115,11 @@ pub fn wikipedia_search(args: &Value) -> Result<String, ResearchError> {
         let extract = page
             .map(|p| field(p, "extract").trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| strip_tags_regex().replace_all(&field(hit, "snippet"), "").to_string());
+            .unwrap_or_else(|| {
+                strip_tags_regex()
+                    .replace_all(&field(hit, "snippet"), "")
+                    .to_string()
+            });
         let page_url = format!(
             "https://{lang}.wikipedia.org/wiki/{}",
             js_encode_uri_component(&title.replace(' ', "_"))
@@ -131,7 +140,10 @@ pub fn weather(args: &Value) -> Result<String, ResearchError> {
     if city.is_empty() {
         return Err(ResearchError::Input("Weather: укажи 'city'.".into()));
     }
-    let url = format!("https://wttr.in/{}?format=j1&lang=ru", js_encode_uri_component(&city));
+    let url = format!(
+        "https://wttr.in/{}?format=j1&lang=ru",
+        js_encode_uri_component(&city)
+    );
     let data = get_json(&url).map_err(|e| ResearchError::Network(format!("Weather: {e}")))?;
 
     let current = data
@@ -168,7 +180,11 @@ pub fn weather(args: &Value) -> Result<String, ResearchError> {
         ),
         format!("Облачность: {}%", field(cur, "cloudcover")),
     ];
-    if let Some(today) = data.get("weather").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+    if let Some(today) = data
+        .get("weather")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+    {
         lines.push(format!(
             "Сегодня: мин {}°C, макс {}°C",
             field(today, "mintempC"),

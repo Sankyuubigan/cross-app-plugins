@@ -33,7 +33,10 @@ fn file_status_by_extension_and_size() {
         file_status("huge.log", 2 * 1024 * 1024),
         FileStatus::TooLarge
     );
-    assert_eq!(file_status("huge.rs", 2 * 1024 * 1024), FileStatus::TooLarge);
+    assert_eq!(
+        file_status("huge.rs", 2 * 1024 * 1024),
+        FileStatus::TooLarge
+    );
 }
 
 #[test]
@@ -143,7 +146,10 @@ fn prompt_order_instruction_structure_files() {
     fs::write(root.path().join("a.txt"), "AAA\n").unwrap();
     fs::write(root.path().join("b.txt"), "BBB\n").unwrap();
 
-    let selected = vec![entry("a.txt", FileStatus::Ok), entry("b.txt", FileStatus::Ok)];
+    let selected = vec![
+        entry("a.txt", FileStatus::Ok),
+        entry("b.txt", FileStatus::Ok),
+    ];
     let result = build_prompt(
         root.path(),
         &selected,
@@ -165,7 +171,10 @@ fn prompt_without_optional_parts() {
     fs::write(root.path().join("a.txt"), "AAA\n").unwrap();
     let selected = vec![entry("a.txt", FileStatus::Ok)];
     let result = build_prompt(root.path(), &selected, None, &[]);
-    assert_eq!(result.text, "<<<FILE: a.txt>>>\nAAA\n\n<<<END_FILE: a.txt>>>");
+    assert_eq!(
+        result.text,
+        "<<<FILE: a.txt>>>\nAAA\n\n<<<END_FILE: a.txt>>>"
+    );
     assert_eq!(result.file_count, 1);
 }
 
@@ -238,7 +247,9 @@ fn pack_skips_binary_and_builds_selected_structure() {
     });
 
     assert_eq!(result.file_count, 1);
-    assert!(result.text.contains("<file_map>\nproj\n└── a.txt\n</file_map>"));
+    assert!(result
+        .text
+        .contains("<file_map>\nproj\n└── a.txt\n</file_map>"));
     assert!(result.text.contains("<<<FILE: a.txt>>>"));
     assert!(!result.text.contains("img.png>>>"));
     assert!(result.warnings.iter().any(|w| w.contains("img.png")));
@@ -308,7 +319,10 @@ fn write_create_utf8_without_bom() {
     let outcome = write_markdown(&path, "привет", WriteMode::Create).unwrap();
     assert_eq!(outcome.bytes, "привет".len());
     let raw = fs::read(&path).unwrap();
-    assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "BOM не должен писаться");
+    assert!(
+        !raw.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "BOM не должен писаться"
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), "привет");
 }
 
@@ -337,10 +351,7 @@ fn write_append_separates_with_rule_and_keeps_report() {
     let path = root.path().join("report.md");
     fs::write(&path, "# Отчёт\n").unwrap();
     write_markdown(&path, "КОД", WriteMode::Append).unwrap();
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "# Отчёт\n\n---\n\nКОД"
-    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# Отчёт\n\n---\n\nКОД");
 }
 
 #[test]

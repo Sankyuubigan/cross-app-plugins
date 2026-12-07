@@ -127,10 +127,9 @@ pub fn fetch_channels(
         {
             msg.push_str(
                 "\n\nПохоже, в сохранённых кукисах нет валидного входа в YouTube. \
-                 Браузер можно не закрывать: экспортируй cookies youtube.com расширением \
-                 «Get cookies.txt LOCALLY» и нажми «Импорт cookies.txt». Либо войди в \
-                 youtube.com, закрой браузер и нажми «Забрать кукисы». Без авторизации \
-                 лента подписок недоступна.",
+                 Браузер можно не закрывать: нажми «Забрать кукисы YouTube» в расширении \
+                 LocalBookmarksHub Sender. Либо войди в youtube.com, закрой браузер и нажми \
+                 «Забрать кукисы». Без авторизации лента подписок недоступна.",
             );
         }
         log::error!("[YTDLP] Подписки: {msg}");
@@ -143,13 +142,16 @@ pub fn fetch_channels(
         log::error!("[YTDLP] Подписки: {msg}");
         msg
     })?;
-    let entries = value.get("entries").and_then(|v| v.as_array()).ok_or_else(|| {
-        let msg = "yt-dlp не вернул список каналов: проверьте авторизацию \
+    let entries = value
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            let msg = "yt-dlp не вернул список каналов: проверьте авторизацию \
                    («Забрать кукисы») и прокси."
-            .to_string();
-        log::error!("[YTDLP] Подписки: {msg}");
-        msg
-    })?;
+                .to_string();
+            log::error!("[YTDLP] Подписки: {msg}");
+            msg
+        })?;
 
     let mut channels = Vec::new();
     let mut seen = std::collections::HashSet::new();

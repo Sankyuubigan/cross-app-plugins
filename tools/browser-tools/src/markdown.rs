@@ -178,7 +178,10 @@ mod tests {
         let md = html_to_markdown(html, "https://a.test");
         assert!(md.contains("[внешнюю](https://ext.test/a)"));
         assert!(md.contains("локальную"));
-        assert!(!md.contains("](/local)"), "относительные ссылки не становятся markdown");
+        assert!(
+            !md.contains("](/local)"),
+            "относительные ссылки не становятся markdown"
+        );
     }
 
     #[test]
@@ -200,7 +203,8 @@ mod tests {
 
     #[test]
     fn article_container_preferred_over_body() {
-        let html = "<body><nav>меню</nav><article><p>статья</p></article><footer>подвал</footer></body>";
+        let html =
+            "<body><nav>меню</nav><article><p>статья</p></article><footer>подвал</footer></body>";
         let md = html_to_markdown(html, "https://a.test");
         assert!(md.contains("статья"));
         assert!(!md.contains("меню"));

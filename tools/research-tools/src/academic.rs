@@ -71,7 +71,11 @@ pub fn format_openalex(json: &Value) -> String {
                 .map(|arr| {
                     arr.iter()
                         .take(5)
-                        .map(|a| a.get("author").map(|au| field(au, "display_name")).unwrap_or_default())
+                        .map(|a| {
+                            a.get("author")
+                                .map(|au| field(au, "display_name"))
+                                .unwrap_or_default()
+                        })
                         .filter(|s| !s.is_empty())
                         .collect()
                 })
@@ -83,15 +87,26 @@ pub fn format_openalex(json: &Value) -> String {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "—".to_string());
             let year = field(w, "publication_year");
-            let year = if year.is_empty() { "—".to_string() } else { year };
-            let cited = w.get("cited_by_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let year = if year.is_empty() {
+                "—".to_string()
+            } else {
+                year
+            };
+            let cited = w
+                .get("cited_by_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             let abstract_text = rebuild_abstract(w.get("abstract_inverted_index"));
 
             let mut lines = vec![
                 format!("[{}] {} ({})", i + 1, field(w, "display_name"), year),
                 format!(
                     "Авторы: {}",
-                    if authors.is_empty() { "—".to_string() } else { authors.join(", ") }
+                    if authors.is_empty() {
+                        "—".to_string()
+                    } else {
+                        authors.join(", ")
+                    }
                 ),
                 format!("Журнал: {journal} | Цитирований: {cited}"),
             ];
@@ -164,13 +179,20 @@ pub fn format_crossref(json: &Value) -> String {
                 .or_else(|| date_part_year(w.get("published-online")))
                 .map(|y| y.to_string())
                 .unwrap_or_else(|| "—".to_string());
-            let cited = w.get("is-referenced-by-count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let cited = w
+                .get("is-referenced-by-count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
 
             let mut lines = vec![
                 format!("[{}] {} ({})", i + 1, title, year),
                 format!(
                     "Авторы: {}",
-                    if authors.is_empty() { "—".to_string() } else { authors.join(", ") }
+                    if authors.is_empty() {
+                        "—".to_string()
+                    } else {
+                        authors.join(", ")
+                    }
                 ),
                 format!("Журнал: {journal} | Цитирований: {cited}"),
             ];
@@ -185,7 +207,13 @@ pub fn format_crossref(json: &Value) -> String {
 }
 
 fn date_part_year(node: Option<&Value>) -> Option<i64> {
-    node?.get("date-parts")?.as_array()?.first()?.as_array()?.first()?.as_i64()
+    node?
+        .get("date-parts")?
+        .as_array()?
+        .first()?
+        .as_array()?
+        .first()?
+        .as_i64()
 }
 
 fn strip_doi_prefix(doi: &str) -> String {
@@ -220,7 +248,8 @@ fn search_openalex(query: &str, per_page: i64, sort: &str) -> Result<String, Str
     if res.status != 200 {
         return Err(format!("OpenAlex HTTP {}", res.status));
     }
-    let json: Value = serde_json::from_str(&res.text).map_err(|e| format!("невалидный JSON: {e}"))?;
+    let json: Value =
+        serde_json::from_str(&res.text).map_err(|e| format!("невалидный JSON: {e}"))?;
     Ok(format_openalex(&json))
 }
 
@@ -228,7 +257,11 @@ fn search_crossref(query: &str, per_page: i64, sort: &str) -> Result<String, Str
     let url = format!(
         "{CROSSREF}?query={}&rows={per_page}&sort={}",
         js_encode_uri_component(query),
-        if sort == "newest" { "published" } else { "relevance" }
+        if sort == "newest" {
+            "published"
+        } else {
+            "relevance"
+        }
     );
     let opts = RequestOpts {
         headers: vec![("User-Agent".to_string(), UA.to_string())],
@@ -242,7 +275,8 @@ fn search_crossref(query: &str, per_page: i64, sort: &str) -> Result<String, Str
     if res.status != 200 {
         return Err(format!("Crossref HTTP {}", res.status));
     }
-    let json: Value = serde_json::from_str(&res.text).map_err(|e| format!("невалидный JSON: {e}"))?;
+    let json: Value =
+        serde_json::from_str(&res.text).map_err(|e| format!("невалидный JSON: {e}"))?;
     Ok(format_crossref(&json))
 }
 
@@ -250,7 +284,9 @@ fn search_crossref(query: &str, per_page: i64, sort: &str) -> Result<String, Str
 pub fn academic_search(args: &Value) -> Result<String, ResearchError> {
     let query = field(args, "query").trim().to_string();
     if query.is_empty() {
-        return Err(ResearchError::Input("AcademicSearch: укажи 'query'.".into()));
+        return Err(ResearchError::Input(
+            "AcademicSearch: укажи 'query'.".into(),
+        ));
     }
     let raw = args.get("per_page").and_then(|v| v.as_i64()).unwrap_or(0);
     let raw = if raw == 0 { PER_PAGE_DEFAULT } else { raw };
@@ -269,7 +305,9 @@ pub fn academic_search(args: &Value) -> Result<String, ResearchError> {
     }
     match search_crossref(&query, per_page, sort) {
         Ok(out) if !out.is_empty() => Ok(out),
-        Ok(_) => Ok(format!("Статьи не найдены. ({last_error}; Crossref тоже пусто)")),
+        Ok(_) => Ok(format!(
+            "Статьи не найдены. ({last_error}; Crossref тоже пусто)"
+        )),
         Err(e) => Err(ResearchError::Network(format!(
             "AcademicSearch: оба источника недоступны — {last_error}; Crossref: {e}"
         ))),
@@ -358,7 +396,10 @@ mod tests {
     #[test]
     fn empty_sources_give_empty_string() {
         assert_eq!(format_openalex(&serde_json::json!({"results": []})), "");
-        assert_eq!(format_crossref(&serde_json::json!({"message": {"items": []}})), "");
+        assert_eq!(
+            format_crossref(&serde_json::json!({"message": {"items": []}})),
+            ""
+        );
     }
 
     #[test]

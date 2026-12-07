@@ -72,8 +72,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| -> Result<String, String> {
-            it.next()
-                .ok_or_else(|| format!("{flag} требует значения"))
+            it.next().ok_or_else(|| format!("{flag} требует значения"))
         };
         match arg.as_str() {
             "--data-dir" => args.data_dir = PathBuf::from(value("--data-dir")?),
@@ -88,14 +87,11 @@ fn parse_args() -> Result<Option<Args>, String> {
                     parse_num::<u64>("--timeout-secs", &value("--timeout-secs")?)?;
             }
             "--max-tokens" => {
-                args.params.max_tokens =
-                    parse_num::<u32>("--max-tokens", &value("--max-tokens")?)?;
+                args.params.max_tokens = parse_num::<u32>("--max-tokens", &value("--max-tokens")?)?;
             }
             "--budget-secs" => {
-                args.params.total_budget_secs = Some(parse_num::<u64>(
-                    "--budget-secs",
-                    &value("--budget-secs")?,
-                )?);
+                args.params.total_budget_secs =
+                    Some(parse_num::<u64>("--budget-secs", &value("--budget-secs")?)?);
             }
             "--relay-slot" => args.relay_slot = Some(value("--relay-slot")?),
             "--help" | "-h" => {
@@ -153,10 +149,7 @@ async fn run() -> Result<bool, String> {
 fn print_report(report: &StabilityReport) {
     println!("Провайдер: {} ({})", report.provider, report.protocol);
     println!("Модель:    {}", report.model);
-    println!(
-        "Ключ:      {} (секрет не печатается)",
-        report.key_label
-    );
+    println!("Ключ:      {} (секрет не печатается)", report.key_label);
     println!("Маршрут:   {}", report.route);
     println!(
         "Серия:     {} запросов, пауза {} мс, таймаут {} с, max_tokens {}",
@@ -169,7 +162,9 @@ fn print_report(report: &StabilityReport) {
             "{:>3}  {:>7.1}с  {:<4} {:<32} {:>7} мс  {}",
             a.index,
             a.at_ms as f64 / 1000.0,
-            a.status.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
+            a.status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "—".into()),
             a.code
                 .clone()
                 .filter(|c| !c.is_empty())

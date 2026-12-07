@@ -129,9 +129,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             "--include-excluded" => opts.include_excluded = true,
             "--json" => opts.json = true,
             "--strict" => opts.strict = true,
-            other if other.starts_with('-') => {
-                return Err(format!("неизвестная опция: {other}"))
-            }
+            other if other.starts_with('-') => return Err(format!("неизвестная опция: {other}")),
             // Позиционные аргументы — тоже пути (удобно: pack --root . a.rs b.rs).
             other => push_files(other, &mut opts.files)?,
         }
@@ -251,8 +249,8 @@ pub(crate) fn execute(opts: &Options) -> Result<(), (Exit, String)> {
 
     for rel in explicit {
         let canon = resolve_under_root(&root, &rel).map_err(|e| (Exit::Input, e))?;
-        let meta = fs::metadata(&canon)
-            .map_err(|e| (Exit::Input, format!("{}: {e}", canon.display())))?;
+        let meta =
+            fs::metadata(&canon).map_err(|e| (Exit::Input, format!("{}: {e}", canon.display())))?;
         let name = canon
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -376,7 +374,11 @@ mod tests {
     #[test]
     fn parses_minimal_append() {
         let o = parse(&argv(&[
-            "--files", "a.rs,b.rs", "--out", "report.md", "--append",
+            "--files",
+            "a.rs,b.rs",
+            "--out",
+            "report.md",
+            "--append",
         ]))
         .unwrap();
         assert_eq!(o.files, ["a.rs", "b.rs"]);
@@ -399,13 +401,17 @@ mod tests {
             ("selected", StructureMode::Selected),
             ("all", StructureMode::All),
         ] {
-            let o = parse(&argv(&[
-                "--files", "a.txt", "--print", "--structure", text,
-            ]))
-            .unwrap();
+            let o = parse(&argv(&["--files", "a.txt", "--print", "--structure", text])).unwrap();
             assert_eq!(o.structure, expected);
         }
-        assert!(parse(&argv(&["--files", "a.txt", "--print", "--structure", "bad"])).is_err());
+        assert!(parse(&argv(&[
+            "--files",
+            "a.txt",
+            "--print",
+            "--structure",
+            "bad"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -413,7 +419,12 @@ mod tests {
         assert!(parse(&argv(&["--files", "a.txt", "--print", "--out", "x.md"])).is_err());
         assert!(parse(&argv(&["--files", "a.txt", "--print", "--json"])).is_err());
         assert!(parse(&argv(&[
-            "--files", "a.txt", "--out", "x.md", "--append", "--overwrite",
+            "--files",
+            "a.txt",
+            "--out",
+            "x.md",
+            "--append",
+            "--overwrite",
         ]))
         .is_err());
         assert!(parse(&argv(&["--files", "a.txt", "--append"])).is_err());

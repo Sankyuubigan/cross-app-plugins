@@ -62,13 +62,9 @@ fn find_godot() -> Result<PathBuf, UiError> {
         }
     }
     candidates.sort();
-    candidates
-        .pop()
-        .ok_or_else(|| {
-            UiError::input(
-                "godot не найден: задай AGENT_GODOT_EXE или добавь godot.exe в PATH",
-            )
-        })
+    candidates.pop().ok_or_else(|| {
+        UiError::input("godot не найден: задай AGENT_GODOT_EXE или добавь godot.exe в PATH")
+    })
 }
 
 /// Запуск с таймаутом; stdout/stderr — в файлы, чтобы убитый процесс не
@@ -309,10 +305,7 @@ fn tail(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
-    let tail: String = text
-        .chars()
-        .skip(text.chars().count() - max)
-        .collect();
+    let tail: String = text.chars().skip(text.chars().count() - max).collect();
     format!("…{tail}")
 }
 
@@ -329,7 +322,8 @@ mod tests {
 
     #[test]
     fn error_scan_catches_godot_script_errors() {
-        let text = "SCRIPT ERROR: Parse Error: Expected indented block\nnormal line\nFAILED to load";
+        let text =
+            "SCRIPT ERROR: Parse Error: Expected indented block\nnormal line\nFAILED to load";
         let errors = collect_errors(text);
         assert_eq!(errors.len(), 2, "{errors:?}");
     }

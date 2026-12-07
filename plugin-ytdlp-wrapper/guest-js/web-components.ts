@@ -120,9 +120,10 @@ class YtdlpPanel extends HTMLElement {
           <span id="cookieStatus" class="hint" style="flex:1; word-break:break-all;"></span>
         </div>
         <div class="hint" style="margin-top:6px;">
-          Браузер можно не закрывать: экспортируй cookies youtube.com расширением
-          «Get cookies.txt LOCALLY» и нажми «Импорт cookies.txt». «Забрать кукисы»
-          читает базу браузера напрямую и работает, только когда браузер закрыт.
+          Браузер можно не закрывать: в расширении LocalBookmarksHub Sender нажми
+          «Забрать кукисы YouTube» — оно отправит их в приложение. «Импорт cookies.txt» —
+          запасной вариант файлом. «Забрать кукисы» читает базу браузера напрямую и
+          работает, только когда браузер закрыт.
         </div>
         <div class="row" style="margin-top:10px;">
           <button id="install" class="primary">Установить yt-dlp</button>
@@ -688,8 +689,9 @@ class YtdlpSubscriptionsPanel extends HTMLElement {
           <span id="count" class="subs-count"></span>
         </div>
         <div id="status" class="hint" style="margin-top:8px;">
-          Кукисы — «Забрать кукисы» (браузер закрыт) или «Импорт cookies.txt» (браузер можно
-          не закрывать); прокси — поле «Прокси» выше (применяется и к подпискам).
+          Кукисы — «Забрать кукисы YouTube» в расширении LocalBookmarksHub Sender
+          (браузер можно не закрывать) или «Импорт cookies.txt»; прокси — поле
+          «Прокси» выше (применяется и к подпискам).
         </div>
         <div id="listWrap" class="subs-list" style="display:none;">
           <div id="list" class="subs-scroll"></div>

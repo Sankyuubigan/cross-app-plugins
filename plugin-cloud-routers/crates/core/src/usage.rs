@@ -269,7 +269,10 @@ mod tests {
         let mut t = TokenTotals::default();
         t.add(&UsageSample::default());
         assert_eq!(t.requests, 1);
-        assert_eq!(t.unknown_usage_requests, 1, "успех без usage — 'неизвестно'");
+        assert_eq!(
+            t.unknown_usage_requests, 1,
+            "успех без usage — 'неизвестно'"
+        );
         assert_eq!(t.total_tokens(), 0);
         // Отказ без usage не считается «успехом без данных».
         t.add(&UsageSample {
@@ -303,7 +306,11 @@ mod tests {
             limit_hit_unix: Some(2_000),
             ..sample(10, 1, 0)
         });
-        assert_eq!(t.first_limit_hit_unix, Some(1_000), "нужен первый, не последний");
+        assert_eq!(
+            t.first_limit_hit_unix,
+            Some(1_000),
+            "нужен первый, не последний"
+        );
     }
 
     #[test]
@@ -334,7 +341,10 @@ mod tests {
             l.days["2026-12-07"].providers["zro"].keys["uid2"].total_tokens(),
             10
         );
-        assert_eq!(l.days["2026-12-08"].providers["zro"].keys["uid1"].requests, 1);
+        assert_eq!(
+            l.days["2026-12-08"].providers["zro"].keys["uid1"].requests,
+            1
+        );
     }
 
     #[test]
@@ -346,7 +356,9 @@ mod tests {
         l.prune();
         assert_eq!(l.days.len(), KEEP_DAYS);
         assert!(!l.days.contains_key("2026-01-01"), "самый старый вычищен");
-        assert!(l.days.contains_key(&format!("2026-01-{:02}", KEEP_DAYS + 5)));
+        assert!(l
+            .days
+            .contains_key(&format!("2026-01-{:02}", KEEP_DAYS + 5)));
     }
 
     #[test]
@@ -379,7 +391,11 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).expect("tmp");
-        assert_eq!(load(&dir), UsageLedger::default(), "нет файла — пустая книга");
+        assert_eq!(
+            load(&dir),
+            UsageLedger::default(),
+            "нет файла — пустая книга"
+        );
         std::fs::write(usage_path(&dir), "{not json").expect("write");
         assert_eq!(load(&dir), UsageLedger::default(), "битый — пустая книга");
         let _ = std::fs::remove_dir_all(&dir);

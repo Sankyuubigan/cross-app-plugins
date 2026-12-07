@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{
-    is_png, ok, screenshot_path, write_file, Args, UiError,
-};
+use super::{is_png, ok, screenshot_path, write_file, Args, UiError};
 
 const DEFAULT_SERIAL: &str = "127.0.0.1:16384";
 
@@ -160,7 +158,10 @@ fn targets(adb: &PathBuf) -> Result<Value, UiError> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.trim().to_string())
         .collect();
-    Ok(ok("targets", json!({ "targets": list, "adb": adb.display().to_string() })))
+    Ok(ok(
+        "targets",
+        json!({ "targets": list, "adb": adb.display().to_string() }),
+    ))
 }
 
 fn tree(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
@@ -187,13 +188,21 @@ fn tree(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
 
 fn dump_ui(adb: &PathBuf, serial: &str) -> Result<String, UiError> {
     // Основной путь: dump в /dev/tty (без файла на устройстве).
-    if let Ok(text) = adb_run(adb, Some(serial), &["exec-out", "uiautomator", "dump", "/dev/tty"]) {
+    if let Ok(text) = adb_run(
+        adb,
+        Some(serial),
+        &["exec-out", "uiautomator", "dump", "/dev/tty"],
+    ) {
         if text.contains("<hierarchy") {
             return Ok(text);
         }
     }
     // Fallback для прошивок, которые не умеют /dev/tty.
-    adb_run(adb, Some(serial), &["shell", "uiautomator", "dump", "/sdcard/ui.xml"])?;
+    adb_run(
+        adb,
+        Some(serial),
+        &["shell", "uiautomator", "dump", "/sdcard/ui.xml"],
+    )?;
     adb_run(adb, Some(serial), &["exec-out", "cat", "/sdcard/ui.xml"])
 }
 
@@ -210,17 +219,28 @@ fn click(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
             .ok_or_else(|| UiError::input("click: узел не найден (--id/--text/--desc)"))?;
         node_center(node).ok_or_else(|| UiError::internal("click: у узла нет bounds"))?
     };
-    adb_run(adb, Some(&serial), &["shell", "input", "tap", &x.to_string(), &y.to_string()])?;
+    adb_run(
+        adb,
+        Some(&serial),
+        &["shell", "input", "tap", &x.to_string(), &y.to_string()],
+    )?;
     Ok(ok("click", json!({ "serial": serial, "x": x, "y": y })))
 }
 
 fn swipe(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
     let serial = serial(adb, args)?;
-    let x1 = int_flag(args, "x1").or_else(|| int_flag(args, "x")).unwrap_or(0);
-    let y1 = int_flag(args, "y1").or_else(|| int_flag(args, "y")).unwrap_or(0);
+    let x1 = int_flag(args, "x1")
+        .or_else(|| int_flag(args, "x"))
+        .unwrap_or(0);
+    let y1 = int_flag(args, "y1")
+        .or_else(|| int_flag(args, "y"))
+        .unwrap_or(0);
     let x2 = int_flag(args, "x2").ok_or_else(|| UiError::input("swipe: нужен --x2"))?;
     let y2 = int_flag(args, "y2").ok_or_else(|| UiError::input("swipe: нужен --y2"))?;
-    let ms = args.flag("ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
+    let ms = args
+        .flag("ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
     adb_run(
         adb,
         Some(&serial),
@@ -235,7 +255,10 @@ fn swipe(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
             &ms.to_string(),
         ],
     )?;
-    Ok(ok("swipe", json!({ "serial": serial, "from": [x1, y1], "to": [x2, y2], "ms": ms })))
+    Ok(ok(
+        "swipe",
+        json!({ "serial": serial, "from": [x1, y1], "to": [x2, y2], "ms": ms }),
+    ))
 }
 
 fn type_text(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
@@ -244,7 +267,10 @@ fn type_text(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
     if text.is_ascii() {
         let escaped = text.replace(' ', "%s");
         adb_run(adb, Some(&serial), &["shell", "input", "text", &escaped])?;
-        return Ok(ok("type", json!({ "serial": serial, "mode": "input_text" })));
+        return Ok(ok(
+            "type",
+            json!({ "serial": serial, "mode": "input_text" }),
+        ));
     }
     // Кириллица/Unicode: раскладку Windows НЕ переключаем — шлём broadcast
     // установленной ADBKeyboard. Нет её — честная ошибка с подсказкой.
@@ -257,9 +283,21 @@ fn type_text(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
     let out = adb_run(
         adb,
         Some(&serial),
-        &["shell", "am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", &text],
+        &[
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "ADB_INPUT_TEXT",
+            "--es",
+            "msg",
+            &text,
+        ],
     )?;
-    Ok(ok("type", json!({ "serial": serial, "mode": "adbkeyboard", "output": out.trim() })))
+    Ok(ok(
+        "type",
+        json!({ "serial": serial, "mode": "adbkeyboard", "output": out.trim() }),
+    ))
 }
 
 fn key(adb: &PathBuf, args: &Args) -> Result<Value, UiError> {
@@ -375,7 +413,11 @@ fn parse_attrs(tag: &str) -> BTreeMap<String, String> {
             i += 1;
         }
         let name_start = i;
-        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b'/' && !(bytes[i] as char).is_whitespace() {
+        while i < bytes.len()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && !(bytes[i] as char).is_whitespace()
+        {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {

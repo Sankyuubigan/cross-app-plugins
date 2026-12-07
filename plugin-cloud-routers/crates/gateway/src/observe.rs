@@ -525,9 +525,12 @@ impl ObserveCtx {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = self
-            .limit_hit_unix
-            .compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+        let _ = self.limit_hit_unix.compare_exchange(
+            0,
+            now.max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     /// Забрать отметку лимита (обнуляя её): попытка учитывается один раз.

@@ -99,7 +99,10 @@ pub fn run(argv: Vec<String>) -> Exit {
     };
     match result {
         Ok(value) => {
-            println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            );
             Exit::Ok
         }
         Err(err) => fail(err),

@@ -528,7 +528,10 @@ fn keyspecs_into_account_keys(specs: &[KeySpec], existing: &mut Vec<AccountKey>)
 /// Список ключей для события: `<id> «<имя>» uid=<uid> (<маска>)`. Секреты
 /// никогда не попадают в журнал целиком — только через `mask_secret`.
 fn key_brief_list(keys: &[AccountKey]) -> String {
-    keys.iter().map(key_log_brief).collect::<Vec<_>>().join(", ")
+    keys.iter()
+        .map(key_log_brief)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Тело добавления провайдера.
@@ -553,9 +556,13 @@ struct NewProvider {
 /// Неизвестное значение — ошибка, а не молчаливый `api_keys`: опечатка
 /// `"noen"` иначе дала бы «провайдер с ключами», который шлёт лишний
 /// Authorization и получает 403 от публичного endpoint.
-fn parse_auth_kind(raw: Option<&str>) -> Result<cloud_routers_core::protocol::ProviderAuth, String> {
+fn parse_auth_kind(
+    raw: Option<&str>,
+) -> Result<cloud_routers_core::protocol::ProviderAuth, String> {
     use cloud_routers_core::protocol::ProviderAuth;
-    let kind = raw.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let kind = raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     match kind.as_str() {
         "" | "api_keys" => Ok(ProviderAuth::ApiKeys),
         // `keyless` — читаемый синоним для ручных curl-запросов.
@@ -840,7 +847,9 @@ async fn patch_provider(
             id
         ));
     } else {
-        state.events().host_info(format!("обновлён провайдер «{}»", id));
+        state
+            .events()
+            .host_info(format!("обновлён провайдер «{}»", id));
     }
     notify_host(&state, "provider-updated");
     Ok(Json(provider_dto(&state, &updated)))
@@ -1037,11 +1046,7 @@ fn key_log_brief(key: &AccountKey) -> String {
 /// Совместимость: старый маршрут `/keys/{id}` работает, только если `id`
 /// однозначен. При дубле — `409` с перечнем кандидатов, а не «первый
 /// попавшийся» ключ: молчаливое попадание не в тот ключ и было багом.
-fn resolve_key_index(
-    provider_id: &str,
-    keys: &[AccountKey],
-    key_ref: &str,
-) -> ApiResult<usize> {
+fn resolve_key_index(provider_id: &str, keys: &[AccountKey], key_ref: &str) -> ApiResult<usize> {
     if let Some(i) = keys.iter().position(|k| k.uid == key_ref) {
         return Ok(i);
     }
@@ -1129,13 +1134,17 @@ async fn reset_key(
                 .ok_or_else(|| format!("Провайдер «{}» исчез между проверкой и записью", id))?;
             // Включаем ровно один ключ — по uid: `.find(|k| k.id == …)` попадал
             // только в первый из двух ключей с одинаковым id.
-            let k = p.keys.iter_mut().find(|k| k.uid == target.uid).ok_or_else(|| {
-                format!(
-                    "Ключ {} у провайдера «{}» исчез между проверкой и записью",
-                    key_log_brief(&target),
-                    id
-                )
-            })?;
+            let k = p
+                .keys
+                .iter_mut()
+                .find(|k| k.uid == target.uid)
+                .ok_or_else(|| {
+                    format!(
+                        "Ключ {} у провайдера «{}» исчез между проверкой и записью",
+                        key_log_brief(&target),
+                        id
+                    )
+                })?;
             k.is_active = true;
             Ok(())
         })
@@ -2909,7 +2918,9 @@ async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
 /// В embedded-режиме `exit` запрещён: жизнью задачи владеет хост, поэтому
 /// обработчик отвечает отказом, а не гасит приложение.
 async fn shutdown(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    state.events().host_warn("запрошена остановка шлюза по HTTP");
+    state
+        .events()
+        .host_warn("запрошена остановка шлюза по HTTP");
     if !state.mode().may_exit_process() {
         return Err(conflict(
             "Шлюз работает внутри приложения: остановкой владеет приложение, а не сам шлюз.",
@@ -4570,12 +4581,18 @@ mod tests {
     #[test]
     fn parse_auth_kind_accepts_none_and_rejects_typos() {
         use cloud_routers_core::protocol::ProviderAuth;
-        assert_eq!(parse_auth_kind(None).expect("default"), ProviderAuth::ApiKeys);
+        assert_eq!(
+            parse_auth_kind(None).expect("default"),
+            ProviderAuth::ApiKeys
+        );
         assert_eq!(
             parse_auth_kind(Some(" api_keys ")).expect("api"),
             ProviderAuth::ApiKeys
         );
-        assert_eq!(parse_auth_kind(Some("NONE")).expect("none"), ProviderAuth::None);
+        assert_eq!(
+            parse_auth_kind(Some("NONE")).expect("none"),
+            ProviderAuth::None
+        );
         assert_eq!(
             parse_auth_kind(Some("keyless")).expect("keyless"),
             ProviderAuth::None
@@ -4614,7 +4631,9 @@ mod tests {
         // без единого ключа.
         state
             .update_config(|c| {
-                let p = c.provider_mut("ovh").ok_or_else(|| "ovh пропал".to_string())?;
+                let p = c
+                    .provider_mut("ovh")
+                    .ok_or_else(|| "ovh пропал".to_string())?;
                 p.models.push(cloud_routers_core::DiscoveredModel {
                     id: "DeepSeek-V4.1-Flash-1017".into(),
                     ..Default::default()
@@ -5620,23 +5639,52 @@ mod tests {
             name: "Sandbase".into(),
             base_url: "https://api.sandbase.dev/v1".into(),
             keys: vec![
-                AccountKey { uid: "uid-k1".into(), id: "k1".into(), key: "sk-1".into(), is_active: true, name: None },
-                AccountKey { uid: "uid-k2".into(), id: "k2".into(), key: "sk-2".into(), is_active: true, name: None },
-                AccountKey { uid: "uid-k3".into(), id: "k3".into(), key: "sk-3".into(), is_active: true, name: None },
-                AccountKey { uid: "uid-k4".into(), id: "k4".into(), key: "sk-4".into(), is_active: true, name: None },
+                AccountKey {
+                    uid: "uid-k1".into(),
+                    id: "k1".into(),
+                    key: "sk-1".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k2".into(),
+                    id: "k2".into(),
+                    key: "sk-2".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k3".into(),
+                    id: "k3".into(),
+                    key: "sk-3".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k4".into(),
+                    id: "k4".into(),
+                    key: "sk-4".into(),
+                    is_active: true,
+                    name: None,
+                },
             ],
             ..Default::default()
         });
         core_store::save(&dir, &cfg).expect("save");
         let state = AppState::new(&dir).expect("state");
 
-        delete_key(State(state.clone()), Path(("sandbase".into(), "uid-k3".into())))
-            .await
-            .expect("delete k3");
+        delete_key(
+            State(state.clone()),
+            Path(("sandbase".into(), "uid-k3".into())),
+        )
+        .await
+        .expect("delete k3");
         add_keys(
             State(state),
             Path("sandbase".into()),
-            Json(NewKeys { keys: vec![KeySpec::Plain("sk-new".into())] }),
+            Json(NewKeys {
+                keys: vec![KeySpec::Plain("sk-new".into())],
+            }),
         )
         .await
         .expect("add key");
@@ -5644,7 +5692,10 @@ mod tests {
         let keys = core_store::load(&dir).providers[0].keys.clone();
         let ids: Vec<&str> = keys.iter().map(|k| k.id.as_str()).collect();
         assert_eq!(keys.len(), 4, "k3 удалён, новый добавлен");
-        assert!(ids.contains(&"k5"), "новый id — максимум+1, а не len(): {ids:?}");
+        assert!(
+            ids.contains(&"k5"),
+            "новый id — максимум+1, а не len(): {ids:?}"
+        );
         let mut uniq = ids.clone();
         uniq.sort_unstable();
         uniq.dedup();
@@ -5663,9 +5714,27 @@ mod tests {
             name: "Sandbase".into(),
             base_url: "https://api.sandbase.dev/v1".into(),
             keys: vec![
-                AccountKey { uid: "uid-k1".into(), id: "k1".into(), key: "sk-1".into(), is_active: true, name: None },
-                AccountKey { uid: "uid-k2".into(), id: "k2".into(), key: "sk-2".into(), is_active: true, name: None },
-                AccountKey { uid: "uid-k4".into(), id: "k4".into(), key: "sk-4".into(), is_active: true, name: None },
+                AccountKey {
+                    uid: "uid-k1".into(),
+                    id: "k1".into(),
+                    key: "sk-1".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k2".into(),
+                    id: "k2".into(),
+                    key: "sk-2".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k4".into(),
+                    id: "k4".into(),
+                    key: "sk-4".into(),
+                    is_active: true,
+                    name: None,
+                },
             ],
             ..Default::default()
         });
@@ -5687,11 +5756,26 @@ mod tests {
     #[test]
     fn resolve_key_index_rejects_ambiguous_id_with_409() {
         let keys = vec![
-            AccountKey { uid: "uid-a".into(), id: "k4".into(), key: "sk-a".into(), is_active: true, name: None },
-            AccountKey { uid: "uid-b".into(), id: "k4".into(), key: "sk-b".into(), is_active: true, name: None },
+            AccountKey {
+                uid: "uid-a".into(),
+                id: "k4".into(),
+                key: "sk-a".into(),
+                is_active: true,
+                name: None,
+            },
+            AccountKey {
+                uid: "uid-b".into(),
+                id: "k4".into(),
+                key: "sk-b".into(),
+                is_active: true,
+                name: None,
+            },
         ];
         // По uid — однозначно.
-        assert_eq!(resolve_key_index("sandbase", &keys, "uid-b").expect("uid"), 1);
+        assert_eq!(
+            resolve_key_index("sandbase", &keys, "uid-b").expect("uid"),
+            1
+        );
         // По дублю id — 409.
         let err = resolve_key_index("sandbase", &keys, "k4").expect_err("ambiguous");
         assert_eq!(err.status(), StatusCode::CONFLICT, "дубль id → 409");

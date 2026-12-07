@@ -31,8 +31,8 @@
 //! в вечный запрет и не в «каждый раз с нуля».
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Класс сбоя участника связки.
@@ -207,7 +207,8 @@ impl MemberHealth {
             time_scale > 0.0 && time_scale.is_finite(),
             "масштаб времени должен быть положительным числом"
         );
-        self.time_scale.store(time_scale.to_bits(), Ordering::Relaxed);
+        self.time_scale
+            .store(time_scale.to_bits(), Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<MemberKey, Record>> {
@@ -245,7 +246,8 @@ impl MemberHealth {
     /// Убрать записи, по которым истёк и карантин, и окно забывания серии.
     fn prune(&self, records: &mut HashMap<MemberKey, Record>, now: Instant) {
         records.retain(|_, r| {
-            now < r.until || now.saturating_duration_since(r.last_failure) <= self.forget_after(r.class)
+            now < r.until
+                || now.saturating_duration_since(r.last_failure) <= self.forget_after(r.class)
         });
     }
 
@@ -422,7 +424,10 @@ mod tests {
         let len = h.mark_failure("p", "m", MemberFailure::ProviderTransient);
         assert!(h.cooling("p", "m").is_some());
         std::thread::sleep(len + Duration::from_millis(20));
-        assert!(h.cooling("p", "m").is_none(), "TTL истёк — участник свободен");
+        assert!(
+            h.cooling("p", "m").is_none(),
+            "TTL истёк — участник свободен"
+        );
     }
 
     #[test]
@@ -441,7 +446,11 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(h.mark_failure("p", "m", class), cap);
         }
-        assert_eq!(cap, h.quarantine_len(class, 3), "потолок достигнут на третьем отказе");
+        assert_eq!(
+            cap,
+            h.quarantine_len(class, 3),
+            "потолок достигнут на третьем отказе"
+        );
         assert_eq!(h.cooling("p", "m").unwrap().streak, 13);
     }
 
@@ -516,7 +525,11 @@ mod tests {
             MemberFailure::ProviderTransient,
             MemberFailure::KeysExhausted,
         ] {
-            assert!(class.base() <= class.cap(), "{:?}: база не больше потолка", class);
+            assert!(
+                class.base() <= class.cap(),
+                "{:?}: база не больше потолка",
+                class
+            );
             assert!(class.factor() >= 2, "{:?}: множитель не меньше 2", class);
             assert!(!class.label().is_empty());
         }

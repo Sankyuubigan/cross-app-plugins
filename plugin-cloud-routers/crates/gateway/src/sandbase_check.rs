@@ -115,7 +115,9 @@ pub struct SandBaseHistoryPage {
 
 /// `total` из тела истории; `None` — не история (ошибка/HTML/мусор).
 pub fn parse_history_total(body: &str) -> Option<u64> {
-    serde_json::from_str::<SandBaseHistoryPage>(body).ok()?.total
+    serde_json::from_str::<SandBaseHistoryPage>(body)
+        .ok()?
+        .total
 }
 
 /// Классификация ответа: 200 «валиден» только с читаемым `total`.
@@ -238,11 +240,26 @@ mod tests {
 
     #[test]
     fn detects_provider_by_base_url() {
-        assert!(is_sandbase_provider(&provider("https://api.sandbase.ai/v1", &[])));
-        assert!(is_sandbase_provider(&provider("https://api.sandbase.dev/v1", &[])));
-        assert!(is_sandbase_provider(&provider("https://SandBase.AI/v1", &[])));
-        assert!(!is_sandbase_provider(&provider("https://api.openai.com/v1", &[])));
-        assert!(!is_sandbase_provider(&provider("https://sandbase.example/v1", &[])));
+        assert!(is_sandbase_provider(&provider(
+            "https://api.sandbase.ai/v1",
+            &[]
+        )));
+        assert!(is_sandbase_provider(&provider(
+            "https://api.sandbase.dev/v1",
+            &[]
+        )));
+        assert!(is_sandbase_provider(&provider(
+            "https://SandBase.AI/v1",
+            &[]
+        )));
+        assert!(!is_sandbase_provider(&provider(
+            "https://api.openai.com/v1",
+            &[]
+        )));
+        assert!(!is_sandbase_provider(&provider(
+            "https://sandbase.example/v1",
+            &[]
+        )));
     }
 
     #[test]
@@ -281,8 +298,8 @@ mod tests {
     fn history_url_starts_at_utc_midnight() {
         let start = dt("2026-12-07T00:00:00+00:00");
         let end = dt("2026-12-07T11:51:33+00:00");
-        let url =
-            history_target_url("https://api.sandbase.ai/v1", "deepseek/x:free", start, end).unwrap();
+        let url = history_target_url("https://api.sandbase.ai/v1", "deepseek/x:free", start, end)
+            .unwrap();
         assert_eq!(
             url,
             "https://api.sandbase.ai/v1/account/history?type=llm&model=deepseek/x:free\
@@ -290,10 +307,16 @@ mod tests {
         );
         // База без /v1 — путь всё равно /v1/account/history.
         let url = history_target_url("https://api.sandbase.ai", "m:free", start, end).unwrap();
-        assert!(url.starts_with("https://api.sandbase.ai/v1/account/history?"), "{url}");
+        assert!(
+            url.starts_with("https://api.sandbase.ai/v1/account/history?"),
+            "{url}"
+        );
         // Хвостовой слэш снимается trim_base_url.
         let url = history_target_url("https://api.sandbase.ai/v1/", "m:free", start, end).unwrap();
-        assert!(url.starts_with("https://api.sandbase.ai/v1/account/history?"), "{url}");
+        assert!(
+            url.starts_with("https://api.sandbase.ai/v1/account/history?"),
+            "{url}"
+        );
         assert!(history_target_url("   ", "m:free", start, end).is_err());
     }
 
@@ -350,10 +373,16 @@ mod tests {
             classify_sandbase(Some(403), r#"{"error":"forbidden"}"#),
             CheckVerdict::Invalid
         );
-        assert_eq!(classify_sandbase(Some(429), "{}"), CheckVerdict::ValidLimited);
+        assert_eq!(
+            classify_sandbase(Some(429), "{}"),
+            CheckVerdict::ValidLimited
+        );
         assert_eq!(classify_sandbase(Some(500), "{}"), CheckVerdict::Unknown);
         // Мусорный 200 ключ не осуждает и не выдаёт «0 исполнений».
-        assert_eq!(classify_sandbase(Some(200), "<html></html>"), CheckVerdict::Unknown);
+        assert_eq!(
+            classify_sandbase(Some(200), "<html></html>"),
+            CheckVerdict::Unknown
+        );
         assert_eq!(classify_sandbase(None, "timeout"), CheckVerdict::Unknown);
     }
 

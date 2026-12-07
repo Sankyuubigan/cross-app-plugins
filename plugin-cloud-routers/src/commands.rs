@@ -1226,7 +1226,11 @@ pub fn set_start_on_launch(
     log::info!(
         "{}: автозапуск при старте приложения {}",
         router_id,
-        if enabled { "включён" } else { "выключен" }
+        if enabled {
+            "включён"
+        } else {
+            "выключен"
+        }
     );
     Ok(build_status(&app, router_id))
 }

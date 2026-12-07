@@ -90,10 +90,7 @@ impl StabilityParams {
     }
 
     pub fn budget(&self) -> Duration {
-        Duration::from_secs(
-            self.total_budget_secs
-                .unwrap_or(DEFAULT_TOTAL_BUDGET_SECS),
-        )
+        Duration::from_secs(self.total_budget_secs.unwrap_or(DEFAULT_TOTAL_BUDGET_SECS))
     }
 }
 

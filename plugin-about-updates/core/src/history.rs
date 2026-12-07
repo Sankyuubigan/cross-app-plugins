@@ -163,10 +163,16 @@ mod tests {
         assert!(is_platform_asset_for("King.Orch_26.11.19_arm64.apk", true));
         assert!(is_platform_asset_for("King.Orch_26.11.19_arm64.APK", true));
         assert!(!is_platform_asset_for("App_26.11.19_x64-setup.exe", true));
-        assert!(!is_platform_asset_for("App_26.11.19_x64-setup.exe.sig", true));
+        assert!(!is_platform_asset_for(
+            "App_26.11.19_x64-setup.exe.sig",
+            true
+        ));
 
         // Десктопная ветка не изменилась.
-        assert!(!is_platform_asset_for("King.Orch_26.11.19_arm64.apk", false));
+        assert!(!is_platform_asset_for(
+            "King.Orch_26.11.19_arm64.apk",
+            false
+        ));
         assert!(is_platform_asset_for("App_26.11.19_x64-setup.exe", false));
     }
 }

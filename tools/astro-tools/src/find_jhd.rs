@@ -30,8 +30,12 @@ pub fn find_jhd_attachment(args: &Value) -> Result<Value, String> {
     // В эталоне `JSON.parse(rawArgs)` уже даёт значение; у нас args приходит
     // разобранным, но строку тоже принимаем (ручной вызов, тесты).
     let parsed: Value = match args {
-        Value::String(s) => serde_json::from_str(s)
-            .map_err(|_| format!("аргументы не JSON: {}", s.chars().take(120).collect::<String>()))?,
+        Value::String(s) => serde_json::from_str(s).map_err(|_| {
+            format!(
+                "аргументы не JSON: {}",
+                s.chars().take(120).collect::<String>()
+            )
+        })?,
         other => other.clone(),
     };
 
@@ -69,7 +73,9 @@ pub fn find_jhd_attachment(args: &Value) -> Result<Value, String> {
             attachment_field(r, "file_name")
                 .map(|n| n.to_lowercase().ends_with(".jhd"))
                 .unwrap_or(false)
-                && attachment_field(r, "file_path").map(|p| !p.is_empty()).unwrap_or(false)
+                && attachment_field(r, "file_path")
+                    .map(|p| !p.is_empty())
+                    .unwrap_or(false)
         })
         .collect();
 

@@ -61,12 +61,16 @@ const UPACHAYA: [usize; 4] = [3, 6, 10, 11];
 const BENEFIC_KEYS: [&str; 3] = ["Mercury", "Jupiter", "Venus"];
 const MALEFICS: [&str; 4] = ["Mars", "Saturn", "Rahu", "Ketu"];
 /// Планеты «второй/двенадцатой стороны» — все, кроме Солнца.
-const NON_SUN_PLANETS: [&str; 7] = ["Mars", "Mercury", "Jupiter", "Venus", "Saturn", "Rahu", "Ketu"];
+const NON_SUN_PLANETS: [&str; 7] = [
+    "Mars", "Mercury", "Jupiter", "Venus", "Saturn", "Rahu", "Ketu",
+];
 /// В эталоне это `NON_SUN_PLANETS.filter(k => k !== "Moon")`, то есть **no-op**:
 /// Луны в исходном наборе нет, наборы совпадают. Порт сохраняет это дословно,
 /// чтобы не поменять смысл Веси/Васи/Обхаячари «по улучшению».
 const NON_SUN_MOON_PLANETS: [&str; 7] = NON_SUN_PLANETS;
-const SEVEN_GRAHAS: [&str; 7] = ["Sun", "Moon", "Mars", "Mercury", "Jupiter", "Venus", "Saturn"];
+const SEVEN_GRAHAS: [&str; 7] = [
+    "Sun", "Moon", "Mars", "Mercury", "Jupiter", "Venus", "Saturn",
+];
 const DUSTHANA: [usize; 3] = [6, 8, 12];
 
 /// Дом-от-точки: номер дома `to_house`, если точка отсчёта стоит в `from_house`.
@@ -161,7 +165,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn house_from_moon(&self, key: &str) -> Result<usize, String> {
-        Ok(house_from(self.by.get("Moon")?.house_d1, self.house_of(key)?))
+        Ok(house_from(
+            self.by.get("Moon")?.house_d1,
+            self.house_of(key)?,
+        ))
     }
 
     fn lord_of_house(&self, house: usize) -> Result<&'a DetectPlanet, String> {
@@ -292,10 +299,7 @@ fn yoga_rajalakshana(c: &Ctx) -> Result<bool, String> {
 }
 
 fn yoga_sakata(c: &Ctx) -> Result<bool, String> {
-    Ok(DUSTHANA.contains(&house_from(
-        c.house_of("Jupiter")?,
-        c.house_of("Moon")?,
-    )))
+    Ok(DUSTHANA.contains(&house_from(c.house_of("Jupiter")?, c.house_of("Moon")?)))
 }
 
 fn yoga_amala(c: &Ctx) -> Result<bool, String> {

@@ -153,7 +153,9 @@ pub fn format_videos(videos: &[VideoInfo]) -> String {
 
 fn consent_form_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)<form[^>]*name=["']consent"#).expect("статическая регулярка валидна"))
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)<form[^>]*name=["']consent"#).expect("статическая регулярка валидна")
+    })
 }
 
 /// Поиск видео на YouTube.
@@ -162,7 +164,10 @@ pub fn youtube_search(args: &Value) -> Result<String, ResearchError> {
     if query.is_empty() {
         return Err(ResearchError::Input("YoutubeSearch: укажи 'query'.".into()));
     }
-    let raw = args.get("max_results").and_then(|v| v.as_i64()).unwrap_or(0);
+    let raw = args
+        .get("max_results")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let raw = if raw == 0 { 8 } else { raw };
     let max_results = raw.clamp(1, 10) as usize;
 
@@ -193,7 +198,8 @@ pub fn youtube_search(args: &Value) -> Result<String, ResearchError> {
     }
 
     // Consent-перехват (EU): страница выбора региона вместо результатов.
-    if res.url.to_lowercase().contains("consent.youtube.com") || consent_form_regex().is_match(&res.text)
+    if res.url.to_lowercase().contains("consent.youtube.com")
+        || consent_form_regex().is_match(&res.text)
     {
         return Err(ResearchError::Network(
             "YouTube показал consent-страницу (региональная защита) — попробуй повторить позже или поищи это видео через WebSearch.".to_string(),

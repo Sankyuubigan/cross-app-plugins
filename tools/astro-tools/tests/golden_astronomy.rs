@@ -54,10 +54,7 @@ impl Report {
     }
 
     fn max(&self) -> f64 {
-        self.by_metric
-            .values()
-            .map(|(d, _)| *d)
-            .fold(0.0, f64::max)
+        self.by_metric.values().map(|(d, _)| *d).fold(0.0, f64::max)
     }
 
     fn print(&self) {
@@ -90,7 +87,11 @@ fn rust_matches_ts_golden_corpus() {
         let jd_ut = time::julday(year, month, day, hour_ut);
         let jd_et = time::jd_ut_to_jd_et(jd_ut);
 
-        report.push("jd_ut", index, (jd_ut - case["jd_ut"].as_f64().unwrap()).abs());
+        report.push(
+            "jd_ut",
+            index,
+            (jd_ut - case["jd_ut"].as_f64().unwrap()).abs(),
+        );
         report.push(
             "jd_et",
             index,
@@ -127,7 +128,11 @@ fn rust_matches_ts_golden_corpus() {
         );
 
         let armc = time::degnorm(gast_deg_ts + lon_east);
-        report.push("armc", index, angle_delta(armc, case["armc"].as_f64().unwrap()));
+        report.push(
+            "armc",
+            index,
+            angle_delta(armc, case["armc"].as_f64().unwrap()),
+        );
 
         let eps_rad = ephemeris::true_obliquity_deg(jd_et).to_radians();
         report.push(
@@ -162,16 +167,18 @@ fn rust_matches_ts_golden_corpus() {
                 report.push(
                     &format!("{key}.speed"),
                     index,
-                    (ephemeris::daily_speed_deg(body, jd_et)
-                        - expected["speed"].as_f64().unwrap())
-                    .abs(),
+                    (ephemeris::daily_speed_deg(body, jd_et) - expected["speed"].as_f64().unwrap())
+                        .abs(),
                 );
             }
         }
     }
 
     report.print();
-    eprintln!("максимум по всем метрикам: {:.6}°, допуск {TOL_DEG}°", report.max());
+    eprintln!(
+        "максимум по всем метрикам: {:.6}°, допуск {TOL_DEG}°",
+        report.max()
+    );
 
     assert!(
         report.max() <= TOL_DEG,
@@ -186,8 +193,7 @@ fn julday_and_delta_t_match_the_corpus_exactly() {
     let corpus = load_corpus();
     for (index, case) in corpus["cases"].as_array().unwrap().iter().enumerate() {
         let input = &case["input"];
-        let hour_ut =
-            input["hour_local"].as_f64().unwrap() - input["tz_offset"].as_f64().unwrap();
+        let hour_ut = input["hour_local"].as_f64().unwrap() - input["tz_offset"].as_f64().unwrap();
         let jd_ut = time::julday(
             input["year"].as_f64().unwrap(),
             input["month"].as_f64().unwrap(),

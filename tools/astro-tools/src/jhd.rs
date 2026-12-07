@@ -81,7 +81,9 @@ pub fn parse_jhd(content: &str) -> Result<JhdInput, String> {
     let day = parse_finite(&lines[1], "день")?.trunc() as i64;
     let year = parse_finite(&lines[2], "год")?.trunc() as i64;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(-4800..=9999).contains(&year) {
-        return Err(format!("Неправдоподобная дата в .jhd: {day}.{month}.{year}"));
+        return Err(format!(
+            "Неправдоподобная дата в .jhd: {day}.{month}.{year}"
+        ));
     }
 
     let raw_time = parse_finite(&lines[3], "время")?;
@@ -165,7 +167,10 @@ mod tests {
         let input = parse_jhd(&sample_jhd()).expect("образец разобран");
         assert_eq!((input.year, input.month, input.day), (1985, 12, 4));
         assert!((input.hour_local - 8.5).abs() < 1e-12);
-        assert!((input.timezone_offset - 3.0).abs() < 1e-12, "восток инвертируется");
+        assert!(
+            (input.timezone_offset - 3.0).abs() < 1e-12,
+            "восток инвертируется"
+        );
         assert!(
             (input.longitude_east - 37.6).abs() < 1e-9,
             "37°36′ = 37.6°, восток инвертируется: {}",

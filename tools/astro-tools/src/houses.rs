@@ -145,7 +145,13 @@ mod tests {
         let eps = 23.44_f64.to_radians();
         let north = tropical_ascendant(100.0, eps, 90.0);
         let south = tropical_ascendant(100.0, eps, -90.0);
-        assert!(north.is_finite() && (0.0..360.0).contains(&north), "{north}");
-        assert!(south.is_finite() && (0.0..360.0).contains(&south), "{south}");
+        assert!(
+            north.is_finite() && (0.0..360.0).contains(&north),
+            "{north}"
+        );
+        assert!(
+            south.is_finite() && (0.0..360.0).contains(&south),
+            "{south}"
+        );
     }
 }

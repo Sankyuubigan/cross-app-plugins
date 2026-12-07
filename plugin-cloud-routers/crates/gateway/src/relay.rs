@@ -706,7 +706,9 @@ pub async fn deploy_relay(
     // конфиге без Vercel-слота URL уезжал бы в legacy и релей «исчезал» бы
     // из списка слотов (регресс 27.10.2026).
     save_deployed_url(state, &url, &relay_token)?;
-    state.events().host_info(format!("релей развёрнут на {}", url));
+    state
+        .events()
+        .host_info(format!("релей развёрнут на {}", url));
     Ok(DeployResult {
         url,
         deployment_id: Some(deployment_id),
