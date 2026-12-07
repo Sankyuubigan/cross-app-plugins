@@ -110,7 +110,14 @@
         </div>
         <div class="row">
           <button id="grabCookies" class="primary">\u0417\u0430\u0431\u0440\u0430\u0442\u044C \u043A\u0443\u043A\u0438\u0441\u044B</button>
+          <button id="importCookies">\u0418\u043C\u043F\u043E\u0440\u0442 cookies.txt</button>
+          <input type="file" id="cookiesFileInput" accept=".txt,text/plain" style="display:none;">
           <span id="cookieStatus" class="hint" style="flex:1; word-break:break-all;"></span>
+        </div>
+        <div class="hint" style="margin-top:6px;">
+          \u0411\u0440\u0430\u0443\u0437\u0435\u0440 \u043C\u043E\u0436\u043D\u043E \u043D\u0435 \u0437\u0430\u043A\u0440\u044B\u0432\u0430\u0442\u044C: \u044D\u043A\u0441\u043F\u043E\u0440\u0442\u0438\u0440\u0443\u0439 cookies youtube.com \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435\u043C
+          \xABGet cookies.txt LOCALLY\xBB \u0438 \u043D\u0430\u0436\u043C\u0438 \xAB\u0418\u043C\u043F\u043E\u0440\u0442 cookies.txt\xBB. \xAB\u0417\u0430\u0431\u0440\u0430\u0442\u044C \u043A\u0443\u043A\u0438\u0441\u044B\xBB
+          \u0447\u0438\u0442\u0430\u0435\u0442 \u0431\u0430\u0437\u0443 \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 \u043D\u0430\u043F\u0440\u044F\u043C\u0443\u044E \u0438 \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442, \u0442\u043E\u043B\u044C\u043A\u043E \u043A\u043E\u0433\u0434\u0430 \u0431\u0440\u0430\u0443\u0437\u0435\u0440 \u0437\u0430\u043A\u0440\u044B\u0442.
         </div>
         <div class="row" style="margin-top:10px;">
           <button id="install" class="primary">\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C yt-dlp</button>
@@ -134,6 +141,13 @@
       this.root.getElementById("setProxy").addEventListener("click", () => this.onSetProxy());
       this.root.getElementById("browseCookieDir").addEventListener("click", () => this.onBrowseCookieDir());
       this.root.getElementById("grabCookies").addEventListener("click", () => this.onGrabCookies());
+      this.root.getElementById("importCookies").addEventListener("click", () => {
+        ;
+        this.root.getElementById("cookiesFileInput").click();
+      });
+      this.root.getElementById("cookiesFileInput").addEventListener("change", (ev) => {
+        void this.onImportCookies(ev);
+      });
       void this.refresh();
     }
     disconnectedCallback() {
@@ -329,6 +343,30 @@
         toast(`\u041E\u0448\u0438\u0431\u043A\u0430: ${e}`, "error");
       } finally {
         btn.disabled = false;
+      }
+    }
+    async onImportCookies(ev) {
+      const input = ev.target;
+      const file = input.files?.[0];
+      if (!file) return;
+      const statusEl = this.root.getElementById("cookieStatus");
+      statusEl.textContent = `\u0427\u0438\u0442\u0430\u044E ${file.name}\u2026`;
+      try {
+        const text = await file.text();
+        const res = await importYtdlpCookies(text);
+        const parts = [`\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u043D\u043E ${res.count} \u043A\u0443\u043A\u0438\u0441\u043E\u0432 \u0438\u0437 ${file.name}`];
+        if (res.notes.length) parts.push(res.notes.join(" "));
+        statusEl.textContent = parts.join(". ");
+        if (res.notes.length) {
+          toast(res.notes.join(" "), "error");
+        } else if (res.count > 0) {
+          toast(`cookies.txt \u0438\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u043D: ${res.count} \u0448\u0442.`);
+        }
+      } catch (e) {
+        statusEl.textContent = "";
+        toast(`\u0418\u043C\u043F\u043E\u0440\u0442 \u043D\u0435 \u0443\u0434\u0430\u043B\u0441\u044F: ${e}`, "error");
+      } finally {
+        input.value = "";
       }
     }
   };
@@ -581,7 +619,8 @@
           <span id="count" class="subs-count"></span>
         </div>
         <div id="status" class="hint" style="margin-top:8px;">
-          \u041A\u0443\u043A\u0438\u0441\u044B \u2014 \u043A\u043D\u043E\u043F\u043A\u043E\u0439 \xAB\u0417\u0430\u0431\u0440\u0430\u0442\u044C \u043A\u0443\u043A\u0438\u0441\u044B\xBB \u0432\u044B\u0448\u0435; \u043F\u0440\u043E\u043A\u0441\u0438 \u2014 \u043F\u043E\u043B\u0435 \xAB\u041F\u0440\u043E\u043A\u0441\u0438\xBB \u0432\u044B\u0448\u0435 (\u043F\u0440\u0438\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F \u0438 \u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0430\u043C).
+          \u041A\u0443\u043A\u0438\u0441\u044B \u2014 \xAB\u0417\u0430\u0431\u0440\u0430\u0442\u044C \u043A\u0443\u043A\u0438\u0441\u044B\xBB (\u0431\u0440\u0430\u0443\u0437\u0435\u0440 \u0437\u0430\u043A\u0440\u044B\u0442) \u0438\u043B\u0438 \xAB\u0418\u043C\u043F\u043E\u0440\u0442 cookies.txt\xBB (\u0431\u0440\u0430\u0443\u0437\u0435\u0440 \u043C\u043E\u0436\u043D\u043E
+          \u043D\u0435 \u0437\u0430\u043A\u0440\u044B\u0432\u0430\u0442\u044C); \u043F\u0440\u043E\u043A\u0441\u0438 \u2014 \u043F\u043E\u043B\u0435 \xAB\u041F\u0440\u043E\u043A\u0441\u0438\xBB \u0432\u044B\u0448\u0435 (\u043F\u0440\u0438\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F \u0438 \u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0430\u043C).
         </div>
         <div id="listWrap" class="subs-list" style="display:none;">
           <div id="list" class="subs-scroll"></div>
@@ -693,6 +732,9 @@
       browser,
       profileDir
     });
+  }
+  function importYtdlpCookies(content) {
+    return invoke("plugin:ytdlp|import_ytdlp_cookies", { content });
   }
   function fetchSubscriptionChannels() {
     return invoke("plugin:ytdlp|fetch_subscription_channels");

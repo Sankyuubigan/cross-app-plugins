@@ -97,8 +97,9 @@ pub fn grab_and_save(
     if !cookies.iter().any(|c| c.name == "LOGIN_INFO") {
         notes.push(
             "Внимание: в кукисах нет LOGIN_INFO — похоже, вход в YouTube в этом профиле \
-             не выполнен. Войди в youtube.com, закрой браузер и повтори захват, иначе \
-             список подписок недоступен."
+             не выполнен. Войди в youtube.com и повтори захват (браузер закрыт), либо \
+             экспортируй cookies.txt расширением «Get cookies.txt LOCALLY» и импортируй \
+             его в приложении — браузер закрывать не нужно."
                 .to_string(),
         );
         log::warn!(
@@ -221,6 +222,15 @@ fn grab_from_dir(
         }
     }
     let cookies = best.unwrap_or_default();
+    if best_file.is_none() {
+        fails.push(
+            "Ни один профиль не прочитан: пока браузер открыт, Chromium держит базу \
+             кукисов залоченной. Закрой браузер и повтори «Забрать кукисы» ИЛИ \
+             экспортируй cookies.txt расширением «Get cookies.txt LOCALLY» и нажми \
+             «Импорт cookies.txt» — тогда браузер можно не закрывать."
+                .to_string(),
+        );
+    }
     // Метка источника: имя родительской папки («Thorium», «YandexBrowser») —
     // сама папка обычно называется «User Data»; без родителя — имя папки.
     let mut label = format!(

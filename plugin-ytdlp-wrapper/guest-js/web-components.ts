@@ -5,6 +5,7 @@ import {
   fetchSubscriptionChannels,
   getYtdlpStatus,
   grabYtdlpCookies,
+  importYtdlpCookies,
   installDeno,
   installYtdlp,
   installYtdlpUpdate,
@@ -114,7 +115,14 @@ class YtdlpPanel extends HTMLElement {
         </div>
         <div class="row">
           <button id="grabCookies" class="primary">Забрать кукисы</button>
+          <button id="importCookies">Импорт cookies.txt</button>
+          <input type="file" id="cookiesFileInput" accept=".txt,text/plain" style="display:none;">
           <span id="cookieStatus" class="hint" style="flex:1; word-break:break-all;"></span>
+        </div>
+        <div class="hint" style="margin-top:6px;">
+          Браузер можно не закрывать: экспортируй cookies youtube.com расширением
+          «Get cookies.txt LOCALLY» и нажми «Импорт cookies.txt». «Забрать кукисы»
+          читает базу браузера напрямую и работает, только когда браузер закрыт.
         </div>
         <div class="row" style="margin-top:10px;">
           <button id="install" class="primary">Установить yt-dlp</button>
@@ -139,6 +147,12 @@ class YtdlpPanel extends HTMLElement {
     this.root.getElementById('setProxy')!.addEventListener('click', () => this.onSetProxy())
     this.root.getElementById('browseCookieDir')!.addEventListener('click', () => this.onBrowseCookieDir())
     this.root.getElementById('grabCookies')!.addEventListener('click', () => this.onGrabCookies())
+    this.root.getElementById('importCookies')!.addEventListener('click', () => {
+      ;(this.root.getElementById('cookiesFileInput') as HTMLInputElement).click()
+    })
+    this.root.getElementById('cookiesFileInput')!.addEventListener('change', (ev) => {
+      void this.onImportCookies(ev)
+    })
 
     void this.refresh()
   }
@@ -356,6 +370,31 @@ class YtdlpPanel extends HTMLElement {
       toast(`Ошибка: ${e}`, 'error')
     } finally {
       btn.disabled = false
+    }
+  }
+
+  private async onImportCookies(ev: Event) {
+    const input = ev.target as HTMLInputElement
+    const file = input.files?.[0]
+    if (!file) return
+    const statusEl = this.root.getElementById('cookieStatus')!
+    statusEl.textContent = `Читаю ${file.name}…`
+    try {
+      const text = await file.text()
+      const res = await importYtdlpCookies(text)
+      const parts = [`Импортировано ${res.count} кукисов из ${file.name}`]
+      if (res.notes.length) parts.push(res.notes.join(' '))
+      statusEl.textContent = parts.join('. ')
+      if (res.notes.length) {
+        toast(res.notes.join(' '), 'error')
+      } else if (res.count > 0) {
+        toast(`cookies.txt импортирован: ${res.count} шт.`)
+      }
+    } catch (e) {
+      statusEl.textContent = ''
+      toast(`Импорт не удался: ${e}`, 'error')
+    } finally {
+      input.value = ''
     }
   }
 }
@@ -649,7 +688,8 @@ class YtdlpSubscriptionsPanel extends HTMLElement {
           <span id="count" class="subs-count"></span>
         </div>
         <div id="status" class="hint" style="margin-top:8px;">
-          Кукисы — кнопкой «Забрать кукисы» выше; прокси — поле «Прокси» выше (применяется и к подпискам).
+          Кукисы — «Забрать кукисы» (браузер закрыт) или «Импорт cookies.txt» (браузер можно
+          не закрывать); прокси — поле «Прокси» выше (применяется и к подпискам).
         </div>
         <div id="listWrap" class="subs-list" style="display:none;">
           <div id="list" class="subs-scroll"></div>

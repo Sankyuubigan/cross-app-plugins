@@ -79,6 +79,7 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::download_video,
             commands::cancel_download,
             commands::grab_ytdlp_cookies,
+            commands::import_ytdlp_cookies,
             commands::prepare_transcript,
             commands::get_transcript_chunk,
             commands::fetch_subscription_channels,

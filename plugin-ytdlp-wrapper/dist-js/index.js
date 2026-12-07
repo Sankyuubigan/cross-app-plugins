@@ -26,6 +26,13 @@ export function grabYtdlpCookies(browser, profileDir) {
         profileDir,
     });
 }
+/**
+ * Импорт готового cookies.txt (Netscape) из расширения браузера.
+ * Работает, даже когда браузер открыт и его база кукисов залочена.
+ */
+export function importYtdlpCookies(content) {
+    return invoke('plugin:ytdlp|import_ytdlp_cookies', { content });
+}
 /** Каналы подписок аккаунта (yt-dlp feed/channels, кукисы + прокси из конфига). */
 export function fetchSubscriptionChannels() {
     return invoke('plugin:ytdlp|fetch_subscription_channels');

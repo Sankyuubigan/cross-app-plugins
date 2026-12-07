@@ -34,6 +34,11 @@ export interface GrabCookiesStatus {
     file: string;
 }
 export declare function grabYtdlpCookies(browser: string | null, profileDir: string | null): Promise<GrabCookiesStatus>;
+/**
+ * Импорт готового cookies.txt (Netscape) из расширения браузера.
+ * Работает, даже когда браузер открыт и его база кукисов залочена.
+ */
+export declare function importYtdlpCookies(content: string): Promise<GrabCookiesStatus>;
 export interface SubscriptionChannel {
     id: string;
     title: string;

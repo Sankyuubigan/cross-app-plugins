@@ -11,6 +11,7 @@ const COMMANDS: &[&str] = &[
     "cancel_download",
     "set_ytdlp_proxy",
     "grab_ytdlp_cookies",
+    "import_ytdlp_cookies",
     "prepare_transcript",
     "get_transcript_chunk",
     "fetch_subscription_channels",

@@ -16,6 +16,7 @@ Default permissions for the ytdlp plugin.
 - `allow-download-video`
 - `allow-cancel-download`
 - `allow-grab-ytdlp-cookies`
+- `allow-import-ytdlp-cookies`
 - `allow-fetch-subscription-channels`
 
 ## Permission Table
@@ -231,6 +232,32 @@ Enables the grab_ytdlp_cookies command without any pre-configured scope.
 <td>
 
 Denies the grab_ytdlp_cookies command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:allow-import-ytdlp-cookies`
+
+</td>
+<td>
+
+Enables the import_ytdlp_cookies command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-import-ytdlp-cookies`
+
+</td>
+<td>
+
+Denies the import_ytdlp_cookies command without any pre-configured scope.
 
 </td>
 </tr>
@@ -569,6 +596,19 @@ Allow cancelling active yt-dlp download.
 <td>
 
 Allow grabbing YouTube cookies from a browser/profile dir (anti-bot).
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:allow-import-ytdlp-cookies`
+
+</td>
+<td>
+
+Allow importing a Netscape cookies.txt exported from a browser extension.
 
 </td>
 </tr>

@@ -61,6 +61,11 @@ description = "Allow grabbing YouTube cookies from a browser/profile dir (anti-b
 commands.allow = ["grab_ytdlp_cookies"]
 
 [[permission]]
+identifier = "allow-import-ytdlp-cookies"
+description = "Allow importing a Netscape cookies.txt exported from a browser extension."
+commands.allow = ["import_ytdlp_cookies"]
+
+[[permission]]
 identifier = "allow-fetch-subscription-channels"
 description = "Allow fetching the account's YouTube subscription channels via yt-dlp."
 commands.allow = ["fetch_subscription_channels"]
@@ -80,5 +85,6 @@ permissions = [
   "allow-download-video",
   "allow-cancel-download",
   "allow-grab-ytdlp-cookies",
+  "allow-import-ytdlp-cookies",
   "allow-fetch-subscription-channels",
 ]

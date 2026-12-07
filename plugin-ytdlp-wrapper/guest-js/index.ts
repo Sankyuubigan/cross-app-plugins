@@ -69,6 +69,14 @@ export function grabYtdlpCookies(
   })
 }
 
+/**
+ * Импорт готового cookies.txt (Netscape) из расширения браузера.
+ * Работает, даже когда браузер открыт и его база кукисов залочена.
+ */
+export function importYtdlpCookies(content: string): Promise<GrabCookiesStatus> {
+  return invoke<GrabCookiesStatus>('plugin:ytdlp|import_ytdlp_cookies', { content })
+}
+
 export interface SubscriptionChannel {
   id: string
   title: string
