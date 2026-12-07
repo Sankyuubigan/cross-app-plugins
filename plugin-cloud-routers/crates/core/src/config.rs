@@ -124,12 +124,14 @@ pub struct RetryConfig {
     /// времени запрос может потратить на перебор участников связки, пока у
     /// него есть куда перейти.
     ///
-    /// Считается от входа в запрос и общий для всей связки. У
-    /// единственного/последнего участника дедлайна НЕТ: обрыв последнего пути
-    /// по времени — гарантированный отказ, хотя апстрим мог ответить чуть
-    /// позже (поздний `upstream_busy` в 200-SSE). Границы такого пути —
-    /// `max_attempts` и отмена клиентом. Генерацию токенов дедлайн не
-    /// ограничивает: уже начатый стрим не обрывается. `0` — без лимита.
+    /// Считается от входа в запрос и общий для всей связки, **включая последнего
+    /// участника**: привилегии «переходить некуда — жду сколько угодно» нет.
+    /// Если бюджет исчерпан до последнего участника, он не вызывается — клиент
+    /// получает последнюю ошибку. Без дедлайна остаётся только единственный
+    /// путь (запрос не к связке): там нет фазы failover, и обрыв по таймеру —
+    /// гарантированный отказ, хотя апстрим мог ответить чуть позже (поздний
+    /// `upstream_busy` в 200-SSE). Генерацию токенов дедлайн не ограничивает:
+    /// уже начатый стрим не обрывается. `0` — без лимита.
     pub max_total_secs: u64,
     /// Jitter ±процент к backoff и +процент к `Retry-After`.
     pub jitter_percent: u8,
@@ -560,7 +562,9 @@ impl ProviderConfig {
     pub fn is_routable(&self) -> bool {
         let has_auth = match &self.auth {
             crate::protocol::ProviderAuth::ApiKeys => self.active_keys().next().is_some(),
-            crate::protocol::ProviderAuth::OAuth { .. } | crate::protocol::ProviderAuth::None => true,
+            crate::protocol::ProviderAuth::OAuth { .. } | crate::protocol::ProviderAuth::None => {
+                true
+            }
         };
         self.is_enabled && has_auth && !self.models.is_empty()
     }
@@ -726,9 +730,7 @@ pub fn next_key_id_from_ids(ids: &[String]) -> String {
     let mut candidate = match max.checked_add(1) {
         Some(n) => n,
         None => {
-            log::warn!(
-                "cloud-routers: числовой суффикс id ключа переполнен, id собран из uid"
-            );
+            log::warn!("cloud-routers: числовой суффикс id ключа переполнен, id собран из uid");
             return format!("k-{}", new_key_uid());
         }
     };
@@ -1908,7 +1910,10 @@ mod tests {
             ..Default::default()
         });
         p.is_enabled = false;
-        assert!(!p.is_routable(), "выключенный провайдер не маршрутизируется");
+        assert!(
+            !p.is_routable(),
+            "выключенный провайдер не маршрутизируется"
+        );
     }
 
     #[test]

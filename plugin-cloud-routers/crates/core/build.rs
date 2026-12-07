@@ -1,7 +1,8 @@
 // SSOT версии gateway: <host-base>+<hash8 исходников gateway+core>.
 //
 // host-base — YY.M.P версия хота, приходит от rust-build-toolkit через env
-// GATEWAY_HOST_VERSION; прямая сборка без toolkit падает назад на CARGO_PKG_VERSION.
+// GATEWAY_HOST_VERSION; прямая сборка без toolkit получает `dev` (не релиз:
+// CARGO_PKG_VERSION давал `0.1.9+hash`, и ручная сборка выглядела как дата).
 // hash8 — FNV-1a 64-bit по отсортированным путям и содержимому:
 //   crates/gateway/src/**, crates/core/src/**, Cargo.toml gateway и core,
 //   build.rs самого core (изменение формулы версии — тоже изменение кода).
@@ -84,7 +85,12 @@ fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.contains('+'))
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        // Без env — ручная сборка, не релиз. `CARGO_PKG_VERSION` здесь давал
+        // `0.1.9+hash`, и такая сборка выглядела как релизная дата (баг
+        // 07.12.2026: дашборд/установщик показывали v0.1.9). Явная метка
+        // `dev` физически не даёт прямой `cargo build` назваться релизом;
+        // toolkit-сборка (rust-build-toolkit) ставит `GATEWAY_HOST_VERSION`.
+        .unwrap_or_else(|| "dev".to_string());
     let version = format!("{}+{}", host_base, hash);
 
     println!("cargo:rustc-env=GATEWAY_VERSION={}", version);

@@ -356,20 +356,26 @@ impl AttemptOutcome {
 /// связки.
 ///
 /// Дедлайн — это бюджет **фазы failover**, а не срок жизни запроса: он
-/// ограничивает время, которое запрос может потратить на перебор участников,
-/// пока у него есть куда перейти. У **единственного/последнего** участника
-/// переходить некуда, поэтому дедлайна у него нет вовсе: обрыв последнего
-/// пути по времени гарантировал бы отказ, хотя апстрим мог ответить чуть
-/// позже (живой случай 02.12.2026: поздний `upstream_busy` в 200-SSE и
-/// «Model request failed» у клиента). Границы единственного пути —
-/// `max_attempts` и отмена клиентом.
+/// ограничивает время, которое запрос может потратить на перебор участников.
+/// В связке дедлайн получают **все** участники, включая последнего: привилегии
+/// «мне переходить некуда, поэтому жду сколько угодно» нет. Иначе исчерпанный
+/// общий бюджет первых участников компенсировался бы бесконечным ожиданием
+/// последнего (до `max_attempts` × `max_delay_ms`), и мягкое обновление шлюза
+/// не могло дождаться `inflight == 0` (живой баг 07.12.2026: чат на связке
+/// висел дольше drain-окна, обновление проходило только после ручного «Стоп»).
 ///
-/// `max_total_secs=0` по-прежнему означает «без лимита» для всей связки.
+/// Без дедлайна остаётся только **единственный** путь — запрос не к связке
+/// (`RouteBudget::sole()`): там нет фазы failover, и обрыв по таймеру
+/// гарантировал бы отказ, хотя апстрим мог ответить позже (живой случай
+/// 02.12.2026: поздний `upstream_busy` в 200-SSE). Границы единственного
+/// пути — `max_attempts` и отмена клиентом.
+///
+/// `max_total_secs=0` по-прежнему означает «без лимита» (явная настройка).
 #[derive(Clone, Copy, Debug)]
 struct RouteBudget {
-    /// Абсолютный дедлайн фазы failover. `None` — дедлайна нет (единственный
-    /// путь либо `max_total_secs=0`). Генерацию не ограничивает: уже начатый
-    /// стрим не обрывается.
+    /// Абсолютный дедлайн фазы failover. `None` — только у единственного пути
+    /// (не связки) либо при `max_total_secs=0`. Генерацию не ограничивает:
+    /// уже начатый стрим не обрывается.
     deadline: Option<Instant>,
     /// У запроса есть ещё неиспробованные участники связки. Тогда спать на
     /// текущем нельзя: исчерпание отдаётся наверх, и связка переходит дальше.
@@ -377,7 +383,9 @@ struct RouteBudget {
 }
 
 impl RouteBudget {
-    /// Бюджет единственного/последнего пути: переходить некуда, дедлайна нет.
+    /// Бюджет единственного пути (запрос не к связке): переходить некуда,
+    /// дедлайна нет. Последний участник связки этот конструктор не использует —
+    /// он получает общий дедлайн связки.
     fn sole() -> Self {
         Self {
             deadline: None,
@@ -439,11 +447,26 @@ async fn route_user_combo(
     // Один бюджет фазы failover на всю цепочку. Второй участник не должен
     // получать новые 120 секунд после того, как первый уже потратил свои (иначе
     // N участников = N бюджетов, и «связка» превращается в многосерийное
-    // ожидание). Последнему участнику дедлайн НЕ назначается: переходить ему
-    // некуда, и обрыв последнего пути по времени — гарантированный отказ.
+    // ожидание). Дедлайн общий для ВСЕХ участников, включая последнего:
+    // привилегии «переходить некуда — жду сколько угодно» нет. Если бюджет
+    // исчерпан до последнего участника, он не вызывается — отдаём последнюю
+    // ошибку, а не растягиваем запрос на десятки минут и drain при обновлении.
     let deadline = retry_deadline(&config.retry);
     let mut last: Option<Response> = None;
     for (idx, member) in combo.members.iter().enumerate() {
+        // Мягкое обновление: уже начатый участник — «текущий запрос» и
+        // дорабатывает; переход на следующего — новый запрос к LLM, при drain
+        // он не начинается. Без этого ошибка на 5-й позиции из 10 вела бы к
+        // перебору до конца, drain ждал бы минуты, обновление «висело».
+        if idx > 0 && state.is_draining() {
+            state.events().warn(format!(
+                "связка «{}»: идёт мягкое обновление шлюза — переход к участнику {}/{} отменён, отдаём последнюю ошибку",
+                combo.name,
+                idx + 1,
+                total
+            ));
+            break;
+        }
         let Some(provider) = config.provider(&member.provider_id).cloned() else {
             state.events().warn(format!(
                 "связка «{}»: участник {}/{} — провайдера «{}» нет в конфигурации, пропущен",
@@ -532,9 +555,10 @@ async fn route_user_combo(
             {
                 // Пока есть неиспробованные участники, текущий не спит и не
                 // отдаёт 200 keep-alive: исход возвращается связке сразу.
+                // Дедлайн одинаков для всех — последний участник не исключение.
                 let has_alternatives = idx + 1 < total;
                 RouteBudget {
-                    deadline: if has_alternatives { deadline } else { None },
+                    deadline,
                     has_alternatives,
                 }
             },
@@ -607,6 +631,9 @@ async fn route_user_combo(
         "запрос «{}» по связке «{}» не выполнен: отказали все пригодные участники",
         combo.name, combo.name
     ));
+    if state.is_draining() && last.is_none() {
+        return draining_response();
+    }
     last.unwrap_or_else(|| {
         openai_error(
             StatusCode::BAD_GATEWAY,
@@ -637,8 +664,9 @@ async fn route_user_combo(
 /// вернул клиенту 200 и передал ожидание сюда): спим ДО первой попытки,
 /// иначе клиент получил бы поток и тишину вместо работающего backoff.
 /// `budget` — бюджет фазы failover запроса клиента (дедлайн перехода между
-/// участниками связки + наличие неиспробованных участников). У
-/// единственного/последнего участника дедлайна нет — см. [`RouteBudget`].
+/// участниками связки + наличие неиспробованных участников). Дедлайн общий для
+/// всех участников связки, включая последнего; без дедлайна только
+/// единственный путь — см. [`RouteBudget`].
 #[allow(clippy::too_many_arguments)]
 fn route_provider<'a>(
     state: &'a AppState,
@@ -823,6 +851,15 @@ async fn route_provider_inner(
                 attempts_used + 1,
                 max_attempts
             ));
+            // Мягкое обновление: пауза перед ретраем — не «текущий запрос»,
+            // не спим и не держим inflight.
+            if state.is_draining() {
+                state.events().warn(format!(
+                    "запрос {}: мягкое обновление — пауза перед ретраем отменена",
+                    requested_model
+                ));
+                return AttemptOutcome::exhausted(draining_response());
+            }
             if !sleep_with_notify(wait, wait_notify.as_ref(), attempts_used + 1, max_attempts).await
             {
                 return AttemptOutcome::exhausted(cancelled_response(requested_model));
@@ -839,10 +876,26 @@ async fn route_provider_inner(
             ));
             break;
         }
+        // ── Мягкое обновление: ретраи и переходы по связке не начинаем ────
+        // Drain разрешает только УЖЕ текущий запрос к LLM доработать. Ретрай
+        // (новый запрос к апстриму) и переход на следующего участника — это
+        // не «текущий запрос», поэтому при drain не выполняются: клиент
+        // получает последнюю ошибку, `inflight` падает за секунды, обновление
+        // проходит без ручного «Стоп» в чате.
+        if attempts_used > 0 && state.is_draining() {
+            state.events().warn(format!(
+                "запрос {}: идёт мягкое обновление шлюза — ретрай {}/{} не начинаем, отдаём последнюю ошибку",
+                requested_model,
+                attempts_used + 1,
+                max_attempts
+            ));
+            break;
+        }
         // Дедлайн — бюджет фазы failover связки; проверяется ДО выбора ключа:
         // после его исчерпания новая попытка участника не начинается, связка
-        // переходит к следующему. У единственного/последнего участника
-        // дедлайна нет (`deadline: None`) — его границы: `max_attempts` и
+        // переходит к следующему (а последний не вызывается — отдаётся
+        // последняя ошибка). Дедлайна нет только у единственного пути
+        // (`RouteBudget::sole()`, не связка) — его границы: `max_attempts` и
         // отмена клиентом, а не таймер.
         if let Some(remaining) = budget.remaining() {
             if remaining.is_zero() {
@@ -904,6 +957,16 @@ async fn route_provider_inner(
                         provider_id,
                         wait.as_secs().max(1)
                     ));
+                    // Мягкое обновление: ожидание — это ретрай, а не «текущий
+                    // запрос». Не спим (в т.ч. не уходим в 200 keep-alive,
+                    // который держал бы inflight минутами).
+                    if state.is_draining() {
+                        state.events().warn(format!(
+                            "запрос {}: мягкое обновление — пауза провайдера «{}» отменена, отдаём последнюю ошибку",
+                            requested_model, provider_id
+                        ));
+                        break;
+                    }
                     if stream_requested && wait_notify.is_none() {
                         return keepalive_retry_response(
                             state,
@@ -1117,6 +1180,15 @@ async fn route_provider_inner(
                         attempts_used + 1,
                         max_attempts
                     ));
+                    // Мягкое обновление: ожидание кулдауна — новый ретрай, не
+                    // «текущий запрос»; не спим и не уходим в keep-alive.
+                    if state.is_draining() {
+                        state.events().warn(format!(
+                            "запрос {}: мягкое обновление — ожидание кулдауна ключей «{}» отменено, отдаём последнюю ошибку",
+                            requested_model, provider_id
+                        ));
+                        break;
+                    }
                     if stream_requested && wait_notify.is_none() {
                         return keepalive_retry_response(
                             state,
@@ -1374,6 +1446,7 @@ async fn route_provider_inner(
                         retry_after,
                     );
                     if !budget.has_alternatives
+                        && !state.is_draining()
                         && model_unavailable_retries < MODEL_UNAVAILABLE_RETRIES
                         && attempts_used < max_attempts
                     {
@@ -1997,16 +2070,22 @@ async fn route_provider_inner(
     // вовсе (например, сломана конфигурация ключей), вердикт нейтральный:
     // участник тут ни при чём.
     let response = last.unwrap_or_else(|| {
-        openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "У провайдера «{}» не осталось ключей для запроса",
-                provider_id
-            ),
-            "insufficient_quota",
-        )
+        if state.is_draining() {
+            draining_response()
+        } else {
+            openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "У провайдера «{}» не осталось ключей для запроса",
+                    provider_id
+                ),
+                "insufficient_quota",
+            )
+        }
     });
-    if attempted.is_empty() {
+    // Остановка из-за мягкого обновления — не отказ провайдера: вердикт
+    // нейтральный, иначе drain навешивал бы карантин на здорового участника.
+    if attempted.is_empty() || state.is_draining() {
         AttemptOutcome::exhausted(response)
     } else {
         AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, response)
@@ -2727,18 +2806,19 @@ fn probe_hard_cap(retry: &RetryConfig, provider_id: &str, upstream_model: &str) 
 
 /// Потолок пробы, ограниченный остатком бюджета **фазы failover**.
 ///
-/// `probe_hard_cap_secs=180` при `max_total_secs=120` — противоречие, но только
-/// для связки: там проба не имеет права занять всё окно, иначе следующий
-/// участник получит объедки. Вердикт эксперта Q2 (уточнён 02.12.2026):
+/// `probe_hard_cap_secs=180` при `max_total_secs=120` — противоречие, поэтому
+/// у любого бюджета с дедлайном проба не имеет права занять больше остатка.
 ///
-/// - **единственный/последний участник — полный `probe_hard_cap`, без урезания
-///   остатком бюджета.** У него нет альтернативы, и поздний кадр
-///   `upstream_busy` (100milionseek держит модель в очереди до ~160 с)
-///   физически обязан быть пойман: после `HardCap` поток уходит клиенту как
-///   есть, и повтор уже невозможен — именно так родился «Model request failed»
-///   при живом механизме ретраев (живой лог 02.12.2026: проба сдалась за 37 с);
-/// - в связке — не тратим больше половины остатка и не больше 60 с, чтобы
-///   следующий участник получил реальное окно.
+/// - **единственный путь (не связка, дедлайн `None`) — полный `probe_hard_cap`.**
+///   Там нет фазы failover, и поздний кадр `upstream_busy` (100milionseek
+///   держит модель в очереди до ~160 с) обязан быть пойман: после `HardCap`
+///   поток уходит клиенту как есть, и повтор уже невозможен (живой лог
+///   02.12.2026: проба сдалась за 37 с — «Model request failed»);
+/// - **участник связки, у которого есть следующий** — не больше половины
+///   остатка и не больше 60 с, чтобы следующий участник получил реальное окно;
+/// - **последний участник связки** — весь остаток бюджета (не половина: делить
+///   уже не с кем), но не больше `probe_hard_cap`. Привилегии «жду сколько
+///   угодно» нет: пробa заканчивается вместе с общим дедлайном связки.
 fn probe_cap_for_budget(
     retry: &RetryConfig,
     provider_id: &str,
@@ -2746,13 +2826,19 @@ fn probe_cap_for_budget(
     budget: RouteBudget,
 ) -> Duration {
     let base = probe_hard_cap(retry, provider_id, upstream_model);
-    if !budget.has_alternatives {
-        return base;
-    }
     let Some(left) = budget.remaining() else {
+        // Единственный путь (не связка): дедлайна нет, потолок полный.
         return base;
     };
-    let cap = base.min(left / 2).min(Duration::from_secs(60));
+    let cap = if budget.has_alternatives {
+        // Участник связки со следующим: не больше половины остатка и 60 с,
+        // чтобы следующий получил реальное окно.
+        base.min(left / 2).min(Duration::from_secs(60))
+    } else {
+        // Последний участник связки: делить остаток не с кем — весь остаток,
+        // но не больше `probe_hard_cap`. Привилегии «жду сколько угодно» нет.
+        base.min(left)
+    };
     // Нулевая проба не имеет смысла; единица — минимальное реальное окно.
     cap.max(Duration::from_secs(1))
 }
@@ -3329,33 +3415,41 @@ mod tests {
     }
 
     #[test]
-    fn probe_cap_is_not_clamped_for_a_sole_participant() {
-        // Фикс 02.12.2026: у единственного/последнего участника переходить
-        // некуда — урезать пробу остатком «бюджета failover» нельзя. Живой
-        // случай: проба сдалась за 37 с при потолке 180 с, поздний busy-кадр
-        // (100milionseek приходит до ~160 с) ушёл клиенту в 200-SSE, и повтор
-        // стал невозможен («Model request failed»).
+    fn probe_cap_is_full_only_for_a_sole_path_without_deadline() {
+        // Фикс 02.12.2026 (живой случай): у ЕДИНСТВЕННОГО пути переходить
+        // некуда — урезать пробу остатком «бюджета failover» нельзя: проба
+        // сдалась за 37 с при потолке 180 с, поздний busy-кадр 100milionseek
+        // (~160 с) ушёл клиенту в 200-SSE, повтор стал невозможен.
+        //
+        // Фикс 07.12.2026: последний участник СВЯЗКИ дедлайн имеет, и его
+        // проба ограничена остатком — привилегии «жду сколько угодно» нет.
         let retry = RetryConfig {
             probe_hard_cap_secs: 180,
             ..Default::default()
         };
-        let sole_with_short_budget = RouteBudget {
+        let sole = RouteBudget::sole();
+        assert_eq!(
+            probe_cap_for_budget(&retry, "100milionseek", "m", sole),
+            Duration::from_secs(180),
+            "у единственного пути дедлайна нет — проба использует полный потолок"
+        );
+        let last_combo_member = RouteBudget {
             deadline: Some(Instant::now() + Duration::from_secs(37)),
             has_alternatives: false,
         };
-        assert_eq!(
-            probe_cap_for_budget(&retry, "100milionseek", "m", sole_with_short_budget),
-            Duration::from_secs(180),
-            "проба единственного пути обязана использовать полный потолок"
+        let last_cap = probe_cap_for_budget(&retry, "p", "m", last_combo_member);
+        assert!(
+            last_cap <= Duration::from_secs(37) && last_cap > Duration::from_secs(36),
+            "проба последнего участника связки не может выйти за общий дедлайн: {last_cap:?}"
         );
-        let sole_expired = RouteBudget {
+        let expired_last_member = RouteBudget {
             deadline: Some(Instant::now() - Duration::from_millis(1)),
             has_alternatives: false,
         };
         assert_eq!(
-            probe_cap_for_budget(&retry, "p", "m", sole_expired),
-            Duration::from_secs(180),
-            "исчерпанный бюджет failover не режет пробу последнего пути"
+            probe_cap_for_budget(&retry, "p", "m", expired_last_member),
+            Duration::from_secs(1),
+            "исчерпанный бюджет — минимальное окно, а не бесконечность"
         );
     }
 

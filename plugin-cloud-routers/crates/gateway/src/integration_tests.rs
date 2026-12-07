@@ -1078,11 +1078,15 @@ async fn user_combo_stream_fails_over_instead_of_keepalive_on_cooling_member() {
 
 #[tokio::test]
 async fn combo_failover_phase_is_bounded_by_deadline() {
-    // `max_total_secs` остаётся бюджетом ФАЗЫ FAILOVER: пока у запроса есть
-    // неиспробованный участник, перебор ключей текущего обязан уложиться в
-    // дедлайн, иначе несколько медленных участников дали бы N бюджетов.
-    // Последний участник дедлайна не имеет (фикс 02.12.2026) — он получает
-    // запрос уже после исчерпания окна первого.
+    // `max_total_secs` — бюджет ФАЗЫ FAILOVER и общий для всей связки, включая
+    // последнего участника. Пока у запроса есть неиспробованный участник,
+    // перебор ключей текущего обязан уложиться в дедлайн, иначе несколько
+    // медленных участников дали бы N бюджетов.
+    //
+    // Фикс 07.12.2026: если бюджет исчерпан до последнего участника, он НЕ
+    // вызывается — клиент получает последнюю ошибку. Раньше у последнего
+    // дедлайна не было вовсе, и он мог тянуть запрос минутами (drain/обновление
+    // не могли дождаться `inflight == 0`).
     let mut fail = MockBehavior::error(
         429,
         r#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#,
@@ -1116,14 +1120,93 @@ async fn combo_failover_phase_is_bounded_by_deadline() {
 
     let r = post_chat(state, serde_json::json!({"model":"fast","messages":[]})).await;
 
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(mock_b.chat_count(), 1, "второй участник получил запрос");
+    assert_eq!(
+        r.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "бюджет исчерпан — честная ошибка, а не поздний успех последнего"
+    );
+    assert_eq!(
+        mock_b.chat_count(),
+        0,
+        "последний участник не имеет привилегии: после исчерпания бюджета он не вызывается"
+    );
     // 3–4 вызова по 400 мс: дедлайн 1 с обрывает перебор ключей первого
     // участника; без дедлайна было бы 5.
     let a_calls = mock_a.chat_count();
     assert!(
         (3..=4).contains(&a_calls),
         "дедлайн обязан ограничить фазу failover первого участника: {a_calls} вызовов"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn drain_stops_retries_and_combo_hops() {
+    // Мягкое обновление разрешает доработать только УЖЕ текущий запрос к LLM.
+    // Ретрай и переход к следующему участнику — новые запросы: при drain они
+    // не начинаются, иначе ошибка на 5-й из 10 позиций вела бы к перебору до
+    // конца, `inflight` не падал бы, обновление висело до ручного «Стоп».
+    let mut fail = MockBehavior::error(
+        429,
+        r#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#,
+    );
+    fail.chat_delay_ms = 300;
+    let (base_a, mock_a) = start_mock(fail).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![
+            key("ka1", "sk-a1", true),
+            key("ka2", "sk-a2", true),
+            key("ka3", "sk-a3", true),
+            key("ka4", "sk-a4", true),
+            key("ka5", "sk-a5", true),
+        ],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    state
+        .update_config(|cfg| {
+            cfg.retry.max_attempts = 20;
+            cfg.retry.max_total_secs = 0; // без дедлайна: останавливает только drain
+            Ok(())
+        })
+        .expect("retry config");
+
+    let request_state = state.clone();
+    let request = tokio::spawn(async move {
+        post_chat(
+            request_state,
+            serde_json::json!({"model":"fast","messages":[]}),
+        )
+        .await
+    });
+    // Дождаться, пока первый участник реально начнёт текущий запрос.
+    for _ in 0..200 {
+        if mock_a.chat_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(mock_a.chat_count() > 0, "первый участник начал запрос");
+    let inflight = state.start_drain();
+    assert!(inflight >= 1, "drain видит уже начатый запрос");
+
+    let r = request.await.expect("запрос завершился");
+    state.cancel_drain();
+
+    assert_ne!(r.status(), StatusCode::OK);
+    assert!(
+        mock_a.chat_count() <= 2,
+        "при drain новые ретраи ключей не начинаются: {} вызовов",
+        mock_a.chat_count()
+    );
+    assert_eq!(
+        mock_b.chat_count(),
+        0,
+        "при drain связка не переходит на следующего участника"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

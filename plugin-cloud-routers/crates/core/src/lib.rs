@@ -60,5 +60,7 @@ pub use store::{load as load_config, save as save_config, ServerRecord};
 
 /// Версия шлюза (SSOT для `--version`, `/api/status`, `/api/health` и проверки
 /// обновления). Формат `<host-base YY.M.P>+<hash8 исходников gateway+core>`;
-/// вычисляется build.rs крейта. См. crates/core/build.rs.
+/// вычисляется build.rs крейта. Сборка без rust-build-toolkit получает
+/// `dev+<hash8>` — это не релиз, а честная метка ручной сборки.
+/// См. crates/core/build.rs.
 pub const VERSION: &str = env!("GATEWAY_VERSION");
