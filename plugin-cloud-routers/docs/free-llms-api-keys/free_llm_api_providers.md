@@ -43,6 +43,8 @@
 
 **[ПРОВЕРЕНО 2026-11]** OpenAI + Anthropic `/v1/messages`, EU/US хостинг, **Zero Data Retention** (годен для приватного кода). Модель **`DeepSeek V4.1 Flash`** (1M ctx). Ежедневная квота, но её размер, карта и телефон не опубликованы — **`[НЕ ПРОВЕРЕНО]`** (риск микролимита).
 
+**[ПРОВЕРЕНО 2026-12-07]** Бесплатно только `deepseek-v4.1-flash`, **дневной лимит без публикации суммы**, сброс ежедневно; free-запросы Zro **может сохранять** (исключение из Zero Retention — `terms#data-handling`). `zro/…` — официальный алиас («same model, pricing, and routing», `docs/models`), не другая модель: в гатевее видно как `zro/deepseek-v4.1-flash` (upstream `deepseek-v4.1-flash`) и `zro/zro/deepseek-v4.1-flash` (upstream-алиас); оба ответили идентично (200, те же 43/36 токенов). **Эндпоинтов квоты/usage нет** — OpenAPI содержит только `/models`, `/chat/completions`, `/messages`, а пробы `/v1/usage|account|me|credits|limits|spend|dashboard`, `/key/info`, `/user/info` → 404. Остаток виден только в кабинете `zro.moonmath.ai/overview`; у ключа может быть свой spend-лимит ($0.01–$10 000, опц. суточный/месячный сброс).
+
 ## 1.4. Google Gemini Express Mode (90 дней, Zero Retention)
 
 **[ДОКИ 2026-11-28]** На свежий личный `@gmail.com` (без Google Cloud) открывает **90-дневный API-ключ без карты** и без обучения на промптах: `gemini-2.5-pro` (10 RPM), `gemini-3.1-pro-preview`, `gemini-3-flash`. Прохождение из РФ/VPN `[НЕ ПРОВЕРЕНО]`.
