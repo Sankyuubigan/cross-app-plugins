@@ -226,8 +226,17 @@ pub fn error_from_value(value: &serde_json::Value) -> Option<StreamError> {
 pub struct OpenAiProtocol;
 
 impl OpenAiProtocol {
-    fn bearer(credential: &str) -> HeaderValue {
-        crate::upstream::auth_header(credential)
+    /// Заголовок авторизации — только при живом секрете. Пустая строка —
+    /// режим провайдера без ключа (`ProviderAuth::None`): публичный endpoint
+    /// (OVH AI Endpoints) отвечает 403 даже на `Authorization: Bearer ` с
+    /// пустым токеном, поэтому заголовок не ставится вовсе.
+    fn insert_auth(headers: &mut HeaderMap, credential: &str) {
+        if !credential.trim().is_empty() {
+            headers.insert(
+                HeaderName::from_static("authorization"),
+                crate::upstream::auth_header(credential),
+            );
+        }
     }
 }
 
@@ -249,10 +258,7 @@ impl VendorProtocol for OpenAiProtocol {
     ) -> Result<UpstreamRequest, String> {
         let route = resolve_route(provider, config, MODELS_PATH)?;
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("authorization"),
-            Self::bearer(credential),
-        );
+        Self::insert_auth(&mut headers, credential);
         // Релей без этих заголовков отвечает 401 «missing or invalid
         // x-relay-token» (кейс 25.10.2026 — «Обновить модели» у Google): чат
         // ставит их через chat_request, а этот путь был единственным без них.
@@ -292,10 +298,7 @@ impl VendorProtocol for OpenAiProtocol {
 
         let route = resolve_route(provider, config, CHAT_COMPLETIONS_PATH)?;
         let mut headers = crate::upstream::forward_headers(client_headers);
-        headers.insert(
-            HeaderName::from_static("authorization"),
-            Self::bearer(credential),
-        );
+        Self::insert_auth(&mut headers, credential);
         crate::upstream::apply_route_headers(&route, &mut headers);
         // `content-type` только когда есть тело (бывшее правило build_request).
         if !bytes.is_empty() {
@@ -466,6 +469,49 @@ mod tests {
             "Bearer gsk-1"
         );
         assert!(req.body.is_empty(), "у GET /models тела быть не должно");
+    }
+
+    #[test]
+    fn keyless_requests_omit_authorization() {
+        // OVH AI Endpoints: публичный /v1, любой Authorization (даже пустой
+        // Bearer) даёт 403. Гатевей обязан не ставить заголовок вовсе.
+        let p = OpenAiProtocol;
+        let cfg = GatewayConfig::default();
+        let mut prov = provider();
+        prov.auth = cloud_routers_core::protocol::ProviderAuth::None;
+        prov.keys.clear();
+
+        let models = p.models_request(&prov, &cfg, "").expect("models");
+        assert!(
+            models.headers.get("authorization").is_none(),
+            "публичный /models должен уходить без Authorization"
+        );
+
+        let payload = serde_json::json!({"model": "ovh/x", "messages": []});
+        // Клиентская IDE обычно присылает свой gateway-ключ: он не должен
+        // протечь к публичному апстриму (forward_headers его и так режет —
+        // проверяем, что и insert_auth не добавит).
+        let mut client = HeaderMap::new();
+        client.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer client-own-key"),
+        );
+        let chat = p
+            .chat_request(
+                &prov,
+                &cfg,
+                "",
+                &client,
+                &payload,
+                "DeepSeek-V4.1-Flash-1017",
+            )
+            .expect("chat");
+        assert!(
+            chat.headers.get("authorization").is_none(),
+            "Authorization клиента/пустой не должен уходить публичному провайдеру"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&chat.body).expect("body");
+        assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1017");
     }
 
     #[test]

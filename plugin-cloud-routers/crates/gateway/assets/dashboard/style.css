@@ -250,6 +250,20 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-key .gw-spacer { flex: 1; }
 .gw-key.gw-off .gw-val { text-decoration: line-through; color: var(--muted); }
 
+/* Токены ключа за UTC-сутки: «1,7К из 21,8К» (после кэша из всего).
+ * Моноширинный чип, чтобы цифры не прыгали при поллинге; тултип — сырые
+ * слагаемые. Цвет — основной текст: это не статус, а измерение. */
+.gw-usage {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+.gw-usage-total { font-family: var(--mono); }
+
 /* Пользовательское имя ключа («имя — маска» в gw-val): имя — текстовый цвет,
  * чтобы различать безликие AQ.Ab8…; маска остаётся приглушённой. */
 .gw-keyname { color: var(--text); }

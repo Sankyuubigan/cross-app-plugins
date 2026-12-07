@@ -61,7 +61,7 @@ impl AttemptOutcomeKind {
         matches!(self, Self::Success | Self::Fail)
     }
 
-    fn is_fail(self) -> bool {
+    pub(crate) fn is_fail(self) -> bool {
         matches!(self, Self::Fail)
     }
 
@@ -88,6 +88,9 @@ pub struct AttemptRecord {
     pub completion_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    /// Reasoning-токены: **уже входят** в `completion_tokens` (OpenAI/Gemini).
+    /// Хранятся отдельно только для разбивки в учёте; к сумме не прибавляются.
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl AttemptRecord {
@@ -103,6 +106,7 @@ impl AttemptRecord {
             completion_tokens: None,
             prompt_tokens: None,
             cached_tokens: None,
+            reasoning_tokens: None,
         }
     }
 }
@@ -394,6 +398,7 @@ mod tests {
             completion_tokens: Some(tokens),
             prompt_tokens: Some(tokens * 10),
             cached_tokens: Some(tokens * 8),
+            reasoning_tokens: None,
         }
     }
 
@@ -417,6 +422,7 @@ mod tests {
                     completion_tokens: None,
                     prompt_tokens: None,
                     cached_tokens: None,
+                    reasoning_tokens: None,
                 },
             );
         }
@@ -513,6 +519,7 @@ mod tests {
                     completion_tokens: None,
                     prompt_tokens: None,
                     cached_tokens: None,
+                    reasoning_tokens: None,
                 },
             );
         }

@@ -18,7 +18,7 @@ import {
 } from './utils.js';
 // Циклический импорт безопасен: это function-декларации в providers.js,
 // к моменту любого вызова модуль с ними уже вычислен.
-import { renderProviders, bindProviderExtras, refreshMetrics } from './providers.js';
+import { renderProviders, bindProviderExtras, refreshMetrics, refreshUsage } from './providers.js';
 import { renderCombos, bindComboExtras } from './combos.js';
 import { renderModels, bindModelExtras } from './models.js';
 
@@ -553,6 +553,18 @@ function startMetricsPolling() {
   }, 5000);
 }
 
+/** Учёт токенов: раз в 30 с и только на видимой вкладке «Провайдеры».
+ *
+ * Источник — персистентная книга `/api/usage` (UTC-сутки). Цифры меняются
+ * только запросами, поэтому 30 с достаточно; чаще — лишний шум, реже —
+ * владелец не увидит, что ключ приблизился к дневной квоте. */
+function startUsagePolling() {
+  if (state.usageTimer) clearInterval(state.usageTimer);
+  state.usageTimer = setInterval(() => {
+    if (!$('#page-providers').hidden) void refreshUsage();
+  }, 30000);
+}
+
 /** Панель журнала: пользовательский скролл главнее автоскролла.
  *
  * Корень бага «ебашит вниз»: renderLog перерисовывался каждые 3 с и всегда
@@ -618,8 +630,8 @@ function initTabs() {
     $$('#tabs button').forEach(b => b.classList.toggle('gw-active', b === btn));
     $$('.gw-page').forEach(p => { p.hidden = p.id !== `page-${btn.dataset.tab}`; });
     if (btn.dataset.tab === 'log') void loadEvents(false);
-    // Возврат на «Провайдеры» — сразу свежие метрики, без ожидания тика.
-    if (btn.dataset.tab === 'providers') void refreshMetrics();
+    // Возврат на «Провайдеры» — сразу свежие метрики и токены, без ожидания тика.
+    if (btn.dataset.tab === 'providers') { void refreshMetrics(); void refreshUsage(); }
   }));
 }
 
@@ -660,9 +672,11 @@ function init() {
 
   void refreshAll();
   void refreshMetrics();
+  void refreshUsage();
   void refreshPresets().catch(() => { /* каталог не критичен для старта */ });
   startLogPolling();
   startMetricsPolling();
+  startUsagePolling();
 }
 
 document.addEventListener('DOMContentLoaded', init);

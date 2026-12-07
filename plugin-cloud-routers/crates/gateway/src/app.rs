@@ -95,6 +95,17 @@ struct Inner {
     /// `Arc`, потому что наблюдатель уезжает в тело ответа и переживает
     /// хендлер (та же причина, что у [`Self::dump`]).
     metrics: std::sync::Arc<crate::metrics::Metrics>,
+    /// Учёт токенов по ключам за UTC-сутки (`token_usage.json`).
+    ///
+    /// В отличие от [`Self::metrics`] это не окно в памяти, а персистентная
+    /// книга: она нужна, чтобы видеть, сколько ключ съел за день и когда
+    /// упёрся в лимит. Переживает перезапуск шлюза.
+    usage: std::sync::Arc<crate::usage_store::UsageStore>,
+    /// Единая воронка наблюдения попытки: метрики + учёт одним вызовом.
+    ///
+    /// Один `record`, а не два независимых, чтобы ветка прокси физически не
+    /// могла записать исход в статистику, но забыть бухгалтерию.
+    observe_sink: std::sync::Arc<crate::observe::ObserveSink>,
     /// Сколько прокси-запросов сейчас активно (включая чтение тела ответа).
     ///
     /// Нужен graceful-обновлению: шлюз обязан дождаться текущих вызовов, а не
@@ -162,6 +173,14 @@ impl AppState {
             );
         }
         let http = build_http_client()?;
+        // Метрики и учёт строятся вместе: воронка [`ObserveSink`] держит оба,
+        // и состояние обязано отдавать ровно те же `Arc`.
+        let metrics = std::sync::Arc::new(crate::metrics::Metrics::new());
+        let usage = crate::usage_store::UsageStore::load(data_dir);
+        let observe_sink = std::sync::Arc::new(crate::observe::ObserveSink::new(
+            std::sync::Arc::clone(&metrics),
+            std::sync::Arc::clone(&usage),
+        ));
         Ok(Self {
             inner: Arc::new(Inner {
                 data_dir: data_dir.to_path_buf(),
@@ -175,7 +194,9 @@ impl AppState {
                 events: EventLog::new(),
                 oauth: crate::kiro_oauth::OAuthState::new(),
                 dump: std::sync::Arc::new(crate::bodydump::Dumper::new(data_dir)),
-                metrics: std::sync::Arc::new(crate::metrics::Metrics::new()),
+                metrics,
+                usage,
+                observe_sink,
                 proxy_inflight: AtomicUsize::new(0),
                 started_at: Instant::now(),
             }),
@@ -339,6 +360,16 @@ impl AppState {
     /// `Arc`, потому что наблюдатель живёт в теле ответа дольше хендлера.
     pub fn metrics(&self) -> std::sync::Arc<crate::metrics::Metrics> {
         std::sync::Arc::clone(&self.inner.metrics)
+    }
+
+    /// Книга учёта токенов по ключам (нужна admin-API `/api/usage`).
+    pub fn usage(&self) -> std::sync::Arc<crate::usage_store::UsageStore> {
+        std::sync::Arc::clone(&self.inner.usage)
+    }
+
+    /// Воронка наблюдения попытки: ровно те же метрики и учёт, что в [`Inner`].
+    pub fn observe_sink(&self) -> std::sync::Arc<crate::observe::ObserveSink> {
+        std::sync::Arc::clone(&self.inner.observe_sink)
     }
 
     /// Unix-время старта шлюза: подпись «с запуска ЧЧ:ММ» в дашборде.

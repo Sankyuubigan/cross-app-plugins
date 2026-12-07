@@ -411,6 +411,33 @@ fn state_for_retry(
     (AppState::new(&dir).expect("state"), dir)
 }
 
+/// Публичный провайдер без ключей (`auth = none`): запрос обязан уйти без
+/// Authorization — OVH AI Endpoints отвечает 403 на любой заголовок.
+fn state_keyless(base_url: &str) -> (AppState, std::path::PathBuf) {
+    let (state, dir) = state_for_retry(
+        base_url,
+        Vec::new(),
+        RetryConfig {
+            max_attempts: 1,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+    state
+        .update_config(|c| {
+            let p = c
+                .provider_mut("mock")
+                .ok_or_else(|| "mock пропал".to_string())?;
+            p.auth = cloud_routers_core::protocol::ProviderAuth::None;
+            Ok(())
+        })
+        .expect("auth none");
+    (state, dir)
+}
+
 async fn post_chat(state: AppState, body: serde_json::Value) -> Response {
     // Тесты зовут обработчик напрямую, минуя роутер и его middleware:
     // повторяем ту же пару «гейт + счётчик до конца тела», что `drain_gate`.
@@ -434,6 +461,39 @@ async fn body_string(resp: Response) -> String {
 }
 
 // ──────────────────────────── проксирование ────────────────────────────
+
+#[tokio::test]
+async fn keyless_provider_request_goes_without_authorization() {
+    let (base, mock) = start_mock(MockBehavior {
+        chat_status: 200,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"choices":[{"message":{"content":"ok"}}]}"#.to_vec(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_keyless(&base);
+
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock.chat_count(), 1, "публичный провайдер обслужил запрос");
+    assert_eq!(
+        mock.auths(),
+        vec![String::new()],
+        "Authorization не должен уходить публичному апстриму"
+    );
+    assert!(
+        !mock.header_names()[0]
+            .iter()
+            .any(|h| h == "authorization"),
+        "заголовка authorization в запросе быть не должно: {:?}",
+        mock.header_names()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[tokio::test]
 async fn json_passthrough_preserves_status_and_body() {

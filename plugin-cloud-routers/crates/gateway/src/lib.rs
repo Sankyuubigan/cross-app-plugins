@@ -51,6 +51,7 @@ pub mod streamprobe;
 pub mod streamrewrite;
 pub mod tokenharbor_check;
 pub mod upstream;
+pub mod usage_store;
 
 #[cfg(test)]
 mod integration_tests;

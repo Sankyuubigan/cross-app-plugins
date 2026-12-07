@@ -23,25 +23,74 @@
 //! - Никаких `.await` внутри разбора — критическая секция не держится.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
+use cloud_routers_core::usage::UsageSample;
 use futures_util::Stream;
 
 use crate::metrics::{AttemptOutcomeKind, AttemptRecord, Metrics};
+use crate::usage_store::UsageStore;
+
+/// Единый получатель итога попытки: кольцо скорости/стабильности **и**
+/// бухгалтерия токенов по ключам.
+///
+/// Зачем один объект, а не два вызова на каждой ветке: исходы пишутся в трёх
+/// местах (`finish`, `record_buffered`, `record_failure`), и ветка, добавленная
+/// позже, легко запишет метрику, забыв учёт. Один `record` делает оба действия
+/// в одном месте — забыть нельзя, не скомпилируется.
+pub struct ObserveSink {
+    metrics: Arc<Metrics>,
+    usage: Arc<UsageStore>,
+}
+
+impl ObserveSink {
+    pub fn new(metrics: Arc<Metrics>, usage: Arc<UsageStore>) -> Self {
+        Self { metrics, usage }
+    }
+
+    /// Записать исход попытки в оба хранилища.
+    pub fn record(
+        &self,
+        provider: &str,
+        model: &str,
+        key_uid: &str,
+        rec: &AttemptRecord,
+        limit_hit_unix: Option<u64>,
+    ) {
+        self.metrics.record(provider, model, rec.clone());
+        let sample = UsageSample {
+            prompt_tokens: rec.prompt_tokens,
+            completion_tokens: rec.completion_tokens,
+            cached_tokens: rec.cached_tokens,
+            reasoning_tokens: rec.reasoning_tokens,
+            failed: rec.outcome.is_fail(),
+            limit_hit_unix,
+        };
+        self.usage.record(provider, key_uid, &sample);
+    }
+}
 
 /// Контекст попытки для наблюдателя.
 ///
 /// `Clone` — потому что один и тот же контекст нужен и ветке отказа (запись
 /// без потока), и ветке успеха (обёртка тела); клонирование дешёвое: `Arc`
-/// на метрики/адаптер и два `String`.
+/// на sink/адаптер, два `String` и общий флаг лимита.
 #[derive(Clone)]
 pub struct ObserveCtx {
-    pub metrics: Arc<Metrics>,
+    pub sink: Arc<ObserveSink>,
     pub provider: String,
     pub model: String,
+    /// Стабильная идентичность ключа ([`cloud_routers_core::config::AccountKey::uid`]):
+    /// учёт не должен начинаться заново при переименовании `id`.
+    pub key_uid: String,
+    /// Unix-время первого отказа «лимит/квота» (402/429) в этой попытке.
+    /// `0` — не было. `Arc<AtomicU64>`, потому что контекст клонируется, а
+    /// флаг должен остаться общим для клона.
+    pub limit_hit_unix: Arc<AtomicU64>,
     /// Начало попытки — от него считается `wall_ms`.
     pub started: Instant,
     /// TTFT, уже измеренный пробой (если она дошла до контента).
@@ -67,6 +116,8 @@ pub struct Observed {
     pub completion_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    /// Reasoning-токены: подмножество `completion_tokens`, не прибавляется.
+    pub reasoning_tokens: Option<u64>,
     /// Поздний error-кадр: клиент получил частичный ответ, но это отказ.
     pub error_frame: bool,
     /// Пришёл ли хоть один содержательный кадр.
@@ -204,6 +255,19 @@ fn merge_usage(usage: &serde_json::Value, state: &mut Observed) {
     if let Some(v) = cached {
         state.cached_tokens = Some(v);
     }
+
+    // Reasoning — подмножество выхода, отдельно хранится только для разбивки.
+    // OpenAI/DeepSeek: `completion_tokens_details.reasoning_tokens`; Gemini:
+    // `thoughtsTokenCount` (уже прибавлен к completion выше, здесь — только
+    // для показа, второй раз не суммируем).
+    let reasoning = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("thoughtsTokenCount").and_then(|v| v.as_u64()));
+    if let Some(v) = reasoning {
+        state.reasoning_tokens = Some(v);
+    }
 }
 
 /// Tee-обёртка потока: считает TTFT/токены/исход, байты отдаёт без изменений.
@@ -316,10 +380,15 @@ impl<S> AttemptObserver<S> {
             completion_tokens: self.observed.completion_tokens,
             prompt_tokens: self.observed.prompt_tokens,
             cached_tokens: self.observed.cached_tokens,
+            reasoning_tokens: self.observed.reasoning_tokens,
         };
-        self.ctx
-            .metrics
-            .record(&self.ctx.provider, &self.ctx.model, record);
+        self.ctx.sink.record(
+            &self.ctx.provider,
+            &self.ctx.model,
+            &self.ctx.key_uid,
+            &record,
+            self.ctx.take_limit_hit(),
+        );
     }
 }
 
@@ -380,10 +449,15 @@ impl<S> Drop for AttemptObserver<S> {
             completion_tokens: self.observed.completion_tokens,
             prompt_tokens: self.observed.prompt_tokens,
             cached_tokens: self.observed.cached_tokens,
+            reasoning_tokens: self.observed.reasoning_tokens,
         };
-        self.ctx
-            .metrics
-            .record(&self.ctx.provider, &self.ctx.model, record);
+        self.ctx.sink.record(
+            &self.ctx.provider,
+            &self.ctx.model,
+            &self.ctx.key_uid,
+            &record,
+            self.ctx.take_limit_hit(),
+        );
     }
 }
 
@@ -417,8 +491,15 @@ impl ObserveCtx {
             completion_tokens: state.completion_tokens,
             prompt_tokens: state.prompt_tokens,
             cached_tokens: state.cached_tokens,
+            reasoning_tokens: state.reasoning_tokens,
         };
-        self.metrics.record(&self.provider, &self.model, record);
+        self.sink.record(
+            &self.provider,
+            &self.model,
+            &self.key_uid,
+            &record,
+            self.take_limit_hit(),
+        );
     }
 
     /// Попытка не дошла до тела: отказ с уже известным временем.
@@ -426,11 +507,35 @@ impl ObserveCtx {
     /// Одна строка на каждую ветку цикла ретраев — иначе ветка, добавленная
     /// позже, молча выпадет из статистики.
     pub fn record_failure(&self, kind: AttemptOutcomeKind, wall_ms: u64) {
-        self.metrics.record(
+        self.sink.record(
             &self.provider,
             &self.model,
-            AttemptRecord::failure(kind, wall_ms, self.wait_ms),
+            &self.key_uid,
+            &AttemptRecord::failure(kind, wall_ms, self.wait_ms),
+            self.take_limit_hit(),
         );
+    }
+
+    /// Отметить, что апстрим ответил «лимит/квота» (402/429). В учёт уйдёт
+    /// время **первого** такого отказа за день — по нему видно, на каком
+    /// объёме провайдер сказал «хватит» (дневная квота может быть не
+    /// опубликована, как у Zro).
+    pub fn note_limit_hit(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = self
+            .limit_hit_unix
+            .compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Забрать отметку лимита (обнуляя её): попытка учитывается один раз.
+    fn take_limit_hit(&self) -> Option<u64> {
+        match self.limit_hit_unix.swap(0, Ordering::Relaxed) {
+            0 => None,
+            ts => Some(ts),
+        }
     }
 
     /// Разметка кадров известна только после ответа (content-type) — флаг
@@ -577,10 +682,22 @@ mod tests {
     #[test]
     fn buffered_response_usage_is_parsed() {
         let m = Arc::new(Metrics::new());
+        let dir = std::env::temp_dir().join(format!(
+            "cr-observe-usage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let usage = UsageStore::load(&dir);
         let ctx = ObserveCtx {
-            metrics: m.clone(),
+            sink: Arc::new(ObserveSink::new(m.clone(), usage.clone())),
             provider: "p".into(),
             model: "m".into(),
+            key_uid: "uid-key".into(),
+            limit_hit_unix: Arc::new(AtomicU64::new(0)),
             started: Instant::now(),
             initial_ttft_ms: None,
             wait_ms: 0,
@@ -592,5 +709,19 @@ mod tests {
         let s = m.series("p", "m");
         assert_eq!(s.attempts, 1);
         assert_eq!(s.fails, 0);
+
+        // Бухгалтерия — тот же funnel: токены разложены по ключу.
+        let ledger = usage.snapshot();
+        let totals = ledger
+            .days
+            .values()
+            .next()
+            .and_then(|d| d.providers.get("p"))
+            .and_then(|p| p.keys.get("uid-key"))
+            .expect("учёт попытки");
+        assert_eq!(totals.total_tokens(), 46);
+        assert_eq!(totals.cached_tokens, 10);
+        assert_eq!(totals.uncached_tokens(), 36);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

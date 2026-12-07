@@ -180,6 +180,8 @@ struct ProviderDto {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ProviderAuthDto {
     ApiKeys,
+    /// Публичный API без Authorization (OVH AI Endpoints): ключей нет и не нужно.
+    None,
     OAuth {
         session_id: String,
         /// Сессия найдена на диске.
@@ -226,11 +228,12 @@ struct ConfigDto {
 }
 
 fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
-    let auth = match p.auth.oauth_session_id() {
-        None => ProviderAuthDto::ApiKeys,
-        Some(session_id) => {
+    let auth = match &p.auth {
+        cloud_routers_core::protocol::ProviderAuth::ApiKeys => ProviderAuthDto::ApiKeys,
+        cloud_routers_core::protocol::ProviderAuth::None => ProviderAuthDto::None,
+        cloud_routers_core::protocol::ProviderAuth::OAuth { session_id } => {
             let sessions = cloud_routers_core::store::load_oauth_sessions(state.data_dir());
-            match sessions.get(session_id) {
+            match sessions.get(session_id.as_str()) {
                 Some(s) => {
                     let dto = cloud_routers_core::protocol::OAuthSessionDto::mask(session_id, s);
                     ProviderAuthDto::OAuth {
@@ -540,6 +543,27 @@ struct NewProvider {
     base_url: Option<String>,
     /// API-ключи (можно несколько сразу), каждым — с опциональным именем.
     keys: Vec<KeySpec>,
+    /// Режим авторизации: `api_keys` (по умолчанию) либо `none` — публичный
+    /// API без заголовка Authorization (OVH AI Endpoints). См. [`parse_auth_kind`].
+    auth_kind: Option<String>,
+}
+
+/// Разбор `auth_kind` из запроса дашборда/API.
+///
+/// Неизвестное значение — ошибка, а не молчаливый `api_keys`: опечатка
+/// `"noen"` иначе дала бы «провайдер с ключами», который шлёт лишний
+/// Authorization и получает 403 от публичного endpoint.
+fn parse_auth_kind(raw: Option<&str>) -> Result<cloud_routers_core::protocol::ProviderAuth, String> {
+    use cloud_routers_core::protocol::ProviderAuth;
+    let kind = raw.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    match kind.as_str() {
+        "" | "api_keys" => Ok(ProviderAuth::ApiKeys),
+        // `keyless` — читаемый синоним для ручных curl-запросов.
+        "none" | "keyless" => Ok(ProviderAuth::None),
+        other => Err(format!(
+            "неизвестный auth_kind «{other}»: допустимы api_keys, none"
+        )),
+    }
 }
 
 async fn add_provider(
@@ -600,6 +624,12 @@ async fn add_provider(
 
     // Ключи собирает SSOT-хелпер: нумерация k1…, трим, пустые отброшены,
     // дубликаты схлопнуты. Имя ключа (если задано) живёт в AccountKey.name.
+    let auth = parse_auth_kind(body.auth_kind.as_deref()).map_err(bad_request)?;
+    if auth == cloud_routers_core::protocol::ProviderAuth::None && !body.keys.is_empty() {
+        return Err(bad_request(
+            "auth_kind=none — провайдер публичный и работает без ключей: уберите keys из запроса",
+        ));
+    }
     let mut keys: Vec<AccountKey> = Vec::new();
     keyspecs_into_account_keys(&body.keys, &mut keys);
 
@@ -616,7 +646,7 @@ async fn add_provider(
         name,
         base_url,
         protocol,
-        auth: cloud_routers_core::protocol::ProviderAuth::ApiKeys,
+        auth,
         is_enabled: true,
         // Активный слот — релей по умолчанию для новых провайдеров (None —
         // тоже честная привязка: «напрямую», пока пользователь не выбрал).
@@ -687,6 +717,10 @@ struct ProviderPatch {
     /// проверяется — выбор должен переживать временный провал refresh_models
     /// (модель вернётся при следующем обновлении списка).
     visible_models: Option<Vec<String>>,
+    /// Смена режима авторизации: `api_keys` ↔ `none` (публичный API). `None` —
+    /// не трогать. Ключи при переключении не удаляются: возврат к `api_keys`
+    /// должен вернуть провайдера в прежнее состояние без повторного ввода.
+    auth_kind: Option<String>,
 }
 
 /// Достать провайдера или отдать `404`.
@@ -719,6 +753,12 @@ async fn patch_provider(
             )));
         }
     }
+    // Режим авторизации парсим ДО записи: неизвестное значение — 400, а не 500
+    // из недр update_config (его ошибки типизированы как «ошибка записи на диск»).
+    let new_auth = match patch.auth_kind.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_auth_kind(Some(raw)).map_err(bad_request)?),
+    };
     let updated = state
         .update_config(|c| {
             // Валидация слота ДО мутабельного заёма провайдера: borrow checker
@@ -759,6 +799,17 @@ async fn patch_provider(
             }
             if let Some(v) = patch.is_enabled {
                 p.is_enabled = v;
+            }
+            if let Some(auth) = new_auth.clone() {
+                p.auth = auth;
+                state.events().host_info(format!(
+                    "провайдер «{}»: режим авторизации изменён на {}",
+                    id,
+                    match p.auth {
+                        cloud_routers_core::protocol::ProviderAuth::None => "без ключа",
+                        _ => "ключи",
+                    }
+                ));
             }
             if let Some(mode) = patch.key_mode {
                 p.key_mode = mode;
@@ -2390,7 +2441,265 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-/// Тело `POST /api/ui-error`: отчёт дашборда об ошибке JS/сети.
+/// Параметры `GET /api/usage`.
+#[derive(Debug, Deserialize)]
+struct UsageQuery {
+    /// Окно в днях (по умолчанию 7, зажимается в 1..=[`KEEP_DAYS`]).
+    days: Option<u64>,
+    /// Только один провайдер (id из конфига).
+    provider: Option<String>,
+}
+
+/// Число токенов по-человечески: `704`, `1,7К`, `15К`, `2,3 млн`.
+///
+/// Владелец просил сокращения (`15К`, `15 млн`), при этом точные значения
+/// остаются в `totals`: подпись — для глаза, сырые числа — для расчётов и
+/// сверки с апстримом. Округление одно и то же на всех уровнях, чтобы
+/// «сумма по ключам» и «итог провайдера» не расходились на глаз.
+fn human_tokens(v: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1_000, "К"), (1_000_000, "млн"), (1_000_000_000, "млрд")];
+    if v < 1_000 {
+        return v.to_string();
+    }
+    for (i, (unit, suffix)) in UNITS.iter().enumerate() {
+        // Десятые доли с округлением: 1 704 → 17 (1,7К), 15 000 → 150 (15К).
+        let tenths = (v.saturating_mul(10) + unit / 2) / unit;
+        let is_last = i + 1 == UNITS.len();
+        // 9 999К и больше не показываем в «К» — переходим к следующей единице.
+        if !is_last && tenths >= 10_000 {
+            continue;
+        }
+        if tenths % 10 == 0 {
+            let n = tenths / 10;
+            return if *suffix == "К" {
+                format!("{n}К")
+            } else {
+                format!("{n} {suffix}")
+            };
+        }
+        if tenths >= 10_000 {
+            // Последняя единица: дробь уже не различима, округляем до целого.
+            let n = tenths / 10;
+            return if *suffix == "К" {
+                format!("{n}К")
+            } else {
+                format!("{n} {suffix}")
+            };
+        }
+        let int = tenths / 10;
+        let frac = tenths % 10;
+        return if *suffix == "К" {
+            format!("{int},{frac}К")
+        } else {
+            format!("{int},{frac} {suffix}")
+        };
+    }
+    v.to_string()
+}
+
+/// Сложить счётчики (`TokenTotals::add` принимает попытку, не агрегат).
+fn merge_totals(
+    dst: &mut cloud_routers_core::usage::TokenTotals,
+    src: &cloud_routers_core::usage::TokenTotals,
+) {
+    dst.requests = dst.requests.saturating_add(src.requests);
+    dst.prompt_tokens = dst.prompt_tokens.saturating_add(src.prompt_tokens);
+    dst.completion_tokens = dst.completion_tokens.saturating_add(src.completion_tokens);
+    dst.cached_tokens = dst.cached_tokens.saturating_add(src.cached_tokens);
+    dst.reasoning_tokens = dst.reasoning_tokens.saturating_add(src.reasoning_tokens);
+    dst.unknown_usage_requests = dst
+        .unknown_usage_requests
+        .saturating_add(src.unknown_usage_requests);
+    dst.failed_requests = dst.failed_requests.saturating_add(src.failed_requests);
+    dst.first_limit_hit_unix = match (dst.first_limit_hit_unix, src.first_limit_hit_unix) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+}
+
+/// Сырые счётчики + производные `total`/`uncached` для одного среза.
+fn usage_totals_json(t: &cloud_routers_core::usage::TokenTotals) -> serde_json::Value {
+    serde_json::json!({
+        "requests": t.requests,
+        "prompt_tokens": t.prompt_tokens,
+        "completion_tokens": t.completion_tokens,
+        "total_tokens": t.total_tokens(),
+        "cached_tokens": t.cached_tokens,
+        "uncached_tokens": t.uncached_tokens(),
+        "reasoning_tokens": t.reasoning_tokens,
+        "unknown_usage_requests": t.unknown_usage_requests,
+        "failed_requests": t.failed_requests,
+        "first_limit_hit_unix": t.first_limit_hit_unix,
+    })
+}
+
+/// Подпись «сколько осталось после кэша из общего»: `1,7К из 22,1К`.
+fn usage_display_json(t: &cloud_routers_core::usage::TokenTotals) -> serde_json::Value {
+    let uncached = human_tokens(t.uncached_tokens());
+    let total = human_tokens(t.total_tokens());
+    serde_json::json!({
+        "uncached": uncached,
+        "total": total,
+        "line": format!("{uncached} из {total}"),
+    })
+}
+
+fn usage_key_json(
+    uid: &str,
+    key: Option<&AccountKey>,
+    totals: &cloud_routers_core::usage::TokenTotals,
+    daily: &std::collections::BTreeMap<String, cloud_routers_core::usage::TokenTotals>,
+) -> serde_json::Value {
+    let daily_json: serde_json::Map<String, serde_json::Value> = daily
+        .iter()
+        .map(|(day, t)| {
+            (
+                day.clone(),
+                serde_json::json!({
+                    "totals": usage_totals_json(t),
+                    "display": usage_display_json(t),
+                }),
+            )
+        })
+        .collect();
+    serde_json::json!({
+        "uid": uid,
+        "id": key.map(|k| k.id.clone()),
+        "name": key.and_then(|k| k.name.clone()),
+        "masked": key.map(|k| mask_secret(&k.key)),
+        "is_active": key.map(|k| k.is_active).unwrap_or(false),
+        // Ключ удалён из конфига, но в книге остались его дни: показываем
+        // историю, не выдавая её за действующий ключ.
+        "in_config": key.is_some(),
+        "totals": usage_totals_json(totals),
+        "display": usage_display_json(totals),
+        "daily": daily_json,
+    })
+}
+
+/// Учёт токенов по ключам (`GET /api/usage?days=N[&provider=id]`).
+///
+/// Только чтение. Окно — последние `N` UTC-дней из персистентной книги
+/// (`token_usage.json`), не из RAM-кольца метрик. Счётчики адресуются `uid`
+/// ключа; `id`/`name`/маска подтягиваются из конфига на чтении, поэтому
+/// переименование ключа не рвёт историю.
+///
+/// Ответ содержит и сырые числа (`totals`), и готовую подпись (`display`),
+/// чтобы дашборд не изобретал своё округление: «1,7К из 22,1К» — это
+/// некэшированные против общих, как просил владелец.
+async fn get_usage(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<UsageQuery>,
+) -> Response {
+    let days = q
+        .days
+        .unwrap_or(7)
+        .clamp(1, cloud_routers_core::usage::KEEP_DAYS as u64) as usize;
+    let config = state.config();
+    let ledger = state.usage().snapshot();
+
+    type KeyMap = std::collections::BTreeMap<String, cloud_routers_core::usage::TokenTotals>;
+    type DailyMap = std::collections::BTreeMap<String, KeyMap>;
+    // Провайдер → ключ → агрегат за окно и разбивка по дням.
+    let mut aggregated: std::collections::BTreeMap<String, KeyMap> = Default::default();
+    let mut daily: std::collections::BTreeMap<String, DailyMap> = Default::default();
+
+    for (day, day_usage) in ledger.recent(days) {
+        for (provider_id, provider_usage) in &day_usage.providers {
+            if let Some(want) = q.provider.as_deref() {
+                if want != provider_id {
+                    continue;
+                }
+            }
+            for (uid, totals) in &provider_usage.keys {
+                merge_totals(
+                    aggregated
+                        .entry(provider_id.clone())
+                        .or_default()
+                        .entry(uid.clone())
+                        .or_default(),
+                    totals,
+                );
+                daily
+                    .entry(provider_id.clone())
+                    .or_default()
+                    .entry(uid.clone())
+                    .or_default()
+                    .insert(day.clone(), totals.clone());
+            }
+        }
+    }
+
+    // Порядок провайдеров — как в конфиге; провайдеры, которых уже нет в
+    // конфиге, но чьи дни остались в книге, идут следом (история не врёт).
+    let mut provider_ids: Vec<String> = Vec::new();
+    for p in &config.providers {
+        if let Some(want) = q.provider.as_deref() {
+            if want != p.id {
+                continue;
+            }
+        }
+        provider_ids.push(p.id.clone());
+    }
+    for provider_id in aggregated.keys() {
+        if !provider_ids.contains(provider_id) {
+            provider_ids.push(provider_id.clone());
+        }
+    }
+
+    let mut providers_json = serde_json::Map::new();
+    for provider_id in provider_ids {
+        let provider_cfg = config.providers.iter().find(|p| p.id == provider_id);
+        let empty = KeyMap::new();
+        let key_map = aggregated.get(&provider_id).unwrap_or(&empty);
+        let daily_map = daily.get(&provider_id);
+        let mut provider_totals = cloud_routers_core::usage::TokenTotals::default();
+        let mut keys_json = Vec::new();
+
+        // Сначала ключи конфига (даже без данных — строка должна быть видна),
+        // затем осиротевшие uid из книги.
+        let mut emitted: Vec<&str> = Vec::new();
+        if let Some(p) = provider_cfg {
+            for k in &p.keys {
+                let totals = key_map.get(&k.uid).cloned().unwrap_or_default();
+                merge_totals(&mut provider_totals, &totals);
+                let per_day = daily_map
+                    .and_then(|m| m.get(&k.uid))
+                    .cloned()
+                    .unwrap_or_default();
+                keys_json.push(usage_key_json(&k.uid, Some(k), &totals, &per_day));
+                emitted.push(k.uid.as_str());
+            }
+        }
+        for (uid, totals) in key_map {
+            if emitted.contains(&uid.as_str()) {
+                continue;
+            }
+            merge_totals(&mut provider_totals, totals);
+            let per_day = daily_map
+                .and_then(|m| m.get(uid))
+                .cloned()
+                .unwrap_or_default();
+            keys_json.push(usage_key_json(uid, None, totals, &per_day));
+        }
+
+        providers_json.insert(
+            provider_id,
+            serde_json::json!({
+                "totals": usage_totals_json(&provider_totals),
+                "display": usage_display_json(&provider_totals),
+                "keys": keys_json,
+            }),
+        );
+    }
+
+    Json(serde_json::json!({
+        "today": crate::usage_store::today_utc(),
+        "days": days,
+        "providers": providers_json,
+    }))
+    .into_response()
+}
 #[derive(Debug, Deserialize)]
 struct UiErrorBody {
     /// Где случилось (имя функции или `window.onerror`). Ключевое слово Rust,
@@ -2528,6 +2837,11 @@ async fn restart(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
     let exe = std::env::current_exe()
         .map_err(|e| internal(format!("Не удалось определить путь к себе: {}", e)))?;
     let data_dir = state.data_dir().to_path_buf();
+    // Счётчики последних секунд: `exit` деструкторы не крутит, поэтому
+    // `UsageStore::Drop` здесь не сработает — флашим явно.
+    if let Err(e) = state.usage().flush() {
+        log::warn!("учёт токенов перед перезапуском не сохранён: {e}");
+    }
     let config = state.config();
     match crate::respawn::spawn_replacement(&exe, &data_dir, &config) {
         Ok(()) => {
@@ -2567,6 +2881,10 @@ async fn shutdown(State(state): State<AppState>) -> ApiResult<Json<serde_json::V
     let data_dir = state.data_dir().to_path_buf();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // `exit` не крутит деструкторы: сохраняем учёт токенов явно.
+        if let Err(e) = state.usage().flush() {
+            log::warn!("учёт токенов перед остановкой не сохранён: {e}");
+        }
         core_store::clear_server_record(&data_dir);
         log::info!("шлюз завершает себя по запросу /api/shutdown");
         std::process::exit(0);
@@ -2913,6 +3231,7 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         )
         .route("/api/events", axum::routing::get(get_events))
         .route("/api/metrics", axum::routing::get(get_metrics))
+        .route("/api/usage", axum::routing::get(get_usage))
         .route("/api/ui-error", axum::routing::post(report_ui_error))
         .route("/api/restart", axum::routing::post(restart))
         .route("/api/shutdown", axum::routing::post(shutdown))
@@ -4211,6 +4530,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn parse_auth_kind_accepts_none_and_rejects_typos() {
+        use cloud_routers_core::protocol::ProviderAuth;
+        assert_eq!(parse_auth_kind(None).expect("default"), ProviderAuth::ApiKeys);
+        assert_eq!(
+            parse_auth_kind(Some(" api_keys ")).expect("api"),
+            ProviderAuth::ApiKeys
+        );
+        assert_eq!(parse_auth_kind(Some("NONE")).expect("none"), ProviderAuth::None);
+        assert_eq!(
+            parse_auth_kind(Some("keyless")).expect("keyless"),
+            ProviderAuth::None
+        );
+        assert!(
+            parse_auth_kind(Some("noen")).is_err(),
+            "опечатка не должна молча превращаться в api_keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_provider_keyless_accepts_zero_keys() {
+        let dir = tmp("keyless");
+        let state = AppState::new(&dir).expect("state");
+        let r = add_provider(
+            State(state.clone()),
+            Json(NewProvider {
+                id: Some("ovh".into()),
+                name: Some("OVH AI Endpoints".into()),
+                base_url: Some("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1".into()),
+                auth_kind: Some("none".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("add keyless provider");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["auth"]["kind"], "none", "{v}");
+        assert_eq!(v["keys"].as_array().expect("keys").len(), 0);
+        assert_eq!(v["routable"], false, "без моделей маршрутизировать нечего");
+
+        // Модель «обнаружена» — публичный провайдер обязан стать routable
+        // без единого ключа.
+        state
+            .update_config(|c| {
+                let p = c.provider_mut("ovh").ok_or_else(|| "ovh пропал".to_string())?;
+                p.models.push(cloud_routers_core::DiscoveredModel {
+                    id: "DeepSeek-V4.1-Flash-1017".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .expect("update");
+        assert!(
+            state.config().provider("ovh").expect("ovh").is_routable(),
+            "публичный провайдер с моделью маршрутизируется без ключей"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn add_provider_keyless_rejects_keys() {
+        let dir = tmp("keylesskeys");
+        let state = AppState::new(&dir).expect("state");
+        let r = add_provider(
+            State(state),
+            Json(NewProvider {
+                id: Some("pub".into()),
+                base_url: Some("https://pub.dev/v1".into()),
+                auth_kind: Some("none".into()),
+                keys: vec![KeySpec::Plain("sk-ignored".into())],
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "ключи при auth_kind=none — противоречие, должен быть 400"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn patch_provider_switches_auth_kind_to_none() {
+        let dir = tmp("patchauth");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "groq".into(),
+            name: "Groq".into(),
+            base_url: "https://api.groq.dev/v1".into(),
+            keys: vec![AccountKey {
+                uid: "uid-k1".into(),
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+
+        let r = patch_provider(
+            State(state.clone()),
+            Path("groq".to_string()),
+            Json(ProviderPatch {
+                auth_kind: Some("none".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("patch");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["auth"]["kind"], "none", "{v}");
+        assert_eq!(
+            v["keys"].as_array().expect("keys").len(),
+            1,
+            "ключи при переключении режима не удаляются — возврат должен быть бесплатным"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn delete_key_reports_unknown_key() {
         let dir = tmp("delkey");
@@ -5214,5 +5661,127 @@ mod tests {
         // Неизвестный — 404.
         let err = resolve_key_index("sandbase", &keys, "zzz").expect_err("unknown");
         assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Сокращения: точные числа остаются в `totals`, подпись — для глаза.
+    #[test]
+    fn human_tokens_abbreviates_with_k_and_millions() {
+        assert_eq!(human_tokens(0), "0");
+        assert_eq!(human_tokens(704), "704");
+        assert_eq!(human_tokens(999), "999");
+        // 1 704 → 1,7К; 15 000 → 15К (ровно); 21 800 → 21,8К.
+        assert_eq!(human_tokens(1_704), "1,7К");
+        assert_eq!(human_tokens(15_000), "15К");
+        assert_eq!(human_tokens(21_800), "21,8К");
+        assert_eq!(human_tokens(999_600), "999,6К");
+        // 999 600 К и больше — уже миллионы, а не «1000К».
+        assert_eq!(human_tokens(1_500_000), "1,5 млн");
+        assert_eq!(human_tokens(15_000_000), "15 млн");
+        assert_eq!(human_tokens(2_300_000_000), "2,3 млрд");
+    }
+
+    /// `/api/usage`: uid-join с конфигом, некэш vs всего, день, удалённый ключ.
+    #[tokio::test]
+    async fn usage_reports_uncached_and_total_per_key() {
+        use cloud_routers_core::usage::UsageSample;
+
+        let dir = tmp("usageapi");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "zro".into(),
+            name: "Zro".into(),
+            base_url: "https://zro.example/v1".into(),
+            keys: vec![AccountKey {
+                uid: "uid-a".into(),
+                id: "a".into(),
+                key: "sk-hidden-a".into(),
+                is_active: true,
+                name: Some("mihael".into()),
+            }],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+
+        // prompt 21 800 включает 20 096 кэша → всего 21 800, без кэша 1 704.
+        state.usage().record_at(
+            "2026-12-07",
+            "zro",
+            "uid-a",
+            &UsageSample {
+                prompt_tokens: Some(21_800),
+                completion_tokens: Some(0),
+                cached_tokens: Some(20_096),
+                ..Default::default()
+            },
+        );
+        // Ключ удалён из конфига — история обязана остаться.
+        state.usage().record_at(
+            "2026-12-07",
+            "zro",
+            "uid-gone",
+            &UsageSample {
+                prompt_tokens: Some(10),
+                completion_tokens: Some(5),
+                ..Default::default()
+            },
+        );
+
+        let r = get_usage(
+            State(state.clone()),
+            axum::extract::Query(UsageQuery {
+                days: Some(7),
+                provider: None,
+            }),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+
+        let keys = v["providers"]["zro"]["keys"].as_array().expect("keys");
+        let live = keys
+            .iter()
+            .find(|k| k["uid"] == "uid-a")
+            .expect("uid-a есть");
+        assert_eq!(live["id"], "a");
+        assert_eq!(live["name"], "mihael");
+        assert_eq!(live["masked"], mask_secret("sk-hidden-a"));
+        assert_eq!(live["totals"]["total_tokens"], 21_800);
+        assert_eq!(live["totals"]["uncached_tokens"], 1_704);
+        assert_eq!(live["totals"]["cached_tokens"], 20_096);
+        // Формат владельца: первое — после кэша, второе — всего.
+        assert_eq!(live["display"]["line"], "1,7К из 21,8К");
+        assert_eq!(
+            live["daily"]["2026-12-07"]["display"]["line"],
+            "1,7К из 21,8К"
+        );
+        // Секрет ключа не уходит даже в учёт.
+        assert!(!String::from_utf8_lossy(&bytes).contains("sk-hidden-a"));
+
+        let gone = keys
+            .iter()
+            .find(|k| k["uid"] == "uid-gone")
+            .expect("история удалённого ключа");
+        assert_eq!(gone["in_config"], false);
+        assert_eq!(gone["id"], serde_json::Value::Null);
+
+        // Фильтр по провайдеру не изобретает пустых строк.
+        let r = get_usage(
+            State(state),
+            axum::extract::Query(UsageQuery {
+                days: Some(7),
+                provider: Some("nope".into()),
+            }),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(v["providers"].as_object().expect("obj").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

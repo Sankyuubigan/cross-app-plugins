@@ -41,6 +41,9 @@ pub mod presets;
 pub mod protocol;
 pub mod relay_token;
 pub mod store;
+// Бухгалтерия токенов по ключам (`token_usage.json`): только данные и
+// атомарная запись, без HTTP и таймеров — таймер флаша живёт в шлюзе.
+pub mod usage;
 
 pub use config::{
     AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,

@@ -526,14 +526,18 @@ async fn route_provider_inner(
     };
 
     // ── Кандидаты ────────────────────────────────────────────────────────────
-    // API-ключи: ротация с кулдаунами (прежнее поведение). OAuth: сессия одна,
-    // ретраить нечего — один кандидат с id сессии для журнала и диагностики.
+    // API-ключи: ротация с кулдаунами (прежнее поведение). OAuth и «без ключа»:
+    // один фиксированный credential, ротации нет. У keyless он пустой, и
+    // адаптер не ставит заголовок Authorization вовсе.
     let provider_id = provider.id.clone();
-    let oauth_credential: Option<String> = match &provider.auth {
+    let fixed_credential: Option<(String, String)> = match &provider.auth {
         cloud_routers_core::protocol::ProviderAuth::ApiKeys => None,
+        cloud_routers_core::protocol::ProviderAuth::None => {
+            Some(("keyless".to_string(), String::new()))
+        }
         cloud_routers_core::protocol::ProviderAuth::OAuth { .. } => {
             match credential_for(&state, &provider).await {
-                Ok(c) => Some(c),
+                Ok(c) => Some(("oauth".to_string(), c)),
                 Err(e) => {
                     return AttemptOutcome::Exhausted(openai_error(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -548,7 +552,7 @@ async fn route_provider_inner(
     // каждой итерации (активный, если жив; иначе первый здоровый). Это
     // единственный способ не потерять прогретый prompt-cache и не перебрать
     // все ключи при общем сбое провайдера.
-    let has_eligible = oauth_credential.is_some()
+    let has_eligible = fixed_credential.is_some()
         || provider.keys.iter().any(|k| {
             k.is_active
                 && !k.key.trim().is_empty()
@@ -799,12 +803,13 @@ async fn route_provider_inner(
             ));
             provider_transient_streak = 0;
             continue;
-        } else if let Some(cred) = oauth_credential.as_ref() {
-            // OAuth: одна сессия, ретраить нечего.
+        } else if let Some((label, cred)) = fixed_credential.as_ref() {
+            // OAuth или публичный API без ключа: один credential, ретраить
+            // нечего.
             if attempts_used > 0 {
                 break;
             }
-            ("oauth".to_string(), cred.clone())
+            (label.clone(), cred.clone())
         } else {
             match state.rotation().pick_key_for(
                 &provider_id,
@@ -1009,10 +1014,21 @@ async fn route_provider_inner(
         // Контекст метрик попытки. Собирается до запроса: каждая ветка ниже
         // пишет в него исход, и ветка, добавленная позже, не выпадет из
         // статистики молча — её просто не скомпилируют без `record`.
+        // Учёт токенов адресуется `uid` ключа, а не `id`: `id` — человеческий
+        // ярлык и у старых конфигов может совпасть у двух ключей. У keyless и
+        // OAuth-провайдеров списка ключей нет — там роль ключа играет сам `id`.
+        let key_uid = provider
+            .keys
+            .iter()
+            .find(|k| k.id == key_id)
+            .map(|k| k.uid.clone())
+            .unwrap_or_else(|| key_id.clone());
         let observed_attempt = crate::observe::ObserveCtx {
-            metrics: state.metrics(),
+            sink: state.observe_sink(),
             provider: provider_id.clone(),
             model: upstream_model.clone(),
+            key_uid,
+            limit_hit_unix: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: attempt_started,
             initial_ttft_ms: None,
             wait_ms: current_wait_ms,
@@ -1250,8 +1266,10 @@ async fn route_provider_inner(
                     detail.len() as u64,
                     true,
                 );
-                let is_oauth = key_id == "oauth";
-                if !is_oauth {
+                // OAuth-сессия и публичный API без ключа: «ключа» как объекта
+                // ротации нет — ни кулдаун, ни деактивация к ним не применимы.
+                let is_fixed = key_id == "oauth" || key_id == "keyless";
+                if !is_fixed {
                     state.rotation().mark_failure_for(
                         &provider_id,
                         &key_id,
@@ -1267,7 +1285,7 @@ async fn route_provider_inner(
                     provider_transient_streak = 0;
                 }
 
-                if kind.deactivates_key() && !is_oauth {
+                if kind.deactivates_key() && !is_fixed {
                     deactivate_key(&state, &provider_id, &key_id);
                     state.events().error(format!(
                         "ключ {} провайдера «{}» ({}) отклонён апстримом (HTTP {}) — ключ выключен",
@@ -1276,13 +1294,21 @@ async fn route_provider_inner(
                         route_note,
                         status.as_u16()
                     ));
-                } else if kind.deactivates_key() && is_oauth {
+                } else if kind.deactivates_key() && key_id == "oauth" {
                     // OAuth-сессию деактивацией ключа не лечат: 401/403 здесь —
                     // протухший access-токен, а не мёртвый секрет. Сессия
                     // помечается протухшей проактивным рефрешем (шаг 4), а не
                     // выключением несуществующего ключа.
                     state.events().error(format!(
                         "OAuth-сессия провайдера «{}» ({}) отклонена апстримом (HTTP {}) — нужен рефреш токена",
+                        provider_id, route_note, status.as_u16()
+                    ));
+                } else if kind.deactivates_key() && key_id == "keyless" {
+                    // Выключать нечего: провайдер настроен как публичный, а
+                    // endpoint требует авторизацию — это ошибка настройки,
+                    // а не мёртвый секрет.
+                    state.events().error(format!(
+                        "провайдер «{}» ({}) отклонил запрос без ключа (HTTP {}) — вероятно, endpoint требует авторизацию: смените режим на api_keys и добавьте ключ",
                         provider_id, route_note, status.as_u16()
                     ));
                 } else if kind == FailureKind::KeyExhausted {
@@ -1357,6 +1383,12 @@ async fn route_provider_inner(
                     | FailureKind::ModelQuotaExhausted => AttemptOutcomeKind::KeyFail,
                     _ => AttemptOutcomeKind::Fail,
                 };
+                // Первый 402/429 по ключу за сутки: «ключ упёрся в лимит».
+                // Это не то же самое, что мёртвый ключ (401/403), и владельцу
+                // важно видеть, в какой день ключ перестал влезать в квоту.
+                if matches!(status.as_u16(), 402 | 429) {
+                    observed_attempt.note_limit_hit();
+                }
                 observed_attempt
                     .record_failure(outcome, attempt_started.elapsed().as_millis() as u64);
 
@@ -2637,6 +2669,7 @@ pub(crate) async fn credential_with_label(
 ) -> Result<(String, String), String> {
     use cloud_routers_core::protocol::ProviderAuth;
     match &provider.auth {
+        ProviderAuth::None => Ok((String::new(), "без ключа".to_string())),
         ProviderAuth::ApiKeys => {
             let key = provider
                 .active_keys()

@@ -554,10 +554,13 @@ impl ProviderConfig {
     /// здесь OAuth считается «авторизация возможна», а точную проверку делает
     /// прокси перед запросом. Ложного «не маршрутизируется» для настроенного
     /// OAuth быть не должно — иначе пользователь видит мёртвого провайдера.
+    ///
+    /// `ProviderAuth::None` — публичный API: ключей не требует, авторизация
+    /// всегда «есть» (её просто не нужно отправлять).
     pub fn is_routable(&self) -> bool {
         let has_auth = match &self.auth {
             crate::protocol::ProviderAuth::ApiKeys => self.active_keys().next().is_some(),
-            crate::protocol::ProviderAuth::OAuth { .. } => true,
+            crate::protocol::ProviderAuth::OAuth { .. } | crate::protocol::ProviderAuth::None => true,
         };
         self.is_enabled && has_auth && !self.models.is_empty()
     }
@@ -1881,6 +1884,31 @@ mod tests {
             !p.is_routable(),
             "без моделей маршрутизировать нечего даже по OAuth"
         );
+    }
+
+    #[test]
+    fn keyless_provider_is_routable_without_keys() {
+        // OVH AI Endpoints: публичный /v1, любой Authorization даёт 403.
+        let mut p = provider("ovh", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1");
+        p.keys.clear();
+        p.auth = crate::protocol::ProviderAuth::None;
+        assert!(
+            p.validate().is_empty(),
+            "пустой список ключей при auth=none — норма: {:?}",
+            p.validate()
+        );
+        assert!(p.is_routable(), "публичный провайдер не требует ключей");
+        p.models.clear();
+        assert!(
+            !p.is_routable(),
+            "без моделей маршрутизировать нечего даже без ключей"
+        );
+        p.models.push(DiscoveredModel {
+            id: "DeepSeek-V4.1-Flash-1017".into(),
+            ..Default::default()
+        });
+        p.is_enabled = false;
+        assert!(!p.is_routable(), "выключенный провайдер не маршрутизируется");
     }
 
     #[test]

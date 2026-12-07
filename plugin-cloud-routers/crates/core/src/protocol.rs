@@ -65,6 +65,9 @@ impl VendorProtocol {
 /// `OAuth` — ссылка на сессию в `oauth_sessions.json`; сами токены в
 /// `gateway.json` не хранятся никогда (разделение секретов по файлам: конфиг
 /// читает дашборд целиком, сессии — только шлюз).
+/// `None` — публичный API без авторизации: заголовок Authorization не
+/// ставится вовсе. Используется для открытых endpoints (OVH AI Endpoints),
+/// которые отвечают 403 на любой `Authorization`, даже пустой/фейковый.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderAuth {
@@ -76,6 +79,8 @@ pub enum ProviderAuth {
         /// Идентификатор сессии в `oauth_sessions.json`.
         session_id: String,
     },
+    /// Без авторизации: запрос уходит без заголовка Authorization.
+    None,
 }
 
 impl ProviderAuth {
@@ -83,7 +88,7 @@ impl ProviderAuth {
     /// наличие сессии и сообщить честно, а не молча откатиться на ключи.
     pub fn oauth_session_id(&self) -> Option<&str> {
         match self {
-            ProviderAuth::ApiKeys => None,
+            ProviderAuth::ApiKeys | ProviderAuth::None => None,
             ProviderAuth::OAuth { session_id } => Some(session_id),
         }
     }
@@ -247,6 +252,28 @@ mod tests {
             session_id: "s1".into(),
         };
         assert_eq!(o.oauth_session_id(), Some("s1"));
+    }
+
+    #[test]
+    fn keyless_auth_roundtrips_as_none() {
+        // Публичный API без Authorization: serde-имя `none` — контракт конфига.
+        let json = serde_json::to_string(&ProviderAuth::None).expect("ser");
+        assert_eq!(json, "\"none\"");
+        let back: ProviderAuth = serde_json::from_str("\"none\"").expect("de");
+        assert_eq!(back, ProviderAuth::None);
+        assert_eq!(back.oauth_session_id(), None, "у keyless нет OAuth-сессии");
+        // Старые конфиги продолжают читаться теми же именами.
+        assert_eq!(
+            serde_json::from_str::<ProviderAuth>("\"api_keys\"").expect("api"),
+            ProviderAuth::ApiKeys
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderAuth>("{\"o_auth\":{\"session_id\":\"s1\"}}")
+                .expect("oauth"),
+            ProviderAuth::OAuth {
+                session_id: "s1".into()
+            }
+        );
     }
 
     #[test]

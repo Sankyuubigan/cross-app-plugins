@@ -54,7 +54,7 @@ function authBlock(p) {
  * Ключ в карточке: заданное имя видно рядом с маской
  * («имя — AQ.Ab8…»), безымянный — просто маска.
  */
-function keyLine(p, k, cd) {
+function keyLine(p, k, cd, u) {
   const label = k.name
     ? `<span class="gw-val"><span class="gw-keyname">${esc(k.name)}</span> — ${esc(k.masked)}</span>`
     : `<span class="gw-val">${esc(k.masked)}</span>`;
@@ -62,10 +62,17 @@ function keyLine(p, k, cd) {
     k.is_active ? '' : '<span class="gw-badge gw-err">выключен</span>',
     cd ? `<span class="gw-badge gw-warn">пауза ${cd} с</span>` : '',
   ].join(' ');
+  // Токены за UTC-сутки: «1,7К из 21,8К» (после кэша из всего). Подпись
+  // строит сервер (`/api/usage.display.line`), чтобы дашборд не изобретал
+  // своё округление.
+  const usage = u && u.totals && u.totals.requests
+    ? `<span class="gw-usage" data-usage-uid="${esc(k.uid)}" title="${esc(usageTitle(u))}">${esc(u.display.line)}</span>`
+    : '';
   return (
     `<div class="gw-key ${k.is_active ? '' : 'gw-off'}" data-uid="${esc(k.uid)}">` +
     label +
     badges +
+    usage +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost gw-btn-key-reset" data-provider="${esc(p.id)}" data-key="${esc(k.uid)}"` +
     `${k.is_active && cd ? '' : ' hidden'}>Снять паузу</button>` +
@@ -215,6 +222,88 @@ export async function refreshMetrics() {
   applyMetrics();
 }
 
+// ───────────────── токены по ключам за UTC-сутки (`/api/usage`) ─────────────────
+//
+// Метрики выше — скорость и стабильность с запуска шлюза (RAM). Здесь —
+// израсходованные токены из персистентной книги `token_usage.json`: она
+// переживает перезапуск и отвечает на вопрос «влезает ли ключ в дневную
+// квоту». Подпись `1,7К из 21,8К` строит сервер (`display.line`): первое —
+// после кэша, второе — всего, включая кэш.
+
+function usageProvider(providerId) {
+  return (state.usage && state.usage.providers && state.usage.providers[providerId]) || null;
+}
+
+function usageFor(providerId, uid) {
+  const p = usageProvider(providerId);
+  return (p && (p.keys || []).find(k => k.uid === uid)) || null;
+}
+
+/** Тултип: из чего сложились цифры (сырые токены, отказы, лимит). */
+function usageTitle(u) {
+  const t = (u && u.totals) || {};
+  const parts = [`запросов ${t.requests || 0}`];
+  if (t.cached_tokens) parts.push(`из кэша ${t.cached_tokens}`);
+  if (t.reasoning_tokens) parts.push(`reasoning ${t.reasoning_tokens}`);
+  if (t.uncached_tokens != null) parts.push(`после кэша ${t.uncached_tokens}`);
+  if (t.unknown_usage_requests) parts.push(`без usage ${t.unknown_usage_requests}`);
+  if (t.failed_requests) parts.push(`отказов ${t.failed_requests}`);
+  if (t.first_limit_hit_unix) {
+    parts.push(`лимит в ${new Date(t.first_limit_hit_unix * 1000).toLocaleTimeString()}`);
+  }
+  return parts.join(', ');
+}
+
+/** Разложить снимок учёта по карточкам: итог провайдера и чип у каждого ключа.
+ *
+ * Обновляем на месте, а не перерисовываем карточки: поллинг не должен
+ * сбрасывать сфокусированные поля и открытые модалки. */
+export function applyUsage() {
+  if (!state.usage || !state.config) return;
+  const caption = $('#usage-caption');
+  if (caption) {
+    caption.textContent = `токены: UTC-сутки ${state.usage.today} · «после кэша из всего»`;
+  }
+
+  for (const el of $$('.gw-usage-total')) {
+    const p = usageProvider(el.dataset.usageProvider);
+    if (!p || !p.totals || !p.totals.requests) {
+      el.textContent = 'нет запросов';
+      el.removeAttribute('title');
+      continue;
+    }
+    el.textContent = p.display.line;
+    el.title = usageTitle(p);
+  }
+
+  for (const row of $$('.gw-key[data-uid]')) {
+    const card = row.closest('.gw-card');
+    const pid = card && card.dataset.provider;
+    const u = pid ? usageFor(pid, row.dataset.uid) : null;
+    let chip = row.querySelector('.gw-usage');
+    if (!u || !u.totals || !u.totals.requests) {
+      if (chip) chip.remove();
+      continue;
+    }
+    if (!chip) {
+      chip = document.createElement('span');
+      chip.className = 'gw-usage';
+      const spacer = row.querySelector('.gw-spacer');
+      row.insertBefore(chip, spacer || null);
+    }
+    chip.textContent = u.display.line;
+    chip.title = usageTitle(u);
+  }
+}
+
+/** Перечитать `/api/usage`. Отказ не критичен: цифры просто не обновятся. */
+export async function refreshUsage() {
+  try {
+    state.usage = await api('/api/usage?days=1');
+  } catch { return; }
+  applyUsage();
+}
+
 function providerCard(p, isFirst, isLast) {
   const status = p.routable
     ? '<span class="gw-badge gw-ok">используется</span>'
@@ -229,7 +318,7 @@ function providerCard(p, isFirst, isLast) {
                     : '<span class="gw-badge gw-err">все ключи выключены</span>'))));
   const cooldownByKey = new Map(p.cooldowns.map(c => [c.uid, c.remaining_sec]));
 
-  const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.uid))).join('');
+  const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.uid), usageFor(p.id, k.uid))).join('');
 
   // Полный список моделей здесь НЕ рисуется (запрос владельца 02.12.2026):
   // он уже есть на вкладке «Модели», а в карточке провайдера достаточно
@@ -306,6 +395,8 @@ function providerCard(p, isFirst, isLast) {
     authBlock(p) +
     `<div class="gw-kv"><span>Моделей</span><b>${p.models_count}</b></div>` +
     `<div class="gw-kv"><span>Ключей</span><b>${p.keys.length} (активных ${p.keys.filter(k => k.is_active).length})</b></div>` +
+    `<div class="gw-kv"><span>Токены за сегодня</span>` +
+    `<b class="gw-usage-total" data-usage-provider="${esc(p.id)}">—</b></div>` +
     keyModeSelect +
     `<div class="gw-row">` +
     `<button class="gw-primary gw-btn-models" data-provider="${esc(p.id)}">Обновить модели</button>` +
@@ -339,6 +430,8 @@ export function renderProviders() {
   // рендера (поллинг стартовал до refreshAll), а `renderProviders`
   // пересоздаёт DOM и обязан вернуть капсулы на место.
   applyMetrics();
+  // Учёт токенов — та же причина: снимок мог прийти до рендера карточек.
+  applyUsage();
 }
 
 function bindProviderButtons() {
