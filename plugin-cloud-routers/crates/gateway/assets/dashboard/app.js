@@ -19,8 +19,8 @@ import {
 // Циклический импорт безопасен: это function-декларации в providers.js,
 // к моменту любого вызова модуль с ними уже вычислен.
 import { renderProviders, bindProviderExtras, refreshMetrics, refreshUsage } from './providers.js';
-import { renderCombos, bindComboExtras } from './combos.js';
-import { renderModels, bindModelExtras } from './models.js';
+import { renderCombos, bindComboExtras, applyComboStats } from './combos.js';
+import { refreshModelsModal, bindModelExtras } from './models.js';
 
 // ────────────────────────────── загрузка ──────────────────────────────
 
@@ -38,7 +38,9 @@ export async function refreshAll() {
     state.activeRelay = slots ? (slots.active ?? null) : null;
     renderHeader();
     renderProviders();
-    renderModels();
+    // Модалка «Модели» — только если открыта: конфиг перечитывается по любому
+    // изменению (в т.ч. «Обновить модели»), и открытый список обязан обновиться.
+    refreshModelsModal();
     await renderCombos();
     renderRelay();
     renderRelaySlots(slots);
@@ -94,8 +96,8 @@ function renderPresetsHint() {
 
 // ──────────────────────────────── модели ───────────────────────────────
 //
-// Домен вкладки «Модели» (renderModels/bindModelExtras) живёт в models.js:
-// карточки с чекбоксами видимости, поиск, сохранение visible_models.
+// Домен моделей (openModelsModal/refreshModelsModal/bindModelExtras) живёт в
+// models.js: модалка провайдера с чекбоксами видимости, поиском и проверками.
 
 // ──────────────────────────────── релей ────────────────────────────────
 
@@ -549,7 +551,12 @@ function startLogPolling() {
 function startMetricsPolling() {
   if (state.metricsTimer) clearInterval(state.metricsTimer);
   state.metricsTimer = setInterval(() => {
-    if (!$('#page-providers').hidden) void refreshMetrics();
+    if (!$('#page-providers').hidden) { void refreshMetrics(); return; }
+    // Комбо показывает успешность участников из того же снимка: обновляем
+    // цифры без перерисовки списка (иначе поллинг «дёргал» бы карточки).
+    if (!$('#page-combos').hidden) {
+      void refreshMetrics().then(() => applyComboStats());
+    }
   }, 5000);
 }
 
@@ -632,6 +639,10 @@ function initTabs() {
     if (btn.dataset.tab === 'log') void loadEvents(false);
     // Возврат на «Провайдеры» — сразу свежие метрики и токены, без ожидания тика.
     if (btn.dataset.tab === 'providers') { void refreshMetrics(); void refreshUsage(); }
+    // Комбо: успешность участников считается по свежему снимку метрик.
+    if (btn.dataset.tab === 'combos') {
+      void refreshMetrics().then(() => applyComboStats());
+    }
   }));
 }
 

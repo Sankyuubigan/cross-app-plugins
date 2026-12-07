@@ -11,6 +11,8 @@ import {
 // Циклический импорт app.js безопасен: там это function-декларации,
 // hoisted и уже вычисленные к моменту любого вызова из этого файла.
 import { refreshAll, refreshPresets, fillPresetSelect } from './app.js';
+// Модалка «Модели» — кнопка в карточке провайдера (код и состояние — models.js).
+import { openModelsModal } from './models.js';
 
 // ───────────────────────────── провайдеры ─────────────────────────────
 
@@ -399,6 +401,8 @@ function providerCard(p, isFirst, isLast) {
     `<b class="gw-usage-total" data-usage-provider="${esc(p.id)}">—</b></div>` +
     keyModeSelect +
     `<div class="gw-row">` +
+    `<button class="gw-ghost gw-btn-models-open" data-provider="${esc(p.id)}"` +
+    ` title="Список моделей провайдера: видимость в чате, поиск, проверки">Модели</button>` +
     `<button class="gw-primary gw-btn-models" data-provider="${esc(p.id)}">Обновить модели</button>` +
     `<button class="gw-ghost gw-btn-test" data-provider="${esc(p.id)}">Проверить связь</button>` +
     checkKeysBtn +
@@ -445,6 +449,7 @@ function bindProviderButtons() {
     patchProvider(el.dataset.provider, { key_mode: el.value })));
 
   $$('.gw-btn-models').forEach(el => el.addEventListener('click', () => refreshModels(el)));
+  $$('.gw-btn-models-open').forEach(el => el.addEventListener('click', () => openModelsModal(el.dataset.provider)));
   $$('.gw-btn-move').forEach(el => el.addEventListener('click', () => void moveProvider(el)));
   $$('.gw-btn-test').forEach(el => el.addEventListener('click', () => testProvider(el)));
   $$('.gw-btn-keys-check').forEach(el => el.addEventListener('click', () => {

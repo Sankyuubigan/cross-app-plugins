@@ -24,7 +24,6 @@
 
 <nav class="gw-tabs" id="tabs">
   <button data-tab="providers" class="gw-active">Провайдеры</button>
-  <button data-tab="models">Модели</button>
   <button data-tab="combos">Комбо</button>
   <button data-tab="relay">Релей</button>
   <button data-tab="log">Журнал</button>
@@ -54,26 +53,31 @@
 </section>
 
 <!-- ───────────────────────────── Модели ───────────────────────────── -->
-<!-- Отбор моделей, видимых в чате/IDE: чекбокс = модель в списке моделей
+<!-- Модалка «Модели провайдера»: открывается кнопкой «Модели» в карточке
+     провайдера (бывшая отдельная вкладка). Чекбокс = модель в списке моделей
      (list_combos); сохранение — PATCH /api/providers/:id (models.js). -->
-<section class="gw-page" id="page-models" hidden>
-  <div class="gw-note">
-    Модели получены <b>реальным запросом</b> <code>GET /models</code> к провайдеру.
-    Галочка = модель видна в списке моделей чата и IDE (<code>/v1/models</code>).
-    Скрытая модель исчезает только из списка — старые сессии и IDE с прямым id
-    продолжают работать. Связки (вкладка «Комбо») от этой выборки не зависят.
+<div class="gw-modal-backdrop" id="models-modal" hidden>
+  <div class="gw-modal gw-modal-wide">
+    <h3><span id="models-modal-title"></span>
+      <span id="models-modal-id" class="gw-id"></span></h3>
+    <div class="gw-hint">Модели получены реальным запросом <code>GET /models</code>.
+      Галочка = модель видна в списке моделей чата и IDE (<code>/v1/models</code>).
+      Скрытая модель исчезает только из списка — старые сессии и IDE с прямым id
+      продолжают работать. Связки (вкладка «Комбо») от этой выборки не зависят.</div>
+    <div class="gw-row">
+      <input id="models-search" type="search" placeholder="Поиск по моделям…" autocomplete="off">
+      <select id="models-health-filter" title="Фильтр по вердикту последней проверки">
+        <option value="all">Все модели</option>
+        <option value="alive">Живые (ретраи помогают)</option>
+        <option value="dead">Мёртвые</option>
+      </select>
+      <span class="gw-hint" id="models-hint"></span>
+      <span class="gw-spacer"></span>
+      <button id="btn-models-close" class="gw-ghost">Закрыть</button>
+    </div>
+    <div id="models-list" class="gw-cards"></div>
   </div>
-  <div class="gw-row">
-    <input id="models-search" type="search" placeholder="Поиск: имя модели или провайдера…" autocomplete="off">
-    <select id="models-health-filter" title="Фильтр по вердикту последней проверки">
-      <option value="all">Все модели</option>
-      <option value="alive">Живые (ретраи помогают)</option>
-      <option value="dead">Мёртвые</option>
-    </select>
-    <span class="gw-hint" id="models-hint"></span>
-  </div>
-  <div id="models-list" class="gw-cards"></div>
-</section>
+</div>
 
 <!-- ───────────────────────── Комбо-связки ───────────────────────── -->
 <section class="gw-page" id="page-combos" hidden>

@@ -25,11 +25,18 @@ export async function renderCombos() {
     fail('Не удалось загрузить связки', e);
     return;
   }
+  // Успешность участников берётся из RAM-метрик шлюза: если вкладку открыли
+  // первым делом, снимка ещё нет — читаем его один раз (ошибка не критична:
+  // карточки покажут «нет данных», а поллинг метрик догонит).
+  if (!state.metrics) {
+    try { state.metrics = await api('/api/metrics'); } catch { /* без цифр */ }
+  }
   state.userCombos = combos;
   const hint = $('#combos-hint');
   if (hint) {
     hint.textContent = combos.length
-      ? `${combos.length} ${plural(combos.length, 'связка', 'связки', 'связок')}`
+      ? `${combos.length} ${plural(combos.length, 'связка', 'связки', 'связок')}` +
+        ' · успешность участников: с запуска шлюза, окно 50 попыток (RAM)'
       : 'связок нет';
   }
   if (!combos.length) {
@@ -43,6 +50,50 @@ export async function renderCombos() {
     btn.addEventListener('click', () => openComboModal(btn.dataset.comboEdit)));
   $$('#combos-list [data-combo-del]').forEach(btn =>
     btn.addEventListener('click', () => deleteCombo(btn.dataset.comboDel, btn)));
+  applyComboStats();
+}
+
+/** Метрика участника из снимка `/api/metrics`: провайдер + модель.
+ *
+ *  Метрики пишутся по РАЗРЕШЁННОЙ модели апстрима, поэтому участник
+ *  `zro/zro/deepseek-v4.1-flash` (с префиксом провайдера) ищется и по голому
+ *  id после первого слэша. Нет записи — нет данных (а не «0% успешных»). */
+function metricFor(providerId, modelId) {
+  const providers = (state.metrics && state.metrics.providers) || {};
+  const pm = providers[providerId];
+  if (!pm || !Array.isArray(pm.models)) return null;
+  const direct = pm.models.find(x => x.model === modelId);
+  if (direct) return direct;
+  const prefix = `${providerId}/`;
+  const bare = modelId.startsWith(prefix) ? modelId.slice(prefix.length) : null;
+  return bare ? (pm.models.find(x => x.model === bare) || null) : null;
+}
+
+/** Обновить цифры успешности в карточках связок без перерисовки списка.
+ *  Вызывается поллингом метрик, пока вкладка «Комбо» видима, и после рендера. */
+export function applyComboStats() {
+  $$('#combos-list [data-combo-stat]').forEach((el) => {
+    el.classList.remove('gw-ok', 'gw-warn', 'gw-err', 'gw-muted');
+    const m = metricFor(el.dataset.provider, el.dataset.model);
+    if (!m || !m.attempts) {
+      el.textContent = 'нет данных';
+      el.classList.add('gw-muted');
+      el.title = 'С запуска шлюза запросов к этой модели не было ' +
+        '(метрики RAM, окно 50 попыток)';
+      return;
+    }
+    const fails = m.fails || 0;
+    const okPct = Math.round(((m.attempts - fails) / m.attempts) * 100);
+    el.textContent = `${okPct}% успешных`;
+    el.classList.add(okPct >= 90 ? 'gw-ok' : okPct >= 60 ? 'gw-warn' : 'gw-err');
+    const parts = [
+      `попыток ${m.attempts}`,
+      `отказов ${fails}`,
+      'окно 50 попыток с запуска шлюза (RAM: перезапуск обнуляет)',
+    ];
+    if (m.key_fails) parts.push(`отказов ключей ${m.key_fails}`);
+    el.title = parts.join(' · ');
+  });
 }
 
 /** Карточка связки: имя + цепочка участников с пометкой ключей. */
@@ -63,7 +114,9 @@ function comboCard(c) {
     const arrow = i === 0 ? '' : '<span class="gw-combo-arrow">→ </span>';
     return `<div class="gw-combo-step">${arrow}<span class="gw-combo-num">${step}</span>` +
       `<span class="gw-mono">${esc(pName)} / ${esc(m.model_id)}</span>` +
-      `<span class="gw-hint"> · ключи: ${esc(keysNote)}</span></div>`;
+      `<span class="gw-hint"> · ключи: ${esc(keysNote)}</span>` +
+      `<span class="gw-combo-stat gw-muted" data-combo-stat` +
+      ` data-provider="${esc(m.provider_id)}" data-model="${esc(m.model_id)}">—</span></div>`;
   }).join('');
   return (
     `<div class="gw-card">` +

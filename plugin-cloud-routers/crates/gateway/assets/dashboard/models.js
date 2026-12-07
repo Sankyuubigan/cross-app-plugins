@@ -1,4 +1,7 @@
-// Домен вкладки «Модели» дашборда: выбор моделей, которые видит чат/IDE.
+// Домен модалки «Модели провайдера»: выбор моделей, которые видит чат/IDE.
+//
+// Модалка открывается кнопкой «Модели» в карточке провайдера (вкладка
+// «Провайдеры»): список одного провайдера, тот же поиск/фильтр/проверки.
 //
 // Разделение файлов — «по домену» (как providers.js/combos.js). Единственный
 // источник правды — REST API шлюза: выбор хранится в ProviderConfig.visible_models
@@ -54,25 +57,50 @@ const STABILITY_UI_PARAMS = { requests: 8, pause_ms: 1000, timeout_secs: 30, max
 // панель, и опоздавший ответ первого прогона не должен её затирать.
 const stabilitySeq = new Map();
 
-// ───────────────────────────── рендер вкладки ─────────────────────────────
+// ──────────────────────────── модалка моделей ────────────────────────────
 
-/** Перерисовать вкладку «Модели». Вызывается из refreshAll (app.js). */
-export function renderModels() {
+/** Открыть модалку «Модели» для одного провайдера (кнопка в его карточке). */
+export function openModelsModal(providerId) {
+  const p = state.config.providers.find(x => x.id === providerId);
+  if (!p) return;
+  state.modelsProvider = providerId;
+  $('#models-modal-title').textContent = `Модели: ${p.name}`;
+  $('#models-modal-id').textContent = p.id;
+  const search = $('#models-search');
+  if (search) search.value = '';
+  const health = $('#models-health-filter');
+  if (health) health.value = 'all';
+  $('#models-modal').hidden = false;
   renderModelsList();
+}
+
+export function closeModelsModal() {
+  state.modelsProvider = null;
+  const modal = $('#models-modal');
+  if (modal) modal.hidden = true;
+  const list = $('#models-list');
+  if (list) list.innerHTML = '';
+}
+
+/** Перерисовать список, если модалка открыта. Вызывается из refreshAll. */
+export function refreshModelsModal() {
+  if (state.modelsProvider) renderModelsList();
 }
 
 function renderModelsList() {
   const list = $('#models-list');
-  const ready = state.config.providers.filter(p => p.models_count > 0);
-  if (!ready.length) {
+  const p = state.config.providers.find(x => x.id === state.modelsProvider);
+  if (!p) { closeModelsModal(); return; }
+  if (!p.models_count) {
     list.innerHTML = '<div class="gw-empty">Моделей пока нет.<br>' +
-      'Добавьте провайдера и нажмите «Обновить модели» — список опрашивается у провайдера, а не берётся из каталога.</div>';
-    applyModelsFilter();
+      'Закройте окно и нажмите «Обновить модели» в карточке провайдера — ' +
+      'список опрашивается у провайдера, а не берётся из каталога.</div>';
+    $('#models-hint').textContent = '';
     return;
   }
-  list.innerHTML = ready.map(providerCard).join('');
+  list.innerHTML = providerCard(p);
   // Пометки проверки переживают перерисовку: кэш в памяти, DOM — производный.
-  for (const providerId of modelChecks.keys()) applyModelMarks(providerId);
+  if (modelChecks.has(p.id)) applyModelMarks(p.id);
   applyModelsFilter();
 }
 
@@ -82,13 +110,9 @@ function visibleSet(p) {
   return new Set(p.visible_models || []);
 }
 
-/** Свёрнутые карточки вкладки «Модели»: id провайдеров, у которых скрыт список.
- *  Состояние живёт в памяти страницы (как и вердикты проверки): переживает
- *  перерисовку innerHTML, но не перезагрузку дашборда — это выбор вида, а не
- *  настройка конфигурации. */
-const collapsedCards = new Set();
-
-/** Карточка провайдера: шапка с бейджем «N из M в чате» + сетка чекбоксов. */
+/** Карточка провайдера в модалке: шапка с бейджем «N из M в чате» + сетка
+ *  чекбоксов. Провайдер один (модалка открыта для него), поэтому свёртка
+ *  списка не нужна — окно и так прокручивается. */
 function providerCard(p) {
   const chosen = visibleSet(p);
   const total = p.models.length;
@@ -100,7 +124,6 @@ function providerCard(p) {
   // namespace (server.rs) токенизирует класс-литералы по пробелам, голое слово
   // `total` внутри атрибута — ложный «нарушитель gw-».
   const warn = shown === total ? '' : ' gw-warn';
-  const collapsed = collapsedCards.has(p.id);
   const items = p.models.map((m) => {
     // Комбо-id — то, чем модель зовётся снаружи: `{provider_id}/{model_id}`.
     // Та же строка уже показана в шапке карточки («В чате как»), поэтому в
@@ -121,8 +144,6 @@ function providerCard(p) {
     `<span class="gw-name">${esc(p.name)}</span>` +
     `<span class="gw-id">${esc(p.id)}</span>` +
     `<span class="gw-badge${warn}" data-models-badge>${badge}</span>` +
-    `<button class="gw-ghost" data-models-fold="${esc(p.id)}"` +
-    ` title="Свернуть или развернуть список моделей">${collapsed ? '▸ Развернуть' : '▾ Свернуть'}</button>` +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost" data-models-check="${esc(p.id)}">Проверить выбранные</button>` +
     `<button class="gw-ghost" data-models-checkall="${esc(p.id)}"` +
@@ -130,7 +151,7 @@ function providerCard(p) {
     `<button class="gw-ghost" data-models-showall="${esc(p.id)}">Показать все</button>` +
     `<button class="gw-ghost" data-models-hideall="${esc(p.id)}">Скрыть все</button>` +
     `</div>` +
-    `<div class="gw-model-body"${collapsed ? ' hidden' : ''}>` +
+    `<div class="gw-model-body">` +
     `<div class="gw-stability" data-model-stability-report hidden></div>` +
     `<div class="gw-kv"><span>В чате как</span><b class="gw-mono">${esc(p.id)}/&lt;модель&gt;</b></div>` +
     `<div class="gw-model-items">${items}</div>` +
@@ -138,25 +159,6 @@ function providerCard(p) {
     `</div>` +
     `</div>`
   );
-}
-
-/** Показать/скрыть список моделей карточки. `collapsed=false` временно
- *  разворачивает без изменения выбора пользователя (режим поиска). */
-function renderFold(card, collapsed) {
-  const body = card.querySelector('.gw-model-body');
-  if (body) body.hidden = collapsed;
-  const btn = card.querySelector('[data-models-fold]');
-  if (btn) {
-    btn.textContent = collapsed ? '▸ Развернуть' : '▾ Свернуть';
-  }
-}
-
-/** Клик по «Свернуть/Развернуть»: переключает состояние и перерисовывает. */
-function toggleModelsFold(providerId) {
-  if (collapsedCards.has(providerId)) collapsedCards.delete(providerId);
-  else collapsedCards.add(providerId);
-  const card = $(`#models-list .gw-card[data-models-provider="${CSS.escape(providerId)}"]`);
-  if (card) renderFold(card, collapsedCards.has(providerId));
 }
 
 // ─────────────────────────────── поиск ───────────────────────────────
@@ -204,15 +206,11 @@ function applyModelsFilter() {
       if (hit) { inCard += 1; }
     });
     card.hidden = (tokens.length || healthMode !== 'all') ? inCard === 0 : false;
-    // Поиск обязан показывать совпадения даже в свёрнутой карточке: временно
-    // разворачиваем, не меняя выбор пользователя; пустой запрос возвращает
-    // сохранённое состояние.
-    renderFold(card, (tokens.length || healthMode !== 'all') ? false : collapsedCards.has(card.dataset.modelsProvider));
     shown += inCard;
   });
   hint.textContent = (tokens.length || healthMode !== 'all')
     ? `показано ${shown} из ${total}`
-    : `${total} ${plural(total, 'модель', 'модели', 'моделей')} у ${cards.length} провайдеров`;
+    : `${total} ${plural(total, 'модель', 'модели', 'моделей')}`;
 }
 
 // ─────────────────────────── изменения выбора ───────────────────────────
@@ -712,12 +710,18 @@ function updateModelsBadge(providerId) {
 // ─────────────────────────────── биндинг ───────────────────────────────
 
 /** Вызывается один раз из init() app.js: поиск + делегирование на контейнер
- *  списка. Делегирование — потому что renderModels перерисовывает innerHTML:
+ *  списка. Делегирование — потому что renderModelsList перерисовывает innerHTML:
  *  прямые слушатели на чекбоксах погибли бы при первом же рендере. */
 export function bindModelExtras() {
   $('#models-search').addEventListener('input', applyModelsFilter);
   const health = $('#models-health-filter');
   if (health) health.addEventListener('change', applyModelsFilter);
+  const close = $('#btn-models-close');
+  if (close) close.addEventListener('click', closeModelsModal);
+  const modal = $('#models-modal');
+  if (modal) {
+    modal.addEventListener('click', (e) => { if (e.target.id === 'models-modal') closeModelsModal(); });
+  }
   const list = $('#models-list');
   // change ВСПЛЫВАЕТ (в отличие от focus/blur), поэтому делегированный change
   // честен; для булк-кнопок — click.
@@ -759,9 +763,7 @@ export function bindModelExtras() {
     const hide = e.target.closest('[data-models-hideall]');
     const check = e.target.closest('[data-models-check]');
     const checkAll = e.target.closest('[data-models-checkall]');
-    const fold = e.target.closest('[data-models-fold]');
-    if (fold) toggleModelsFold(fold.dataset.modelsFold);
-    else if (checkAll) void checkAllModels(checkAll.dataset.modelsCheckall, checkAll);
+    if (checkAll) void checkAllModels(checkAll.dataset.modelsCheckall, checkAll);
     else if (check) void checkSelectedModels(check.dataset.modelsCheck, check);
     else if (show) void bulkVisibility(show.dataset.modelsShowall, false, show);
     else if (hide) void bulkVisibility(hide.dataset.modelsHideall, true, hide);

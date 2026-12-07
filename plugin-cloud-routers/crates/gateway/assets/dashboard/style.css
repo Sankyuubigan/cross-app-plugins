@@ -476,6 +476,21 @@ textarea { font-family: var(--mono); resize: vertical; }
  * кроме первого — порядок читается сверху вниз как приоритет fallback. */
 .gw-combo-chain { margin-top: 8px; }
 .gw-combo-step { padding: 3px 0; font-size: 12px; display: flex; align-items: baseline; gap: 4px; }
+/* Успешность участника (из /api/metrics): справа от цепочки, тоном по проценту.
+   Класс тона добавляет applyComboStats (не в шаблоне — namespace-страж). */
+.gw-combo-stat {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: help;
+  padding-left: 8px;
+}
+.gw-combo-stat.gw-ok { color: var(--success); }
+.gw-combo-stat.gw-warn { color: var(--warning); }
+.gw-combo-stat.gw-err { color: var(--danger); }
+.gw-combo-stat.gw-muted { color: var(--muted); }
 .gw-combo-arrow { color: var(--muted); }
 .gw-combo-num {
   color: var(--muted);
@@ -609,6 +624,9 @@ textarea { font-family: var(--mono); resize: vertical; }
   padding: 16px 18px;
 }
 .gw-modal-actions { justify-content: flex-end; margin-top: 14px; }
+/* Модалка моделей провайдера: список моделей длинный (у агрегаторов — сотни
+   строк), поэтому окно шире базового и прокручивается внутри. */
+.gw-modal-wide { max-width: 1080px; }
 
 .gw-empty {
   padding: 24px 12px;
