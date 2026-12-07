@@ -153,10 +153,27 @@ pub const QUOTA_MARKERS: &[&str] = &[
 /// Коды ошибок в теле ответа, означающие «исчерпан бесплатный/дневной лимит
 /// именно этой модели». Ключ остаётся рабочим для других моделей, поэтому
 /// класс — модельный ([`FailureKind::ModelQuotaExhausted`]).
-pub const MODEL_QUOTA_CODES: &[&str] = &["free_tier_limit_reached"];
+pub const MODEL_QUOTA_CODES: &[&str] = &[
+    "free_tier_limit_reached",
+    // LLMTR (07.12.2026): `429 {"type":"rate_limit_error","details":{"reason":
+    // "free_quota_exhausted","resetAt":"2026-12-08T15:56:07Z",
+    // "retryAfterSeconds":76353}}`. `reason` лежит глубже `type`, а `type`
+    // (`rate_limit_error`) защищает от квотных маркеров — без явного кода
+    // дневная квота жила как минутный лимит ключа.
+    "free_quota_exhausted",
+];
 
 /// Текстовые маркеры той же корзины — запасной путь, когда кода в теле нет.
-pub const MODEL_QUOTA_MARKERS: &[&str] = &["free allowance", "free_tier_limit_reached"];
+pub const MODEL_QUOTA_MARKERS: &[&str] = &[
+    "free allowance",
+    "free_tier_limit_reached",
+    // sandbase (07.12.2026): «Free model daily limit reached: … allows 200
+    // requests per day (UTC)». Кода в теле нет — только текст; маркер уже, чем
+    // общий `daily limit`, чтобы квоту всего аккаунта по-прежнему ловила
+    // корзина `KeyExhausted`.
+    "free model daily limit",
+    "free_quota_exhausted",
+];
 
 /// Коды ошибок в теле ответа, означающие «исчерпана квота/баланс ключа».
 pub const KEY_QUOTA_CODES: &[&str] = &[
@@ -259,12 +276,26 @@ fn body_error_codes(body: &str) -> Vec<String> {
         let Some(obj) = source.and_then(|s| s.as_object()) else {
             continue;
         };
-        for field in ["code", "type"] {
+        for field in ["code", "type", "reason"] {
             if let Some(code) = obj.get(field).and_then(|v| v.as_str()) {
                 let code = code.trim().to_ascii_lowercase();
                 if !code.is_empty() && !codes.contains(&code) {
                     codes.push(code);
                 }
+            }
+        }
+        // LLMTR кладёт причину глубже: `error.details.reason`. Без этого
+        // `type:"rate_limit_error"` выигрывал у дневной квоты, и ключ получал
+        // часовой кулдаун вместо модельного карантина.
+        if let Some(code) = obj
+            .get("details")
+            .and_then(|d| d.as_object())
+            .and_then(|d| d.get("reason"))
+            .and_then(|v| v.as_str())
+        {
+            let code = code.trim().to_ascii_lowercase();
+            if !code.is_empty() && !codes.contains(&code) {
+                codes.push(code);
             }
         }
     }
@@ -316,7 +347,10 @@ pub fn classify_failure_with_body(
     // коды имеют приоритет при любом статусе — как и текстовые квотные маркеры
     // ниже (`429 insufficient_quota`, `400 credit balance`).
     let codes = body_error_codes(body);
-    if codes.iter().any(|c| MODEL_QUOTA_CODES.contains(&c.as_str())) {
+    if codes
+        .iter()
+        .any(|c| MODEL_QUOTA_CODES.contains(&c.as_str()))
+    {
         return Some(FailureKind::ModelQuotaExhausted);
     }
     if codes.iter().any(|c| KEY_QUOTA_CODES.contains(&c.as_str())) {
@@ -487,8 +521,10 @@ pub fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
         return None;
     }
     if let Ok(secs) = raw.parse::<u64>() {
-        // Бессмысленно ждать сутки из-за одного 429 — ограничиваем сверху.
-        return Some(Duration::from_secs(secs.min(3600)));
+        // Значение провайдера не режем: потолки живут в `FailureKind::cooldown`
+        // (KeyRateLimit 1 ч, ProviderTransient 2 мин), а клиенту нужен честный
+        // `Retry-After` — срок, который назвал сам апстрим.
+        return Some(Duration::from_secs(secs));
     }
     // HTTP-дата: "Wed, 21 Oct 2015 07:28:00 GMT". Разбираем вручную, чтобы не
     // тащить http::date ради одной строки.
@@ -514,7 +550,7 @@ pub fn parse_retry_after(raw: Option<&str>) -> Option<Duration> {
     if target <= now {
         return Some(Duration::from_secs(0));
     }
-    Some(Duration::from_secs((target - now).min(3600) as u64))
+    Some(Duration::from_secs((target - now) as u64))
 }
 
 fn crate_month_index(name: &str) -> Option<u32> {
@@ -1292,6 +1328,28 @@ mod tests {
             ),
             Some(FailureKind::KeyRateLimit)
         );
+        // LLMTR (07.12.2026): причина дневной квоты спрятана в
+        // `error.details.reason`, а `type:"rate_limit_error"` маскирует её
+        // под минутный лимит. Должно быть — квота модели, не ключа.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"Free models are busy right now. Paid models are not affected. Please try again after 2026-12-08 15:56 UTC.","type":"rate_limit_error","details":{"reason":"free_quota_exhausted","resetAt":"2026-12-08T15:56:07.696Z","retryAfterSeconds":76353}}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        // sandbase (07.12.2026): кода нет, только текст «Free model daily limit».
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":null,"message":"Free model daily limit reached: deepseek/deepseek-v4.1-flash:free allows 200 requests per day (UTC) on your account tier; it resets at 00:00 UTC."}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
         // Пустой 429 — Unknown с эскалацией.
         assert_eq!(
             classify_failure_with_body(429, "", &[], &[]),
@@ -1580,10 +1638,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_retry_after_clamps_absurd_values() {
+    fn parse_retry_after_keeps_provider_value() {
+        // Срок провайдера не обрезаем: кулдаун ключа ограничивает класс отказа,
+        // а клиенту нужен честный `Retry-After`.
         assert_eq!(
-            parse_retry_after(Some("999999")),
-            Some(Duration::from_secs(3600))
+            parse_retry_after(Some("76353")),
+            Some(Duration::from_secs(76353))
         );
     }
 
@@ -1595,7 +1655,6 @@ mod tests {
         );
         let future = parse_retry_after(Some("Wed, 21 Oct 2099 07:28:00 GMT")).expect("date");
         assert!(future > Duration::from_secs(60), "{:?}", future);
-        assert!(future <= Duration::from_secs(3600), "{:?}", future);
     }
 
     #[test]

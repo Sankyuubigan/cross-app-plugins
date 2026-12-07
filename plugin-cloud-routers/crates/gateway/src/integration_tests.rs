@@ -81,6 +81,8 @@ struct MockBehavior {
     chat_delay_ms: u64,
     /// Задержка между кусками SSE-потока (мс).
     chat_chunk_delay_ms: u64,
+    /// Дополнительные заголовки ответа чата — например, `Retry-After`.
+    chat_headers: Vec<(String, String)>,
 }
 
 impl MockBehavior {
@@ -230,7 +232,7 @@ async fn mock_chat(
     }
 
     let status = StatusCode::from_u16(b.chat_status).unwrap_or(StatusCode::OK);
-    if b.chat_content_type.starts_with("text/event-stream") {
+    let mut response = if b.chat_content_type.starts_with("text/event-stream") {
         // Стримим чанками с задержкой: тест «первый чанк раньше конца» возможен
         // только при настоящей потоковой передаче, а не при буферизации.
         let chunk_delay = b.chat_chunk_delay_ms;
@@ -264,7 +266,16 @@ async fn mock_chat(
             b.chat_body.clone(),
         )
             .into_response()
+    };
+    for (name, value) in &b.chat_headers {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
     }
+    response
 }
 
 fn mock_router(state: Arc<MockState>) -> Router {
@@ -486,9 +497,7 @@ async fn keyless_provider_request_goes_without_authorization() {
         "Authorization не должен уходить публичному апстриму"
     );
     assert!(
-        !mock.header_names()[0]
-            .iter()
-            .any(|h| h == "authorization"),
+        !mock.header_names()[0].iter().any(|h| h == "authorization"),
         "заголовка authorization в запросе быть не должно: {:?}",
         mock.header_names()
     );
@@ -1378,7 +1387,11 @@ async fn combo_member_in_quarantine_is_not_probed_again() {
     )
     .await;
     assert_eq!(first.status(), StatusCode::OK, "ответ дал второй участник");
-    assert_eq!(mock_a.chat_count(), 1, "первый запрос дошёл до мёртвой модели");
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "первый запрос дошёл до мёртвой модели"
+    );
     let cooling = state
         .member_health()
         .cooling("a", "m1")
@@ -1404,7 +1417,11 @@ async fn combo_member_in_quarantine_is_not_probed_again() {
         1,
         "участник в карантине не получает запросов к апстриму"
     );
-    assert_eq!(mock_b.chat_count(), 2, "оба запроса обслужил второй участник");
+    assert_eq!(
+        mock_b.chat_count(),
+        2,
+        "оба запроса обслужил второй участник"
+    );
     assert_eq!(
         state
             .member_health()
@@ -1710,10 +1727,9 @@ async fn stability_series_marks_model_unavailable_as_retry_curable() {
         max_tokens: 8,
         total_budget_secs: Some(30),
     };
-    let report =
-        crate::provider_stability::run_series(&state, "a", "m1", &params, None)
-            .await
-            .expect("серия должна отработать");
+    let report = crate::provider_stability::run_series(&state, "a", "m1", &params, None)
+        .await
+        .expect("серия должна отработать");
     assert_eq!(report.total, 3, "все три попытки выполнены");
     assert_eq!(report.ok_count, 2, "отказ только у первой попытки");
     assert_eq!(
@@ -1721,7 +1737,10 @@ async fn stability_series_marks_model_unavailable_as_retry_curable() {
         "404, вылеченный следующей попыткой, — транзиентный: {}",
         report.verdict
     );
-    assert_eq!(report.cured_by_next, 1, "следующий запрос после 404 успешен");
+    assert_eq!(
+        report.cured_by_next, 1,
+        "следующий запрос после 404 успешен"
+    );
     let json = serde_json::to_string(&report).expect("отчёт сериализуется");
     assert!(
         !json.contains("sk-a1"),
@@ -2759,6 +2778,86 @@ async fn all_keys_cooling_down_stream_gets_keepalive_then_error_frame() {
 }
 
 #[tokio::test]
+async fn long_quota_cooldown_fails_fast_with_retry_after() {
+    // Живой случай 07.12.2026 (LLMTR): 429 с `Retry-After: 76353` и
+    // `details.reason = free_quota_exhausted`. Раньше шлюз спал 20 попыток
+    // по `max_delay_ms` (~40 минут) и лишь потом отдавал ошибку, а стрим всё
+    // это время держал 200 SSE с keep-alive — в IDE «вечное ожидание».
+    // Теперь: одно обращение к апстриму, сразу отказ клиенту, срок — в
+    // `Retry-After`, текст провайдера (с датой) — в теле.
+    let (base, mock) = start_mock_with(
+        ok_sse_behavior(),
+        MockBehavior {
+            chat_status: 429,
+            chat_content_type: "application/json".into(),
+            chat_body: concat!(
+                r#"{"error":{"message":"Free models are busy right now. "#,
+                r#"Please try again after 2026-12-08 15:56 UTC.","#,
+                r#""type":"rate_limit_error","details":{"reason":"free_quota_exhausted","#,
+                r#""retryAfterSeconds":76353}}}"#
+            )
+            .as_bytes()
+            .to_vec(),
+            chat_headers: vec![("retry-after".into(), "76353".into())],
+            models_body: models_body_json(),
+            ..Default::default()
+        },
+        1,
+    )
+    .await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true)],
+        RetryConfig {
+            // Пять попыток с паузой 1 с: если бы fail-fast не сработал, тест
+            // провисел бы ~4 с и упал на проверке времени.
+            max_attempts: 5,
+            base_delay_ms: 1,
+            max_delay_ms: 1_000,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
+    let elapsed = started.elapsed();
+
+    let status = r.status();
+    let ra = r
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let text = body_string(r).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "клиент обязан получить 429 сразу, а не вечное ожидание"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "ответ сразу, без сна-цикла: {elapsed:?}"
+    );
+    assert_eq!(
+        ra.as_deref(),
+        Some("76353"),
+        "срок провайдера проброшен в Retry-After"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        1,
+        "одно обращение к апстриму: повторов в спящий ключ нет"
+    );
+    assert!(
+        text.contains("2026-12-08 15:56 UTC"),
+        "текст провайдера доходит до клиента: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn busy_status_with_busy_code_is_treated_as_busy_not_server_error() {
     // Живой случай 100milionseek (26.11.2026): тот же смысл приходит и обычным
     // статусом 503 с телом `code=upstream_busy`. Это «занято», а не поломка:
@@ -3457,9 +3556,11 @@ async fn tokenharbor_key_check_fills_allowance_dto() {
     let (state, dir) = state_for(&base, vec![key("k1", "th-secret-1", true)]);
     let provider = state.config().provider("mock").expect("provider").clone();
     let config = state.config();
-    let plan =
-        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &config).expect("план");
-    assert_eq!(plan.kind, crate::key_check::KeyCheckKind::TokenHarborAllowance);
+    let plan = crate::tokenharbor_check::build_tokenharbor_plan(&provider, &config).expect("план");
+    assert_eq!(
+        plan.kind,
+        crate::key_check::KeyCheckKind::TokenHarborAllowance
+    );
     assert!(!plan.via_relay, "без релея проверка идёт напрямую");
 
     let summary = crate::key_check::run_plan(&state, &provider, plan)
@@ -3521,8 +3622,7 @@ async fn tokenharbor_key_check_401_is_invalid_without_allowance() {
     let (state, dir) = state_for(&base, vec![key("k1", "bad-key", true)]);
     let provider = state.config().provider("mock").expect("provider").clone();
     let config = state.config();
-    let plan =
-        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &config).expect("план");
+    let plan = crate::tokenharbor_check::build_tokenharbor_plan(&provider, &config).expect("план");
 
     let summary = crate::key_check::run_plan(&state, &provider, plan)
         .await
@@ -3587,7 +3687,11 @@ async fn sandbase_key_check_reads_history_total_and_builds_quota() {
     let r0 = &summary.results[0];
     assert_eq!(r0.verdict, crate::key_check::CheckVerdict::Valid);
     assert_eq!(r0.model, "deepseek/x:free");
-    assert!(r0.detail.is_empty(), "тело 200 в detail не тащим: {}", r0.detail);
+    assert!(
+        r0.detail.is_empty(),
+        "тело 200 в detail не тащим: {}",
+        r0.detail
+    );
     let q = r0
         .sandbase_quota
         .as_ref()

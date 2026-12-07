@@ -68,6 +68,14 @@ const MODEL_UNAVAILABLE_RETRIES: u32 = 2;
 /// другой бэкенд, не превращая отказ в busy-loop.
 const MODEL_UNAVAILABLE_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// Порог «долгой» паузы ключей для раннего отказа клиенту.
+///
+/// Короткие паузы (до 5 минут) ждём даже при исчерпанном запасе попыток: это не
+/// «вечное ожидание», а обычный минутный лимит, за который апстрим успевает
+/// ответить. Всё, что дольше (дневные/суточные квоты), отдаём клиенту сразу —
+/// вместе с `Retry-After` и человеческим сроком возврата.
+const MIN_FAIL_FAST_WAIT: Duration = Duration::from_secs(300);
+
 /// Тело ошибки в формате OpenAI API.
 ///
 /// Формат обязателен: IDE (Cursor, Cline, Roo) парсят тело ошибки и показывают
@@ -762,6 +770,12 @@ async fn route_provider_inner(
     let max_attempts = config.retry.max_attempts.max(1) as usize;
     let mut attempts_used = attempts_used;
     let mut last: Option<Response> = None;
+    // Последний отказ провайдера в текстовом виде: нужен для раннего отказа
+    // клиенту, когда ждать бессмысленно (тело ответа уже израсходовано).
+    let mut last_detail: Option<String> = None;
+    // `Retry-After` последнего отказа — срок провайдера как есть. В кулдаун
+    // ключа он входит с потолком класса, а клиенту отдаётся без обрезки.
+    let mut last_retry_after: Option<Duration> = None;
     let mut attempted: Vec<String> = Vec::new();
     // Тело запроса в дамп — один раз на запрос (первая попытка): между
     // попытками ключей тело не меняется, дублирование сделало бы файл враньём.
@@ -1045,6 +1059,32 @@ async fn route_provider_inner(
                         allowed_keys,
                         Some(&upstream_model),
                     );
+                    // Долгая пауза: ждать бессмысленно, если даже первый
+                    // проснувшийся ключ не успеет к концу запаса попыток.
+                    // Раньше цикл спал 120 с × 20 ≈ 40 минут и только потом
+                    // отдавал ошибку (живой случай LLMTR 07.12.2026: free-квота
+                    // до 08.12 15:56 UTC). Клиенту — сразу отказ с Retry-After
+                    // и человеческим сроком возврата.
+                    let remaining_attempts = max_attempts.saturating_sub(attempts_used);
+                    let capacity = Duration::from_millis(config.retry.max_delay_ms.max(1))
+                        .saturating_mul(remaining_attempts.min(u32::MAX as usize) as u32);
+                    if let Some(cd) = min_cd {
+                        if cd > capacity.max(MIN_FAIL_FAST_WAIT) {
+                            state.events().warn(format!(
+                                "провайдер «{}»: пауза ключей {} больше запаса повторов ({} на {} попыток) — не ждём, отдаём ошибку клиенту",
+                                provider_id,
+                                human_duration(cd),
+                                human_duration(capacity),
+                                remaining_attempts
+                            ));
+                            return AttemptOutcome::exhausted(cooldown_error(
+                                &provider_id,
+                                cd,
+                                last_retry_after,
+                                last_detail.as_deref(),
+                            ));
+                        }
+                    }
                     let wait = retry_wait(
                         attempts_used + 1,
                         &config.retry,
@@ -1071,9 +1111,9 @@ async fn route_provider_inner(
                         break;
                     };
                     state.events().warn(format!(
-                        "провайдер «{}»: все ключи в кулдауне — пауза {} с (попытка {}/{})",
+                        "провайдер «{}»: все ключи в кулдауне — пауза {} (попытка {}/{})",
                         provider_id,
-                        wait.as_secs().max(1),
+                        human_duration(wait),
                         attempts_used + 1,
                         max_attempts
                     ));
@@ -1325,8 +1365,14 @@ async fn route_provider_inner(
                         detail.len() as u64,
                         true,
                     );
-                    let response =
-                        upstream_error_response(status, &provider_id, &key_id, &detail, kind);
+                    let response = upstream_error_response(
+                        status,
+                        &provider_id,
+                        &key_id,
+                        &detail,
+                        kind,
+                        retry_after,
+                    );
                     if !budget.has_alternatives
                         && model_unavailable_retries < MODEL_UNAVAILABLE_RETRIES
                         && attempts_used < max_attempts
@@ -1368,7 +1414,10 @@ async fn route_provider_inner(
                             String::new()
                         }
                     ));
-                    return AttemptOutcome::member_unavailable_by(MemberFailure::ModelUnavailable, response);
+                    return AttemptOutcome::member_unavailable_by(
+                        MemberFailure::ModelUnavailable,
+                        response,
+                    );
                 }
                 // Ошибка запроса: другой ключ даст тот же ответ — сразу клиенту.
                 if kind == FailureKind::BadRequest {
@@ -1407,13 +1456,17 @@ async fn route_provider_inner(
                     // (разные имена моделей/параметры). Вердикт эксперта Q3:
                     // 400 внутри связки — MemberUnavailable, одиночный — Final.
                     if budget.has_alternatives {
-                        return AttemptOutcome::member_unavailable_by(MemberFailure::BadRequest, upstream_error_response(
-                            status,
-                            &provider_id,
-                            &key_id,
-                            &detail,
-                            kind,
-                        ));
+                        return AttemptOutcome::member_unavailable_by(
+                            MemberFailure::BadRequest,
+                            upstream_error_response(
+                                status,
+                                &provider_id,
+                                &key_id,
+                                &detail,
+                                kind,
+                                retry_after,
+                            ),
+                        );
                     }
                     return AttemptOutcome::settled(upstream_error_response(
                         status,
@@ -1421,6 +1474,7 @@ async fn route_provider_inner(
                         &key_id,
                         &detail,
                         kind,
+                        retry_after,
                     ));
                 }
                 // Отказ ключа — тоже факт о провайдере: тело ответа (текст квоты,
@@ -1565,6 +1619,8 @@ async fn route_provider_inner(
                 // Наружу: для «занято» — 429 независимо от того, пришёл отказ
                 // статусом или кадром в потоке (клиент должен видеть один и тот
                 // же ретраибельный ответ). Остальные отказы — как пришли.
+                last_detail = Some(detail.clone());
+                last_retry_after = retry_after;
                 last = Some(if kind == FailureKind::ProviderTransient && is_busy_body {
                     match crate::protocol::error_from_value(
                         &serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
@@ -1582,7 +1638,14 @@ async fn route_provider_inner(
                         ),
                     }
                 } else {
-                    upstream_error_response(status, &provider_id, &key_id, &detail, kind)
+                    upstream_error_response(
+                        status,
+                        &provider_id,
+                        &key_id,
+                        &detail,
+                        kind,
+                        retry_after,
+                    )
                 });
                 continue;
             }
@@ -2333,18 +2396,23 @@ fn upstream_error_response(
     key_id: &str,
     detail: &str,
     kind: FailureKind,
+    retry_after: Option<Duration>,
 ) -> Response {
     let trimmed = detail.trim();
     if trimmed.is_empty() {
-        return openai_error(
-            status,
-            format!(
-                "Провайдер «{}» ответил HTTP {} (ключ {})",
-                provider_id,
-                status.as_u16(),
-                key_id
+        return with_retry_after(
+            openai_error(
+                status,
+                format!(
+                    "Провайдер «{}» ответил HTTP {} (ключ {})",
+                    provider_id,
+                    status.as_u16(),
+                    key_id
+                ),
+                openai_error_type(kind),
             ),
-            openai_error_type(kind),
+            status,
+            retry_after,
         );
     }
     // Тело провайдера — JSON. Пытаемся разобрать и достроить наш ответ,
@@ -2363,7 +2431,109 @@ fn upstream_error_response(
     } else {
         body = json!({ "error": { "message": format!("{} {}", note, trimmed), "type": openai_error_type(kind) } });
     }
-    (status, axum::Json(body)).into_response()
+    with_retry_after(
+        (status, axum::Json(body)).into_response(),
+        status,
+        retry_after,
+    )
+}
+
+/// Перенести срок ожидания в ответ клиенту.
+///
+/// `Retry-After` — контракт HTTP (секунды), тексты для человека — отдельно,
+/// в сообщении ошибки (`human_duration`). Заголовок ставится только там, где он
+/// осмыслен: `429` и `5xx`.
+fn with_retry_after(
+    mut response: Response,
+    status: StatusCode,
+    retry_after: Option<Duration>,
+) -> Response {
+    if !(status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) {
+        return response;
+    }
+    let Some(wait) = retry_after else {
+        return response;
+    };
+    if let Ok(value) = axum::http::HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// Человеческая длительность для текстов клиенту и журнала.
+///
+/// Секунды остаются только в заголовке `Retry-After` — там их требует HTTP.
+fn human_duration(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs < 60 {
+        return format!("{secs} с");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} мин");
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        let rest = mins % 60;
+        return if rest == 0 {
+            format!("{hours} ч")
+        } else {
+            format!("{hours} ч {rest} мин")
+        };
+    }
+    let days = hours / 24;
+    let rest = hours % 24;
+    if rest == 0 {
+        format!("{days} сут")
+    } else {
+        format!("{days} сут {rest} ч")
+    }
+}
+
+/// Абсолютное время возврата по местным часам шлюза: «08.12 15:56».
+///
+/// Это нижняя граница нашего кулдауна, а не обещание провайдера; срок самого
+/// провайдера остаётся в его тексте (`resetAt`, «try again after …»).
+fn reset_hint(wait: Duration) -> String {
+    match chrono::Duration::from_std(wait) {
+        Ok(delta) => (chrono::Local::now() + delta)
+            .format("%d.%m %H:%M")
+            .to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Отказ «ждать бессмысленно»: все ключи спят дольше, чем осталось попыток.
+///
+/// `retry_after` — срок провайдера как есть (в заголовок); `provider_detail` —
+/// его текст, чтобы клиент видел первоисточник, а не только нашу формулировку.
+fn cooldown_error(
+    provider_id: &str,
+    wait: Duration,
+    retry_after: Option<Duration>,
+    provider_detail: Option<&str>,
+) -> Response {
+    let mut message = format!(
+        "Провайдер «{}»: все ключи на паузе ещё {} — раньше {} по местному времени шлюза \
+         ответить не сможем. Повторите запрос позже или выберите другого участника связки.",
+        provider_id,
+        human_duration(wait),
+        reset_hint(wait)
+    );
+    if let Some(detail) = provider_detail.map(str::trim).filter(|d| !d.is_empty()) {
+        let head: String = detail.chars().take(300).collect();
+        message.push_str(&format!(" Ответ провайдера: {head}"));
+    }
+    let response = openai_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        message,
+        "rate_limit_exceeded",
+    );
+    with_retry_after(
+        response,
+        StatusCode::TOO_MANY_REQUESTS,
+        Some(retry_after.unwrap_or(wait)),
+    )
 }
 
 /// Тип ошибки в терминах OpenAI, понятный IDE.
@@ -2688,10 +2858,10 @@ async fn keepalive_retry_response(
     // Первый комментарий — до спawn'а: заголовки 200 должны уйти клиенту
     // сразу, а не через 10 секунд после первой паузы.
     let first = format!(
-        ": gateway retry {}/{} waiting {}s\n\n",
+        ": gateway retry {}/{} — ждём {}\n\n",
         attempts_used + 1,
         max_attempts,
-        initial_wait.as_secs().max(1)
+        human_duration(initial_wait)
     );
     if tx.send(Bytes::from(first)).await.is_err() {
         return AttemptOutcome::exhausted(cancelled_response(requested_model));
@@ -2985,6 +3155,7 @@ mod tests {
             "k1",
             detail,
             FailureKind::KeyRateLimit,
+            None,
         );
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
@@ -3009,6 +3180,7 @@ mod tests {
             "k1",
             "<html>502 Bad Gateway</html>",
             FailureKind::ProviderTransient,
+            None,
         );
         let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
@@ -3027,6 +3199,7 @@ mod tests {
             "k2",
             "   ",
             FailureKind::ProviderTransient,
+            None,
         );
         let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
@@ -3058,6 +3231,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(retry_wait(10, &retry, None, 7), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn human_duration_speaks_minutes_and_hours() {
+        assert_eq!(human_duration(Duration::from_secs(5)), "5 с");
+        assert_eq!(human_duration(Duration::from_secs(90)), "1 мин");
+        assert_eq!(human_duration(Duration::from_secs(3600)), "1 ч");
+        assert_eq!(human_duration(Duration::from_secs(76353)), "21 ч 12 мин");
+        assert_eq!(human_duration(Duration::from_secs(90_000)), "1 сут 1 ч");
+    }
+
+    #[tokio::test]
+    async fn cooldown_error_carries_retry_after_and_human_time() {
+        let r = cooldown_error("llmtr", Duration::from_secs(3600), None, None);
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            r.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("3600"),
+            "HTTP-контракт: секунды в заголовке"
+        );
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let msg = v["error"]["message"].as_str().expect("msg");
+        assert!(msg.contains("1 ч"), "человеку — часы: {msg}");
+        assert!(
+            !msg.contains("3600 с"),
+            "секунды в тексте не для человека: {msg}"
+        );
     }
 
     #[test]
