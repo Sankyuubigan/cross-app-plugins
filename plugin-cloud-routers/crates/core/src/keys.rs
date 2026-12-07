@@ -17,8 +17,8 @@
 //! | Корзина | Признаки | Ключ | Что делает шлюз |
 //! |---|---|---|---|
 //! | [`FailureKind::BadRequest`] | `400/404/413/422/431`, `403` + `content_filter` | здоров | сразу клиенту, без повторов |
-//! | [`FailureKind::KeyDead`] | `401/402`, `403` без content-маркеров | выключается на диске | сразу другой ключ |
-//! | [`FailureKind::KeyExhausted`] | квота/баланс/дневной лимит (`insufficient_quota`, `用户额度不足`, `PerDay`, `RPD`…) | длинный карантин | сразу другой ключ; все такие — сразу ошибка |
+//! | [`FailureKind::KeyDead`] | `401`, `403` без content-маркеров | выключается на диске | сразу другой ключ |
+//! | [`FailureKind::KeyExhausted`] | `402` (payment required), квота/баланс/дневной лимит (`insufficient_quota`, `spending_limit_exceeded`, `用户额度不足`, `PerDay`, `RPD`…) | длинный карантин | сразу другой ключ; все такие — сразу ошибка |
 //! | [`FailureKind::ModelQuotaExhausted`] | `free_tier_limit_reached` («free allowance»): бесплатный тариф одной модели | здоров для остальных моделей | карантин пары «ключ + модель»; сразу другой ключ |
 //! | [`FailureKind::KeyRateLimit`] | `429` RPM/TPM без маркеров квоты | кулдаун `max(Retry-After, 60с)` | другой ключ, иначе сон |
 //! | [`FailureKind::ProviderTransient`] | `5xx/408/520–524/529`, `upstream_busy`, transport, пустой `200` | короткий кулдаун | failover/backoff |
@@ -44,7 +44,11 @@ use crate::config::{KeyMode, RetryConfig};
 pub enum FailureKind {
     /// Ошибка самого запроса: повтор другим ключом даст тот же ответ.
     BadRequest,
-    /// Ключ мёртв: `401`, `402`, `403` без content-маркеров, бан/отзыв.
+    /// Ключ мёртв: `401`, `403` без content-маркеров, бан/отзыв.
+    ///
+    /// `402` здесь намеренно нет: payment required означает исчерпанный
+    /// баланс/спендинг-лимит, а не отозванный секрет. Такой ключ оживёт
+    /// после пополнения или сброса лимита — это [`FailureKind::KeyExhausted`].
     KeyDead,
     /// Кончилась квота/баланс/дневной лимит. Ключ жив, но не заработает сам.
     KeyExhausted,
@@ -66,7 +70,7 @@ pub enum FailureKind {
     Unknown,
 }
 
-/// Кулдаун для `401/402/403`. Ключ дополнительно выключается на диске.
+/// Кулдаун для `401/403`. Ключ дополнительно выключается на диске.
 pub const AUTH_COOLDOWN: Duration = Duration::from_secs(3600);
 /// Карантин для исчерпанной квоты/баланса. Дольше часа, но не «навсегда»:
 /// дневная квота отпускает на следующий день, баланс может пополнить владелец.
@@ -133,6 +137,8 @@ pub const QUOTA_MARKERS: &[&str] = &[
     "credit balance",
     "billing_hard_limit",
     "spend_limit",
+    "spending_limit",
+    "spending limit",
     "quota_exceeded",
     "requests_per_day",
     "tokens_per_day",
@@ -158,6 +164,10 @@ pub const KEY_QUOTA_CODES: &[&str] = &[
     "insufficient_user_quota",
     "quota_exceeded",
     "free_tier_requests",
+    // LLMTR: `402 {"code":"spending_limit_exceeded","message":"This API key's
+    // spending limit has been reached"}`. Без этого кода 402 базово попадал
+    // в KeyDead и ключ выключался навсегда, хотя он жив и ждёт сброса лимита.
+    "spending_limit_exceeded",
 ];
 
 /// Коды временного лимита RPM/TPM — точное совпадение, без текста.
@@ -270,7 +280,11 @@ fn body_error_codes(body: &str) -> Vec<String> {
 pub fn classify_failure(status: u16) -> Option<FailureKind> {
     match status {
         200..=399 => None,
-        401 | 402 => Some(FailureKind::KeyDead),
+        401 => Some(FailureKind::KeyDead),
+        // 402 Payment Required — это кончился баланс/спендинг-лимит, а не
+        // отозванный секрет. Ключ оживёт после пополнения/сброса лимита,
+        // поэтому корзина — KeyExhausted (карантин), без выключения на диске.
+        402 => Some(FailureKind::KeyExhausted),
         403 => Some(FailureKind::KeyDead),
         404 | 413 | 422 | 431 => Some(FailureKind::BadRequest),
         408 => Some(FailureKind::ProviderTransient),
@@ -341,8 +355,9 @@ pub fn classify_failure_with_body(
     match base {
         FailureKind::BadRequest => Some(FailureKind::BadRequest),
         FailureKind::KeyDead => {
-            // 401/402 — мёртвые учётки; 403 без content-маркеров — доступ
-            // запрещён (ключ мёртв либо заблокирован провайдером).
+            // 401 — мёртвая учётка; 403 без content-маркеров — доступ запрещён
+            // (ключ мёртв либо заблокирован провайдером). 402 сюда не попадает:
+            // базовый класс для него — KeyExhausted (см. `classify_failure`).
             Some(FailureKind::KeyDead)
         }
         FailureKind::KeyRateLimit => {
@@ -1193,7 +1208,8 @@ mod tests {
         assert_eq!(classify_failure(413), Some(FailureKind::BadRequest));
         assert_eq!(classify_failure(422), Some(FailureKind::BadRequest));
         assert_eq!(classify_failure(401), Some(FailureKind::KeyDead));
-        assert_eq!(classify_failure(402), Some(FailureKind::KeyDead));
+        // 402 — payment required: кончился баланс/спендинг, ключ жив.
+        assert_eq!(classify_failure(402), Some(FailureKind::KeyExhausted));
         assert_eq!(classify_failure(403), Some(FailureKind::KeyDead));
         assert_eq!(classify_failure(408), Some(FailureKind::ProviderTransient));
         assert_eq!(classify_failure(429), Some(FailureKind::KeyRateLimit));
@@ -1281,6 +1297,26 @@ mod tests {
             classify_failure_with_body(429, "", &[], &[]),
             Some(FailureKind::Unknown)
         );
+    }
+
+    #[test]
+    fn llmtr_spending_limit_is_exhausted_not_dead() {
+        // Живой случай 07.12.2026: LLMTR ответил 402 на живой ключ, а шлюз
+        // трактовал это как мёртвый ключ и выключал его на диске навсегда.
+        // Payment required — исчерпанный спендинг-лимит, ключ оживёт после сброса.
+        let kind = classify_failure_with_body(
+            402,
+            r#"{"error":{"message":"This API key's spending limit has been reached","code":"spending_limit_exceeded"}}"#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(kind, FailureKind::KeyExhausted);
+        assert!(!kind.deactivates_key());
+        // Даже пустое тело 402 не должно выключать ключ.
+        let empty = classify_failure_with_body(402, "", &[], &[]).unwrap();
+        assert_eq!(empty, FailureKind::KeyExhausted);
+        assert!(!empty.deactivates_key());
     }
 
     #[test]

@@ -2047,6 +2047,48 @@ async fn busy_key_is_not_deactivated_and_gets_short_cooldown() {
 }
 
 #[tokio::test]
+async fn spending_limit_402_is_not_deactivated() {
+    // Живой случай 07.12.2026 (LLMTR): 402 `spending_limit_exceeded` на живой
+    // ключ → шлюз считал его мёртвым и выключал на диске навсегда. Payment
+    // required — исчерпанный лимит: ключ обязан остаться активным в конфиге,
+    // а ждать — в кулдауне исчерпанной квоты.
+    let (base, _mock) = start_mock(MockBehavior {
+        chat_status: 402,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"error":{"message":"This API key's spending limit has been reached","code":"spending_limit_exceeded"}}"#
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+    state
+        .update_config(|c| {
+            c.retry.max_attempts = 1;
+            Ok(())
+        })
+        .expect("config");
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+
+    let on_disk = cloud_routers_core::load_config(&dir);
+    assert!(
+        on_disk.providers[0].keys[0].is_active,
+        "ключ с исчерпанным лимитом обязан остаться включённым на диске"
+    );
+    assert!(
+        !state.rotation().is_available("mock", "k1"),
+        "ключ уходит в карантин исчерпанной квоты, но не выключается"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn healthy_stream_passes_through_probe_unchanged() {
     // Проба не имеет права ни задержать, ни испортить здоровый поток:
     // байты доходят те же, в том же порядке, с тем же content-type.
