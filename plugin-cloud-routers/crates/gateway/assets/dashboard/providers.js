@@ -7,6 +7,7 @@
 import {
   $, $$, state, api, toast, fail, busy, esc, plural,
   notifyHost, parseKeySpecs, keySpecsForPayload, keySpecsWithNameButNoSecret,
+  confirmAction,
 } from './utils.js';
 // Циклический импорт app.js безопасен: там это function-декларации,
 // hoisted и уже вычисленные к моменту любого вызова из этого файла.
@@ -975,7 +976,11 @@ async function pollOAuth(id, sessionId) {
 
 async function dropOAuth(btn) {
   const id = btn.dataset.provider;
-  if (!window.confirm(`Отвязать Kiro-сессию провайдера «${id}»? Токены будут удалены.`)) return;
+  if (!(await confirmAction({
+    title: `Отвязать Kiro-сессию «${id}»?`,
+    body: 'Токены будут удалены. Чтобы снова пользоваться подпиской, вход придётся пройти заново.',
+    confirmText: 'Отвязать',
+  }))) return;
   busy(btn, true);
   try {
     await api(`/api/providers/${encodeURIComponent(id)}/oauth/disconnect`, { method: 'POST' });
@@ -988,8 +993,15 @@ async function dropOAuth(btn) {
 
 async function deleteProvider(btn) {
   const id = btn.dataset.provider;
-  const name = (state.config.providers.find(p => p.id === id) || {}).name || id;
-  if (!window.confirm(`Удалить провайдера «${name}» вместе со всеми его ключами?`)) return;
+  const p = state.config.providers.find(x => x.id === id);
+  const name = (p || {}).name || id;
+  const keys = ((p && p.keys) || []).length;
+  if (!(await confirmAction({
+    title: `Удалить провайдера «${name}»?`,
+    body: keys
+      ? `Вместе с ним удалятся ${keys} ${plural(keys, 'ключ', 'ключа', 'ключей')}. Связки, где он участвует, могут стать нерабочими.`
+      : 'Ключей у провайдера нет. Связки, где он участвует, могут стать нерабочими.',
+  }))) return;
   busy(btn, true);
   try {
     await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -1002,7 +1014,13 @@ async function deleteProvider(btn) {
 
 async function deleteKey(btn) {
   const { provider, key } = btn.dataset;
-  if (!window.confirm('Удалить этот ключ?')) return;
+  const p = state.config.providers.find(x => x.id === provider) || {};
+  const k = (p.keys || []).find(x => x.uid === key) || {};
+  const label = k.name || k.masked || key;
+  if (!(await confirmAction({
+    title: 'Удалить ключ?',
+    body: `Ключ «${label}» провайдера «${p.name || provider}» будет удалён без возможности восстановления.`,
+  }))) return;
   busy(btn, true);
   try {
     await api(`/api/providers/${encodeURIComponent(provider)}/keys/${encodeURIComponent(key)}`,

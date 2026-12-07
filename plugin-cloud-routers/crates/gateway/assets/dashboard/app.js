@@ -14,7 +14,7 @@
 
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, reportUiError,
-  copyToClipboard,
+  copyToClipboard, confirmAction,
 } from './utils.js';
 // Циклический импорт безопасен: это function-декларации в providers.js,
 // к моменту любого вызова модуль с ними уже вычислен.
@@ -326,8 +326,11 @@ async function deleteRelaySlot(id, btn) {
   const slot = (state.relaySlots || []).find((s) => s.id === id);
   const extra = slot && slot.kind === 'proxy'
     ? 'Это сетевой прокси: сам прокси-сервер не удаляется, только слот в шлюзе.'
-    : 'воркер на Vercel/Cloudflare останется работать; чтобы его убрать, удаляйте деплой в панели соответствующего сервиса.';
-  if (!window.confirm(`Удалить релей «${id}»? Удалится только привязка в шлюзе — ${extra} Провайдеры, привязанные к этому релею, потеряют привязку и пойдут напрямую.`)) return;
+    : 'Воркер на Vercel/Cloudflare останется работать; чтобы его убрать, удаляйте деплой в панели соответствующего сервиса.';
+  if (!(await confirmAction({
+    title: `Удалить релей «${id}»?`,
+    body: `${extra}\nУдалится только привязка в шлюзе. Провайдеры, привязанные к этому релею, потеряют привязку и пойдут напрямую.`,
+  }))) return;
   busy(btn, true);
   try {
     await api('/api/relay/slots/delete', { method: 'POST', body: JSON.stringify({ id }) });
@@ -672,7 +675,11 @@ function init() {
 
   $('#btn-restart').addEventListener('click', async () => {
     const btn = $('#btn-restart');
-    if (!window.confirm('Перезапустить шлюз? Прокси в этот момент будет недоступна.')) return;
+    if (!(await confirmAction({
+      title: 'Перезапустить шлюз?',
+      body: 'Прокси в этот момент будет недоступна: текущие запросы оборвутся. Страница перезагрузится сама.',
+      confirmText: 'Перезапустить',
+    }))) return;
     busy(btn, true);
     try {
       await api('/api/restart', { method: 'POST' });

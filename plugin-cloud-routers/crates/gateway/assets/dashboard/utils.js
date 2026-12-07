@@ -137,6 +137,68 @@ export function busy(selector, on) {
   el.classList.toggle('gw-busy', on);
 }
 
+// Активное подтверждение: ровно одно на страницу. Модалка одна (разметка в
+// index.html), поэтому состояние живёт здесь, а не в каждом домене — иначе
+// два одновременных вопроса перепутали бы, какому обработчику отвечает клик.
+let activeConfirm = null;
+
+/** Спросить подтверждение необратимого действия своей модалкой.
+ *
+ *  `window.confirm` в WebView хоста может подавляться — тогда удаление
+ *  выглядит «мёртвой» кнопкой. Поэтому единственная точка подтверждения —
+ *  эта функция: модалка в стиле дашборда, фокус на «Отмена», Escape и клик по
+ *  фону дают отказ. `true` возвращается только по явному клику по опасной
+ *  кнопке.
+ *
+ *  Тексты задаёт вызывающий домен (у него весь контекст: имя провайдера,
+ *  число ключей, последствия); здесь — только механика диалога.
+ *
+ *  Если разметки нет (старая страница после обновления шлюза), отвечаем
+ *  `false`: опасное действие без подтверждения не выполняется. */
+export function confirmAction({ title, body = '', confirmText = 'Удалить' } = {}) {
+  const modal = $('#confirm-modal');
+  const titleEl = $('#confirm-title');
+  const bodyEl = $('#confirm-body');
+  const ok = $('#btn-confirm-ok');
+  const cancel = $('#btn-confirm-cancel');
+  if (!modal || !titleEl || !bodyEl || !ok || !cancel) return Promise.resolve(false);
+
+  // Новый вопрос вытесняет предыдущий: старый получает «нет», иначе его промис
+  // висел бы вечно, а кнопка-инициатор осталась бы заблокированной.
+  if (activeConfirm) activeConfirm.close(false);
+
+  titleEl.textContent = title || 'Подтвердите действие';
+  bodyEl.textContent = body;
+  bodyEl.hidden = !body;
+  ok.textContent = confirmText;
+
+  return new Promise((resolve) => {
+    const close = (value) => {
+      // Поздний колбэк вытесненного диалога не имеет права закрыть текущий.
+      if (!activeConfirm || activeConfirm.close !== close) return;
+      activeConfirm = null;
+      modal.hidden = true;
+      document.removeEventListener('keydown', onKey, true);
+      modal.removeEventListener('click', onBackdrop);
+      ok.removeEventListener('click', onOk);
+      cancel.removeEventListener('click', onCancel);
+      resolve(value);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(false); } };
+    const onBackdrop = (e) => { if (e.target === modal) close(false); };
+    const onOk = () => close(true);
+    const onCancel = () => close(false);
+
+    activeConfirm = { close };
+    document.addEventListener('keydown', onKey, true);
+    modal.addEventListener('click', onBackdrop);
+    ok.addEventListener('click', onOk);
+    cancel.addEventListener('click', onCancel);
+    modal.hidden = false;
+    cancel.focus(); // безопасный дефолт: Enter нажимает «Отмена»
+  });
+}
+
 /** Скопировать текст в буфер обмена; `true` — получилось, `false` — нет.
  *
  *  Единственная реализация в дашборде (журнал и вкладка «Модели» ею же

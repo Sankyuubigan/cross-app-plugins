@@ -344,6 +344,22 @@
   </div>
 </div>
 
+<!-- ───────────────────── Модалка подтверждения ───────────────────── -->
+<!-- Единая защита всех необратимых действий (удаление, отвязка сессии,
+     перезапуск). window.confirm не используется: в WebView хоста нативные
+     диалоги могут подавляться, и кнопка «Удалить» выглядела бы мёртвой.
+     Механика — utils.js confirmAction(); тексты задаёт домен-вызывающий. -->
+<div class="gw-modal-backdrop" id="confirm-modal" hidden>
+  <div class="gw-modal gw-modal-confirm">
+    <h3 id="confirm-title"></h3>
+    <div class="gw-hint gw-confirm-body" id="confirm-body" hidden></div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-confirm-cancel" class="gw-ghost">Отмена</button>
+      <button id="btn-confirm-ok" class="gw-danger">Удалить</button>
+    </div>
+  </div>
+</div>
+
 <script type="module" src="/dashboard/app.js"></script>
 </body>
 </html>

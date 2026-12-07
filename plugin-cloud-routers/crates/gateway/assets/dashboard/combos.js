@@ -7,7 +7,7 @@
 // список моделей чата перечитает комбо без переоткрытия настроек.
 
 import {
-  $, $$, state, api, toast, fail, busy, esc, plural, notifyHost,
+  $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, confirmAction,
 } from './utils.js';
 // Циклический импорт безопасен: refreshAll — function-декларация в app.js,
 // к моменту любого вызова модуль с ней уже вычислен.
@@ -406,7 +406,10 @@ async function saveCombo() {
 }
 
 async function deleteCombo(name, btn) {
-  if (!window.confirm(`Удалить связку «${name}»? Из чата исчезнет модель с этим именем.`)) return;
+  if (!(await confirmAction({
+    title: `Удалить связку «${name}»?`,
+    body: 'Из чата исчезнет модель с этим именем. Участники (провайдеры и ключи) не затрагиваются.',
+  }))) return;
   busy(btn, true);
   try {
     await api(`/api/combos/config/${encodeURIComponent(name)}`, { method: 'DELETE' });
