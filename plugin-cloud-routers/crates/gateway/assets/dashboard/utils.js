@@ -239,6 +239,17 @@ export function plural(n, one, few, many) {
   return many;
 }
 
+/** Остаток паузы по-человечески: «45 с» / «4 мин» / «2 ч 5 мин». */
+export function humanDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s} с`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} мин`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? `${h} ч ${rm} мин` : `${h} ч`;
+}
+
 /** Сообщить хосту, что список провайдеров изменился. */
 export function notifyHost(reason) {
   if (window.parent && window.parent !== window) {

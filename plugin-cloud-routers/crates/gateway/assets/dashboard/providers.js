@@ -5,7 +5,7 @@
 // уже вычислен). Остальное приходит из utils.js.
 
 import {
-  $, $$, state, api, toast, fail, busy, esc, plural,
+  $, $$, state, api, toast, fail, busy, esc, plural, humanDuration,
   notifyHost, parseKeySpecs, keySpecsForPayload, keySpecsWithNameButNoSecret,
   confirmAction,
 } from './utils.js';
@@ -72,7 +72,7 @@ function keyLine(p, k, cd, u) {
     : `<span class="gw-val">${esc(k.masked)}</span>`;
   const badges = [
     k.is_active ? '' : '<span class="gw-badge gw-err">выключен</span>',
-    cd ? `<span class="gw-badge gw-warn">пауза ${cd} с</span>` : '',
+    cd ? `<span class="gw-badge gw-warn">пауза ${humanDuration(cd)}</span>` : '',
   ].join(' ');
   // Токены за UTC-сутки: «1,7К из 21,8К» (после кэша из всего). Подпись
   // строит сервер (`/api/usage.display.line`), чтобы дашборд не изобретал
@@ -861,12 +861,15 @@ async function runTokenHarborCheck(id) {
         if (stale) stale.remove();
         const x = byUid.get(row.dataset.uid);
         if (!x) return;
-        // Разметку отдаёт tokenharborInlineHtml — контейнер ей не нужен:
-        // вложенный `.gw-th-inline` дублировал бы класс и ломал поиск «старой».
+        // Разметку отдаёт tokenharborInlineHtml — вставляем сам узел, а не
+        // пустой span-контейнер: иначе при каждом «Обновить» в строке копились
+        // бы пустые обёртки.
         const holder = document.createElement('span');
         holder.innerHTML = tokenharborInlineHtml(x);
+        const node = holder.firstElementChild;
+        if (!node) return;
         // До распорки: кнопки «Снять паузу»/«Удалить» остаются у правого края.
-        row.insertBefore(holder, row.querySelector('.gw-spacer') || null);
+        row.insertBefore(node, row.querySelector('.gw-spacer') || null);
         placed += 1;
       });
     }
@@ -913,7 +916,7 @@ function sandbaseInlineHtml(x) {
   const q = x.sandbase_quota;
   if (!q) {
     const why = x.detail ? `: ${esc(x.detail)}` : '';
-    return `<span class="gw-th-inline gw-sb-inline">` + checkBadge(x.verdict) +
+    return `<span class="gw-sb-inline">` + checkBadge(x.verdict) +
       `<span class="gw-th-note">остаток не прочитан${why}</span></span>`;
   }
   const limit = Math.max(0, Number(q.limit) || 0);
@@ -936,7 +939,7 @@ function sandbaseInlineHtml(x) {
   const title = `Бесплатные запросы SandBase за сегодня (UTC): использовано ${used}`
     + (q.limit_known ? ` из ${limit} (лимит Bronze), осталось ${q.remaining}` : `, лимит выше ${limit}`)
     + (q.exhausted ? '. Квота исчерпана — free-модель откажет до 00:00 UTC' : '');
-  return `<span class="gw-th-inline gw-sb-inline" title="${esc(title)}">` +
+  return `<span class="gw-sb-inline" title="${esc(title)}">` +
     `<span class="gw-th-bar"><span class="gw-th-fill${q.exhausted ? ' gw-th-fill--err' : ''}"` +
     ` style="width:${pct}%"></span></span>` +
     `<span class="gw-th-pct${q.exhausted ? ' gw-th-pct--err' : ''}">${fact}</span>` +
@@ -968,9 +971,12 @@ async function runSandBaseCheck(id) {
         if (stale) stale.remove();
         const x = byUid.get(row.dataset.uid);
         if (!x) return;
+        // Как у TokenHarbor: вставляем сам узел плашки, а не пустую обёртку.
         const holder = document.createElement('span');
         holder.innerHTML = sandbaseInlineHtml(x);
-        row.insertBefore(holder, row.querySelector('.gw-spacer') || null);
+        const node = holder.firstElementChild;
+        if (!node) return;
+        row.insertBefore(node, row.querySelector('.gw-spacer') || null);
         placed += 1;
       });
     }

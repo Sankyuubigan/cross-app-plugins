@@ -105,10 +105,7 @@ impl AttemptOutcomeKind {
     /// нет» — такая же недоступность, как 5xx. Скорость при этом не страдает:
     /// у 404 нет `completion_tokens`, поэтому его время в `speed_eff` не идёт.
     fn in_denominator(self) -> bool {
-        matches!(
-            self,
-            Self::Success | Self::Fail | Self::ModelUnavailable
-        )
+        matches!(self, Self::Success | Self::Fail | Self::ModelUnavailable)
     }
 
     /// Отказ канала связи (5xx/обрыв/пустой 200). Доля отказов считается как

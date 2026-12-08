@@ -780,6 +780,10 @@ async fn patch_provider(
         None => None,
         Some(raw) => Some(parse_auth_kind(Some(raw)).map_err(bad_request)?),
     };
+    // Смена релея — смена канала: кулдауны, навешанные старым (в т.ч. CdnBlocked),
+    // к новому каналу отношения не имеют. Флаг выставляется внутри записи, а
+    // чистка делается после — rotation-лок не берём под config-замком.
+    let mut relay_changed = false;
     let updated = state
         .update_config(|c| {
             // Валидация слота ДО мутабельного заёма провайдера: borrow checker
@@ -836,6 +840,7 @@ async fn patch_provider(
                 p.key_mode = mode;
             }
             if let Some(v) = patch.relay_id {
+                relay_changed = p.relay_id != v;
                 p.relay_id = v;
             }
             if let Some(list) = &patch.visible_models {
@@ -854,6 +859,16 @@ async fn patch_provider(
             Ok(p.clone())
         })
         .map_err(internal)?;
+
+    if relay_changed {
+        for key in &updated.keys {
+            state.rotation().clear_cooldown(&id, &key.id);
+        }
+        state.events().host_info(format!(
+            "провайдер «{}»: релей изменён — кулдауны ключей сняты",
+            id
+        ));
+    }
 
     if patch.visible_models.is_some() {
         state.events().host_info(format!(

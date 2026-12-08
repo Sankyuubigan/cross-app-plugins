@@ -186,11 +186,15 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     // с форматом «провайдер/модель» (инвариант валидации конфига), а сама
     // связка — явное намерение пользователя, а не выведенный каталог.
     if let Some(combo) = resolve_user_combo(&config, &model) {
-        return crate::reqtag::with_tag(
+        let mut disconnect = DisconnectLogGuard::new(state.clone(), model.clone());
+        let response = crate::reqtag::with_tag(
             tag,
             route_user_combo(&state, &headers, &payload, &config, combo),
         )
         .await;
+        // Ответ сформирован — это не обрыв клиента; Drop не должен логировать.
+        disconnect.completed = true;
+        return response;
     }
 
     let resolved = resolve_combo(&config.providers, &model);
@@ -210,6 +214,7 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     };
 
     // Одиночный провайдер переходить «дальше» не может: любой исход — ответ.
+    let mut disconnect = DisconnectLogGuard::new(state.clone(), model.clone());
     let response = route_provider(
         &state,
         &headers,
@@ -232,7 +237,45 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     );
     // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
     // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
+    disconnect.completed = true;
     crate::reqtag::with_tag(tag, response).await.into_response()
+}
+
+/// Лог обрыва клиентского соединения до отдачи ответа.
+///
+/// Axum/Hyper отменяет future обработчика, когда клиент закрыл соединение;
+/// обычный `Drop` — единственная точка, где это ещё можно заметить (в т.ч.
+/// во время длинной паузы ретрая при `stream:false`). Штатное завершение
+/// помечается `completed = true` до возврата ответа.
+struct DisconnectLogGuard {
+    state: AppState,
+    model: String,
+    started: Instant,
+    completed: bool,
+}
+
+impl DisconnectLogGuard {
+    fn new(state: AppState, model: String) -> Self {
+        Self {
+            state,
+            model,
+            started: Instant::now(),
+            completed: false,
+        }
+    }
+}
+
+impl Drop for DisconnectLogGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.state.events().warn(format!(
+            "запрос «{}» прерван клиентом до отдачи ответа через {} с",
+            self.model,
+            self.started.elapsed().as_secs()
+        ));
+    }
 }
 
 /// Итог одной попытки маршрутизации на провайдера (по набору его ключей).
@@ -1334,19 +1377,14 @@ async fn route_provider_inner(
                     &crate::neterr::describe(&e),
                     attempt_started.elapsed().as_millis() as u64,
                 );
-                state.rotation().mark_failure_for(
-                    &provider_id,
-                    &key_id,
-                    FailureKind::ProviderTransient,
-                    None,
-                    Some(&upstream_model),
-                );
+                // Транспорт — отказ канала/провайдера, а не ключа: ключ не
+                // кулдауним, повторяем им же (fill-first вернёт тот же).
                 provider_transient_streak = provider_transient_streak.saturating_add(1);
                 // Транспортный отказ — реальная ошибка (не 429-лимит): красный
                 // уровень, чтобы «релей нестабилен / работает через раз» было
                 // видно (запрос владельца 24.11.2026).
                 state.events().error(format!(
-                    "ключ {} провайдера «{}» ({}): транспортная ошибка ({}), пробуем следующий",
+                    "ключ {} провайдера «{}» ({}): транспортная ошибка ({}), повторяем тем же ключом",
                     key_id,
                     provider_id,
                     route_note,
@@ -1566,7 +1604,10 @@ async fn route_provider_inner(
                 // OAuth-сессия и публичный API без ключа: «ключа» как объекта
                 // ротации нет — ни кулдаун, ни деактивация к ним не применимы.
                 let is_fixed = key_id == "oauth" || key_id == "keyless";
-                if !is_fixed {
+                if !is_fixed && kind != FailureKind::ProviderTransient {
+                    // Transient — отказ провайдера, а не ключа: кулдаун ключу
+                    // не навешиваем, иначе fill-first уйдёт на следующий ключ и
+                    // мы начнём гонять весь пул по кругу (ТЗ 08.12).
                     state.rotation().mark_failure_for(
                         &provider_id,
                         &key_id,
@@ -1576,6 +1617,8 @@ async fn route_provider_inner(
                     );
                 }
                 let cooldown = kind.cooldown(retry_after);
+                // CdnBlocked — свойство канала, а не провайдера: серию
+                // transient-отказов он не растит (ниже сразу выходим).
                 if kind == FailureKind::ProviderTransient {
                     provider_transient_streak = provider_transient_streak.saturating_add(1);
                 } else {
@@ -1627,12 +1670,31 @@ async fn route_provider_inner(
                         status.as_u16(),
                         cooldown.as_secs()
                     ));
+                } else if kind == FailureKind::CdnBlocked {
+                    // Канал заблокирован CDN-защитой: HTML-страница пришла до
+                    // API, ключ не проверялся. Виноват транспорт — зовём его
+                    // по имени, чтобы владелец чинил релей/прокси, а не
+                    // пересоздавал живой ключ (foglare, 08.12.2026).
+                    if let Some(relay) = provider.relay_id.as_deref() {
+                        state.events().error(format!(
+                            "релей «{}» провайдера «{}» не пропускает запрос: апстрим ответил HTML-страницей Cloudflare (HTTP {}) — ключ не виноват, проверьте релей/прокси",
+                            relay,
+                            provider_id,
+                            status.as_u16()
+                        ));
+                    } else {
+                        state.events().error(format!(
+                            "провайдер «{}»: запрос заблокирован CDN-защитой апстрима (HTML, HTTP {}) — ключ не виноват, нужен другой канал (релей/прокси)",
+                            provider_id,
+                            status.as_u16()
+                        ));
+                    }
                 } else if kind == FailureKind::ProviderTransient {
                     // «Занято» статусом (503/529 с busy-кодом в теле): ключ не
                     // виноват, апстрим просит подождать — жёлтый уровень, как у
                     // 429, а не красный «провайдер сломался».
                     state.events().warn(format!(
-                        "ключ {} провайдера «{}» ({}): апстрим временно недоступен (HTTP {}), пауза {} с, пробуем следующий",
+                        "ключ {} провайдера «{}» ({}): апстрим временно недоступен (HTTP {}), пауза {} с, повторяем тем же ключом",
                         key_id,
                         provider_id,
                         route_note,
@@ -1720,6 +1782,36 @@ async fn route_provider_inner(
                         retry_after,
                     )
                 });
+                // Блок CDN — свойство канала: остальные ключи пойдут через тот
+                // же заблокированный релей/прокси и получат тот же HTML. Не
+                // перебираем пул и не крутим 20 пауз по 120 с.
+                if kind == FailureKind::CdnBlocked {
+                    let response = last.take().unwrap_or_else(|| {
+                        openai_error(
+                            StatusCode::BAD_GATEWAY,
+                            format!(
+                                "Провайдер «{}» заблокирован CDN-защитой до API",
+                                provider_id
+                            ),
+                            "upstream_connection_error",
+                        )
+                    });
+                    if budget.has_alternatives {
+                        state.events().warn(format!(
+                            "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, переходим к следующему участнику связки",
+                            provider_id
+                        ));
+                        return AttemptOutcome::exhausted_by(
+                            MemberFailure::ProviderTransient,
+                            response,
+                        );
+                    }
+                    state.events().warn(format!(
+                        "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, отдаём ошибку клиенту",
+                        provider_id
+                    ));
+                    return AttemptOutcome::exhausted(response);
+                }
                 continue;
             }
             None => {
@@ -1790,17 +1882,10 @@ async fn route_provider_inner(
                                     prefix.len() as u64,
                                     true,
                                 );
-                                state.rotation().mark_failure_for(
-                                    &provider_id,
-                                    &key_id,
-                                    FailureKind::ProviderTransient,
-                                    None,
-                                    Some(&upstream_model),
-                                );
                                 provider_transient_streak =
                                     provider_transient_streak.saturating_add(1);
                                 state.events().warn(format!(
-                                    "ключ {} провайдера «{}» ({}): пустой HTTP 200 (поток закрылся без контента), пробуем следующий",
+                                    "ключ {} провайдера «{}» ({}): пустой HTTP 200 (поток закрылся без контента), повторяем тем же ключом",
                                     key_id, provider_id, route_note
                                 ));
                                 // Метрика: пустой 200 — отказ провайдера, а не
@@ -1831,13 +1916,10 @@ async fn route_provider_inner(
                                 && prefix_is_comments_only(&prefix)
                             {
                                 let waited = attempt_started.elapsed();
-                                state.rotation().mark_failure_for(
-                                    &provider_id,
-                                    &key_id,
-                                    FailureKind::ProviderTransient,
-                                    None,
-                                    Some(&upstream_model),
-                                );
+                                // Очередь апстрима — провайдерная занятость:
+                                // ключ не кулдауним, растим серию.
+                                provider_transient_streak =
+                                    provider_transient_streak.saturating_add(1);
                                 state.dump().response(
                                     requested_model,
                                     &provider_id,
@@ -1850,7 +1932,7 @@ async fn route_provider_inner(
                                     true,
                                 );
                                 state.events().warn(format!(
-                                    "ключ {} провайдера «{}» ({}): апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных — считаем занятостью, пробуем следующий",
+                                    "ключ {} провайдера «{}» ({}): апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных — считаем занятостью, повторяем тем же ключом",
                                     key_id,
                                     provider_id,
                                     route_note,
@@ -1925,15 +2007,11 @@ async fn route_provider_inner(
                                 &crate::neterr::describe(&e),
                                 attempt_started.elapsed().as_millis() as u64,
                             );
-                            state.rotation().mark_failure_for(
-                                &provider_id,
-                                &key_id,
-                                FailureKind::ProviderTransient,
-                                None,
-                                Some(&upstream_model),
-                            );
+                            // Обрыв до данных — нестабильность провайдера, не
+                            // ключа: не кулдауним и растим серию (пункт ТЗ).
+                            provider_transient_streak = provider_transient_streak.saturating_add(1);
                             state.events().warn(format!(
-                                "ключ {} провайдера «{}» ({}): поток оборвался до первого кадра ({}), пробуем следующий",
+                                "ключ {} провайдера «{}» ({}): поток оборвался до первого кадра ({}), повторяем тем же ключом",
                                 key_id,
                                 provider_id,
                                 route_note,
@@ -1966,16 +2044,11 @@ async fn route_provider_inner(
                             match busy {
                                 Some(kind) => {
                                     // «Занято»: ключ не виноват, апстрим просит
-                                    // подождать. Короткий кулдаун, ключ не
-                                    // выключаем, наружу — 429 (ретраибелен для
-                                    // любого клиента, включая ZCode).
-                                    state.rotation().mark_failure_for(
-                                        &provider_id,
-                                        &key_id,
-                                        kind,
-                                        None,
-                                        Some(&upstream_model),
-                                    );
+                                    // подождать. Ключ не кулдауним, растим серию
+                                    // (иначе после первого busy уходим на другой
+                                    // ключ и гоняем пул по кругу), наружу — 429.
+                                    provider_transient_streak =
+                                        provider_transient_streak.saturating_add(1);
                                     state.dump().response(
                                         requested_model,
                                         &provider_id,
@@ -1988,7 +2061,7 @@ async fn route_provider_inner(
                                         true,
                                     );
                                     state.events().warn(format!(
-                                        "ключ {} провайдера «{}» ({}): апстрим занят ({}), пауза {} с, пробуем следующий",
+                                        "ключ {} провайдера «{}» ({}): апстрим занят ({}), пауза {} с, повторяем тем же ключом",
                                         key_id,
                                         provider_id,
                                         route_note,
@@ -2003,21 +2076,92 @@ async fn route_provider_inner(
                                         Some(upstream_busy_response(&provider_id, &key_id, &error));
                                     continue;
                                 }
-                                // Код не из таблицы «занято»: это не наш случай —
-                                // поток отдаётся клиенту как есть, поведение
-                                // прежнее.
-                                None => build_stream_passthrough(
-                                    final_status,
-                                    content_type,
-                                    prefix,
-                                    rest,
-                                    Some(dump_ctx),
-                                    Some((
-                                        provider.protocol,
-                                        std::sync::Arc::from(provider.busy_error_codes.clone()),
-                                    )),
-                                    Some(observed_attempt.clone().with_inspectable(true)),
-                                ),
+                                // Не «занято»: кадр может быть квотой или
+                                // мёртвым ключом внутри 200 SSE. Такое лечится
+                                // сменой ключа, а не отдачей клиенту как
+                                // «успешного» потока.
+                                None => {
+                                    let key_problem = classify_probe_error(
+                                        &error,
+                                        &provider.busy_error_codes,
+                                        &config.retry.quota_error_markers,
+                                    )
+                                    .filter(|k| {
+                                        matches!(
+                                            k,
+                                            FailureKind::KeyDead
+                                                | FailureKind::KeyExhausted
+                                                | FailureKind::ModelQuotaExhausted
+                                        )
+                                    });
+                                    if let Some(kind) = key_problem {
+                                        let is_fixed = key_id == "oauth" || key_id == "keyless";
+                                        observed_attempt.record_failure(
+                                            AttemptOutcomeKind::KeyFail,
+                                            attempt_started.elapsed().as_millis() as u64,
+                                        );
+                                        state.dump().response(
+                                            requested_model,
+                                            &provider_id,
+                                            &key_id,
+                                            final_status.as_u16(),
+                                            attempt_started.elapsed().as_millis() as u64,
+                                            false,
+                                            &prefix,
+                                            prefix.len() as u64,
+                                            true,
+                                        );
+                                        if !is_fixed {
+                                            state.rotation().mark_failure_for(
+                                                &provider_id,
+                                                &key_id,
+                                                kind,
+                                                None,
+                                                Some(&upstream_model),
+                                            );
+                                            if kind.deactivates_key() {
+                                                deactivate_key(&state, &provider_id, &key_id);
+                                            }
+                                        }
+                                        provider_transient_streak = 0;
+                                        state.events().error(format!(
+                                            "ключ {} провайдера «{}» ({}): внутри 200 SSE пришёл отказ ключа ({}: {}), берём другой ключ",
+                                            key_id,
+                                            provider_id,
+                                            route_note,
+                                            error.code.as_deref().unwrap_or("error"),
+                                            error.message.chars().take(200).collect::<String>()
+                                        ));
+                                        let status = if kind.deactivates_key() {
+                                            StatusCode::UNAUTHORIZED
+                                        } else {
+                                            StatusCode::PAYMENT_REQUIRED
+                                        };
+                                        last = Some(openai_error(
+                                            status,
+                                            format!(
+                                                "[провайдер {}, ключ {}] {}",
+                                                provider_id, key_id, error.message
+                                            ),
+                                            openai_error_type(kind),
+                                        ));
+                                        continue;
+                                    }
+                                    // Прочие коды кадра — прежнее поведение:
+                                    // поток отдаётся клиенту как есть.
+                                    build_stream_passthrough(
+                                        final_status,
+                                        content_type,
+                                        prefix,
+                                        rest,
+                                        Some(dump_ctx),
+                                        Some((
+                                            provider.protocol,
+                                            std::sync::Arc::from(provider.busy_error_codes.clone()),
+                                        )),
+                                        Some(observed_attempt.clone().with_inspectable(true)),
+                                    )
+                                }
                             }
                         }
                     }
@@ -2625,6 +2769,9 @@ fn openai_error_type(kind: FailureKind) -> &'static str {
         FailureKind::ModelQuotaExhausted => "insufficient_quota",
         FailureKind::KeyRateLimit => "rate_limit_error",
         FailureKind::ProviderTransient => "rate_limit_error",
+        // Канал заблокирован CDN: клиенту честнее «попробуй позже», чем
+        // «неверный запрос» — IDE сделает бэкофф, а не сломает сессию.
+        FailureKind::CdnBlocked => "rate_limit_error",
         FailureKind::Unknown => "api_error",
     }
 }
@@ -2792,6 +2939,36 @@ fn log_4xx_diagnostic(
 /// `provider/model` → `provider` → глобальный `probe_hard_cap_secs`.
 /// Думающим моделям нужен больший потолок, обычным — меньший; это свойство
 /// модели, поэтому переопределение задаётся конфигом, а не константой.
+/// Класс отказа по кадру ошибки внутри `200 SSE`.
+///
+/// Кадр не несёт HTTP-статуса ответа, поэтому числовой `status`/`code`
+/// используется как статус классификатора, а при его отсутствии — `429`:
+/// это ближайший «отказ», на котором [`classify_failure_with_body`] читает
+/// коды и текстовые маркеры квоты/мёртвого ключа. `None` — кадр не про
+/// квоту/ключ, его отдаём клиенту как есть.
+fn classify_probe_error(
+    error: &crate::protocol::StreamError,
+    busy_extra: &[String],
+    quota_extra: &[String],
+) -> Option<FailureKind> {
+    let status = error
+        .status
+        .as_deref()
+        .or(error.code.as_deref())
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|s| (100..=599).contains(s))
+        .unwrap_or(429);
+    let body = json!({
+        "error": {
+            "code": error.code,
+            "status": error.status,
+            "message": error.message,
+        }
+    })
+    .to_string();
+    classify_failure_with_body(status, &body, busy_extra, quota_extra)
+}
+
 fn probe_hard_cap(retry: &RetryConfig, provider_id: &str, upstream_model: &str) -> Duration {
     let overrides = &retry.probe_hard_cap_by_provider;
     let key = format!("{provider_id}/{upstream_model}");
@@ -3555,6 +3732,10 @@ mod tests {
         );
         assert_eq!(
             openai_error_type(FailureKind::ProviderTransient),
+            "rate_limit_error"
+        );
+        assert_eq!(
+            openai_error_type(FailureKind::CdnBlocked),
             "rate_limit_error"
         );
         assert_eq!(openai_error_type(FailureKind::Unknown), "api_error");

@@ -222,6 +222,39 @@ pub fn error_from_value(value: &serde_json::Value) -> Option<StreamError> {
     })
 }
 
+/// Убрать дубль `max_tokens`/`max_completion_tokens` из тела запроса.
+///
+/// Некоторые OpenAI-совместимые прокси (foglare) объявляют
+/// `max_completion_tokens` алиасом поля `max_tokens`: при наличии обоих
+/// serde отвечает `422 duplicate field max_tokens`. Клиент вправе прислать
+/// оба поля, в т.ч. с разными значениями — это не ошибка запроса.
+///
+/// Значение всегда берётся из `max_completion_tokens` (более новое поле).
+/// Оставить нужно то имя, которое понимает апстрим: сам OpenAI — только
+/// `max_completion_tokens` для новых моделей, остальные прокси — `max_tokens`.
+fn dedup_max_tokens(body: &mut serde_json::Value, prefer_completion: bool) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let Some(value) = obj.get("max_completion_tokens").cloned() else {
+        return;
+    };
+    if !obj.contains_key("max_tokens") {
+        return;
+    }
+    obj.remove("max_tokens");
+    obj.remove("max_completion_tokens");
+    obj.insert(
+        if prefer_completion {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        }
+        .to_string(),
+        value,
+    );
+}
+
 /// OpenAI-совместимый вендор: поведение, ранее вшитое в прокси напрямую.
 pub struct OpenAiProtocol;
 
@@ -292,6 +325,15 @@ impl VendorProtocol for OpenAiProtocol {
         obj.insert(
             "model".to_string(),
             serde_json::Value::String(upstream_model.to_string()),
+        );
+        // Дубль полей лимита — до сериализации: foglare отвечает на него 422
+        // `duplicate field max_tokens`, хотя запрос валиден по OpenAI-схеме.
+        dedup_max_tokens(
+            &mut body,
+            provider
+                .base_url
+                .to_ascii_lowercase()
+                .contains("api.openai.com"),
         );
         let bytes = serde_json::to_vec(&body)
             .map_err(|e| format!("Не удалось сериализовать тело запроса: {}", e))?;
@@ -778,5 +820,76 @@ mod tests {
         );
         // И любой кадр считается контентом — проба не ждёт лишнего.
         assert!(kiro.frame_has_content(b""));
+    }
+
+    fn limit_body(a: Option<i64>, b: Option<i64>) -> serde_json::Value {
+        let mut body = serde_json::json!({"model": "m"});
+        if let Some(v) = a {
+            body["max_tokens"] = serde_json::json!(v);
+        }
+        if let Some(v) = b {
+            body["max_completion_tokens"] = serde_json::json!(v);
+        }
+        body
+    }
+
+    #[test]
+    fn dedup_max_tokens_takes_value_from_completion() {
+        // Разные значения — не 400: побеждает max_completion_tokens.
+        let mut body = limit_body(Some(100), Some(200));
+        dedup_max_tokens(&mut body, false);
+        assert_eq!(body["max_tokens"], 200);
+        assert!(body.get("max_completion_tokens").is_none());
+
+        // Равные значения — тот же результат.
+        let mut body = limit_body(Some(100), Some(100));
+        dedup_max_tokens(&mut body, true);
+        assert_eq!(body["max_completion_tokens"], 100);
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn dedup_max_tokens_keeps_single_field_and_respects_target() {
+        let mut only_old = limit_body(Some(100), None);
+        dedup_max_tokens(&mut only_old, true);
+        assert_eq!(only_old["max_tokens"], 100);
+        assert!(only_old.get("max_completion_tokens").is_none());
+
+        let mut only_new = limit_body(None, Some(200));
+        dedup_max_tokens(&mut only_new, false);
+        assert_eq!(only_new["max_completion_tokens"], 200);
+        assert!(only_new.get("max_tokens").is_none());
+
+        // api.openai.com (prefer_completion=true) оставляет новое имя.
+        let mut openai = limit_body(Some(1), Some(2));
+        dedup_max_tokens(&mut openai, true);
+        assert_eq!(openai["max_completion_tokens"], 2);
+        assert!(openai.get("max_tokens").is_none());
+
+        // Прокси (false) — старое имя.
+        let mut proxy = limit_body(Some(1), Some(2));
+        dedup_max_tokens(&mut proxy, false);
+        assert_eq!(proxy["max_tokens"], 2);
+        assert!(proxy.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn chat_request_dedups_limit_fields_for_proxy() {
+        let p = OpenAiProtocol;
+        let cfg = GatewayConfig::default();
+        let payload = limit_body(Some(100), Some(200));
+        let req = p
+            .chat_request(
+                &provider(),
+                &cfg,
+                "gsk-1",
+                &Default::default(),
+                &payload,
+                "m",
+            )
+            .expect("req");
+        let sent: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
+        assert_eq!(sent["max_tokens"], 200);
+        assert!(sent.get("max_completion_tokens").is_none());
     }
 }

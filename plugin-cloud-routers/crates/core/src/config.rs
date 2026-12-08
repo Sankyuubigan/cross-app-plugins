@@ -273,8 +273,10 @@ impl Default for GatewayConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyMode {
-    #[default]
     FillFirst,
+    /// Дефолт: новая сессия закрепляется за самым свободным ключом, а не все
+    /// чаты бьют в один первый (решение владельца 08.12.2026).
+    #[default]
     #[serde(alias = "session_balance")]
     EqualDistribution,
 }
@@ -317,7 +319,8 @@ pub struct ProviderConfig {
     /// API-ключи с ротацией.
     pub keys: Vec<AccountKey>,
     /// Режим распределения запросов по ключам (см. [`KeyMode`]).
-    /// Дефолт `fill_first` — старые конфиги продолжают работать как раньше.
+    /// Дефолт `equal_distribution`: сессии расходятся по ключам. Явно
+    /// сохранённый `fill_first` продолжает работать как раньше.
     #[serde(default)]
     pub key_mode: KeyMode,
     /// Модели, обнаруженные реальным `GET /models` (не захардкожены).
@@ -385,7 +388,7 @@ impl Default for ProviderConfig {
             use_relay: false,
             relay_id: None,
             keys: Vec::new(),
-            key_mode: KeyMode::FillFirst,
+            key_mode: KeyMode::EqualDistribution,
             models: Vec::new(),
             visible_models: Vec::new(),
             hidden_models: Vec::new(),
@@ -2006,5 +2009,19 @@ mod tests {
         let legacy: KeyMode =
             serde_json::from_str("\"session_balance\"").expect("старый алиас читается");
         assert_eq!(legacy, KeyMode::EqualDistribution);
+
+        // Дефолт — «равномерно по сессиям» (решение владельца 08.12.2026):
+        // конфиг без `key_mode` обязан получить именно его.
+        assert_eq!(KeyMode::default(), KeyMode::EqualDistribution);
+        let missing: ProviderConfig =
+            serde_json::from_str(r#"{"id":"p","base_url":"https://example.com"}"#)
+                .expect("провайдер без key_mode читается");
+        assert_eq!(missing.key_mode, KeyMode::EqualDistribution);
+        // Явно сохранённый fill_first не перетирается сменой дефолта.
+        let explicit: ProviderConfig = serde_json::from_str(
+            r#"{"id":"p","base_url":"https://example.com","key_mode":"fill_first"}"#,
+        )
+        .expect("явный fill_first читается");
+        assert_eq!(explicit.key_mode, KeyMode::FillFirst);
     }
 }

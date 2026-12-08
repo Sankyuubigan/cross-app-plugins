@@ -61,6 +61,14 @@ pub enum FailureKind {
     KeyRateLimit,
     /// Нестабильность самого провайдера: 5xx/408/529, busy, transport.
     ProviderTransient,
+    /// Канал заблокирован CDN-защитой (Cloudflare «Attention Required!»,
+    /// challenge, `error code: 1010`): 401/403 с HTML-страницей до API.
+    ///
+    /// Ключ не проверялся и не виноват — виноват транспорт (релей/прокси/IP).
+    /// Живой случай 08.12.2026 (foglare): через релей vercel и напрямую — CF
+    /// 403 HTML, шлюз считал ключ мёртвым и выключал его навсегда; через
+    /// socks5-прокси тот же ключ отвечал 200.
+    CdnBlocked,
     /// Модель недоступна у ЭТОГО провайдера (`404 model is unavailable`).
     ///
     /// Не `BadRequest`: запрос валиден, ответ даст только ДРУГОЙ участник
@@ -77,6 +85,10 @@ pub const AUTH_COOLDOWN: Duration = Duration::from_secs(3600);
 pub const EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
 /// Кулдаун для `5xx`, `408`, транспорта и пустого `200`.
 pub const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(15);
+/// Кулдаун для CDN-блока (401/403 с HTML-страницей Cloudflare). Дольше
+/// transient: блок по отпечатку/IP сам не рассосётся за 15 с, но и не вечен
+/// (смена IP/релея, отпускание защиты).
+pub const CDN_BLOCK_COOLDOWN: Duration = Duration::from_secs(120);
 /// Кулдаун для `429` RPM/TPM без `Retry-After`.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 /// Совместимость: «занято» теперь входит в [`FailureKind::ProviderTransient`].
@@ -221,6 +233,28 @@ pub const BUSY_MARKERS: &[&str] = &[
 pub const CONTENT_FILTER_MARKERS: &[&str] =
     &["content_filter", "content_blocked", "safety", "policy"];
 
+/// Маркеры HTML-страницы CDN-защиты (Cloudflare и подобных): интерстишиал
+/// «до API», а не ответ LLM-сервиса. Регистр не важен (тело сравнивается
+/// в lower-case).
+pub const CDN_BLOCK_MARKERS: &[&str] = &[
+    "cloudflare",
+    "attention required",
+    "just a moment",
+    "challenge-platform",
+    "cf-error-details",
+    // Точные коды Cloudflare. Короткий `error code: 10` ловил и 1000-серию
+    // целиком, и посторонний текст с «10» (ложные CdnBlocked).
+    "error code: 1010",
+    "error code: 1020",
+    "/cdn-cgi/",
+    "cf-ray",
+];
+
+/// Сколько байт тела смотреть в [`is_cdn_block_page`]: интерстишиал CDN —
+/// короткая HTML-страница, а тело в сотни килобайт (стрим ошибки, дамп)
+/// незачем переводить в lower-case целиком.
+const CDN_BLOCK_BODY_LIMIT: usize = 32 * 1024;
+
 /// Маркеры «модель недоступна у ЭТОГО провайдера» (404/400 с телом).
 ///
 /// Это не ошибка запроса: клиент прислал валидное имя модели из связки, а
@@ -342,6 +376,13 @@ pub fn classify_failure_with_body(
     let base = classify_failure(status)?;
     let lower = body.to_lowercase();
 
+    // CDN-интерстишиал раньше кодов квоты: 401/403 с HTML-страницей Cloudflare
+    // означает блокировку канала ДО API — ключ не проверялся, и никакие
+    // маркеры из HTML извлекать нельзя (foglare, 08.12.2026).
+    if is_cdn_block_page(status, body) {
+        return Some(FailureKind::CdnBlocked);
+    }
+
     // Точные коды — раньше текста: провайдер может упомянуть «quota» в
     // сообщении о временном лимите (и наоборот), а код однозначен. Квотные
     // коды имеют приоритет при любом статусе — как и текстовые квотные маркеры
@@ -419,6 +460,29 @@ pub fn classify_failure_with_body(
     }
 }
 
+/// Тело — HTML-интерстишиал CDN-защиты (Cloudflare и подобных)?
+///
+/// Признаки: статус 401/403, тело начинается с HTML-тега и содержит маркер
+/// защиты. Такой ответ означает, что запрос не дошёл до API — ключ не
+/// проверялся, и «мёртвым» его считать нельзя.
+pub fn is_cdn_block_page(status: u16, body: &str) -> bool {
+    if !matches!(status, 401 | 403) {
+        return false;
+    }
+    if !body.trim_start().starts_with('<') {
+        return false;
+    }
+    // Смотрим только начало тела: маркеры интерстишиала живут в <head>/первом
+    // экране, а `to_lowercase()` на мегабайтном HTML — лишняя аллокация на
+    // каждом 401/403. Границу UTF-8 не разрываем.
+    let mut cap = body.len().min(CDN_BLOCK_BODY_LIMIT);
+    while cap > 0 && !body.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let lower = body[..cap].to_lowercase();
+    contains_any(&lower, CDN_BLOCK_MARKERS)
+}
+
 /// Классифицировать код ошибки из тела ответа как «апстрим занят».
 ///
 /// Сравнение без учёта регистра и краевых пробелов. `None` — код не про
@@ -478,6 +542,10 @@ impl FailureKind {
                 let ra = retry_after.unwrap_or(TRANSIENT_COOLDOWN);
                 std::cmp::max(ra, TRANSIENT_COOLDOWN).min(Duration::from_secs(120))
             }
+            FailureKind::CdnBlocked => {
+                let ra = retry_after.unwrap_or(CDN_BLOCK_COOLDOWN);
+                std::cmp::max(ra, CDN_BLOCK_COOLDOWN).min(Duration::from_secs(600))
+            }
             FailureKind::Unknown => DEFAULT_RATE_LIMIT_COOLDOWN,
         }
     }
@@ -508,7 +576,10 @@ impl FailureKind {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            FailureKind::KeyRateLimit | FailureKind::ProviderTransient | FailureKind::Unknown
+            FailureKind::KeyRateLimit
+                | FailureKind::ProviderTransient
+                | FailureKind::CdnBlocked
+                | FailureKind::Unknown
         )
     }
 }
@@ -1254,6 +1325,87 @@ mod tests {
         assert_eq!(classify_failure(524), Some(FailureKind::ProviderTransient));
         assert_eq!(classify_failure(529), Some(FailureKind::ProviderTransient));
         assert_eq!(classify_failure(200), None);
+    }
+
+    #[test]
+    fn cdn_html_403_is_channel_block_not_dead_key() {
+        // Живой случай 08.12.2026 (foglare): 403 с HTML-страницей Cloudflare
+        // до API — ключ не проверялся, выключать его нельзя.
+        let cf = "<!DOCTYPE html><html><head><title>Attention Required! \
+                  | Cloudflare</title></head><body>error code: 1010</body></html>";
+        assert_eq!(
+            classify_failure_with_body(403, cf, &[], &[]),
+            Some(FailureKind::CdnBlocked)
+        );
+        assert_eq!(
+            classify_failure_with_body(401, cf, &[], &[]),
+            Some(FailureKind::CdnBlocked)
+        );
+        assert!(is_cdn_block_page(403, cf));
+        assert!(!is_cdn_block_page(503, cf), "5xx и так transient");
+        // JSON 401/403 — по-прежнему мёртвый ключ: поведение не ослабляем.
+        assert_eq!(
+            classify_failure_with_body(403, r#"{"error":{"code":"invalid_api_key"}}"#, &[], &[]),
+            Some(FailureKind::KeyDead)
+        );
+        assert_eq!(
+            classify_failure_with_body(401, r#"{"error":{"message":"invalid api key"}}"#, &[], &[]),
+            Some(FailureKind::KeyDead)
+        );
+        // Граница: HTML без CDN-маркеров — доказательств живости ключа нет,
+        // остаёмся в KeyDead (расширяем исключение только на проверенные
+        // интерстишиалы).
+        assert_eq!(
+            classify_failure_with_body(403, "<html><body>forbidden</body></html>", &[], &[]),
+            Some(FailureKind::KeyDead)
+        );
+        // Кулдаун/флаги нового класса: ключ жив, ждёт, повторяется.
+        let k = FailureKind::CdnBlocked;
+        assert!(!k.deactivates_key());
+        assert!(k.is_retryable());
+        assert_eq!(k.cooldown(None), CDN_BLOCK_COOLDOWN);
+        assert_eq!(
+            k.cooldown(Some(Duration::from_secs(3))),
+            CDN_BLOCK_COOLDOWN,
+            "короткий Retry-After не опускает ниже базового"
+        );
+        assert!(
+            k.cooldown(Some(Duration::from_secs(9999))) <= Duration::from_secs(600),
+            "потолок CDN-кулдауна — 600 с"
+        );
+    }
+
+    #[test]
+    fn cdn_markers_are_exact_and_body_is_capped() {
+        // Короткий `error code: 10` больше не маркер: без «1010/1020» HTML не
+        // доказывает блок Cloudflare.
+        let short = "<html><body>error code: 10</body></html>";
+        assert!(!is_cdn_block_page(403, short));
+        for marker in [
+            "error code: 1010",
+            "error code: 1020",
+            "/cdn-cgi/",
+            "cf-ray",
+        ] {
+            let body = format!("<html><body>{marker}</body></html>");
+            assert!(is_cdn_block_page(403, &body), "маркер {marker}");
+        }
+
+        // Маркер за первым 32 КБ не читается: это уже не интерстишиал.
+        let mut far = String::from("<html><body>");
+        far.push_str(&"x".repeat(33 * 1024));
+        far.push_str("cloudflare</body></html>");
+        assert!(!is_cdn_block_page(403, &far));
+
+        // Маркер внутри префикса — ловится даже при огромном хвосте.
+        let mut near = String::from("<html><body>cloudflare ");
+        near.push_str(&"x".repeat(64 * 1024));
+        assert!(is_cdn_block_page(403, &near));
+
+        // Граница среза не рвёт UTF-8 (кириллица занимает 2 байта).
+        let mut utf = String::from("<html><body>");
+        utf.push_str(&"я".repeat(CDN_BLOCK_BODY_LIMIT));
+        assert!(!is_cdn_block_page(403, &utf));
     }
 
     #[test]

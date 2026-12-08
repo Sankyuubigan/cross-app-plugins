@@ -66,7 +66,9 @@ pub fn is_openrouter_provider(p: &ProviderConfig) -> bool {
 
 /// Цель проверки ключей: `GET {base_url}/key` (эндпоинт ключевой, не модельный).
 pub fn key_info_target_url(base_url: &str) -> Result<String, String> {
-    let base = base_url.trim();
+    // trim_base_url снимает и пробелы, и завершающие слэши: иначе из
+    // `https://openrouter.ai/api/v1/` получался бы `...//key`.
+    let base = cloud_routers_core::config::trim_base_url(base_url);
     if base.is_empty() {
         return Err("у провайдера нет адреса — проверять нечего".to_string());
     }
@@ -197,6 +199,11 @@ mod tests {
             "лимит генерации не расходуется: {t}"
         );
         assert!(key_info_target_url("   ").is_err(), "пустая база — отказ");
+        // Слэш на конце не должен давать `...//key` (trim_base_url).
+        assert_eq!(
+            key_info_target_url("https://openrouter.ai/api/v1/").expect("url"),
+            "https://openrouter.ai/api/v1/key"
+        );
     }
 
     #[test]

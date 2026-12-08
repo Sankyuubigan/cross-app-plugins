@@ -285,7 +285,8 @@ textarea { font-family: var(--mono); resize: vertical; }
  * использованной квоты, остаток % и отсчёт до сброса окна. Отсчёт — главное
  * для пользователя, поэтому он подписан явно («до сброса»), а исчерпанная
  * квота (`exhausted`) красится красным: :free-модели откажут до сброса. */
-.gw-th-inline {
+.gw-th-inline,
+.gw-sb-inline {
   display: inline-flex;
   align-items: center;
   gap: 8px;

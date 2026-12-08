@@ -2135,6 +2135,27 @@ fn busy_sse_behavior() -> MockBehavior {
     }
 }
 
+/// SSE-поток с кадром-отказом ключа: HTTP 200, но внутри `insufficient_quota`.
+/// Так апстрим (New-API/OpenAI-совместимые) сообщает, что ключ исчерпал
+/// квоту уже после заголовков. Это не transient: нужен другой ключ.
+fn quota_sse_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_chunk_delay_ms: 50,
+        chat_body: concat!(
+            ": waiting for the model\n\n",
+            "data: {\"error\":{\"message\":\"You exceeded your current quota. ",
+            "Please check your plan and billing details.\",\"type\":\"insufficient_quota\",",
+            "\"code\":\"insufficient_quota\"}}\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
 /// Поздний отказ того же провайдера: сначала валидный контент, затем кадр
 /// `upstream_error`. HTTP 200 уже отдан, поэтому клиент должен увидеть не
 /// неизвестный код, а переписанный ретраибельный `rate_limit_error`.
@@ -2194,10 +2215,11 @@ fn ok_sse_behavior() -> MockBehavior {
 }
 
 #[tokio::test]
-async fn busy_inside_stream_fails_over_to_next_key() {
-    // Ключевой тест механизма: апстрим ответил HTTP 200, но внутри потока
-    // сказал «занят». Шлюз обязан не отдать это клиенту, а перейти на
-    // следующий ключ.
+async fn busy_inside_stream_retries_same_key_without_cooldown() {
+    // ТЗ 08.12.2026: «занят» внутри 200 SSE — свойство провайдера, а не ключа.
+    // Шлюз не отдаёт кадр клиенту и не кулдаунит ключ: он повторяет запрос
+    // ТЕМ ЖЕ ключом (иначе fill-first уйдёт на следующий и начнёт гонять пул
+    // по кругу, а после каждого busy все ключи будут спать).
     let (base, mock) = start_mock_with(ok_sse_behavior(), busy_sse_behavior(), 1).await;
     let (state, dir) = state_for(
         &base,
@@ -2205,7 +2227,7 @@ async fn busy_inside_stream_fails_over_to_next_key() {
     );
 
     let r = post_chat(
-        state,
+        state.clone(),
         serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
     )
     .await;
@@ -2213,12 +2235,12 @@ async fn busy_inside_stream_fails_over_to_next_key() {
     assert_eq!(
         r.status(),
         StatusCode::OK,
-        "клиент должен увидеть успех второго ключа"
+        "клиент должен увидеть успех повтора того же ключа"
     );
     let text = body_string(r).await;
     assert!(
         text.contains("\"ok\""),
-        "контент второго ключа обязан дойти: {text}"
+        "контент повтора обязан дойти: {text}"
     );
     assert!(
         !text.contains("upstream_busy"),
@@ -2226,13 +2248,96 @@ async fn busy_inside_stream_fails_over_to_next_key() {
     );
 
     let auths = mock.auths();
-    assert_eq!(
-        auths.len(),
-        2,
-        "должны были попробоваться оба ключа: {auths:?}"
-    );
+    assert_eq!(auths.len(), 2, "должны быть ровно две попытки: {auths:?}");
     assert_eq!(auths[0], "Bearer sk-1");
-    assert_eq!(auths[1], "Bearer sk-2");
+    assert_eq!(auths[1], "Bearer sk-1", "повтор тем же ключом, не k2");
+    assert!(
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "busy не кулдаунит ключ: серия transient живёт только в запросе"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn quota_inside_stream_switches_to_next_key() {
+    // Квота/мёртвый ключ внутри уже открытого 200 SSE — отказ КЛЮЧА, а не
+    // провайдера: шлюз обязан пометить ключ и взять другой, а не отдать
+    // клиенту «успешный поток» с кадром insufficient_quota.
+    let (base, mock) = start_mock_with(ok_sse_behavior(), quota_sse_behavior(), 1).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "клиент получает поток второго ключа"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\""),
+        "контент второго ключа обязан дойти: {text}"
+    );
+    assert!(
+        !text.contains("insufficient_quota"),
+        "кадр квоты не должен уйти клиенту: {text}"
+    );
+    let auths = mock.auths();
+    assert_eq!(auths.len(), 2, "две попытки: отказ ключа и успех");
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-2", "квота переключает ключ");
+    assert!(
+        !state.rotation().is_available_for("mock", "k1", "m1"),
+        "ключ с исчерпанной квотой уходит в карантин"
+    );
+    let on_disk = cloud_routers_core::load_config(&dir);
+    assert!(
+        on_disk.providers[0].keys[0].is_active,
+        "исчерпанная квота не выключает ключ на диске (он оживёт после сброса)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn server_error_retries_same_key_without_cooldown() {
+    // HTTP 503 без busy-кода — тоже transient провайдера (ТЗ 08.12.2026):
+    // ключ не кулдаунится, повтор идёт тем же ключом.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            503,
+            r#"{"error":{"message":"upstream exploded","type":"api_error"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[]}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK, "повтор тем же ключом успешен");
+    assert_eq!(mock.chat_count(), 2, "ровно две попытки");
+    let auths = mock.auths();
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-1", "503 не переключает ключ");
+    assert!(
+        state.rotation().is_available("mock", "k1"),
+        "transient не кулдаунит ключ"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2309,7 +2414,7 @@ async fn queue_only_prefix_at_hard_cap_is_retried_as_busy() {
     let text = body_string(r).await;
     assert!(
         text.contains("\"ok\""),
-        "клиент должен получить поток второго ключа: {text}"
+        "клиент должен получить поток повтора: {text}"
     );
     assert!(
         !text.contains("waiting for the model"),
@@ -2318,11 +2423,14 @@ async fn queue_only_prefix_at_hard_cap_is_retried_as_busy() {
     assert_eq!(
         mock.chat_count(),
         2,
-        "первый ключ — очередь без данных, второй — успех"
+        "первая попытка — очередь без данных, вторая — успех"
     );
     let auths = mock.auths();
     assert_eq!(auths[0], "Bearer sk-1");
-    assert_eq!(auths[1], "Bearer sk-2");
+    assert_eq!(
+        auths[1], "Bearer sk-1",
+        "очередь — transient провайдера: повтор тем же ключом"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2333,7 +2441,8 @@ async fn late_busy_frame_is_retried_instead_of_forwarded_for_sole_provider() {
     // позже «разумного» потолка, и пока потолок пробы урезался остатком
     // бюджета (живой лог: сдалась за 37 с), поток уходил клиенту как 200 —
     // повтор становился невозможен. Теперь единственный путь пробует до
-    // полного `probe_hard_cap` и повторяет другим ключом.
+    // полного `probe_hard_cap` и повторяет ТЕМ ЖЕ ключом (transient — вина
+    // провайдера, ключ не кулдаунится).
     //
     // `max_total_secs=1` намеренно меньше времени до busy-кадра (~1.2 с):
     // старая семантика сдалась бы по бюджету и отдала поток как есть.
@@ -2362,7 +2471,7 @@ async fn late_busy_frame_is_retried_instead_of_forwarded_for_sole_provider() {
     let text = body_string(r).await;
     assert!(
         text.contains("\"ok\""),
-        "клиент должен получить поток второго ключа: {text}"
+        "клиент должен получить поток повтора: {text}"
     );
     assert!(
         !text.contains("upstream_busy"),
@@ -2371,18 +2480,19 @@ async fn late_busy_frame_is_retried_instead_of_forwarded_for_sole_provider() {
     assert_eq!(
         mock.chat_count(),
         2,
-        "первый ключ — поздний busy, второй — успех"
+        "первая попытка — поздний busy, вторая — успех"
     );
     let auths = mock.auths();
     assert_eq!(auths[0], "Bearer sk-1");
-    assert_eq!(auths[1], "Bearer sk-2");
+    assert_eq!(auths[1], "Bearer sk-1", "поздний busy не переключает ключ");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn all_keys_busy_returns_429_with_original_code() {
-    // Все ключи заняты → клиент получает честный 429: его ретраят все IDE
-    // (и ZCode — без патча бандла). Исходный код апстрима сохраняется.
+    // Провайдер занят на всех попытках → клиент получает честный 429: его
+    // ретраят все IDE (и ZCode — без патча бандла). Исходный код апстрима
+    // сохраняется. Ключи при этом не перебираются и не кулдаунятся.
     let (base, mock) = start_mock(busy_sse_behavior()).await;
     let (state, dir) = state_for(
         &base,
@@ -2413,7 +2523,13 @@ async fn all_keys_busy_returns_429_with_original_code() {
         text.contains("The service is busy"),
         "текст апстрима сохранён: {text}"
     );
-    assert_eq!(mock.chat_count(), 2, "оба ключа должны были попробоваться");
+    assert_eq!(mock.chat_count(), 2, "обе попытки — по лимиту max_attempts");
+    let auths = mock.auths();
+    assert_eq!(
+        auths,
+        vec!["Bearer sk-1".to_string(), "Bearer sk-1".to_string()],
+        "busy не перебирает ключи: повтор тем же"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2459,9 +2575,10 @@ async fn late_upstream_error_frame_is_rewritten_to_retryable_code() {
 }
 
 #[tokio::test]
-async fn busy_key_is_not_deactivated_and_gets_short_cooldown() {
+async fn busy_key_is_not_deactivated_and_not_cooled_down() {
     // «Занято» — не вина ключа: выключать его на диске нельзя, иначе одна
-    // перегрузка провайдера «сожгла» бы все ключи пользователя.
+    // перегрузка провайдера «сожгла» бы все ключи пользователя. Кулдаун ключу
+    // тоже не нужен (ТЗ 08.12.2026): серия transient живёт внутри запроса.
     let (base, _mock) = start_mock(busy_sse_behavior()).await;
     let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
     // Одна попытка: проверяем состояние ключа после «занято», а не серию
@@ -2487,20 +2604,11 @@ async fn busy_key_is_not_deactivated_and_gets_short_cooldown() {
     );
     assert!(
         state.rotation().is_available("mock", "k1"),
-        "ключ целиком остаётся живым: transient — свойство пары ключ+модель"
+        "ключ остаётся живым: transient — свойство провайдера"
     );
     assert!(
-        !state.rotation().is_available_for("mock", "k1", "m1"),
-        "модель должна быть в кулдауне"
-    );
-    let keys = state.config().providers[0].keys.clone();
-    let remaining = state
-        .rotation()
-        .min_cooldown_remaining_for("mock", &keys, None, Some("m1"))
-        .expect("кулдаун выставлен");
-    assert!(
-        remaining <= std::time::Duration::from_secs(16),
-        "кулдаун «занято» — 15 с (ProviderTransient), а не 60/3600: {remaining:?}"
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "модель не кулдаунится: повтор тем же ключом решает серия в запросе"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2544,6 +2652,97 @@ async fn spending_limit_402_is_not_deactivated() {
         !state.rotation().is_available("mock", "k1"),
         "ключ уходит в карантин исчерпанной квоты, но не выключается"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cloudflare_html_403_does_not_deactivate_key() {
+    // Живой случай 08.12.2026 (foglare через релей vercel): апстрим за
+    // Cloudflare отвечал 403 HTML «Attention Required!», шлюз считал ключ
+    // мёртвым и выключал его на диске навсегда. HTML-интерстишиал приходит
+    // ДО API — ключ не проверялся; виноват канал (CdnBlocked).
+    let (base, _mock) = start_mock(MockBehavior {
+        chat_status: 403,
+        chat_content_type: "text/html".into(),
+        chat_body: br#"<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><center><h1>error code: 1010</h1></center></body></html>"#
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+    state
+        .update_config(|c| {
+            c.retry.max_attempts = 1;
+            Ok(())
+        })
+        .expect("config");
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let on_disk = cloud_routers_core::load_config(&dir);
+    assert!(
+        on_disk.providers[0].keys[0].is_active,
+        "ключ за CDN-блоком обязан остаться включённым на диске"
+    );
+    let keys = state.config().providers[0].keys.clone();
+    let remaining = state
+        .rotation()
+        .min_cooldown_remaining_for("mock", &keys, None, Some("m1"))
+        .expect("кулдаун выставлен");
+    assert!(
+        remaining <= std::time::Duration::from_secs(121),
+        "кулдаун CDN-блока — 120 с (CdnBlocked), а не часовой 401-ный: {remaining:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cdn_block_does_not_try_other_keys() {
+    // CdnBlocked — свойство канала, а не ключа: второй ключ пойдёт в тот же
+    // заблокированный релей и получит тот же интерстишиал. Поэтому в одиночном
+    // пути не перебираем пул, а сразу отдаём 403 клиенту (ТЗ 08.12.2026).
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior {
+            chat_status: 403,
+            chat_content_type: "text/html".into(),
+            chat_body: concat!(
+                "<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head>",
+                "<body><h1>error code: 1020</h1></body></html>"
+            )
+            .as_bytes()
+            .to_vec(),
+            models_body: models_body_json(),
+            ..Default::default()
+        },
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+    );
+
+    let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
+
+    assert_eq!(
+        r.status(),
+        StatusCode::FORBIDDEN,
+        "клиент видит блок канала"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        1,
+        "CDN-блок не перебирает ключи: второй в тот же канал не идёт"
+    );
+    let auths = mock.auths();
+    assert_eq!(auths, vec!["Bearer sk-1".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2645,10 +2844,11 @@ async fn non_stream_json_is_untouched_by_probe() {
 }
 
 #[tokio::test]
-async fn google_numeric_503_inside_stream_fails_over_to_next_key() {
+async fn google_numeric_503_inside_stream_retries_same_key() {
     // Живая форма Google (01.12.2026): HTTP 200, в потоке кадр с числовым
     // `code: 503` и `status: "UNAVAILABLE"`. Это «занято», а не «неизвестная
-    // ошибка»: шлюз обязан уйти на следующий ключ, а не отдавать кадр клиенту.
+    // ошибка»: шлюз обязан уйти в повтор, а не отдавать кадр клиенту.
+    // Ключ при этом не кулдаунится — transient лечится серией в запросе.
     let (base, mock) =
         start_mock_with(ok_sse_behavior(), google_unavailable_sse_behavior(), 1).await;
     let (state, dir) = state_for(
@@ -2665,31 +2865,30 @@ async fn google_numeric_503_inside_stream_fails_over_to_next_key() {
     assert_eq!(
         r.status(),
         StatusCode::OK,
-        "клиент должен увидеть успех второго ключа"
+        "клиент должен увидеть успех повтора"
     );
     let text = body_string(r).await;
     assert!(
         text.contains("\"ok\""),
-        "контент второго ключа обязан дойти: {text}"
+        "контент повтора обязан дойти: {text}"
     );
     assert!(
         !text.contains("UNAVAILABLE"),
-        "кадр-ошибка первого ключа не должен уйти клиенту: {text}"
+        "кадр-ошибка первой попытки не должен уйти клиенту: {text}"
     );
-    assert_eq!(mock.auths().len(), 2, "оба ключа должны были попробоваться");
+    let auths = mock.auths();
+    assert_eq!(auths.len(), 2, "ровно две попытки");
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-1", "повтор тем же ключом");
     assert!(
-        !state.rotation().is_available_for("mock", "k1", "m1"),
-        "«занято» даёт короткий кулдаун паре ключ+модель"
-    );
-    assert!(
-        state.rotation().is_available("mock", "k1"),
-        "ключ целиком не должен спать из-за одной модели"
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "«занято» не даёт кулдаун: ключ и модель остаются доступными"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn google_numeric_503_without_status_fails_over_too() {
+async fn google_numeric_503_without_status_retries_same_key() {
     // Числовой код без `status`: класс тот же (503 — transient). Вторая форма
     // встречается у релеев, которые вырезают gRPC-имя из тела.
     let behavior = MockBehavior {
@@ -2716,11 +2915,11 @@ async fn google_numeric_503_without_status_fails_over_too() {
 
     assert_eq!(r.status(), StatusCode::OK);
     let text = body_string(r).await;
-    assert!(
-        text.contains("\"ok\""),
-        "услуга второго ключа доставлена: {text}"
-    );
-    assert_eq!(mock.auths().len(), 2, "оба ключа должны были попробоваться");
+    assert!(text.contains("\"ok\""), "услуга повтора доставлена: {text}");
+    let auths = mock.auths();
+    assert_eq!(auths.len(), 2, "ровно две попытки");
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-1", "повтор тем же ключом");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2779,10 +2978,10 @@ async fn late_google_numeric_503_is_rewritten_after_content() {
 }
 
 #[tokio::test]
-async fn empty_200_sse_is_retried_on_next_key() {
+async fn empty_200_sse_is_retried_on_same_key() {
     // «Пустой 200»: апстрим принял запрос, но закрыл поток, не отдав ни байта
     // (PassReason::EndOfStream). Клиенту это уходить не должно — это
-    // transient-отказ: ключ на короткий кулдаун, повтор на следующем ключе.
+    // transient-отказ провайдера: повтор тем же ключом, без кулдауна.
     let (base, mock) = start_mock_with(
         ok_sse_behavior(),
         MockBehavior {
@@ -2805,20 +3004,26 @@ async fn empty_200_sse_is_retried_on_next_key() {
         serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
     )
     .await;
-    assert_eq!(r.status(), StatusCode::OK, "поток второго ключа доставлен");
+    assert_eq!(r.status(), StatusCode::OK, "поток повтора доставлен");
     let text = body_string(r).await;
     assert!(
         text.contains("\"ok\""),
         "клиент получил данные, а не тишину: {text}"
     );
     assert_eq!(mock.chat_count(), 2, "пустой 200 обязан уйти в повтор");
+    let auths = mock.auths();
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(
+        auths[1], "Bearer sk-1",
+        "пустой 200 — transient провайдера: ключ не меняем"
+    );
     assert!(
-        !state.rotation().is_available_for("mock", "k1", "m1"),
-        "пустой 200 — transient-отказ паре ключ+модель"
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "пустой 200 не кулдаунит ключ"
     );
     assert!(
         state.rotation().is_available_for("mock", "k2", "m1"),
-        "второй ключ не наказан за отказ первого"
+        "второй ключ вообще не участвовал"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2947,7 +3152,7 @@ async fn long_quota_cooldown_fails_fast_with_retry_after() {
 async fn busy_status_with_busy_code_is_treated_as_busy_not_server_error() {
     // Живой случай 100milionseek (26.11.2026): тот же смысл приходит и обычным
     // статусом 503 с телом `code=upstream_busy`. Это «занято», а не поломка:
-    // короткий кулдаун и 429 наружу, чтобы клиент ретраил штатно.
+    // повтор тем же ключом и 429 наружу, чтобы клиент ретраил штатно.
     let (base, mock) = start_mock_with(
         ok_sse_behavior(),
         MockBehavior {
@@ -2976,22 +3181,18 @@ async fn busy_status_with_busy_code_is_treated_as_busy_not_server_error() {
     )
     .await;
 
-    assert_eq!(r.status(), StatusCode::OK, "второй ключ отдал поток");
+    assert_eq!(r.status(), StatusCode::OK, "повтор отдал поток");
     assert_eq!(
         mock.chat_count(),
         2,
-        "503 с busy-кодом должен ротировать ключ"
+        "503 с busy-кодом повторяется тем же ключом"
     );
-    // Кулдаун «занято» — 15 с (ProviderTransient), а не 60 с как у лимита ключа.
-    // Второй ключ здоров, поэтому остаток считаем только по k1.
-    let k1 = vec![state.config().providers[0].keys[0].clone()];
-    let remaining = state
-        .rotation()
-        .min_cooldown_remaining_for("mock", &k1, None, Some("m1"))
-        .expect("кулдаун выставлен");
+    let auths = mock.auths();
+    assert_eq!(auths[0], "Bearer sk-1");
+    assert_eq!(auths[1], "Bearer sk-1", "ключ не переключается");
     assert!(
-        remaining <= std::time::Duration::from_secs(16),
-        "кулдаун busy обязан быть коротким: {remaining:?}"
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "busy не кулдаунит ключ и модель"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
