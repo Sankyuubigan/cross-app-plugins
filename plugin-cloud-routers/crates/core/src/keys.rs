@@ -91,6 +91,16 @@ pub const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(15);
 pub const CDN_BLOCK_COOLDOWN: Duration = Duration::from_secs(120);
 /// Кулдаун для `429` RPM/TPM без `Retry-After`.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+/// Нижняя граница кулдауна RPM/TPM, когда провайдер сам назвал `Retry-After`:
+/// короткий срок — сигнал «лимит на секунды», а не повод держать ключ минуту.
+/// Без заголовка остаётся [`DEFAULT_RATE_LIMIT_COOLDOWN`].
+pub const MIN_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5);
+/// Нижняя граница карантина исчерпанной квоты: за минуту квота не вернётся,
+/// даже если провайдер прислал абсурдно короткий `Retry-After`.
+pub const MIN_QUOTA_COOLDOWN: Duration = Duration::from_secs(60);
+/// Потолок карантина квоты: дневная квота не может длиться больше суток.
+/// Защита от `retryAfterSeconds` вида «через год» и кривых часов апстрима.
+pub const MAX_QUOTA_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
 /// Совместимость: «занято» теперь входит в [`FailureKind::ProviderTransient`].
 pub const BUSY_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -185,6 +195,12 @@ pub const MODEL_QUOTA_MARKERS: &[&str] = &[
     // корзина `KeyExhausted`.
     "free model daily limit",
     "free_quota_exhausted",
+    // Google/Gemini (08.12.2026): 429 «Quota exceeded … free_tier_input_token_count»
+    // / `generate_content_free_tier…` — дневная квота бесплатного тарифа
+    // модели, а не минутный RPM. Без маркера ключ ротировался каждые 60 с,
+    // хотя квота не вернётся до сброса.
+    "free_tier_input_token_count",
+    "generate_content_free_tier",
 ];
 
 /// Коды ошибок в теле ответа, означающие «исчерпана квота/баланс ключа».
@@ -205,7 +221,17 @@ pub const RATE_LIMIT_CODES: &[&str] = &[
     "rate_limit_error",
     "rate_limit",
     "too_many_requests",
+    // dahl: `parallel_key_limit` — лимит одновременных запросов НА КЛЮЧ.
+    // Лечится сменой ключа, а не ожиданием занятости модели.
+    "parallel_key_limit",
 ];
+
+/// Коды «занята сама модель / очередь к ней», а не лимит ключа.
+///
+/// dahl: `model_concurrency`; openrouter: `admission_queue_timeout`. Такой
+/// `429` лечится повтором, а не ротацией: все ключи упрутся в ту же занятость
+/// модели, а каждый кулдаун ключа лишь расширяет простой.
+pub const MODEL_BUSY_CODES: &[&str] = &["model_concurrency", "admission_queue_timeout"];
 
 /// Маркеры «временный лимит скорости» для `429`.
 pub const RATE_LIMIT_MARKERS: &[&str] = &[
@@ -226,6 +252,19 @@ pub const BUSY_MARKERS: &[&str] = &[
     "overloaded",
     "try again",
     "service_unavailable",
+];
+
+/// Маркеры занятости **модели или очереди к ней** — повтор лечит, ротация нет.
+///
+/// intern: `Channel rate limit reached for model …`; dahl: `model_concurrency`
+/// (иногда только текстом, без кода). Список узкий намеренно: общий
+/// `rate limit` остаётся лимитом ключа и лечится его сменой.
+pub const MODEL_BUSY_MARKERS: &[&str] = &[
+    "channel rate limit reached for model",
+    "model_concurrency",
+    "model concurrency",
+    "admission_queue_timeout",
+    "concurrency capacity",
 ];
 
 /// Маркеры «отказ из-за контента»: `403` с таким телом — ошибка запроса
@@ -332,6 +371,21 @@ fn body_error_codes(body: &str) -> Vec<String> {
                 codes.push(code);
             }
         }
+        // OpenRouter: настоящая причина отказа провайдера лежит в
+        // `error.metadata.provider_error_code`, а `error.code` — общий 429.
+        // Без этого код `model_concurrency`/`admission_queue_timeout` не
+        // доходил до классификатора.
+        if let Some(code) = obj
+            .get("metadata")
+            .and_then(|m| m.as_object())
+            .and_then(|m| m.get("provider_error_code"))
+            .and_then(|v| v.as_str())
+        {
+            let code = code.trim().to_ascii_lowercase();
+            if !code.is_empty() && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
     }
     codes
 }
@@ -397,13 +451,26 @@ pub fn classify_failure_with_body(
     if codes.iter().any(|c| KEY_QUOTA_CODES.contains(&c.as_str())) {
         return Some(FailureKind::KeyExhausted);
     }
-    // Известный rate-код защищает от квотных слов в тексте: базовый класс 429
-    // уже `KeyRateLimit`, и «daily quota» в сообщении не должен его подменять.
-    let rate_code = base == FailureKind::KeyRateLimit
-        && codes.iter().any(|c| RATE_LIMIT_CODES.contains(&c.as_str()));
-    if !rate_code && contains_any(&lower, MODEL_QUOTA_MARKERS) {
+    // Известный rate-код защищает от общих квотных слов в тексте: базовый
+    // класс 429 уже `KeyRateLimit`, и «daily quota» в сообщении не должен его
+    // подменять. Но конкретная квота МОДЕЛИ (`free_tier_input_token_count`,
+    // «free model daily limit») важнее общего rate-кода: Google присылает её
+    // вместе с `rate_limit_exceeded`, и это дневная квота, а не минутный RPM.
+    if contains_any(&lower, MODEL_QUOTA_MARKERS) {
         return Some(FailureKind::ModelQuotaExhausted);
     }
+    // Занятость модели/очереди — transient, даже если в тексте есть
+    // `rate limit` (dahl добавляет его к `model_concurrency`). Проверяется до
+    // `rate_code`: иначе явный код занятости проигрывал бы общему
+    // `rate_limit_error` и превращался в ротацию ключей.
+    let model_busy = base == FailureKind::KeyRateLimit
+        && (codes.iter().any(|c| MODEL_BUSY_CODES.contains(&c.as_str()))
+            || contains_any(&lower, MODEL_BUSY_MARKERS));
+    if model_busy {
+        return Some(FailureKind::ProviderTransient);
+    }
+    let rate_code = base == FailureKind::KeyRateLimit
+        && codes.iter().any(|c| RATE_LIMIT_CODES.contains(&c.as_str()));
     if !rate_code && (contains_any(&lower, QUOTA_MARKERS) || contains_extra(&lower, quota_extra)) {
         return Some(FailureKind::KeyExhausted);
     }
@@ -533,11 +600,20 @@ impl FailureKind {
             // следующий выбор. Связка уходит к другому участнику.
             FailureKind::ModelUnavailable => Duration::ZERO,
             FailureKind::KeyDead => AUTH_COOLDOWN,
-            FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted => EXHAUSTED_COOLDOWN,
-            FailureKind::KeyRateLimit => {
-                let ra = retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN);
-                std::cmp::max(ra, DEFAULT_RATE_LIMIT_COOLDOWN).min(Duration::from_secs(3600))
-            }
+            // Квота: срок провайдера (заголовок или тело) уважаем в диапазоне
+            // [1 мин, 24 ч]. Без подсказки — прежние 6 ч. Раньше заголовок
+            // игнорировался вовсе, и sandbase с «resets at 00:00 UTC» спал
+            // фиксированные 6 ч, просыпаясь задолго до сброса (или после).
+            FailureKind::KeyExhausted | FailureKind::ModelQuotaExhausted => match retry_after {
+                Some(ra) => ra.clamp(MIN_QUOTA_COOLDOWN, MAX_QUOTA_COOLDOWN),
+                None => EXHAUSTED_COOLDOWN,
+            },
+            // RPM/TPM: короткий Retry-After — законный сигнал (5 с … 1 ч);
+            // без заголовка — прежняя минута.
+            FailureKind::KeyRateLimit => match retry_after {
+                Some(ra) => ra.clamp(MIN_RATE_LIMIT_COOLDOWN, Duration::from_secs(3600)),
+                None => DEFAULT_RATE_LIMIT_COOLDOWN,
+            },
             FailureKind::ProviderTransient => {
                 let ra = retry_after.unwrap_or(TRANSIENT_COOLDOWN);
                 std::cmp::max(ra, TRANSIENT_COOLDOWN).min(Duration::from_secs(120))
@@ -570,6 +646,25 @@ impl FailureKind {
     /// Нужно ли персистентно выключить ключ на диске.
     pub fn deactivates_key(self) -> bool {
         matches!(self, FailureKind::KeyDead)
+    }
+
+    /// Срок ожидания, который назвал сам апстрим: заголовок `Retry-After`
+    /// или подсказка в теле (`retryAfterSeconds`, «resets at HH:MM UTC»).
+    ///
+    /// Единая точка для кулдауна ключа, карантина участника и `Retry-After`
+    /// клиенту: разбирать тело в `proxy.rs` или дашборде нельзя — иначе сроки
+    /// разъедутся. Заголовок авторитетнее тела.
+    pub fn retry_after_with_body(self, header: Option<Duration>, body: &str) -> Option<Duration> {
+        if header.is_some() {
+            return header;
+        }
+        match self {
+            FailureKind::KeyExhausted
+            | FailureKind::ModelQuotaExhausted
+            | FailureKind::KeyRateLimit
+            | FailureKind::ProviderTransient => retry_after_from_body(body),
+            _ => None,
+        }
     }
 
     /// Стоит ли повторять запрос (на этом или другом ключе).
@@ -655,6 +750,129 @@ fn utc_seconds(
     let days = era * 146_097 + doe - 719_468;
     let secs = days * 86_400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64;
     Some(secs)
+}
+
+/// Срок ожидания из тела ответа: `retryAfterSeconds` (JSON) либо текст
+/// «resets at HH:MM UTC» / «reset at …» / «resets on …».
+///
+/// Живые случаи: sandbase — только текст «it resets at 00:00 UTC»; LLMTR —
+/// `error.details.retryAfterSeconds`; Google/Gemini — «try again after …».
+/// Заголовок `Retry-After` сюда не попадает: он разбирается отдельно и
+/// авторитетнее тела.
+fn retry_after_from_body(body: &str) -> Option<Duration> {
+    if let Some(secs) = json_retry_after_seconds(body) {
+        return Some(Duration::from_secs(secs));
+    }
+    let (hour, minute) = clock_reset_in_text(body)?;
+    seconds_until_utc_clock(hour, minute).map(Duration::from_secs)
+}
+
+/// `retryAfterSeconds` в известных местах JSON-тела. Значение может быть
+/// числом (в т.ч. дробным) или строкой из цифр.
+fn json_retry_after_seconds(body: &str) -> Option<u64> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    for pointer in [
+        "/retryAfterSeconds",
+        "/error/retryAfterSeconds",
+        "/error/details/retryAfterSeconds",
+    ] {
+        let Some(node) = value.pointer(pointer) else {
+            continue;
+        };
+        if let Some(secs) = node.as_u64() {
+            return Some(secs);
+        }
+        if let Some(secs) = node.as_f64() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(secs as u64);
+            }
+        }
+        if let Some(secs) = node.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+            return Some(secs);
+        }
+    }
+    None
+}
+
+/// Найти в тексте ближайшее «resets at …» и время `HH:MM` после него.
+///
+/// Окно в 48 символов: за ним начинается уже другой текст, и случайное
+/// `12:34` из промпта нельзя принимать за срок сброса.
+fn clock_reset_in_text(body: &str) -> Option<(u64, u64)> {
+    let lower = body.to_lowercase();
+    for marker in ["resets at ", "reset at ", "resets on "] {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let rest = &lower[pos + marker.len()..];
+        let window: String = rest.chars().take(48).collect();
+        if let Some(hm) = find_clock_hhmm(&window) {
+            return Some(hm);
+        }
+    }
+    None
+}
+
+/// Первое `H:MM`/`HH:MM` в строке. Отсекает даты (`2026-12-08`) и секунды
+/// (`15:56:07` берёт только `15:56`).
+fn find_clock_hhmm(text: &str) -> Option<(u64, u64)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let two_digit_hour = j - i <= 2;
+        let colon_minutes = j < bytes.len()
+            && bytes[j] == b':'
+            && j + 2 < bytes.len()
+            && bytes[j + 1].is_ascii_digit()
+            && bytes[j + 2].is_ascii_digit()
+            && (j + 3 == bytes.len() || !bytes[j + 3].is_ascii_digit());
+        if two_digit_hour && colon_minutes {
+            let hour = text[i..j].parse::<u64>().ok()?;
+            let minute = text[j + 1..j + 3].parse::<u64>().ok()?;
+            if hour <= 23 && minute <= 59 {
+                return Some((hour, minute));
+            }
+        }
+        i = j.max(i + 1);
+    }
+    None
+}
+
+/// Секунды до следующего наступления `HH:MM` по UTC.
+///
+/// Часы апстрима могут опережать наши на несколько секунд: если срок только
+/// что прошёл, не отправляем ключ спать на сутки — отдаём 0, нижнюю границу
+/// карантина решит `cooldown`.
+fn seconds_until_utc_clock(hour: u64, minute: u64) -> Option<u64> {
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let secs_of_day = now % 86_400;
+    let target = hour * 3600 + minute * 60;
+    let delta = target as i64 - secs_of_day as i64;
+    let delta = if delta > 0 {
+        delta
+    } else if delta > -300 {
+        0
+    } else {
+        delta + 86_400
+    };
+    Some(delta as u64)
 }
 
 /// splitmix64: детерминированный шум для jitter без зависимости от `rand`.
@@ -1510,6 +1728,157 @@ mod tests {
     }
 
     #[test]
+    fn dahl_model_concurrency_is_transient_not_key_rate_limit() {
+        // dahl (08.12.2026): 429 `model_concurrency` — занята МОДЕЛЬ, ключ
+        // здоров. Ротация ключей и 60-секундный кулдаун только расширяли
+        // простой: все ключи упирались в ту же занятость.
+        for body in [
+            r#"{"error":{"message":"Model concurrency limit reached","code":"model_concurrency"}}"#,
+            r#"{"error":{"message":"model concurrency exceeded","type":"rate_limit_error"}}"#,
+            // intern: лимит канала на модель, а не RPM ключа.
+            r#"{"error":{"message":"Channel rate limit reached for model deepseek-v4","code":"rate_limit_exceeded"}}"#,
+            // openrouter: очередь к провайдеру не дождалась слота.
+            r#"{"error":{"message":"admission queue timeout","code":"admission_queue_timeout"}}"#,
+        ] {
+            assert_eq!(
+                classify_failure_with_body(429, body, &[], &[]),
+                Some(FailureKind::ProviderTransient),
+                "тело: {body}"
+            );
+        }
+        // `parallel_key_limit` — лимит одновременных запросов НА КЛЮЧ:
+        // лечится сменой ключа, остаётся KeyRateLimit.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"parallel key limit exceeded","code":"parallel_key_limit"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyRateLimit)
+        );
+    }
+
+    #[test]
+    fn google_free_tier_is_model_quota_even_next_to_rate_code() {
+        // Google/Gemini (08.12.2026): дневная квота бесплатного тарифа модели.
+        // Маркер конкретнее общего rate-кода, поэтому смотрит раньше него.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":429,"message":"Quota exceeded for quota metric 'free_tier_input_token_count'","status":"RESOURCE_EXHAUSTED"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"You exceeded your current quota: generate_content_free_tier_requests"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        // Общий rate-код без маркера квоты модели — по-прежнему RPM ключа.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyRateLimit)
+        );
+    }
+
+    #[test]
+    fn openrouter_metadata_provider_error_code_is_read() {
+        // OpenRouter прячет причину провайдера в metadata, а `error.code`
+        // оставляет общим 429. Без чтения metadata занятость модели
+        // классифицировалась бы как лимит ключа.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":429,"message":"Provider returned 429","metadata":{"provider_error_code":"model_concurrency"}}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ProviderTransient)
+        );
+    }
+
+    #[test]
+    fn retry_after_from_body_honours_provider_reset() {
+        let sandbase = r#"{"error":{"code":null,"message":"Free model daily limit reached: deepseek/deepseek-v4.1-flash:free allows 200 requests per day (UTC); it resets at 00:00 UTC."}}"#;
+        let wait = FailureKind::ModelQuotaExhausted
+            .retry_after_with_body(None, sandbase)
+            .expect("срок из текста «resets at HH:MM UTC»");
+        assert!(
+            wait > Duration::ZERO && wait <= Duration::from_secs(86_400),
+            "срок до ближайшего 00:00 UTC: {wait:?}"
+        );
+        // Кулдаун уважает срок и остаётся в границах квоты.
+        let cooldown = FailureKind::ModelQuotaExhausted.cooldown(Some(wait));
+        assert!(cooldown >= MIN_QUOTA_COOLDOWN && cooldown <= MAX_QUOTA_COOLDOWN);
+
+        // LLMTR: `retryAfterSeconds` глубже `error.details`.
+        let llmtr = r#"{"error":{"type":"rate_limit_error","details":{"reason":"free_quota_exhausted","retryAfterSeconds":76353}}}"#;
+        assert_eq!(
+            FailureKind::ModelQuotaExhausted.retry_after_with_body(None, llmtr),
+            Some(Duration::from_secs(76_353))
+        );
+        // Строковая форма и заголовок-приоритет.
+        assert_eq!(
+            FailureKind::KeyExhausted.retry_after_with_body(None, r#"{"retryAfterSeconds":"7"}"#),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            FailureKind::KeyExhausted.retry_after_with_body(
+                Some(Duration::from_secs(5)),
+                r#"{"retryAfterSeconds":9999}"#
+            ),
+            Some(Duration::from_secs(5)),
+            "заголовок авторитетнее тела"
+        );
+        // Без подсказки срока — None (кулдаун возьмёт класс-дефолт).
+        assert_eq!(
+            FailureKind::KeyExhausted.retry_after_with_body(None, "quota exceeded"),
+            None
+        );
+    }
+
+    #[test]
+    fn quota_and_rate_limit_cooldowns_split_by_meaning() {
+        // Квота: 1 мин … 24 ч, без подсказки — прежние 6 ч.
+        assert_eq!(FailureKind::KeyExhausted.cooldown(None), EXHAUSTED_COOLDOWN);
+        assert_eq!(
+            FailureKind::KeyExhausted.cooldown(Some(Duration::from_secs(5))),
+            MIN_QUOTA_COOLDOWN,
+            "короче минуты квота не восстанавливается"
+        );
+        assert_eq!(
+            FailureKind::ModelQuotaExhausted.cooldown(Some(Duration::from_secs(2 * 86_400))),
+            MAX_QUOTA_COOLDOWN,
+            "потолок — сутки"
+        );
+        // RPM: короткий Retry-After — законные 5 с, потолок — час.
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(None),
+            DEFAULT_RATE_LIMIT_COOLDOWN
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(3))),
+            MIN_RATE_LIMIT_COOLDOWN
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(7200))),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
     fn llmtr_spending_limit_is_exhausted_not_dead() {
         // Живой случай 07.12.2026: LLMTR ответил 402 на живой ключ, а шлюз
         // трактовал это как мёртвый ключ и выключал его на диске навсегда.
@@ -1705,10 +2074,11 @@ mod tests {
 
     #[test]
     fn retry_after_is_lower_bound_for_rate_limit() {
-        // Retry-After: 5 НЕ сокращает кулдаун ниже 60 с.
+        // Короткий Retry-After — законный сигнал: 2 с поднимаем только до
+        // минимальных 5 с, а не до прежней минуты (dahl `parallel_key_limit`).
         assert_eq!(
-            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(5))),
-            DEFAULT_RATE_LIMIT_COOLDOWN
+            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(2))),
+            MIN_RATE_LIMIT_COOLDOWN
         );
         assert_eq!(
             FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(90))),

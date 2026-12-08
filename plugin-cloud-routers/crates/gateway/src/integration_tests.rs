@@ -1659,11 +1659,11 @@ async fn combo_member_quarantine_expires_and_member_is_probed_again() {
 }
 
 #[tokio::test]
-async fn lone_quarantined_member_is_still_probed_and_success_clears_quarantine() {
-    // Связка из одного участника: пропускать его некуда, поэтому карантин
-    // уступает — клиент получает ответ или честную ошибку, а не «нет пригодных
-    // участников». Это аналог `max_ejection_percent` в Envoy: выбросить всех
-    // нельзя. Успех участника карантин снимает и обнуляет серию.
+async fn lone_quarantined_member_is_waited_for_then_probed_and_success_clears_quarantine() {
+    // Связка из одного участника: пропускать его некуда, но и долбить сразу
+    // нельзя — карантин означает «подожди». Если ближайший срок ≤60 с, связка
+    // ждёт его и пробует один раз; успех снимает карантин. Дольше 60 с —
+    // честный 429 (проверяется отдельным тестом).
     let (base_a, mock_a) = start_mock(ok_chat_behavior()).await;
     let (state, dir) = state_combo(
         &base_a,
@@ -1673,6 +1673,8 @@ async fn lone_quarantined_member_is_still_probed_and_success_clears_quarantine()
         None,
         None,
     );
+    // База карантина ModelUnavailable 60 с → 1,2 с; ждём ~2,2 с вместо минуты.
+    state.member_health().set_time_scale(0.02);
     state.member_health().mark_failure(
         "a",
         "m1",
@@ -1689,7 +1691,7 @@ async fn lone_quarantined_member_is_still_probed_and_success_clears_quarantine()
     assert_eq!(
         mock_a.chat_count(),
         1,
-        "единственного участника пробуем, а не пропускаем"
+        "единственного участника дождались и пробуем, а не пропускаем"
     );
     assert!(
         state.member_health().cooling("a", "m1").is_none(),
@@ -1719,6 +1721,9 @@ async fn repeated_member_failures_escalate_member_quarantine() {
         // не включится, и тест перестанет проверять реальный путь 404.
         20,
     );
+    // Карантин 60 с → 1,2 с, чтобы второй запрос дождался возврата, а не спал
+    // реальную минуту.
+    state.member_health().set_time_scale(0.02);
     let _ = post_chat(
         state.clone(),
         serde_json::json!({"model":"fast","messages":[]}),
@@ -1745,6 +1750,206 @@ async fn repeated_member_failures_escalate_member_quarantine() {
         6,
         "два запроса по одному участнику: 404 повторяется дважды в каждом"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn model_concurrency_429_retries_same_key_without_key_cooldown() {
+    // dahl (08.12.2026): 429 `model_concurrency` — занята модель, ключ здоров.
+    // Повтор идёт ТЕМ ЖЕ ключом (как busy), ключ не уходит в кулдаун и не
+    // выключается: иначе все ключи упрутся в ту же занятость по кругу.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            429,
+            r#"{"error":{"message":"Model concurrency limit reached","code":"model_concurrency"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        RetryConfig {
+            max_attempts: 2,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock.chat_count(), 2, "первая попытка — 429, вторая — успех");
+    let auths = mock.auths();
+    assert_eq!(auths.len(), 2);
+    assert_eq!(
+        auths[0], auths[1],
+        "model_concurrency — transient провайдера: повтор тем же ключом"
+    );
+    assert!(
+        state.rotation().is_available("mock", "k1") && state.rotation().is_available("mock", "k2"),
+        "ключи не кулдаунятся"
+    );
+    assert!(
+        state.rotation().is_available_for("mock", "k1", "m1")
+            && state.rotation().is_available_for("mock", "k2", "m1"),
+        "модель не кулдаунится: занятость лечится повтором"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parallel_key_limit_429_rotates_to_next_key() {
+    // dahl `parallel_key_limit` — лимит одновременных запросов НА КЛЮЧ.
+    // Лечится сменой ключа, а не ожиданием модели: второй ключ доступен сразу.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            429,
+            r#"{"error":{"message":"Parallel key limit exceeded","code":"parallel_key_limit"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        RetryConfig {
+            max_attempts: 2,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    let auths = mock.auths();
+    assert_eq!(auths.len(), 2);
+    assert_ne!(
+        auths[0], auths[1],
+        "parallel_key_limit — лимит ключа: берём следующий ключ"
+    );
+    let failed = if auths[0] == "Bearer sk-1" {
+        "k1"
+    } else {
+        "k2"
+    };
+    assert!(
+        !state.rotation().is_available("mock", failed),
+        "ключ с parallel_key_limit должен получить кулдаун"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn all_quarantined_combo_waits_for_nearest_short_quarantine() {
+    // Все участники в карантине, ближайший вернётся через ~1,2 с (масштаб
+    // 0,02 от 60 с): связка ждёт его и отвечает, а не отдаёт 429 сразу.
+    let (base_a, mock_a) = start_mock(ok_chat_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    state.member_health().set_time_scale(0.02);
+    for (provider, model) in [("a", "m1"), ("b", "m1")] {
+        state.member_health().mark_failure(
+            provider,
+            model,
+            cloud_routers_core::member_health::MemberFailure::ModelUnavailable,
+        );
+    }
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "дождались ближайшего участника и получили ответ"
+    );
+    assert_eq!(
+        mock_b.chat_count(),
+        0,
+        "второго участника не дёргали: первый вернулся и ответил"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn all_quarantined_combo_with_long_quarantine_returns_429_with_retry_after() {
+    // Все в карантине, ближайший вернётся через 5 минут: ждать 120 с впустую
+    // нельзя. Честный 429 + Retry-After, ноль обращений к апстриму.
+    let (base_a, mock_a) = start_mock(ok_chat_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    for (provider, model) in [("a", "m1"), ("b", "m1")] {
+        state.member_health().mark_failure(
+            provider,
+            model,
+            cloud_routers_core::member_health::MemberFailure::KeysExhausted,
+        );
+    }
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = r
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .expect("Retry-After с ближайшим сроком возврата");
+    assert!(
+        retry_after >= 290,
+        "Retry-After — срок ближайшего участника, а не 120-с бюджет: {retry_after}"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("все участники в карантине"),
+        "текст честно объясняет причину: {text}"
+    );
+    assert!(
+        text.contains("ключи исчерпаны"),
+        "класс ближайшего участника назван: {text}"
+    );
+    assert_eq!(mock_a.chat_count(), 0);
+    assert_eq!(mock_b.chat_count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

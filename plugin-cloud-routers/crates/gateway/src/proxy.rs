@@ -76,6 +76,19 @@ const MODEL_UNAVAILABLE_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// вместе с `Retry-After` и человеческим сроком возврата.
 const MIN_FAIL_FAST_WAIT: Duration = Duration::from_secs(300);
 
+/// Максимальный карантин участника, который связка готова переждать.
+///
+/// Если все участники спят, а ближайший вернётся в пределах минуты, дешевле
+/// подождать его и ответить, чем отдать 429. Дольше — честный 429 с
+/// `Retry-After`: клиент сам решит, повторять ли запрос (владелец, 09.12.2026).
+const ALL_QUARANTINED_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// Сколько выровненных дожимов разрешено на один запрос.
+///
+/// Один: после него либо участник ответил, либо отдаём 429. Повторные дожимы
+/// превратили бы запрос в бесконечное ожидание «пока кто-нибудь не вернётся».
+const ALL_QUARANTINED_WAITS: u32 = 1;
+
 /// Тело ошибки в формате OpenAI API.
 ///
 /// Формат обязателен: IDE (Cursor, Cline, Roo) парсят тело ошибки и показывают
@@ -495,54 +508,62 @@ async fn route_user_combo(
     // исчерпан до последнего участника, он не вызывается — отдаём последнюю
     // ошибку, а не растягиваем запрос на десятки минут и drain при обновлении.
     let deadline = retry_deadline(&config.retry);
-    let mut last: Option<Response> = None;
-    for (idx, member) in combo.members.iter().enumerate() {
-        // Мягкое обновление: уже начатый участник — «текущий запрос» и
-        // дорабатывает; переход на следующего — новый запрос к LLM, при drain
-        // он не начинается. Без этого ошибка на 5-й позиции из 10 вела бы к
-        // перебору до конца, drain ждал бы минуты, обновление «висело».
-        if idx > 0 && state.is_draining() {
-            state.events().warn(format!(
-                "связка «{}»: идёт мягкое обновление шлюза — переход к участнику {}/{} отменён, отдаём последнюю ошибку",
-                combo.name,
-                idx + 1,
-                total
-            ));
-            break;
-        }
-        let Some(provider) = config.provider(&member.provider_id).cloned() else {
-            state.events().warn(format!(
-                "связка «{}»: участник {}/{} — провайдера «{}» нет в конфигурации, пропущен",
-                combo.name, member.provider_id, member.model_id, member.provider_id
-            ));
-            continue;
-        };
-        if !provider.is_enabled {
-            state.events().warn(format!(
-                "связка «{}»: участник {}/{} — провайдер «{}» выключен, пропущен",
-                combo.name, member.provider_id, member.model_id, member.provider_id
-            ));
-            continue;
-        }
-        if !provider.models.iter().any(|m| m.id == member.model_id) {
-            state.events().warn(format!(
-                "связка «{}»: участник {}/{} — модель «{}» больше не обнаружена у провайдера «{}», пропущен",
-                combo.name, member.provider_id, member.model_id, member.model_id, member.provider_id
-            ));
-            continue;
-        }
-        // Карантин участника проверяется ДО обращения к апстриму: смысл карантина
-        // в том, чтобы нездоровый участник не получал трафика вовсе, а не в том,
-        // чтобы «быстро отдавать его ошибку». Единственное исключение — последний
-        // участник, когда выше никто даже не попытался: связка обязана отдать
-        // клиенту ответ или честную ошибку, а не «нет пригодных участников».
-        // Это аналог `max_ejection_percent` в Envoy — выбросить всех нельзя.
-        let last_resort = idx + 1 == total && last.is_none();
-        match state
-            .member_health()
-            .cooling(&member.provider_id, &member.model_id)
-        {
-            Some(cooling) if !last_resort => {
+    // Первый проход цикла всегда выполняется и инициализирует значение.
+    let mut last: Option<Response>;
+    let mut aligned_waits = 0u32;
+    loop {
+        last = None;
+        // Ближайший к возврату участник среди пропущенных по карантину.
+        // Нужен только если ни один участник не был даже попробован: тогда
+        // есть смысл подождать его, а не отдавать 429 сразу.
+        let mut nearest: Option<(Duration, &str, &str, MemberFailure)> = None;
+        let mut attempted = false;
+        for (idx, member) in combo.members.iter().enumerate() {
+            // Мягкое обновление: уже начатый участник — «текущий запрос» и
+            // дорабатывает; переход на следующего — новый запрос к LLM, при drain
+            // он не начинается. Без этого ошибка на 5-й позиции из 10 вела бы к
+            // перебору до конца, drain ждал бы минуты, обновление «висело».
+            if idx > 0 && state.is_draining() {
+                state.events().warn(format!(
+                    "связка «{}»: идёт мягкое обновление шлюза — переход к участнику {}/{} отменён, отдаём последнюю ошибку",
+                    combo.name,
+                    idx + 1,
+                    total
+                ));
+                break;
+            }
+            let Some(provider) = config.provider(&member.provider_id).cloned() else {
+                state.events().warn(format!(
+                    "связка «{}»: участник {}/{} — провайдера «{}» нет в конфигурации, пропущен",
+                    combo.name, member.provider_id, member.model_id, member.provider_id
+                ));
+                continue;
+            };
+            if !provider.is_enabled {
+                state.events().warn(format!(
+                    "связка «{}»: участник {}/{} — провайдер «{}» выключен, пропущен",
+                    combo.name, member.provider_id, member.model_id, member.provider_id
+                ));
+                continue;
+            }
+            if !provider.models.iter().any(|m| m.id == member.model_id) {
+                state.events().warn(format!(
+                    "связка «{}»: участник {}/{} — модель «{}» больше не обнаружена у провайдера «{}», пропущен",
+                    combo.name, member.provider_id, member.model_id, member.model_id, member.provider_id
+                ));
+                continue;
+            }
+            // Карантин участника проверяется ДО обращения к апстриму: смысл
+            // карантина в том, чтобы нездоровый участник не получал трафика
+            // вовсе. Привилегии «последний — значит пробуем несмотря ни на что»
+            // больше нет: участник с карантином в 238 с не должен получать
+            // запрос только потому, что он последний в списке (владелец,
+            // 09.12.2026). Если все в карантине — ждём ближайшего недолго либо
+            // отдаём честный 429 с `Retry-After`.
+            if let Some(cooling) = state
+                .member_health()
+                .cooling(&member.provider_id, &member.model_id)
+            {
                 state
                     .member_health()
                     .note_skip(&member.provider_id, &member.model_id);
@@ -555,120 +576,164 @@ async fn route_user_combo(
                     cooling.remaining.as_secs().max(1),
                     cooling.class.label()
                 ));
-                continue;
-            }
-            Some(cooling) => {
-                state.events().info(format!(
-                    "связка «{}»: выше все участники в карантине — идём в последнего («{}»), он ближе всех к возврату ({})",
-                    combo.name,
-                    member.provider_id,
-                    cooling.class.label()
-                ));
-            }
-            None => {}
-        }
-        // Разрешённое подмножество ключей — ДО первой попытки: диагностика
-        // «какие ключи были разрешены» не должна восстанавливаться по косвенным
-        // признакам после отказа.
-        state.events().info(format!(
-            "связка «{}»: попытка {}/{} — провайдер «{}» модель «{}», разрешённые ключи: {}",
-            combo.name,
-            idx + 1,
-            total,
-            member.provider_id,
-            member.model_id,
-            member
-                .key_ids
-                .as_ref()
-                .map(|ids| ids.join(", "))
-                .unwrap_or_else(|| "все активные".to_string())
-        ));
-        let outcome = route_provider(
-            state,
-            headers,
-            payload,
-            config,
-            provider,
-            member.model_id.clone(),
-            member.key_ids.as_deref(),
-            &combo.name,
-            0,
-            None,
-            None,
-            {
-                // Пока есть неиспробованные участники, текущий не спит и не
-                // отдаёт 200 keep-alive: исход возвращается связке сразу.
-                // Дедлайн одинаков для всех — последний участник не исключение.
-                let has_alternatives = idx + 1 < total;
-                RouteBudget {
-                    deadline,
-                    has_alternatives,
-                }
-            },
-        )
-        .await;
-        // Единственная точка маппинга «вердикт попытки → память участника»:
-        // успех снимает карантин и обнуляет серию, отказ с классом — ставит
-        // карантин. Именно здесь, а не в цикле попыток: карантин — свойство
-        // участника связки, а не отдельного ключа, и решение о пропуске
-        // принимается тоже в этой функции (см. выше).
-        match outcome.verdict {
-            MemberVerdict::Served => {
-                if state
-                    .member_health()
-                    .note_success(&member.provider_id, &member.model_id)
-                {
-                    state.events().info(format!(
-                        "связка «{}»: участник {}/{} («{}») ответил — карантин снят, серия отказов обнулена",
-                        combo.name,
-                        idx + 1,
-                        total,
-                        member.provider_id
+                if nearest.map_or(true, |(remaining, ..)| cooling.remaining < remaining) {
+                    nearest = Some((
+                        cooling.remaining,
+                        member.provider_id.as_str(),
+                        member.model_id.as_str(),
+                        cooling.class,
                     ));
                 }
+                continue;
             }
-            MemberVerdict::Failed(class) => {
-                let len = state.member_health().mark_failure(
-                    &member.provider_id,
-                    &member.model_id,
-                    class,
-                );
-                state.events().warn(format!(
-                    "связка «{}»: участник {}/{} («{}») — {}: карантин {} с",
-                    combo.name,
-                    idx + 1,
-                    total,
-                    member.provider_id,
-                    class.label(),
-                    len.as_secs().max(1)
-                ));
-            }
-            MemberVerdict::Neutral => {}
-        }
-        match outcome.kind {
-            AttemptKind::Final => return outcome.response,
-            AttemptKind::Exhausted | AttemptKind::Broken | AttemptKind::MemberUnavailable => {
-                // Причина отказа участника — из вердикта попытки, а не из
-                // HTTP-кода: классификация сделана внутри цикла, и здесь она
-                // только читается. Без причины в журнале «переход к следующему»
-                // не отличить от «провайдер не отдаёт модель».
-                let why = match outcome.verdict {
-                    MemberVerdict::Failed(reason) => format!(" ({})", reason.label()),
-                    MemberVerdict::Neutral | MemberVerdict::Served => String::new(),
-                };
-                if idx + 1 < total {
+            attempted = true;
+            // Разрешённое подмножество ключей — ДО первой попытки: диагностика
+            // «какие ключи были разрешены» не должна восстанавливаться по косвенным
+            // признакам после отказа.
+            state.events().info(format!(
+                "связка «{}»: попытка {}/{} — провайдер «{}» модель «{}», разрешённые ключи: {}",
+                combo.name,
+                idx + 1,
+                total,
+                member.provider_id,
+                member.model_id,
+                member
+                    .key_ids
+                    .as_ref()
+                    .map(|ids| ids.join(", "))
+                    .unwrap_or_else(|| "все активные".to_string())
+            ));
+            let outcome = route_provider(
+                state,
+                headers,
+                payload,
+                config,
+                provider,
+                member.model_id.clone(),
+                member.key_ids.as_deref(),
+                &combo.name,
+                0,
+                None,
+                None,
+                {
+                    // Пока есть неиспробованные участники, текущий не спит и не
+                    // отдаёт 200 keep-alive: исход возвращается связке сразу.
+                    // Дедлайн одинаков для всех — последний участник не исключение.
+                    let has_alternatives = idx + 1 < total;
+                    RouteBudget {
+                        deadline,
+                        has_alternatives,
+                    }
+                },
+            )
+            .await;
+            // Единственная точка маппинга «вердикт попытки → память участника»:
+            // успех снимает карантин и обнуляет серию, отказ с классом — ставит
+            // карантин. Именно здесь, а не в цикле попыток: карантин — свойство
+            // участника связки, а не отдельного ключа, и решение о пропуске
+            // принимается тоже в этой функции (см. выше).
+            match outcome.verdict {
+                MemberVerdict::Served => {
+                    if state
+                        .member_health()
+                        .note_success(&member.provider_id, &member.model_id)
+                    {
+                        state.events().info(format!(
+                            "связка «{}»: участник {}/{} («{}») ответил — карантин снят, серия отказов обнулена",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id
+                        ));
+                    }
+                }
+                MemberVerdict::Failed(class) => {
+                    let len = state.member_health().mark_failure(
+                        &member.provider_id,
+                        &member.model_id,
+                        class,
+                    );
                     state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») не принял запрос{} — переход к следующему",
+                        "связка «{}»: участник {}/{} («{}») — {}: карантин {} с",
                         combo.name,
                         idx + 1,
                         total,
                         member.provider_id,
-                        why
+                        class.label(),
+                        len.as_secs().max(1)
                     ));
                 }
-                last = Some(outcome.response);
+                MemberVerdict::Neutral => {}
+            }
+            match outcome.kind {
+                AttemptKind::Final => return outcome.response,
+                AttemptKind::Exhausted | AttemptKind::Broken | AttemptKind::MemberUnavailable => {
+                    // Причина отказа участника — из вердикта попытки, а не из
+                    // HTTP-кода: классификация сделана внутри цикла, и здесь она
+                    // только читается. Без причины в журнале «переход к следующему»
+                    // не отличить от «провайдер не отдаёт модель».
+                    let why = match outcome.verdict {
+                        MemberVerdict::Failed(reason) => format!(" ({})", reason.label()),
+                        MemberVerdict::Neutral | MemberVerdict::Served => String::new(),
+                    };
+                    if idx + 1 < total {
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») не принял запрос{} — переход к следующему",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id,
+                            why
+                        ));
+                    }
+                    last = Some(outcome.response);
+                }
             }
         }
+        if attempted {
+            break;
+        }
+        let Some((remaining, provider_id, model_id, class)) = nearest else {
+            // Ни одного пригодного участника (все ссылаются на отсутствующих
+            // или выключенных провайдеров) — ниже отдадим configuration_error.
+            break;
+        };
+        // Все в карантине: ждать имеет смысл только недолго и только один раз.
+        if aligned_waits < ALL_QUARANTINED_WAITS && remaining <= ALL_QUARANTINED_WAIT_MAX {
+            aligned_waits += 1;
+            let wait = remaining + Duration::from_secs(1);
+            state.events().warn(format!(
+                "связка «{}»: все участники в карантине; ближайший — «{}»/«{}» ({}), ждём {} и повторяем связку один раз",
+                combo.name,
+                provider_id,
+                model_id,
+                class.label(),
+                human_duration(wait)
+            ));
+            if state.is_draining() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            if state.is_draining() {
+                break;
+            }
+            continue;
+        }
+        state.events().warn(format!(
+            "связка «{}»: все участники в карантине; ближайший — «{}»/«{}» ({}) вернётся через {} — отдаём 429, а не ждём впустую",
+            combo.name,
+            provider_id,
+            model_id,
+            class.label(),
+            human_duration(remaining)
+        ));
+        return combo_quarantine_error(
+            combo.name.as_str(),
+            provider_id,
+            model_id,
+            class,
+            remaining,
+        );
     }
     state.events().error(format!(
         "запрос «{}» по связке «{}» не выполнен: отказали все пригодные участники",
@@ -1429,6 +1494,12 @@ async fn route_provider_inner(
                     &config.retry.quota_error_markers,
                 )
                 .unwrap_or(kind);
+                // Срок ожидания — единая точка: заголовок `Retry-After` или
+                // подсказка в теле (`retryAfterSeconds`, «resets at HH:MM UTC»).
+                // Дальше он идёт в кулдаун ключа, карантин участника, журнал и
+                // `Retry-After` клиенту — иначе сроки разъедутся (sandbase:
+                // тело просило ждать до 00:00, а ключ спал фиксированные 6 ч).
+                let retry_after = kind.retry_after_with_body(retry_after, &detail);
                 // Диагностика 4xx: форма запроса и голова ответа. Текст
                 // промптов сюда не попадает — только метаданные (вердикт Q3).
                 if status.is_client_error() {
@@ -2724,6 +2795,40 @@ fn reset_hint(wait: Duration) -> String {
             .to_string(),
         Err(_) => String::new(),
     }
+}
+
+/// Все участники связки в карантине, ближайший вернётся не скоро.
+///
+/// Честный `429` + `Retry-After`: клиент видит, кто вернётся и когда, вместо
+/// 120 секунд молчания и последней ошибки случайного участника (владелец,
+/// 09.12.2026). `Retry-After` — срок ближайшего возврата, а не потолок бюджета.
+fn combo_quarantine_error(
+    combo_name: &str,
+    provider_id: &str,
+    model_id: &str,
+    class: MemberFailure,
+    wait: Duration,
+) -> Response {
+    let message = format!(
+        "Связка «{}»: все участники в карантине. Ближайший — «{}»/«{}» ({}), вернётся через {} \
+         ({} по местному времени шлюза). Повторите запрос позже.",
+        combo_name,
+        provider_id,
+        model_id,
+        class.label(),
+        human_duration(wait),
+        reset_hint(wait)
+    );
+    let response = openai_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        message,
+        "rate_limit_exceeded",
+    );
+    with_retry_after(
+        response,
+        StatusCode::TOO_MANY_REQUESTS,
+        Some(wait.max(Duration::from_secs(1))),
+    )
 }
 
 /// Отказ «ждать бессмысленно»: все ключи спят дольше, чем осталось попыток.

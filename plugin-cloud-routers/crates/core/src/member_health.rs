@@ -74,7 +74,10 @@ impl MemberFailure {
         match self {
             MemberFailure::ModelUnavailable => 5,
             MemberFailure::BadRequest => 2,
-            MemberFailure::ProviderTransient => 4,
+            // 15 → 45 → 135 → 300 с: «занято» лечится ретраями, и минутный
+            // карантин модели после нескольких 429 душил живого провайдера.
+            // Потолок 5 мин — чтобы вернувшийся апстрим не ждал 15.
+            MemberFailure::ProviderTransient => 3,
             MemberFailure::KeysExhausted => 2,
         }
     }
@@ -87,7 +90,9 @@ impl MemberFailure {
         match self {
             MemberFailure::ModelUnavailable => Duration::from_secs(15 * 60),
             MemberFailure::BadRequest => Duration::from_secs(5 * 60),
-            MemberFailure::ProviderTransient => Duration::from_secs(15 * 60),
+            // Transient — самый короткий потолок: перегруз проходит сам,
+            // а связка должна быстро вернуть участника в перебор.
+            MemberFailure::ProviderTransient => Duration::from_secs(5 * 60),
             MemberFailure::KeysExhausted => Duration::from_secs(30 * 60),
         }
     }
