@@ -47,6 +47,8 @@ export interface SubscriptionChannel {
 }
 /** Каналы подписок аккаунта (yt-dlp feed/channels, кукисы + прокси из конфига). */
 export declare function fetchSubscriptionChannels(): Promise<SubscriptionChannel[]>;
+/** Последний сохранённый список подписок (кэш в данных приложения). */
+export declare function loadSubscriptionChannels(): Promise<SubscriptionChannel[]>;
 export declare function installDeno(): Promise<YtdlpStatus>;
 export declare function fetchVideoInfo(url: string): Promise<VideoInfo>;
 export interface DownloadParams {

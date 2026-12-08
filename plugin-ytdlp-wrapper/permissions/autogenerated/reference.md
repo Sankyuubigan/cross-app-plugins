@@ -18,6 +18,7 @@ Default permissions for the ytdlp plugin.
 - `allow-grab-ytdlp-cookies`
 - `allow-import-ytdlp-cookies`
 - `allow-fetch-subscription-channels`
+- `allow-load-subscription-channels`
 
 ## Permission Table
 
@@ -343,6 +344,32 @@ Denies the install_ytdlp_update command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-ytdlp-wrapper:allow-load-subscription-channels`
+
+</td>
+<td>
+
+Enables the load_subscription_channels command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:deny-load-subscription-channels`
+
+</td>
+<td>
+
+Denies the load_subscription_channels command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-ytdlp-wrapper:allow-prepare-transcript`
 
 </td>
@@ -622,6 +649,19 @@ Allow importing a Netscape cookies.txt exported from a browser extension.
 <td>
 
 Allow fetching the account's YouTube subscription channels via yt-dlp.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-ytdlp-wrapper:allow-load-subscription-channels`
+
+</td>
+<td>
+
+Allow loading the cached list of subscription channels (survives restart).
 
 </td>
 </tr>

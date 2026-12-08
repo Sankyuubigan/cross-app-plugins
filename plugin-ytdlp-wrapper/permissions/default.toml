@@ -70,6 +70,11 @@ identifier = "allow-fetch-subscription-channels"
 description = "Allow fetching the account's YouTube subscription channels via yt-dlp."
 commands.allow = ["fetch_subscription_channels"]
 
+[[permission]]
+identifier = "allow-load-subscription-channels"
+description = "Allow loading the cached list of subscription channels (survives restart)."
+commands.allow = ["load_subscription_channels"]
+
 [default]
 description = "Default permissions for the ytdlp plugin."
 permissions = [
@@ -87,4 +92,5 @@ permissions = [
   "allow-grab-ytdlp-cookies",
   "allow-import-ytdlp-cookies",
   "allow-fetch-subscription-channels",
+  "allow-load-subscription-channels",
 ]

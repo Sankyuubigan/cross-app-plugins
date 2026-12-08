@@ -37,6 +37,10 @@ export function importYtdlpCookies(content) {
 export function fetchSubscriptionChannels() {
     return invoke('plugin:ytdlp|fetch_subscription_channels');
 }
+/** Последний сохранённый список подписок (кэш в данных приложения). */
+export function loadSubscriptionChannels() {
+    return invoke('plugin:ytdlp|load_subscription_channels');
+}
 export function installDeno() {
     return invoke('plugin:ytdlp|install_deno');
 }

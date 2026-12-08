@@ -9,6 +9,7 @@ import {
   installDeno,
   installYtdlp,
   installYtdlpUpdate,
+  loadSubscriptionChannels,
   setFfmpegPath,
   setYtdlpDir,
   setYtdlpProxy,
@@ -700,6 +701,22 @@ class YtdlpSubscriptionsPanel extends HTMLElement {
 
     this.root.getElementById('load')!.addEventListener('click', () => this.onLoad())
     this.root.getElementById('search')!.addEventListener('input', () => this.onSearch())
+    void this.restoreCache()
+  }
+
+  // Показать последний сохранённый список сразу после открытия вкладки.
+  private async restoreCache() {
+    try {
+      const cached = await loadSubscriptionChannels()
+      if (!cached.length || this.channels.length) return
+      this.channels = cached
+      ;(this.root.getElementById('search') as HTMLInputElement).disabled = false
+      this.root.getElementById('status')!.textContent =
+        `Список из кэша: ${cached.length} каналов. «Загрузить подписки» обновит его.`
+      this.renderList()
+    } catch {
+      // Кэш необязателен: без него компонент работает как раньше.
+    }
   }
 
   private onSearch() {

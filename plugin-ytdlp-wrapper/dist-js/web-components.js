@@ -1,4 +1,4 @@
-import { cancelDownload, checkYtdlpUpdate, downloadVideo, fetchSubscriptionChannels, getYtdlpStatus, grabYtdlpCookies, importYtdlpCookies, installDeno, installYtdlp, installYtdlpUpdate, setFfmpegPath, setYtdlpDir, setYtdlpProxy, } from './index';
+import { cancelDownload, checkYtdlpUpdate, downloadVideo, fetchSubscriptionChannels, getYtdlpStatus, grabYtdlpCookies, importYtdlpCookies, installDeno, installYtdlp, installYtdlpUpdate, loadSubscriptionChannels, setFfmpegPath, setYtdlpDir, setYtdlpProxy, } from './index';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
@@ -680,6 +680,23 @@ class YtdlpSubscriptionsPanel extends HTMLElement {
       </div>`;
         this.root.getElementById('load').addEventListener('click', () => this.onLoad());
         this.root.getElementById('search').addEventListener('input', () => this.onSearch());
+        void this.restoreCache();
+    }
+    // Показать последний сохранённый список сразу после открытия вкладки.
+    async restoreCache() {
+        try {
+            const cached = await loadSubscriptionChannels();
+            if (!cached.length || this.channels.length)
+                return;
+            this.channels = cached;
+            this.root.getElementById('search').disabled = false;
+            this.root.getElementById('status').textContent =
+                `Список из кэша: ${cached.length} каналов. «Загрузить подписки» обновит его.`;
+            this.renderList();
+        }
+        catch {
+            // Кэш необязателен: без него компонент работает как раньше.
+        }
     }
     onSearch() {
         const input = this.root.getElementById('search');

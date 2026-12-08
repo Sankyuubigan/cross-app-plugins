@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "prepare_transcript",
     "get_transcript_chunk",
     "fetch_subscription_channels",
+    "load_subscription_channels",
 ];
 
 fn main() {

@@ -296,6 +296,56 @@ pub async fn get_transcript_chunk(
 
 // ===== Подписки YouTube (SSOT-механика — engine::subscriptions) =====
 
+/// Кэш последнего успешного списка подписок: `%APPDATA%/<app>/ytdlp_subscriptions.json`.
+/// Нужен, чтобы 695 каналов не исчезали после перезапуска приложения.
+fn subscriptions_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("ytdlp_subscriptions.json"))
+        .map_err(|e| format!("Не удалось получить каталог данных приложения: {e}"))
+}
+
+fn save_subscriptions_cache(app: &AppHandle, channels: &[engine::subscriptions::SubscriptionChannel]) {
+    let path = match subscriptions_cache_path(app) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("[YTDLP] Подписки: кэш не сохранён: {e}");
+            return;
+        }
+    };
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            log::warn!("[YTDLP] Подписки: не создать каталог кэша: {e}");
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(channels) {
+        Ok(json) => match std::fs::write(&path, json) {
+            Ok(()) => log::info!(
+                "[YTDLP] Подписки: кэш сохранён ({} каналов) → {}",
+                channels.len(),
+                path.display()
+            ),
+            Err(e) => log::warn!("[YTDLP] Подписки: кэш не записан: {e}"),
+        },
+        Err(e) => log::warn!("[YTDLP] Подписки: кэш не сериализован: {e}"),
+    }
+}
+
+/// Последний сохранённый список подписок (пустой Vec, если кэша нет).
+#[tauri::command]
+pub fn load_subscription_channels(
+    app: AppHandle,
+) -> Result<Vec<engine::subscriptions::SubscriptionChannel>, String> {
+    let path = subscriptions_cache_path(&app)?;
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать кэш подписок: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("Кэш подписок повреждён: {e}"))
+}
+
 /// Каналы подписок аккаунта: `yt-dlp https://www.youtube.com/feed/channels`.
 /// Кукисы — только сохранённые кнопкой «Забрать кукисы» (без них лента пустая),
 /// прокси — из конфига загрузчика (поле «Прокси» на вкладке Ютуб).
@@ -315,9 +365,13 @@ pub async fn fetch_subscription_channels(
                 .to_string(),
         );
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         engine::subscriptions::fetch_channels(&dir, Some(cookies.as_path()), proxy.as_deref())
     })
     .await
-    .map_err(|e| format!("Ошибка получения подписок: {e}"))?
+    .map_err(|e| format!("Ошибка получения подписок: {e}"))?;
+    if let Ok(ref channels) = result {
+        save_subscriptions_cache(&app, channels);
+    }
+    result
 }

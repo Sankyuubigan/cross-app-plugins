@@ -89,6 +89,11 @@ export function fetchSubscriptionChannels(): Promise<SubscriptionChannel[]> {
   return invoke<SubscriptionChannel[]>('plugin:ytdlp|fetch_subscription_channels')
 }
 
+/** Последний сохранённый список подписок (кэш в данных приложения). */
+export function loadSubscriptionChannels(): Promise<SubscriptionChannel[]> {
+  return invoke<SubscriptionChannel[]>('plugin:ytdlp|load_subscription_channels')
+}
+
 export function installDeno(): Promise<YtdlpStatus> {
   return invoke<YtdlpStatus>('plugin:ytdlp|install_deno')
 }

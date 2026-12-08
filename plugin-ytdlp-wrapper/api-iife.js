@@ -630,6 +630,19 @@
       </div>`;
       this.root.getElementById("load").addEventListener("click", () => this.onLoad());
       this.root.getElementById("search").addEventListener("input", () => this.onSearch());
+      void this.restoreCache();
+    }
+    // Показать последний сохранённый список сразу после открытия вкладки.
+    async restoreCache() {
+      try {
+        const cached = await loadSubscriptionChannels();
+        if (!cached.length || this.channels.length) return;
+        this.channels = cached;
+        this.root.getElementById("search").disabled = false;
+        this.root.getElementById("status").textContent = `\u0421\u043F\u0438\u0441\u043E\u043A \u0438\u0437 \u043A\u044D\u0448\u0430: ${cached.length} \u043A\u0430\u043D\u0430\u043B\u043E\u0432. \xAB\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438\xBB \u043E\u0431\u043D\u043E\u0432\u0438\u0442 \u0435\u0433\u043E.`;
+        this.renderList();
+      } catch {
+      }
     }
     onSearch() {
       const input = this.root.getElementById("search");
@@ -740,6 +753,9 @@
   }
   function fetchSubscriptionChannels() {
     return invoke("plugin:ytdlp|fetch_subscription_channels");
+  }
+  function loadSubscriptionChannels() {
+    return invoke("plugin:ytdlp|load_subscription_channels");
   }
   function installDeno() {
     return invoke("plugin:ytdlp|install_deno");

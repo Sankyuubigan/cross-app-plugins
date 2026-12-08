@@ -4,7 +4,7 @@
 //! кукисы и прокси — из конфига хоста (передаются параметрами, ядро про Tauri
 //! не знает). Значения кукисов нигде не логируются.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 
@@ -13,7 +13,7 @@ use crate::ytdlp_manager;
 const CHANNELS_URL: &str = "https://www.youtube.com/feed/channels";
 
 /// Один канал из ленты подписок.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionChannel {
     pub id: String,
     pub title: String,
