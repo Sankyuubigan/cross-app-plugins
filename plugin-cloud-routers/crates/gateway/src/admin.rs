@@ -631,7 +631,21 @@ async fn add_provider(
 
     // Ключи собирает SSOT-хелпер: нумерация k1…, трим, пустые отброшены,
     // дубликаты схлопнуты. Имя ключа (если задано) живёт в AccountKey.name.
-    let auth = parse_auth_kind(body.auth_kind.as_deref()).map_err(bad_request)?;
+    //
+    // Режим авторизации: явный `auth_kind` > явные ключи > подсказка пресета.
+    // Пресет-подсказка нужна публичным API (OVH AI Endpoints помечен в каталоге
+    // `keyless`): без неё добавление из UI создавало `api_keys` с нулём ключей,
+    // и провайдер молча не маршрутизировался (баг 08.12.2026). Но подсказка не
+    // спорит с пользователем: присланные ключи — тоже явный выбор, и они
+    // оставляют режим ключей (иначе запрос с ключом падал бы 400 «уберите keys»).
+    let preset_keyless = preset.as_ref().map(|p| p.keyless).unwrap_or(false);
+    let auth = match body.auth_kind.as_deref() {
+        Some(raw) => parse_auth_kind(Some(raw)).map_err(bad_request)?,
+        None if preset_keyless && body.keys.is_empty() => {
+            cloud_routers_core::protocol::ProviderAuth::None
+        }
+        None => parse_auth_kind(None).map_err(bad_request)?,
+    };
     if auth == cloud_routers_core::protocol::ProviderAuth::None && !body.keys.is_empty() {
         return Err(bad_request(
             "auth_kind=none — провайдер публичный и работает без ключей: уберите keys из запроса",
@@ -4645,6 +4659,105 @@ mod tests {
             state.config().provider("ovh").expect("ovh").is_routable(),
             "публичный провайдер с моделью маршрутизируется без ключей"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Каталог с единственным публичным пресетом — так он и приходит в бою
+    /// (`presets_cache.json` после sync), и только он несёт флаг `keyless`.
+    ///
+    /// Встроенный каталог намеренно не трогаем: `ovhcloud` в нём нет, а подмена
+    /// встроенного файла ради теста проверила бы не то, что работает у юзера.
+    fn seed_keyless_preset_catalog(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let catalog = serde_json::json!({
+            "version": 1,
+            "updated_at": "2026-12-08",
+            "providers": [{
+                "id": "ovhcloud",
+                "name": "OVHcloud AI Endpoints",
+                "default_base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+                "keyless": true
+            }]
+        });
+        std::fs::write(
+            cloud_routers_core::store::presets_cache_path(dir),
+            serde_json::to_string(&catalog).expect("json"),
+        )
+        .expect("cache");
+    }
+
+    #[tokio::test]
+    async fn add_provider_from_keyless_preset_needs_no_key() {
+        // Баг 08.12.2026: dai, добавленный из UI, создавался `api_keys` с нулём
+        // ключей и молча не маршрутизировался. Флаг каталога обязан дать `none`.
+        let dir = tmp("presetkeyless");
+        seed_keyless_preset_catalog(&dir);
+        let state = AppState::new(&dir).expect("state");
+        let r = add_provider(
+            State(state),
+            Json(NewProvider {
+                preset_id: Some("ovhcloud".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("add");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["auth"]["kind"], "none", "{v}");
+        assert_eq!(v["keys"].as_array().expect("keys").len(), 0);
+        assert_eq!(v["id"], "ovhcloud");
+        assert_eq!(
+            v["base_url"], "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+            "пресет по-прежнему даёт адрес"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_auth_kind_or_keys_win_over_keyless_preset() {
+        // Подсказка пресета — дефолт, а не диктат: и явный режим, и присланные
+        // ключи оставляют провайдера с ключами (иначе запрос с ключом падал бы
+        // 400 «уберите keys», хотя пользователь выбрал ключи осознанно).
+        let dir = tmp("presetkeylessvs");
+        seed_keyless_preset_catalog(&dir);
+        let state = AppState::new(&dir).expect("state");
+
+        let with_key = add_provider(
+            State(state.clone()),
+            Json(NewProvider {
+                preset_id: Some("ovhcloud".into()),
+                keys: vec![KeySpec::Plain("ovh-key-1".into())],
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("add with key");
+        let bytes = axum::body::to_bytes(with_key.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["auth"]["kind"], "api_keys", "{v}");
+        assert_eq!(v["keys"].as_array().expect("keys").len(), 1);
+
+        let explicit = add_provider(
+            State(state.clone()),
+            Json(NewProvider {
+                id: Some("ovh-explicit".into()),
+                preset_id: Some("ovhcloud".into()),
+                auth_kind: Some("api_keys".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("add explicit");
+        let bytes = axum::body::to_bytes(explicit.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["auth"]["kind"], "api_keys", "{v}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

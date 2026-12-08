@@ -274,7 +274,18 @@
     <label>Базовый URL
       <input id="new-base-url" type="text" placeholder="https://api.groq.com/openai/v1" autocomplete="off">
     </label>
-    <label>API-ключи (по одному в строке, можно с именем: «имя|ключ»)
+    <!-- Режим авторизации. «Без ключа» — это не «пустой ключ»: публичные API
+         (OVH AI Endpoints) отвергают даже пустой `Authorization: Bearer ` (403),
+         поэтому заголовок не отправляется вовсе. Предвыбирается из каталога,
+         если пресет помечен публичным; руками выбор переопределяется всегда. -->
+    <label>Авторизация
+      <select id="new-auth">
+        <option value="api_keys">API-ключи</option>
+        <option value="none">Без ключа (публичный API)</option>
+      </select>
+      <span class="gw-hint" id="new-auth-hint"></span>
+    </label>
+    <label id="new-keys-label">API-ключи (по одному в строке, можно с именем: «имя|ключ»)
       <textarea id="new-keys" rows="4" placeholder="groq_prod|gsk_…&#10;gsk_…"></textarea>
     </label>
     <div class="gw-hint" id="new-docs" hidden></div>

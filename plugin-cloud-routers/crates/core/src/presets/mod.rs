@@ -86,6 +86,24 @@ pub struct ProviderPreset {
     /// (правило версионирования выше).
     #[serde(default, skip_serializing_if = "is_openai_protocol")]
     pub protocol: crate::protocol::VendorProtocol,
+    /// Провайдер работает **без ключа**: публичный OpenAI-совместимый API,
+    /// отвечающий и без заголовка `Authorization` (OVH AI Endpoints).
+    ///
+    /// Флаг ставит curated-слой ([`sources::merge_catalogs`]) по таблице
+    /// `assets/keyless_providers.json`: внешние каталоги (models.dev) о
+    /// публичности не знают и знать не могут.
+    ///
+    /// Это **подсказка онбординга** — что предвыбрать в дашборде и каким сделать
+    /// дефолт при добавлении из пресета, — а не режим рантайма: режим живёт в
+    /// `ProviderConfig::auth`. Врать флагом нельзя: он ставится только по
+    /// таблице с живым доказательством (`proof`). Версия формата НЕ растёт —
+    /// поле опционально с дефолтом (правило версионирования выше).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keyless: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_openai_protocol(p: &crate::protocol::VendorProtocol) -> bool {
@@ -102,6 +120,7 @@ impl Default for ProviderPreset {
             icon_url: None,
             default_models_hint: None,
             protocol: crate::protocol::VendorProtocol::Openai,
+            keyless: false,
         }
     }
 }

@@ -80,6 +80,33 @@ pub const MODELS_HINT_LIMIT: usize = 50;
 /// `xai`, `togetherai`, `azure` поля `api` там нет.
 pub const BASE_URL_OVERRIDES: &str = include_str!("../../assets/base_url_overrides.json");
 
+/// Таблица «провайдер работает без ключа» (публичный API без Authorization).
+///
+/// Файл в исходниках крейта, каждая запись — с живым доказательством (`proof`).
+/// Как и [`BASE_URL_OVERRIDES`], это данные, а не логика.
+///
+/// Почему таблица, а не признак во внешнем каталоге: models.dev описывает
+/// провайдеров и их endpoints, но о публичности (нужен ли заголовок
+/// `Authorization`) не знает — у `ovhcloud` там обычная запись с `env`
+/// с переменной ключа. Догадка по имени хоста была бы ложью в конфиге.
+pub const KEYLESS_PROVIDERS: &str = include_str!("../../assets/keyless_providers.json");
+
+/// Одна запись таблицы публичных провайдеров.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct KeylessProvider {
+    /// id провайдера в нашем каталоге (уже slug).
+    pub id: String,
+    /// Отображаемое имя — только для человека, читающего файл.
+    #[serde(default)]
+    pub name: String,
+    /// Доказательство: чем подтверждена работа без ключа (живой ответ сервера).
+    /// Пустое запрещено — запись без доказательства в каталог не попадает.
+    pub proof: String,
+    /// Ссылка на документацию провайдера.
+    #[serde(default)]
+    pub api_docs_url: Option<String>,
+}
+
 /// Одна запись таблицы переопределений.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct BaseUrlOverride {
@@ -109,6 +136,9 @@ impl BaseUrlOverride {
             icon_url: None,
             default_models_hint: None,
             protocol: crate::protocol::VendorProtocol::Openai,
+            // Публичность — не свойство записи overrides: ставит curated-слой
+            // ([`merge_catalogs`]) по таблице [`KEYLESS_PROVIDERS`].
+            keyless: false,
         }
     }
 }
@@ -141,6 +171,9 @@ impl BaseUrlOverride {
 /// 6. **Curated-провайдеры, которых нет во внешнем источнике, остаются**:
 ///    локальные `ollama`, `llamacpp`, `vllm` в models.dev отсутствуют
 ///    (проверено). Без этого sync удалял бы локальные движки.
+/// 7. **Публичность (`keyless`) — только из [`KEYLESS_PROVIDERS`]**: внешний
+///    источник о ней не знает, а флаг влияет на онбординг (что предвыбрать в
+///    дашборде и каким сделать дефолт режима авторизации).
 ///
 /// `updated_at` ставит вызывающий (шлюз знает момент sync; в `core` нет часов
 /// с календарём — только `std::time`, и тащить `chrono` ради одной строки
@@ -252,6 +285,8 @@ pub fn merge_catalogs(
             // определению (иначе base_url из них был бы непригоден). Kiro
             // приходит только curated-путём (шаг 4/5).
             protocol: crate::protocol::VendorProtocol::Openai,
+            // Публичность — из curated-таблицы, см. единый проход ниже.
+            keyless: false,
         });
     }
 
@@ -262,6 +297,19 @@ pub fn merge_catalogs(
         if !seen.iter().any(|id| id == &p.id) {
             seen.push(p.id.clone());
             providers.push(p.clone());
+        }
+    }
+
+    // Правило 7: публичность — из curated-таблицы [`KEYLESS_PROVIDERS`], а не из
+    // внешнего каталога (он о ней не знает). Один проход по готовому каталогу,
+    // поэтому флаг получают и провайдеры из источника, и curated-выжившие
+    // (локальные движки, overrides): источник флага ровно один, и потерять его
+    // при добавлении новой ветки сборки каталога структурно нельзя.
+    // Таблица НЕ добавляет провайдеров: id, которого нет в каталоге, просто
+    // ничего не помечает (иначе появился бы пресет без base_url).
+    for k in keyless_providers()? {
+        for p in providers.iter_mut().filter(|p| p.id == k.id) {
+            p.keyless = true;
         }
     }
 
@@ -299,6 +347,32 @@ pub fn base_url_overrides() -> Result<Vec<BaseUrlOverride>, String> {
                 "У «{}» нет доказательства URL (поле proof)",
                 item.id
             ));
+        }
+    }
+    Ok(items)
+}
+
+/// Таблица «провайдер работает без ключа».
+///
+/// Парсинг такой же строгий, как у overrides base_url: битый файл в исходниках —
+/// ошибка репозитория, и вызывающий решает, падать ли. Проверяются id, наличие
+/// `proof` и отсутствие дублей: дубль — признак правки «добавил, не заметил».
+pub fn keyless_providers() -> Result<Vec<KeylessProvider>, String> {
+    let items: Vec<KeylessProvider> = serde_json::from_str(KEYLESS_PROVIDERS)
+        .map_err(|e| format!("keyless_providers.json не является JSON: {}", e))?;
+    for item in &items {
+        if !is_valid_provider_id(&item.id) {
+            return Err(format!("Некорректный id в keyless-таблице: «{}»", item.id));
+        }
+        if item.proof.trim().is_empty() {
+            return Err(format!(
+                "У «{}» нет доказательства работы без ключа (поле proof)",
+                item.id
+            ));
+        }
+        let dupes = items.iter().filter(|i| i.id == item.id).count();
+        if dupes > 1 {
+            return Err(format!("Дубль «{}» в keyless-таблице ({dupes})", item.id));
         }
     }
     Ok(items)
@@ -442,5 +516,71 @@ mod tests {
             DEFAULT_SOURCES.contains(&LITELLM_PRICES),
             "litellm — фолбэк подсказок"
         );
+    }
+
+    #[test]
+    fn keyless_table_is_valid_and_covers_ovhcloud() {
+        let table = keyless_providers().expect("keyless-таблица парсится");
+        assert!(
+            !table.is_empty(),
+            "таблица не должна быть пустой: без неё фича мертва"
+        );
+        let ovh = table
+            .iter()
+            .find(|k| k.id == "ovhcloud")
+            .expect("его заводил владелец");
+        // Проба — не текст «работает», а конкретика: без неё запись невозможно
+        // перепроверить, и таблица превращается в список догадок.
+        assert!(
+            ovh.proof.contains("models"),
+            "доказательство должно называть проверенный endpoint: {}",
+            ovh.proof
+        );
+        for k in &table {
+            assert!(!k.proof.trim().is_empty(), "{}: нет proof", k.id);
+            assert!(is_valid_provider_id(&k.id), "{}: id не slug", k.id);
+        }
+    }
+
+    #[test]
+    fn keyless_flag_marks_provider_from_any_origin() {
+        // Провайдер пришёл из внешнего источника — флаг всё равно обязан быть:
+        // публичность не выводится из внешнего каталога.
+        let external = vec![
+            ext(
+                "ovhcloud",
+                Some("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"),
+            ),
+            ext("some-cloud", Some("https://some-cloud.example/v1")),
+        ];
+        let c = merge_catalogs(external, &[], "2026-12-08").expect("merge");
+        let ovh = c
+            .providers
+            .iter()
+            .find(|p| p.id == "ovhcloud")
+            .expect("ovhcloud");
+        assert!(ovh.keyless, "ovhcloud обязан быть помечен публичным");
+        let other = c
+            .providers
+            .iter()
+            .find(|p| p.id == "some-cloud")
+            .expect("some-cloud");
+        assert!(!other.keyless, "чужие провайдеры публичными не становятся");
+        // Локальные движки приходят curated-путём; в таблице их нет — и флага нет.
+        let ollama = c
+            .providers
+            .iter()
+            .find(|p| p.id == "ollama")
+            .expect("ollama");
+        assert!(!ollama.keyless);
+    }
+
+    #[test]
+    fn keyless_table_does_not_add_providers() {
+        // Таблица — только пометка: id без каталога не должен появиться пресетом
+        // (у него не было бы base_url, и validate забраковал бы весь каталог).
+        let external = vec![ext("brand-new", Some("https://api.brand-new.example/v1"))];
+        let c = merge_catalogs(external, &[], "2026-12-08").expect("merge");
+        assert_eq!(c.providers.iter().filter(|p| p.keyless).count(), 0);
     }
 }

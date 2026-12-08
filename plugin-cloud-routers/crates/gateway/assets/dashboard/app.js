@@ -414,6 +414,7 @@ export function fillPresetSelect() {
   sel.innerHTML = '<option value="">— выберите из списка —</option>' +
     visible.map(p =>
       `<option value="${esc(p.id)}" data-base="${esc(p.default_base_url)}" data-name="${esc(p.name)}"` +
+      ` data-keyless="${p.keyless ? '1' : ''}"` +
       ` data-docs="${esc(p.api_docs_url || '')}">${esc(p.name)}</option>`).join('');
   sel.value = current;
   const hint = $('#preset-count');

@@ -50,6 +50,15 @@ function authBlock(p) {
       `<div class="gw-hint">Свой вход через AWS Builder ID: дашборд покажет код, подтвердите в браузере.</div>`
     );
   }
+  // Публичный API: ключей нет by design, и «нужен ключ» здесь была бы ложью —
+  // именно из-за неё OVH AI Endpoints выглядел сломанным (08.12.2026).
+  if (p.auth && p.auth.kind === 'none') {
+    return (
+      `<div class="gw-kv"><span>Авторизация</span><b>без ключа (публичный API)</b></div>` +
+      `<div class="gw-hint">Шлюз не отправляет заголовок Authorization: провайдер отвечает и без ключа. ` +
+      `Переключение режима «ключи ↔ без ключа» ключи не удаляет.</div>`
+    );
+  }
   return '';
 }
 
@@ -315,20 +324,35 @@ export async function refreshUsage() {
 }
 
 function providerCard(p, isFirst, isLast) {
+  // Публичный режим — факт конфига, а не догадка: он меняет и бейдж, и состав
+  // карточки (ключи у такого провайдера не используются вовсе).
+  const keyless = Boolean(p.auth && p.auth.kind === 'none');
   const status = p.routable
     ? '<span class="gw-badge gw-ok">используется</span>'
     : (!p.is_enabled
         ? '<span class="gw-badge">выключен</span>'
-        : ((p.auth && p.auth.kind === 'o_auth')
-            ? '<span class="gw-badge gw-warn">войдите через OAuth</span>'
-            : (!p.keys.length
-                ? '<span class="gw-badge gw-warn">нужен ключ</span>'
-                : (p.keys.some(k => k.is_active)
-                    ? '<span class="gw-badge gw-warn">нажмите «Обновить модели»</span>'
-                    : '<span class="gw-badge gw-err">все ключи выключены</span>'))));
+        : (keyless
+            ? '<span class="gw-badge gw-warn">нажмите «Обновить модели»</span>'
+            : ((p.auth && p.auth.kind === 'o_auth')
+                ? '<span class="gw-badge gw-warn">войдите через OAuth</span>'
+                : (!p.keys.length
+                    ? '<span class="gw-badge gw-warn">нужен ключ</span>'
+                    : (p.keys.some(k => k.is_active)
+                        ? '<span class="gw-badge gw-warn">нажмите «Обновить модели»</span>'
+                        : '<span class="gw-badge gw-err">все ключи выключены</span>')))));
   const cooldownByKey = new Map(p.cooldowns.map(c => [c.uid, c.remaining_sec]));
 
   const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.uid), usageFor(p.id, k.uid))).join('');
+  // Ключи в публичном режиме не удалены (переключение их сохраняет) — молчать о
+  // них нельзя: иначе «где мои ключи?» превращается в поиск по конфигу.
+  const keysRow = keyless
+    ? (p.keys.length
+        ? `<div class="gw-kv"><span>Ключей</span><b>${p.keys.length} — не используются (публичный режим)</b></div>`
+        : '')
+    : `<div class="gw-kv"><span>Ключей</span><b>${p.keys.length} (активных ${p.keys.filter(k => k.is_active).length})</b></div>`;
+  const keysBlock = keyless
+    ? `<div class="gw-keys"><div class="gw-hint">Публичный API — ключи не нужны.</div></div>`
+    : `<div class="gw-keys">${keys || '<div class="gw-hint">Ключей нет — добавьте хотя бы один.</div>'}</div>`;
 
   // Полный список моделей здесь НЕ рисуется (запрос владельца 02.12.2026):
   // он уже есть на вкладке «Модели», а в карточке провайдера достаточно
@@ -365,7 +389,7 @@ function providerCard(p, isFirst, isLast) {
     : p.key_check === 'sandbase'
       ? 'Сколько free-запросов сделано за сегодня (UTC) и сколько осталось'
       : 'Проверить ключи';
-  const checkKeysBtn = p.key_check
+  const checkKeysBtn = p.key_check && !keyless
     ? `<button class="gw-ghost gw-btn-keys-check" data-provider="${esc(p.id)}"` +
       ` data-kind="${esc(p.key_check)}" title="${esc(checkTitle)}"` +
       `${p.keys.length ? '' : ' disabled'}>Проверить ключи</button>`
@@ -374,13 +398,24 @@ function providerCard(p, isFirst, isLast) {
   // Режим ключей — только при ≥2 ключах: при одном различие не наблюдаемо.
   // `fill_first` — по очереди до лимита токенов, `equal_distribution` — сессия
   // закрепляется за ключом, нагрузка распределяется по RPM (Q5 эксперта).
-  const keyModeSelect = p.keys.length >= 2
+  const keyModeSelect = !keyless && p.keys.length >= 2
     ? `<label class="gw-inline">ключи ` +
       `<select class="gw-prov-key-mode" data-provider="${esc(p.id)}">` +
       `<option value="fill_first"${p.key_mode === 'equal_distribution' ? '' : ' selected'}>по очереди (лимит токенов)</option>` +
       `<option value="equal_distribution"${p.key_mode === 'equal_distribution' ? ' selected' : ''}>равномерно по сессиям (RPM)</option>` +
       `</select></label>`
     : '';
+
+  // Переключение режима авторизации: у публичного провайдера ключи не работают,
+  // у обычного они нужны. Ключи при переключении сохраняются (сервер их не
+  // удаляет), поэтому это безопасная операция — но не молчаливая: confirmAction
+  // показывает, что именно изменится.
+  const authModeBtn =
+    `<button class="gw-ghost gw-btn-auth-mode" data-provider="${esc(p.id)}"` +
+    ` title="${keyless
+      ? 'Провайдер начнёт ходить с ключом из списка: без ключей он станет неработоспособным'
+      : 'Публичный API: шлюз перестанет отправлять заголовок Authorization'}">` +
+    `${keyless ? 'Включить ключи' : 'Без ключа (публичный API)'}</button>`;
 
   return (
     `<div class="gw-card ${p.is_enabled ? '' : 'gw-off'}" data-provider="${esc(p.id)}">` +
@@ -404,7 +439,7 @@ function providerCard(p, isFirst, isLast) {
     `<div class="gw-kv"><span>Адрес</span><b class="gw-break">${esc(p.base_url)}</b></div>` +
     authBlock(p) +
     `<div class="gw-kv"><span>Моделей</span><b>${p.models_count}</b></div>` +
-    `<div class="gw-kv"><span>Ключей</span><b>${p.keys.length} (активных ${p.keys.filter(k => k.is_active).length})</b></div>` +
+    keysRow +
     `<div class="gw-kv"><span>Токены за сегодня</span>` +
     `<b class="gw-usage-total" data-usage-provider="${esc(p.id)}">—</b></div>` +
     keyModeSelect +
@@ -414,10 +449,15 @@ function providerCard(p, isFirst, isLast) {
     `<button class="gw-primary gw-btn-models" data-provider="${esc(p.id)}">Обновить модели</button>` +
     `<button class="gw-ghost gw-btn-test" data-provider="${esc(p.id)}">Проверить связь</button>` +
     checkKeysBtn +
-    `<button class="gw-ghost gw-btn-keys-add" data-provider="${esc(p.id)}">Добавить ключ</button>` +
+    authModeBtn +
+    // «Добавить ключ» у публичного провайдера бессмысленна: ключи не
+    // отправляются — кнопка вела бы к ключу, который молча ничего не делает.
+    (keyless
+      ? ''
+      : `<button class="gw-ghost gw-btn-keys-add" data-provider="${esc(p.id)}">Добавить ключ</button>`) +
     `<button class="gw-danger gw-btn-prov-del" data-provider="${esc(p.id)}">Удалить провайдера</button>` +
     `</div>` +
-    `<div class="gw-keys">${keys || '<div class="gw-hint">Ключей нет — добавьте хотя бы один.</div>'}</div>` +
+    keysBlock +
     checkResultsBlock(p) +
     `</div>`
   );
@@ -473,7 +513,34 @@ function bindProviderButtons() {
   $$('.gw-btn-key-reset').forEach(el => el.addEventListener('click', () => resetKey(el)));
   $$('.gw-btn-oauth-start').forEach(el => el.addEventListener('click', () => startOAuth(el)));
   $$('.gw-btn-oauth-drop').forEach(el => el.addEventListener('click', () => dropOAuth(el)));
+  $$('.gw-btn-auth-mode').forEach(el => el.addEventListener('click', () => void switchAuthMode(el)));
   $$('.gw-btn-keys-add').forEach(el => el.addEventListener('click', () => openKeysModal(el.dataset.provider)));
+}
+
+/** Сменить режим авторизации провайдера: `api_keys` ↔ `none` (публичный API).
+ *
+ *  Ключи при переключении НЕ удаляются (сервер их сохраняет), поэтому операция
+ *  обратима — но не молчалива: тексты подтверждения называют и последствие
+ *  (провайдер начнёт/перестанет отправлять Authorization), и судьбу ключей. */
+async function switchAuthMode(btn) {
+  const id = btn.dataset.provider;
+  const p = (state.config.providers || []).find(x => x.id === id);
+  if (!p) return;
+  const toKeyless = !(p.auth && p.auth.kind === 'none');
+  const keysNote = p.keys.length
+    ? `Ключи (${p.keys.length}) не удаляются — они останутся в конфиге и снова заработают, если вернуть режим ключей.`
+    : 'Ключей у провайдера нет.';
+  const ok = await confirmAction({
+    title: toKeyless
+      ? `Перевести «${p.name}» в публичный режим?`
+      : `Включить ключи у «${p.name}»?`,
+    body: toKeyless
+      ? `Шлюз перестанет отправлять заголовок Authorization: провайдер должен отвечать и без ключа. ${keysNote}`
+      : `Шлюз снова начнёт отправлять Authorization выбранным ключом. ${keysNote}`,
+    confirmText: toKeyless ? 'Без ключа' : 'Включить ключи',
+  });
+  if (!ok) return;
+  await patchProvider(id, { auth_kind: toKeyless ? 'none' : 'api_keys' });
 }
 
 /** Переставить провайдера выше/ниже. Порядок хранится в конфиге (Vec), поэтому
@@ -1122,6 +1189,11 @@ function openAddModal() {
   $('#new-keys').value = '';
   $('#new-docs').hidden = true;
   $('#preset-search').value = '';
+  // Режим — в исходное «API-ключи»: форма чистится целиком, иначе прошлый
+  // выбор «без ключа» утекал бы в следующего провайдера (ровно та же ловушка,
+  // что была у неочищенных полей id/base_url).
+  $('#new-auth').value = 'api_keys';
+  applyAddAuthMode();
   fillPresetSelect();
   $('#preset-select').value = '';
   // Показываем окно ДО загрузки каталога. Раньше `await refreshPresets()` стоял
@@ -1137,9 +1209,36 @@ function closeAddModal() {
   $('#add-modal').hidden = true;
 }
 
+/**
+ * Показать выбранный режим авторизации в модалке добавления.
+ *
+ * Публичный режим прячет и опустошает поле ключей: ключ в публичном режиме не
+ * отправляется, и оставить его на экране значило бы обещать то, чего не будет.
+ */
+function applyAddAuthMode(presetNote = '') {
+  const keyless = $('#new-auth').value === 'none';
+  const keysLabel = $('#new-keys-label');
+  const keys = $('#new-keys');
+  const hint = $('#new-auth-hint');
+  if (keysLabel) keysLabel.hidden = keyless;
+  if (keys) {
+    keys.disabled = keyless;
+    if (keyless) keys.value = '';
+  }
+  if (hint) {
+    hint.textContent = keyless
+      ? (presetNote ||
+        'Публичный API: шлюз не отправляет заголовок Authorization, ключ не нужен.')
+      : '';
+  }
+}
+
 async function saveNewProvider() {
   const btn = $('#btn-modal-save');
-  const parsed = parseKeySpecs($('#new-keys').value);
+  // При публичном режиме ключей в теле не бывает: сервер отвергает такую пару
+  // (400 «уберите keys»), и доводить до него незачем.
+  const authKind = $('#new-auth').value === 'none' ? 'none' : 'api_keys';
+  const parsed = authKind === 'none' ? [] : parseKeySpecs($('#new-keys').value);
   const broken = keySpecsWithNameButNoSecret(parsed);
   if (broken.length) {
     const list = broken.map(b => `«${b}»`).join(', ');
@@ -1151,6 +1250,10 @@ async function saveNewProvider() {
     id: $('#new-id').value.trim() || null,
     name: $('#new-name').value.trim() || null,
     base_url: $('#new-base-url').value.trim() || null,
+    // Режим шлём всегда, а не полагаемся на серверный дефолт от пресета:
+    // дашборд не должен зависеть от того, знает ли каталог про публичность
+    // конкретного провайдера.
+    auth_kind: authKind,
     keys: keySpecsForPayload(parsed),
   };
   if (!body.preset_id && !body.base_url) {
@@ -1177,6 +1280,8 @@ export function bindProviderExtras() {
   $('#btn-modal-save').addEventListener('click', () => void saveNewProvider());
   $('#add-modal').addEventListener('click', (e) => { if (e.target.id === 'add-modal') closeAddModal(); });
 
+  $('#new-auth').addEventListener('change', () => applyAddAuthMode());
+
   $('#preset-search').addEventListener('input', () => fillPresetSelect());
   $('#preset-select').addEventListener('change', (e) => {
     const opt = e.target.selectedOptions[0];
@@ -1184,6 +1289,15 @@ export function bindProviderExtras() {
     // Подставляем name/base_url из каталога: пользователю остаётся вставить ключ.
     $('#new-name').value = opt.dataset.name || '';
     $('#new-base-url').value = opt.dataset.base || '';
+    // Публичный провайдер (OVH AI Endpoints) из каталога: предвыбираем «без ключа»
+    // и объясняем почему — иначе человек упрётся в «нет активных ключей».
+    const keyless = opt.dataset.keyless === '1';
+    $('#new-auth').value = keyless ? 'none' : 'api_keys';
+    applyAddAuthMode(
+      keyless
+        ? `${opt.dataset.name || opt.value} — публичный API: ключ не нужен, шлюз не отправляет Authorization.`
+        : ''
+    );
     // `$('#new-id')`, а не `('#new-id')`: строка всегда истинна, `!` по ней даёт
     // `false`, и условие не выполнялось НИКОГДА — выбранный сервис не
     // подставлялся в поле id. Надо было спрашивать значение поля, а не строку.
