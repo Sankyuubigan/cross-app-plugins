@@ -2,7 +2,7 @@
 //! скачивание видео, управление Deno и FFmpeg.
 
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::engine::{self, downloader, ytdlp_manager};
@@ -346,9 +346,23 @@ pub fn load_subscription_channels(
     serde_json::from_str(&text).map_err(|e| format!("Кэш подписок повреждён: {e}"))
 }
 
+/// Есть ли в cookies.txt авторизация YouTube (LOGIN_INFO).
+fn file_has_login_info(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines().any(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                f.len() >= 7 && f[5] == "LOGIN_INFO"
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Каналы подписок аккаунта: `yt-dlp https://www.youtube.com/feed/channels`.
-/// Кукисы — только сохранённые кнопкой «Забрать кукисы» (без них лента пустая),
-/// прокси — из конфига загрузчика (поле «Прокси» на вкладке Ютуб).
+/// Кукисы — сохранённые кнопкой/расширением; если в них нет LOGIN_INFO,
+/// пробуем сами захватить активный профиль браузера из конфига (браузер может
+/// быть открыт — rookie читает залоченную базу через shadow copy).
+/// Прокси — из конфига загрузчика (поле «Прокси» на вкладке Ютуб).
 #[tauri::command]
 pub async fn fetch_subscription_channels(
     app: AppHandle,
@@ -356,12 +370,35 @@ pub async fn fetch_subscription_channels(
     let dir = ytdlp_dir(&app);
     let cfg = engine::load_config(&app);
     let proxy = cfg.proxy;
-    let cookies = crate::browser_cookies::saved_cookies_path(&app);
+    let mut cookies = crate::browser_cookies::saved_cookies_path(&app);
+    if !cookies.is_file() || !file_has_login_info(&cookies) {
+        match crate::browser_cookies::grab_and_save(
+            &app,
+            cfg.cookie_browser.as_deref(),
+            cfg.cookie_profile_dir.as_deref(),
+        ) {
+            Ok((outcome, path)) => {
+                if outcome.count > 0 {
+                    log::info!(
+                        "[YTDLP] Подписки: кукисы обновлены автоматически ({} шт., {})",
+                        outcome.count,
+                        outcome.source
+                    );
+                    cookies = path;
+                } else {
+                    log::warn!(
+                        "[YTDLP] Подписки: авто-захват кукисов не дал входа ({})",
+                        outcome.notes.join("; ")
+                    );
+                }
+            }
+            Err(e) => log::warn!("[YTDLP] Подписки: авто-захват кукисов не удался: {e}"),
+        }
+    }
     if !cookies.is_file() {
         return Err(
-            "Кукисы не сохранены: на вкладке Ютуб нажми «Забрать кукисы» (браузер должен \
-             быть закрыт) или импортируй cookies.txt кнопкой «Импорт cookies.txt», затем \
-             повтори загрузку подписок."
+            "Кукисы не сохранены: нажми «Забрать кукисы» на вкладке Ютуб или отправь \
+             кукисы из расширения LocalBookmarksHub Sender, затем повтори загрузку подписок."
                 .to_string(),
         );
     }
