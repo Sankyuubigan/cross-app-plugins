@@ -164,8 +164,41 @@ pub fn grab_and_save(
             path,
         ));
     }
+    // Защита от «понижения» сессии: файловый захват неактивного профиля может
+    // принести кукисы без LOGIN_INFO и перетереть рабочие кукисы из расширения.
+    let new_has_login = cookies.iter().any(|c| c.name == "LOGIN_INFO");
+    let old_has_login = std::fs::read_to_string(&path)
+        .ok()
+        .map(|text| {
+            text.lines().any(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                f.len() >= 7 && f[5] == "LOGIN_INFO"
+            })
+        })
+        .unwrap_or(false);
+    if old_has_login && !new_has_login {
+        notes.push(
+            "Файл cookies.txt НЕ перезаписан: в прежних кукисах был LOGIN_INFO, а в \
+             новых его нет (похоже, выбран неактивный профиль/сессия протухла). \
+             Отправь кукисы из расширения LocalBookmarksHub Sender кнопкой \
+             «Забрать кукисы YouTube» — браузер можно не закрывать."
+                .to_string(),
+        );
+        log::warn!(
+            "[YTDLP] Кукисы: новый захват ({count} шт., источник: {source}) без LOGIN_INFO — \
+             прежний рабочий cookies.txt оставлен"
+        );
+        return Ok((
+            GrabOutcome {
+                count: 0,
+                source,
+                notes,
+            },
+            path,
+        ));
+    }
     let text = cookies_to_netscape(&cookies);
-    if !cookies.iter().any(|c| c.name == "LOGIN_INFO") {
+    if !new_has_login {
         notes.push(
             "Внимание: в кукисах нет LOGIN_INFO — похоже, вход в YouTube в этом профиле \
              не выполнен. Войди в youtube.com и повтори захват, либо отправь кукисы из \
@@ -270,6 +303,38 @@ fn grab_from_dir(
         );
     }
     let key = key_path.to_string_lossy().into_owned();
+    // Если браузер сообщает активный профиль (`Local State` → profile.last_used),
+    // читаем ТОЛЬКО его. Иначе старый неактивный профиль перетирал свежую сессию:
+    // при открытом браузере активный Default залочен, и захват молча брал
+    // Profile 2 с протухшими кукисами.
+    if let Some(active) = last_used_profile(&base) {
+        if let Some(cf) = cookie_files
+            .iter()
+            .find(|cf| profile_name_from_cookie_file(cf) == active)
+        {
+            match rookie::any_browser(&cf.to_string_lossy(), Some(doms.to_vec()), Some(&key)) {
+                Ok(list) => {
+                    let cookies = filter_fresh(&list);
+                    let mut notes = Vec::new();
+                    if cookie_files.len() > 1 {
+                        notes.push(format!(
+                            "Активный профиль: {active} — другие профили не используются."
+                        ));
+                    }
+                    return Ok((cookies, format!("{} / {active}", folder_label(&base)), notes));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Активный профиль {active} не прочитан ({e}). Пока браузер открыт, \
+                         Chromium держит базу кукисов залоченной; чужие (старые) профили \
+                         НЕ используются. Нажми «Забрать кукисы YouTube» в расширении \
+                         LocalBookmarksHub Sender — браузер можно не закрывать. Либо закрой \
+                         браузер и повтори «Забрать кукисы»."
+                    ));
+                }
+            }
+        }
+    }
     // Если это User Data целиком (не конкретный профиль) — НЕ смешиваем кукисы
     // всех профилей: старый неактивный профиль иначе перетирает свежую сессию.
     // Выбираем один профиль: сначала с LOGIN_INFO, затем с SID, затем по числу.
@@ -303,14 +368,7 @@ fn grab_from_dir(
     }
     // Метка источника: имя родительской папки («Thorium», «YandexBrowser») —
     // сама папка обычно называется «User Data»; без родителя — имя папки.
-    let mut label = format!(
-        "Папка: {}",
-        base.parent()
-            .and_then(|p| p.file_name())
-            .or_else(|| base.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| base.to_string_lossy().into_owned())
-    );
+    let mut label = folder_label(&base);
     if let Some(p) = &best_file {
         label.push_str(&format!(" / {}", profile_name_from_cookie_file(p)));
     }
@@ -324,9 +382,32 @@ fn grab_from_dir(
     Ok((cookies, label, fails))
 }
 
+/// Активный профиль браузера: `Local State` → `profile.last_used`
+/// («Default», «Profile 3» и т.п.). None — если файл/поле недоступны.
+fn last_used_profile(base: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(base.join("Local State")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("profile")?
+        .get("last_used")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Метка источника: имя родительской папки («Thorium», «YandexBrowser») —
+/// сама папка обычно называется «User Data»; без родителя — имя папки.
+fn folder_label(base: &Path) -> String {
+    format!(
+        "Папка: {}",
+        base.parent()
+            .and_then(|p| p.file_name())
+            .or_else(|| base.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| base.to_string_lossy().into_owned())
+    )
+}
+
 /// Имя профиля Chromium из пути `<profile>/Network/Cookies` (или `<profile>/Cookies`).
-fn profile_name_from_cookie_file(path: &Path) -> String {
-    let mut cur = path.parent();
+fn profile_name_from_cookie_file(path: &Path) -> String {    let mut cur = path.parent();
     while let Some(dir) = cur {
         if let Some(name) = dir.file_name() {
             let name = name.to_string_lossy();
