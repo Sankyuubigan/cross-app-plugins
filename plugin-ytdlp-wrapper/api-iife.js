@@ -656,6 +656,11 @@
       const status = this.root.getElementById("status");
       btn.disabled = true;
       btn.textContent = "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u044E\u2026";
+      status.textContent = "\u041E\u0431\u043D\u043E\u0432\u043B\u044F\u044E \u043A\u0443\u043A\u0438\u0441\u044B \u0438\u0437 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u044F\u2026";
+      try {
+        await invoke("request_youtube_cookies");
+      } catch {
+      }
       status.textContent = "\u0417\u0430\u043F\u0440\u0430\u0448\u0438\u0432\u0430\u044E feed/channels \u0447\u0435\u0440\u0435\u0437 yt-dlp\u2026";
       try {
         this.channels = await fetchSubscriptionChannels();

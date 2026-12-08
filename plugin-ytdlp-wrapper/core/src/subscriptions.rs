@@ -5,7 +5,7 @@
 //! не знает). Значения кукисов нигде не логируются.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ytdlp_manager;
@@ -75,6 +75,20 @@ pub fn fetch_channels(
     }
 
     let mut cmd = Command::new(&exe);
+    // yt-dlp после прогона ПЕРЕЗАПИСЫВАЕТ файл из --cookies своим jar'ом и
+    // теряет сессионные кукисы (наблюдали пропажу LOGIN_INFO). Мастер-файл
+    // должен оставаться нетронутым — отдаём yt-dlp временную копию.
+    let mut cookies_tmp: Option<PathBuf> = None;
+    if let Some(path) = cookies {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("lbh-ytdlp-cookies-{stamp}.txt"));
+        std::fs::copy(path, &tmp)
+            .map_err(|e| format!("Не удалось подготовить cookies.txt для yt-dlp: {e}"))?;
+        cookies_tmp = Some(tmp);
+    }
     cmd.args([
         "--flat-playlist",
         "--dump-single-json",
@@ -92,8 +106,8 @@ pub fn fetch_channels(
         "1",
         CHANNELS_URL,
     ]);
-    if let Some(path) = cookies {
-        cmd.arg("--cookies").arg(path);
+    if let Some(ref tmp) = cookies_tmp {
+        cmd.arg("--cookies").arg(tmp);
     }
     if let Some(proxy) = proxy {
         cmd.arg("--proxy").arg(proxy);
@@ -105,9 +119,11 @@ pub fn fetch_channels(
         proxy.is_some()
     );
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Ошибка запуска yt-dlp: {e}"))?;
+    let output = cmd.output();
+    if let Some(tmp) = cookies_tmp.as_ref() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let output = output.map_err(|e| format!("Ошибка запуска yt-dlp: {e}"))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);

@@ -358,10 +358,25 @@ fn file_has_login_info(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Устарел ли файл кукисов. YouTube ротирует значения cookie в браузере даже
+/// при живом LOGIN_INFO: старый jar перестаёт логинить, и yt-dlp получает
+/// «cookies are no longer valid». Возраст файла — дешёвый признак, что пора
+/// перечитать браузер (если он закрыт — захват удастся, если открыт — не
+/// испортит файл и останется ждать push из расширения).
+fn file_older_than(path: &Path, age: std::time::Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|elapsed| elapsed > age)
+        .unwrap_or(false)
+}
+
 /// Каналы подписок аккаунта: `yt-dlp https://www.youtube.com/feed/channels`.
-/// Кукисы — сохранённые кнопкой/расширением; если в них нет LOGIN_INFO,
-/// пробуем сами захватить активный профиль браузера из конфига (браузер может
-/// быть открыт — rookie читает залоченную базу через shadow copy).
+/// Кукисы — сохранённые кнопкой/расширением; если в них нет LOGIN_INFO или
+/// файл давно не обновлялся, пробуем сами захватить активный профиль браузера
+/// из конфига (если браузер закрыт). Свежие кукисы приложение также просит у
+/// расширения по WebSocket перед вызовом этой команды.
 /// Прокси — из конфига загрузчика (поле «Прокси» на вкладке Ютуб).
 #[tauri::command]
 pub async fn fetch_subscription_channels(
@@ -371,7 +386,10 @@ pub async fn fetch_subscription_channels(
     let cfg = engine::load_config(&app);
     let proxy = cfg.proxy;
     let mut cookies = crate::browser_cookies::saved_cookies_path(&app);
-    if !cookies.is_file() || !file_has_login_info(&cookies) {
+    if !cookies.is_file()
+        || !file_has_login_info(&cookies)
+        || file_older_than(&cookies, std::time::Duration::from_secs(20 * 60))
+    {
         match crate::browser_cookies::grab_and_save(
             &app,
             cfg.cookie_browser.as_deref(),

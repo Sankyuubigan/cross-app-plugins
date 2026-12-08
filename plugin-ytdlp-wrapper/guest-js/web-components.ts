@@ -732,6 +732,15 @@ class YtdlpSubscriptionsPanel extends HTMLElement {
     const status = this.root.getElementById('status')!
     btn.disabled = true
     btn.textContent = 'Загружаю…'
+    status.textContent = 'Обновляю кукисы из расширения…'
+    try {
+      // YouTube ротирует cookie в браузере, и старый jar перестаёт логинить.
+      // Просим расширение прислать актуальный; если его нет — тихо идём дальше
+      // с сохранённым файлом.
+      await invoke('request_youtube_cookies')
+    } catch {
+      // Расширение не подключено.
+    }
     status.textContent = 'Запрашиваю feed/channels через yt-dlp…'
     try {
       this.channels = await fetchSubscriptionChannels()
