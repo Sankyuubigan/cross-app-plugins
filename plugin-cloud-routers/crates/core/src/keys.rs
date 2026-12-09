@@ -59,6 +59,15 @@ pub enum FailureKind {
     ModelQuotaExhausted,
     /// Временный лимит RPM/TPM. Ключ оживёт после `Retry-After`.
     KeyRateLimit,
+    /// Канал/пара «провайдер + модель» занята своими же запросами
+    /// (`model_concurrency`, `admission_queue_timeout`, «channel rate limit
+    /// reached for model»).
+    ///
+    /// Это не лимит ключа и не поломка провайдера: лимит на ОДНОВРЕМЕННЫЕ
+    /// запросы к модели. Ключ не кулдаунится (иначе все ключи пула упирались
+    /// бы в ту же занятость по кругу), карантин участника короткий и без
+    /// эскалации, а связка уходит к следующему участнику без ожидания.
+    ChannelBusy,
     /// Нестабильность самого провайдера: 5xx/408/529, busy, transport.
     ProviderTransient,
     /// Канал заблокирован CDN-защитой (Cloudflare «Attention Required!»,
@@ -201,6 +210,13 @@ pub const MODEL_QUOTA_MARKERS: &[&str] = &[
     // хотя квота не вернётся до сброса.
     "free_tier_input_token_count",
     "generate_content_free_tier",
+    // infron (09.12.2026, разбор спеца B10): 403 «This model requires team
+    // balance». Это нехватка денег на аккаунте под конкретную модель, ключ жив
+    // — `KeyDead` выключал бы рабочий ключ на диске.
+    "requires team balance",
+    // llmtr (09.12.2026, B10): 403 «anti-bot check failed» — защита провайдера
+    // отдаёт отказ на уровне канала, ключ не виноват.
+    "anti-bot check",
 ];
 
 /// Коды ошибок в теле ответа, означающие «исчерпана квота/баланс ключа».
@@ -467,7 +483,7 @@ pub fn classify_failure_with_body(
         && (codes.iter().any(|c| MODEL_BUSY_CODES.contains(&c.as_str()))
             || contains_any(&lower, MODEL_BUSY_MARKERS));
     if model_busy {
-        return Some(FailureKind::ProviderTransient);
+        return Some(FailureKind::ChannelBusy);
     }
     let rate_code = base == FailureKind::KeyRateLimit
         && codes.iter().any(|c| RATE_LIMIT_CODES.contains(&c.as_str()));
@@ -622,6 +638,9 @@ impl FailureKind {
                 let ra = retry_after.unwrap_or(CDN_BLOCK_COOLDOWN);
                 std::cmp::max(ra, CDN_BLOCK_COOLDOWN).min(Duration::from_secs(600))
             }
+            // Канал занят своими же запросами: ключ не виноват, смена ключа
+            // не поможет — кулдаун ключа только расширил бы простой.
+            FailureKind::ChannelBusy => Duration::ZERO,
             FailureKind::Unknown => DEFAULT_RATE_LIMIT_COOLDOWN,
         }
     }
@@ -662,6 +681,7 @@ impl FailureKind {
             FailureKind::KeyExhausted
             | FailureKind::ModelQuotaExhausted
             | FailureKind::KeyRateLimit
+            | FailureKind::ChannelBusy
             | FailureKind::ProviderTransient => retry_after_from_body(body),
             _ => None,
         }
@@ -672,6 +692,7 @@ impl FailureKind {
         matches!(
             self,
             FailureKind::KeyRateLimit
+                | FailureKind::ChannelBusy
                 | FailureKind::ProviderTransient
                 | FailureKind::CdnBlocked
                 | FailureKind::Unknown
@@ -752,6 +773,129 @@ fn utc_seconds(
     Some(secs)
 }
 
+/// Разобрать заголовок `X-RateLimit-Reset` (E5, 09.12.2026).
+///
+/// Провайдеры пишут в него разное, и оба смысла встречаются живьём:
+/// - **длительность** — OpenAI: `x-ratelimit-reset-requests: 6m0s`,
+///   `x-ratelimit-reset-tokens: 20ms`, Groq: `2.5s`;
+/// - **момент времени** — unix-секунды (число ≥ 1e9), тогда срок = `now -`;
+/// - голое число секунд.
+///
+/// `None` — пусто/неразборчиво: лучше не спать вовсе, чем спать «сколько-то».
+pub fn parse_rate_limit_reset(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(dur) = parse_duration_token(raw) {
+        return Some(dur);
+    }
+    let secs: u64 = raw.parse().ok()?;
+    if secs >= 1_000_000_000 {
+        // Unix-эпоха: сколько ещё ждать. Часы апстрима впереди наших — срок 0.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return Some(Duration::from_secs(secs.saturating_sub(now)));
+    }
+    Some(Duration::from_secs(secs))
+}
+
+/// Длительность в записи провайдера: `20ms`, `2.5s`, `6m0s`, `1h2m3s`, `1d`.
+fn parse_duration_token(raw: &str) -> Option<Duration> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut total = 0f64;
+    let mut num = String::new();
+    let mut unit = String::new();
+    let mut saw_number = false;
+    for ch in lower.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            if !unit.is_empty() {
+                total += duration_unit(&num, &unit)?;
+                saw_number = true;
+                num.clear();
+                unit.clear();
+            } else if saw_number && !num.is_empty() {
+                // Число без единицы после уже разобранной части — мусор.
+                return None;
+            }
+            num.push(ch);
+        } else if ch.is_ascii_alphabetic() {
+            unit.push(ch);
+        } else {
+            // Пробелы между частями («1 h 2 m») допустимы, прочее — мусор.
+            if !ch.is_whitespace() {
+                return None;
+            }
+        }
+    }
+    if !num.is_empty() {
+        if unit.is_empty() {
+            return None;
+        }
+        total += duration_unit(&num, &unit)?;
+        saw_number = true;
+    }
+    if !saw_number {
+        return None;
+    }
+    Some(Duration::from_secs_f64(total))
+}
+
+fn duration_unit(num: &str, unit: &str) -> Option<f64> {
+    let value: f64 = num.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let mult = match unit {
+        "ms" => 0.001,
+        "s" | "" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        "d" => 86_400.0,
+        _ => return None,
+    };
+    Some(value * mult)
+}
+
+/// Срок из `error.metadata.headers` (OpenRouter и совместимые): провайдер
+/// кладёт в тело те же заголовки, что и в HTTP-ответ. Ищем только известные
+/// имена — никаких текстовых регулярок по всему телу.
+pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let headers = value.pointer("/error/metadata/headers")?.as_object()?;
+    let mut best: Option<Duration> = None;
+    for (name, raw) in headers {
+        let name = name.to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "x-ratelimit-reset"
+                | "x-ratelimit-reset-requests"
+                | "x-ratelimit-reset-tokens"
+                | "retry-after"
+        ) {
+            continue;
+        }
+        let Some(secs) = raw.as_str().and_then(|s| parse_rate_limit_reset(Some(s))) else {
+            if raw.as_u64().is_some() {
+                // Число в metadata — секунды, а не epoch (OpenRouter так пишет).
+                let secs = Duration::from_secs(raw.as_u64().unwrap_or(0));
+                best = Some(best.map_or(secs, |b| b.min(secs)));
+            }
+            continue;
+        };
+        best = Some(best.map_or(secs, |b| b.min(secs)));
+    }
+    best
+}
+
 /// Срок ожидания из тела ответа: `retryAfterSeconds` (JSON) либо текст
 /// «resets at HH:MM UTC» / «reset at …» / «resets on …».
 ///
@@ -762,6 +906,11 @@ fn utc_seconds(
 fn retry_after_from_body(body: &str) -> Option<Duration> {
     if let Some(secs) = json_retry_after_seconds(body) {
         return Some(Duration::from_secs(secs));
+    }
+    // Те же заголовки, но внутри тела (`error.metadata.headers`) — точнее
+    // любого текста «try again after …», поэтому раньше него.
+    if let Some(wait) = rate_limit_reset_from_body(body) {
+        return Some(wait);
     }
     let (hour, minute) = clock_reset_in_text(body)?;
     seconds_until_utc_clock(hour, minute).map(Duration::from_secs)
@@ -1264,6 +1413,52 @@ impl KeyRotation {
             .retain(|(p, k, _), _| !(p == provider_id && k == key_id));
     }
 
+    /// Снять кулдауны класса [`FailureKind::CdnBlocked`] у всех ключей провайдера —
+    /// вернуть число снятых.
+    ///
+    /// CDN-блок — свойство канала (релея/выходного IP), а не ключа: после смены
+    /// релея или добавления свежего ключа он ничего не доказывает. Кулдауны
+    /// других классов (лимит, квота) остаются: это факты о провайдере.
+    pub fn clear_cdn_blocked(&self, provider_id: &str) -> usize {
+        let mut state = self.lock();
+        let before = state.cooldown.len();
+        let blocked: Vec<(String, String)> = state
+            .cooldown
+            .keys()
+            .filter(|(p, k)| {
+                p == provider_id
+                    && state.last_kind.get(&(p.clone(), k.clone()))
+                        == Some(&FailureKind::CdnBlocked)
+            })
+            .cloned()
+            .collect();
+        for (p, k) in &blocked {
+            state.cooldown.remove(&(p.clone(), k.clone()));
+            state.failures.remove(&(p.clone(), k.clone()));
+            state.last_kind.remove(&(p.clone(), k.clone()));
+        }
+        let model_blocked: Vec<(String, String, String)> = state
+            .model_cooldown
+            .keys()
+            .filter(|(p, k, m)| {
+                p == provider_id
+                    && state
+                        .model_last_kind
+                        .get(&(p.clone(), k.clone(), m.clone()))
+                        == Some(&FailureKind::CdnBlocked)
+            })
+            .cloned()
+            .collect();
+        for key in model_blocked {
+            state.model_cooldown.remove(&key);
+            state.model_last_kind.remove(&key);
+        }
+        state
+            .model_last_kind
+            .retain(|(p, _, _), kind| !(p == provider_id && *kind == FailureKind::CdnBlocked));
+        before - state.cooldown.len()
+    }
+
     /// Сбросить всё состояние (ручной перезапуск шлюза из UI).
     pub fn clear_all(&self) {
         *self.lock() = RotationState::default();
@@ -1346,7 +1541,16 @@ impl KeyRotation {
                 let chosen = eligible
                     .iter()
                     .filter(|k| available_for(&state, provider_id, &k.id, model, now))
-                    .min_by_key(|k| state.sessions.values().filter(|b| b.key_id == k.id).count())?;
+                    .min_by_key(|k| {
+                        // Только сессии ЭТОГО провайдера: id ключей нумеруются
+                        // внутри провайдера (`k1, k2…`), и чужие сессии с теми
+                        // же id не должны сдвигать выбор.
+                        state
+                            .sessions
+                            .iter()
+                            .filter(|((p, _), b)| p == provider_id && b.key_id == k.id)
+                            .count()
+                    })?;
                 let key_id = chosen.id.clone();
                 prune_sessions(&mut state, now);
                 state.sessions.insert(
@@ -1728,10 +1932,10 @@ mod tests {
     }
 
     #[test]
-    fn dahl_model_concurrency_is_transient_not_key_rate_limit() {
+    fn dahl_model_concurrency_is_channel_busy_not_key_rate_limit() {
         // dahl (08.12.2026): 429 `model_concurrency` — занята МОДЕЛЬ, ключ
-        // здоров. Ротация ключей и 60-секундный кулдаун только расширяли
-        // простой: все ключи упирались в ту же занятость.
+        // здоров. С 09.12.2026 (B9) это отдельный класс `ChannelBusy`:
+        // ключ не кулдаунится, связка прыгает к следующему участнику.
         for body in [
             r#"{"error":{"message":"Model concurrency limit reached","code":"model_concurrency"}}"#,
             r#"{"error":{"message":"model concurrency exceeded","type":"rate_limit_error"}}"#,
@@ -1740,12 +1944,23 @@ mod tests {
             // openrouter: очередь к провайдеру не дождалась слота.
             r#"{"error":{"message":"admission queue timeout","code":"admission_queue_timeout"}}"#,
         ] {
+            let kind = classify_failure_with_body(429, body, &[], &[]);
+            assert_eq!(kind, Some(FailureKind::ChannelBusy), "тело: {body}");
+            let kind = kind.expect("класс");
             assert_eq!(
-                classify_failure_with_body(429, body, &[], &[]),
-                Some(FailureKind::ProviderTransient),
-                "тело: {body}"
+                kind.cooldown(None),
+                Duration::ZERO,
+                "ключ не виноват в занятости канала: кулдауна нет"
             );
+            assert!(kind.is_retryable(), "занятость лечится повтором");
+            assert!(!kind.deactivates_key(), "ключ не выключается");
         }
+        // «Занято» статусом (5xx/503 с busy-кодом) — по-прежнему временная
+        // недоступность провайдера, а не лимит канала: у неё своя пауза.
+        assert_eq!(
+            classify_failure_with_body(503, r#"{"error":{"message":"upstream_busy"}}"#, &[], &[]),
+            Some(FailureKind::ProviderTransient)
+        );
         // `parallel_key_limit` — лимит одновременных запросов НА КЛЮЧ:
         // лечится сменой ключа, остаётся KeyRateLimit.
         assert_eq!(
@@ -1756,6 +1971,38 @@ mod tests {
                 &[]
             ),
             Some(FailureKind::KeyRateLimit)
+        );
+    }
+
+    #[test]
+    fn infron_team_balance_and_llmtr_anti_bot_are_model_quota() {
+        // 09.12.2026, разбор спеца (B10): оба ответа означают «модель/аккаунт
+        // сейчас недоступны по деньгам/защите», а не «ключ мёртв». Раньше
+        // 403 уводил ключ в `KeyDead` → выключение на диске, хотя ключ жив.
+        assert_eq!(
+            classify_failure_with_body(
+                403,
+                r#"{"error":{"message":"This model requires team balance","type":"invalid_request_error"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted),
+            "infron: «requires team balance» — квота модели, не мёртвый ключ"
+        );
+        assert_eq!(
+            classify_failure_with_body(
+                403,
+                r#"{"error":{"message":"Request blocked: anti-bot check failed","code":"forbidden"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted),
+            "llmtr: «anti-bot check» — временная недоступность, не мёртвый ключ"
+        );
+        // Посторонний 403 без маркеров остаётся мёртвым ключом.
+        assert_eq!(
+            classify_failure_with_body(403, r#"{"error":{"message":"Invalid API key"}}"#, &[], &[]),
+            Some(FailureKind::KeyDead)
         );
     }
 
@@ -1805,7 +2052,62 @@ mod tests {
                 &[],
                 &[]
             ),
-            Some(FailureKind::ProviderTransient)
+            Some(FailureKind::ChannelBusy)
+        );
+    }
+
+    #[test]
+    fn rate_limit_reset_header_and_metadata_headers_are_parsed() {
+        // E5 (внешний разбор 09.12.2026): провайдеры называют срок сброса в
+        // `X-RateLimit-Reset` в трёх видах; тело может повторять заголовки в
+        // `error.metadata.headers`. Текстовые регулярки по телу не нужны.
+        assert_eq!(
+            parse_rate_limit_reset(Some("6m0s")),
+            Some(Duration::from_secs(360)),
+            "OpenAI: длительность в заголовке"
+        );
+        assert_eq!(
+            parse_rate_limit_reset(Some("20ms")),
+            Some(Duration::from_millis(20))
+        );
+        assert_eq!(
+            parse_rate_limit_reset(Some("2.5s")),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(
+            parse_rate_limit_reset(Some("1h2m3s")),
+            Some(Duration::from_secs(3723))
+        );
+        assert_eq!(
+            parse_rate_limit_reset(Some("42")),
+            Some(Duration::from_secs(42)),
+            "голое число — секунды"
+        );
+        // Unix-эпоха: срок отсчитывается от «сейчас».
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let epoch = (now + 300).to_string();
+        let wait = parse_rate_limit_reset(Some(&epoch)).expect("epoch");
+        assert!(
+            wait >= Duration::from_secs(295) && wait <= Duration::from_secs(300),
+            "epoch → остаток: {wait:?}"
+        );
+        assert_eq!(parse_rate_limit_reset(Some("")), None);
+        assert_eq!(parse_rate_limit_reset(Some("later")), None);
+
+        // Тело с metadata.headers: ключ класса — тот же срок сброса.
+        let body = r#"{"error":{"code":429,"message":"rate limited","metadata":{"headers":{"X-RateLimit-Reset":"45s","X-RateLimit-Reset-Requests":"6m0s"}}}}"#;
+        assert_eq!(
+            FailureKind::KeyRateLimit.retry_after_with_body(None, body),
+            Some(Duration::from_secs(45)),
+            "из двух сроков берём ближайший"
+        );
+        // Явный HTTP-заголовок авторитетнее тела.
+        assert_eq!(
+            FailureKind::KeyRateLimit.retry_after_with_body(Some(Duration::from_secs(7)), body),
+            Some(Duration::from_secs(7))
         );
     }
 
@@ -2344,6 +2646,27 @@ mod tests {
     }
 
     #[test]
+    fn clear_cdn_blocked_keeps_other_cooldowns() {
+        // E4: CDN-блок жил на старом канале; смена релея/ключей его снимает,
+        // а лимиты и квоты (свойства провайдера, а не канала) остаются.
+        let rot = KeyRotation::new();
+        rot.mark_failure("groq", "a", FailureKind::CdnBlocked, None);
+        rot.mark_failure("groq", "b", FailureKind::KeyRateLimit, None);
+        rot.mark_failure("other", "a", FailureKind::CdnBlocked, None);
+
+        assert_eq!(rot.clear_cdn_blocked("groq"), 1, "снят ровно один кулдаун");
+        assert!(rot.is_available("groq", "a"), "CDN-блок снят");
+        assert!(
+            !rot.is_available("groq", "b"),
+            "лимит ключа — не про канал, остаётся"
+        );
+        assert!(
+            !rot.is_available("other", "a"),
+            "другой провайдер не тронут"
+        );
+    }
+
+    #[test]
     fn clear_cooldown_makes_key_available_again() {
         let rot = KeyRotation::new();
         let keys = vec![key("a", true)];
@@ -2573,5 +2896,43 @@ mod tests {
                 Some("a".to_string())
             );
         }
+    }
+
+    #[test]
+    fn equal_distribution_counts_sessions_per_provider() {
+        // Дефект (внешний разбор 09.12.2026): счётчик сессий фильтровал только
+        // по `key_id`, а id ключей нумеруются ВНУТРИ провайдера (`k1, k2, …`).
+        // Сессии google сдвигали выбор ключей у другого провайдера с теми же id.
+        let rot = KeyRotation::new();
+        let keys = vec![key("k1", true), key("k2", true)];
+        // Сессии google распределяются по своим ключам: k1 → k2 → k1.
+        for (session, expect) in [("s1", "k1"), ("s2", "k2"), ("s3", "k1")] {
+            assert_eq!(
+                rot.pick_key_for(
+                    "google",
+                    &keys,
+                    None,
+                    None,
+                    KeyMode::EqualDistribution,
+                    Some(session)
+                ),
+                Some(expect.to_string())
+            );
+        }
+        // Первый запрос другого провайдера с теми же id: у него нет своих
+        // сессий, значит оба ключа свободны и выбор — первый (k1). Глобальный
+        // счётчик по `key_id` вернул бы k2 (у google k1 нагружен сильнее).
+        assert_eq!(
+            rot.pick_key_for(
+                "anthropic",
+                &keys,
+                None,
+                None,
+                KeyMode::EqualDistribution,
+                Some("other-1")
+            ),
+            Some("k1".to_string()),
+            "сессии другого провайдера не должны сдвигать выбор"
+        );
     }
 }

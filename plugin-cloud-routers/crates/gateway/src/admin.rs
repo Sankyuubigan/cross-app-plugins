@@ -680,6 +680,7 @@ async fn add_provider(
         hidden_models: Vec::new(),
         busy_error_codes: Vec::new(),
         health_url: None,
+        max_concurrency: None,
     };
 
     let key_count = provider.keys.len();
@@ -861,12 +862,14 @@ async fn patch_provider(
         .map_err(internal)?;
 
     if relay_changed {
-        for key in &updated.keys {
-            state.rotation().clear_cooldown(&id, &key.id);
-        }
+        // Смена канала обесценивает всё, что было навешано на старый выход:
+        // CDN-блок (свойство IP/релея) и карантин участников. Лимиты и квоты
+        // ключей остаются — это факты о провайдере, а не о канале (E4).
+        let cdn = state.rotation().clear_cdn_blocked(&id);
+        let quarantines = state.member_health().clear_provider(&id);
         state.events().host_info(format!(
-            "провайдер «{}»: релей изменён — кулдауны ключей сняты",
-            id
+            "провайдер «{}»: релей изменён — CDN-кулдаунов снято {}, карантинов участников снято {}",
+            id, cdn, quarantines
         ));
     }
 
@@ -1041,6 +1044,16 @@ async fn add_keys(
         added,
         key_brief_list(&added_keys)
     ));
+    // Новый ключ — новая ёмкость и, возможно, другой выход: карантин участника
+    // (например, «ключи исчерпаны») и CDN-блоки обесценились, лимиты — нет (E4).
+    let cdn = state.rotation().clear_cdn_blocked(&id);
+    let quarantines = state.member_health().clear_provider(&id);
+    if cdn > 0 || quarantines > 0 {
+        state.events().host_info(format!(
+            "провайдер «{}»: после добавления ключей снято CDN-кулдаунов {}, карантинов участников {}",
+            id, cdn, quarantines
+        ));
+    }
     notify_host(&state, "keys-changed");
     // `added_keys` — контракт дашборда: он показывает пользователю, ЧТО именно
     // добавлено. Поле было объявлено на фронте раньше, чем появилось в ответе,
@@ -1179,6 +1192,9 @@ async fn reset_key(
         })
         .map_err(internal)?;
     state.rotation().clear_cooldown(&id, &target.id);
+    // CDN-блоки остальных ключей тоже снимаем: включение ключа — заявление
+    // владельца «канал снова рабочий», а блок описывает канал/выход (E4).
+    state.rotation().clear_cdn_blocked(&id);
     state.events().info(format!(
         "ключ {} провайдера «{}» снова включён{}",
         key_log_brief(&target),
@@ -2454,6 +2470,12 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
                     "is_dead": s.is_dead(),
                     "is_usage_unknown": s.is_usage_unknown(),
                     "last_age_ms": s.last_age_ms,
+                    // «Когда модель последний раз отвечала» и исход последней
+                    // попытки — подпись участника на вкладке «Комбо»: без них
+                    // «100% из 500» не отличает живую модель от той, что
+                    // молчит неделю.
+                    "last_success_age_ms": s.last_success_age_ms,
+                    "last_outcome": s.last_outcome.map(|o| o.key()),
                     // Без этих двух счётчиков подсказка участника связки врёт:
                     // 404 и отмены в дробь успешности не входят, поэтому
                     // мёртвая модель выглядела бы как «100% успешных».
@@ -2480,6 +2502,8 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
                 "is_usage_unknown": snap.is_usage_unknown(),
                 "span_ms": snap.span_ms,
                 "last_age_ms": snap.last_age_ms,
+                "last_success_age_ms": snap.last_success_age_ms,
+                "last_outcome": snap.last_outcome.map(|o| o.key()),
                 "models": models_json,
             }),
         );
@@ -2504,6 +2528,32 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
             })
         })
         .collect();
+    // Живая работа связок: кто сейчас обрабатывает запрос и кто последним
+    // отдал ответ. Состояние памяти процесса (как карантины выше):
+    // перезапуск = пустая секция, что честно подписано в дашборде.
+    let member_json = |m: &crate::comboactivity::ComboMemberRef| {
+        serde_json::json!({
+            "provider_id": m.provider_id,
+            "model_id": m.model_id,
+            "position": m.position,
+        })
+    };
+    let combos: Vec<serde_json::Value> = state
+        .combo_activity()
+        .snapshot()
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "combo": s.combo,
+                "now": s.now.iter().map(&member_json).collect::<Vec<_>>(),
+                "last_served": s.last_served.as_ref().map(|(m, at_ms)| {
+                    let mut v = member_json(m);
+                    v["at_ms"] = serde_json::json!(at_ms);
+                    v
+                }),
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "started_unix": state.started_unix(),
         "uptime_sec": state.uptime().as_secs(),
@@ -2512,6 +2562,7 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
             .saturating_sub(crate::metrics::RETENTION_MS),
         "providers": providers,
         "members": members,
+        "combos": combos,
     }))
     .into_response()
 }
@@ -4195,6 +4246,164 @@ mod tests {
             cloud_routers_core::load_config(&dir).providers[0].relay_id,
             None,
             "привязка снята — маршрут напрямую"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E4: смена релея — смена канала. CDN-блок (свойство выхода) и карантин
+    /// участников снимаются, потому что к новому каналу отношения не имеют;
+    /// лимит ключа — свойство провайдера и остаётся.
+    #[tokio::test]
+    async fn relay_change_clears_cdn_block_and_member_quarantine() {
+        use cloud_routers_core::keys::FailureKind;
+        use cloud_routers_core::member_health::MemberFailure;
+
+        let dir = tmp("relayclears");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.relays.push(cloud_routers_core::config::RelaySlot {
+            id: "vercel".into(),
+            kind: "vercel".into(),
+            url: Some("https://v.vercel.app".into()),
+            ..Default::default()
+        });
+        cfg.providers.push(ProviderConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            base_url: "https://upstream.example/v1".into(),
+            keys: vec![
+                AccountKey {
+                    uid: "uid-k1".into(),
+                    id: "k1".into(),
+                    key: "sk-1".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k2".into(),
+                    id: "k2".into(),
+                    key: "sk-2".into(),
+                    is_active: true,
+                    name: None,
+                },
+            ],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+
+        // Старый канал: один ключ за CDN, второй — за лимит; участник в карантине.
+        state
+            .rotation()
+            .mark_failure("mock", "k1", FailureKind::CdnBlocked, None);
+        state
+            .rotation()
+            .mark_failure("mock", "k2", FailureKind::KeyRateLimit, None);
+        state
+            .member_health()
+            .mark_failure("mock", "m1", MemberFailure::ModelUnavailable);
+
+        let app = crate::server::build(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::PATCH)
+                    .uri("/api/providers/mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"relay_id":"vercel"}"#))
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(r.status(), StatusCode::OK);
+
+        assert!(
+            state.rotation().is_available("mock", "k1"),
+            "CDN-блок снят: он про старый выход"
+        );
+        assert!(
+            !state.rotation().is_available("mock", "k2"),
+            "лимит ключа не про канал — остаётся"
+        );
+        assert!(
+            state.member_health().cooling("mock", "m1").is_none(),
+            "карантин участника снят на новом канале"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E4: добавление ключа — новая ёмкость. Карантин участника («ключи
+    /// исчерпаны»/модель недоступна на старом ключе) и CDN-блоки старых ключей
+    /// обесценились; лимит живого ключа остаётся.
+    #[tokio::test]
+    async fn adding_a_key_clears_cdn_block_and_member_quarantine() {
+        use cloud_routers_core::keys::FailureKind;
+        use cloud_routers_core::member_health::MemberFailure;
+
+        let dir = tmp("addclears");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            base_url: "https://upstream.example/v1".into(),
+            keys: vec![
+                AccountKey {
+                    uid: "uid-k1".into(),
+                    id: "k1".into(),
+                    key: "sk-1".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-k2".into(),
+                    id: "k2".into(),
+                    key: "sk-2".into(),
+                    is_active: true,
+                    name: None,
+                },
+            ],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+
+        state
+            .rotation()
+            .mark_failure("mock", "k1", FailureKind::CdnBlocked, None);
+        state
+            .rotation()
+            .mark_failure("mock", "k2", FailureKind::KeyRateLimit, None);
+        state
+            .member_health()
+            .mark_failure("mock", "m1", MemberFailure::KeysExhausted);
+
+        let r = add_keys(
+            State(state.clone()),
+            Path("mock".into()),
+            Json(NewKeys {
+                keys: vec![KeySpec::Plain("sk-new".into())],
+            }),
+        )
+        .await
+        .expect("add");
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["added"], 1, "{v}");
+
+        assert!(
+            state.rotation().is_available("mock", "k1"),
+            "CDN-блок старого ключа снят"
+        );
+        assert!(
+            !state.rotation().is_available("mock", "k2"),
+            "лимит другого ключа остался"
+        );
+        assert!(
+            state.member_health().cooling("mock", "m1").is_none(),
+            "карантин участника снят: ёмкости стало больше"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

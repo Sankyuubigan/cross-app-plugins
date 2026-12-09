@@ -47,9 +47,15 @@ pub enum MemberFailure {
     ModelUnavailable,
     /// Апстрим отверг форму запроса (`400`). В связке это не приговор запросу:
     /// другой провайдер ту же форму может принять (см. вердикт Q3 в `proxy.rs`).
+    /// Карантин короткий и **без эскалации**: следующий запрос может быть другой
+    /// формы, а серия одинаковых 400 не делает участника «хуже» для всех.
     BadRequest,
     /// Провайдер временно недоступен: 5xx/«занято» либо все его ключи спят.
     ProviderTransient,
+    /// Канал участника занят своими же одновременными запросами
+    /// (`model_concurrency`, очередь допуска). Ключ не виноват, ждать долго
+    /// нечего: карантин короткий и **без эскалации**, связка идёт дальше.
+    ChannelBusy,
     /// Ключи участника исчерпаны или мертвы — идти сюда бессмысленно.
     KeysExhausted,
 }
@@ -61,8 +67,11 @@ impl MemberFailure {
             MemberFailure::ModelUnavailable => Duration::from_secs(60),
             // Ошибка формы запроса чаще всего про сам запрос: длинный карантин
             // тут вреден, поэтому база короткая и потолок ниже.
-            MemberFailure::BadRequest => Duration::from_secs(60),
+            MemberFailure::BadRequest => Duration::from_secs(20),
             MemberFailure::ProviderTransient => Duration::from_secs(15),
+            // Занятость канала отпускает за секунды: длинный карантин сузил бы
+            // выбор участников и увёл связку на слабый резерв надолго.
+            MemberFailure::ChannelBusy => Duration::from_secs(10),
             // Ключевой карантин живёт часами (см. `keys::EXHAUSTED_COOLDOWN`),
             // поэтому участок «ключи исчерпаны» проверяем реже базового.
             MemberFailure::KeysExhausted => Duration::from_secs(300),
@@ -73,11 +82,15 @@ impl MemberFailure {
     pub fn factor(self) -> u32 {
         match self {
             MemberFailure::ModelUnavailable => 5,
-            MemberFailure::BadRequest => 2,
+            // 1 — без эскалации: 400 говорит о конкретном запросе, а не о
+            // накопленной деградации участника.
+            MemberFailure::BadRequest => 1,
             // 15 → 45 → 135 → 300 с: «занято» лечится ретраями, и минутный
             // карантин модели после нескольких 429 душил живого провайдера.
             // Потолок 5 мин — чтобы вернувшийся апстрим не ждал 15.
             MemberFailure::ProviderTransient => 3,
+            // 1 — без эскалации: занятость канала не деградация участника.
+            MemberFailure::ChannelBusy => 1,
             MemberFailure::KeysExhausted => 2,
         }
     }
@@ -89,10 +102,11 @@ impl MemberFailure {
     pub fn cap(self) -> Duration {
         match self {
             MemberFailure::ModelUnavailable => Duration::from_secs(15 * 60),
-            MemberFailure::BadRequest => Duration::from_secs(5 * 60),
+            MemberFailure::BadRequest => Duration::from_secs(20),
             // Transient — самый короткий потолок: перегруз проходит сам,
             // а связка должна быстро вернуть участника в перебор.
             MemberFailure::ProviderTransient => Duration::from_secs(5 * 60),
+            MemberFailure::ChannelBusy => Duration::from_secs(15),
             MemberFailure::KeysExhausted => Duration::from_secs(30 * 60),
         }
     }
@@ -103,6 +117,7 @@ impl MemberFailure {
             MemberFailure::ModelUnavailable => "модель недоступна",
             MemberFailure::BadRequest => "апстрим отверг форму запроса",
             MemberFailure::ProviderTransient => "провайдер временно недоступен",
+            MemberFailure::ChannelBusy => "канал занят",
             MemberFailure::KeysExhausted => "ключи исчерпаны",
         }
     }
@@ -116,6 +131,7 @@ impl MemberFailure {
             MemberFailure::ModelUnavailable => "model_unavailable",
             MemberFailure::BadRequest => "bad_request",
             MemberFailure::ProviderTransient => "provider_transient",
+            MemberFailure::ChannelBusy => "channel_busy",
             MemberFailure::KeysExhausted => "keys_exhausted",
         }
     }
@@ -160,6 +176,19 @@ struct Record {
     skips: u64,
 }
 
+/// Сколько держится память о размере, который участник отверг (`413`).
+///
+/// Полчаса: коротко относительно жизни процесса, но заведомо дольше одной
+/// сессии чата. Сброс — при смене релея/ключей (там лимит мог измениться).
+const REJECTED_ABOVE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Размерный лимит участника: запрос больше `bytes` он уже отвергал.
+#[derive(Debug, Clone, Copy)]
+struct RejectedAbove {
+    bytes: u64,
+    until: Instant,
+}
+
 /// Карантин участников связок: карта «(провайдер, модель) → карантин».
 ///
 /// Хранилище намеренно маленькое и без таймеров: истёкшие карантины отсеиваются
@@ -168,6 +197,9 @@ struct Record {
 #[derive(Debug)]
 pub struct MemberHealth {
     records: Mutex<HashMap<MemberKey, Record>>,
+    /// «Выше этого размера — 413» (E3). Отдельно от карантина: участник здоров,
+    /// просто не принимает такие большие запросы.
+    rejected: Mutex<HashMap<MemberKey, RejectedAbove>>,
     /// Множитель всех длительностей (`f64::to_bits`). Прод = 1.0; тесты ставят
     /// крошечный, чтобы ждать миллисекунды, а не минуты, не трогая константы
     /// классов. Атомик, а не поле под мьютексом: масштаб читается в каждом
@@ -198,6 +230,7 @@ impl MemberHealth {
         );
         Self {
             records: Mutex::new(HashMap::new()),
+            rejected: Mutex::new(HashMap::new()),
             time_scale: AtomicU64::new(time_scale.to_bits()),
         }
     }
@@ -373,6 +406,10 @@ impl MemberHealth {
     /// Снять карантины одного провайдера (например, владелец сбросил ключ) —
     /// вернуть число снятых.
     pub fn clear_provider(&self, provider_id: &str) -> usize {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| k.provider_id != provider_id);
         let mut records = self.lock();
         let before = records.len();
         records.retain(|k, _| k.provider_id != provider_id);
@@ -381,10 +418,46 @@ impl MemberHealth {
 
     /// Снять все карантины — вернуть число снятых.
     pub fn clear_all(&self) -> usize {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut records = self.lock();
         let n = records.len();
         records.clear();
         n
+    }
+
+    /// Запомнить, что участник отверг запрос такого размера (`413`).
+    ///
+    /// Это не отказ участника: он честно сказал «слишком много». Знание живёт
+    /// отдельно от карантина и дольше него — полчаса: провайдер мог поднять
+    /// лимит, но за минуту он точно не изменился.
+    pub fn note_rejected_above(&self, provider_id: &str, model_id: &str, bytes: u64) {
+        let until = Instant::now() + self.scale(REJECTED_ABOVE_TTL);
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                MemberKey {
+                    provider_id: provider_id.to_string(),
+                    model_id: model_id.to_string(),
+                },
+                RejectedAbove { bytes, until },
+            );
+    }
+
+    /// Порог размера, выше которого участник уже отказывал, если он ещё помнится.
+    pub fn rejected_above(&self, provider_id: &str, model_id: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        rejected.retain(|_, r| now < r.until);
+        rejected
+            .get(&MemberKey {
+                provider_id: provider_id.to_string(),
+                model_id: model_id.to_string(),
+            })
+            .map(|r| r.bytes)
     }
 }
 
@@ -421,6 +494,49 @@ mod tests {
         assert!(h.cooling("p2", "m").is_none());
         // Тот же провайдер, другая модель — тоже.
         assert!(h.cooling("p1", "m2").is_none());
+    }
+
+    #[test]
+    fn rejected_above_is_remembered_and_expires() {
+        // E3/B11: 413 говорит не «провайдер плох», а «этот размер ему велик».
+        // Помним порог, чтобы следующие большие запросы не тратили на него
+        // попытку, а короткие шли как обычно.
+        let h = MemberHealth::with_time_scale(0.0001);
+        assert_eq!(h.rejected_above("p", "m"), None);
+        h.note_rejected_above("p", "m", 120_000);
+        assert_eq!(
+            h.rejected_above("p", "m"),
+            Some(120_000),
+            "порог помнится по паре «провайдер + модель»"
+        );
+        assert_eq!(
+            h.rejected_above("p", "m2"),
+            None,
+            "другая модель того же провайдера — свой порог"
+        );
+        // TTL — полчаса боевого времени (здесь 180 мс): провайдер мог поднять лимит.
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            h.rejected_above("p", "m"),
+            None,
+            "истёкший порог не применяется"
+        );
+    }
+
+    #[test]
+    fn clear_provider_forgets_rejected_above() {
+        let h = fast();
+        h.note_rejected_above("p", "m", 1000);
+        h.note_rejected_above("q", "m", 2000);
+        assert_eq!(h.clear_provider("p"), 0, "карантинов не было");
+        assert_eq!(h.rejected_above("p", "m"), None, "порог p забыт");
+        assert_eq!(
+            h.rejected_above("q", "m"),
+            Some(2000),
+            "чужой провайдер не затронут"
+        );
+        h.clear_all();
+        assert_eq!(h.rejected_above("q", "m"), None, "clear_all чистит всё");
     }
 
     #[test]
@@ -523,11 +639,51 @@ mod tests {
     }
 
     #[test]
+    fn bad_request_cooldown_is_short_and_does_not_escalate() {
+        // 400 внутри связки — не приговор участнику: та же форма запроса у
+        // другого провайдера может пройти, а следующий запрос может быть
+        // другим. Поэтому кулдаун короткий и серия его не удлиняет.
+        let h = fast();
+        let first = h.mark_failure("p", "m", MemberFailure::BadRequest);
+        let second = h.mark_failure("p", "m", MemberFailure::BadRequest);
+        let third = h.mark_failure("p", "m", MemberFailure::BadRequest);
+        assert_eq!(first, second, "серия не удлиняет кулдаун 400");
+        assert_eq!(second, third, "серия не удлиняет кулдаун 400");
+        assert!(
+            first <= Duration::from_secs(30),
+            "кулдаун 400 короткий: {first:?}"
+        );
+    }
+
+    #[test]
+    fn channel_busy_quarantine_is_short_and_does_not_escalate() {
+        // B9 (09.12.2026): занятость канала — не деградация участника.
+        // Серия 429 `model_concurrency` не должна растягивать карантин.
+        let health = MemberHealth::new();
+        let first = health.mark_failure("dahl", "deepseek", MemberFailure::ChannelBusy);
+        let second = health.mark_failure("dahl", "deepseek", MemberFailure::ChannelBusy);
+        let third = health.mark_failure("dahl", "deepseek", MemberFailure::ChannelBusy);
+        assert_eq!(first, second, "второй отказ не удлиняет карантин");
+        assert_eq!(second, third, "третий отказ не удлиняет карантин");
+        assert_eq!(first, MemberFailure::ChannelBusy.base());
+        assert!(
+            first <= Duration::from_secs(15),
+            "короткий карантин: {first:?}"
+        );
+        assert_eq!(
+            MemberFailure::ChannelBusy.key(),
+            "channel_busy",
+            "машинный ключ стабилен для дашборда"
+        );
+    }
+
+    #[test]
     fn class_durations_are_ordered_as_documented() {
         for class in [
             MemberFailure::ModelUnavailable,
             MemberFailure::BadRequest,
             MemberFailure::ProviderTransient,
+            MemberFailure::ChannelBusy,
             MemberFailure::KeysExhausted,
         ] {
             assert!(
@@ -535,7 +691,10 @@ mod tests {
                 "{:?}: база не больше потолка",
                 class
             );
-            assert!(class.factor() >= 2, "{:?}: множитель не меньше 2", class);
+            assert!(class.factor() >= 1, "{:?}: множитель не меньше 1", class);
+            if class.factor() > 1 {
+                assert!(class.factor() >= 2, "{:?}: множитель не меньше 2", class);
+            }
             assert!(!class.label().is_empty());
         }
     }

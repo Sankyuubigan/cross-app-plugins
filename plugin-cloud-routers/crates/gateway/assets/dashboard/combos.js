@@ -38,7 +38,8 @@ export async function renderCombos() {
     hint.textContent = combos.length
       ? `${combos.length} ${plural(combos.length, 'связка', 'связки', 'связок')}` +
         ' · успешность участников: последние 7 суток (история на диске,' +
-        ' переживает перезапуск) · метка ⛔ — участник в карантине'
+        ' переживает перезапуск) · метка ⛔ — участник в карантине' +
+        ' · «сейчас работает» и «последней сработала» — с запуска шлюза'
       : 'связок нет';
   }
   if (!combos.length) {
@@ -88,6 +89,28 @@ function fmtLeft(sec) {
   return `${Math.floor(m / 60)} ч ${m % 60} мин`;
 }
 
+/** «3 мин назад» — подпись давности по миллисекундам эпохи/возрасту. */
+function fmtAgo(ms) {
+  if (ms == null) return null;
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 45) return 'только что';
+  return `${fmtLeft(sec)} назад`;
+}
+
+/** Живая работа комбо из `/api/metrics`.`combos` (или ноль): кто сейчас
+ *  обрабатывает запрос и кто последним отдал ответ. Память процесса шлюза
+ *  (перезапуск её стирает — это честно подписано в подсказке вкладки). */
+function activityFor(comboName) {
+  const list = (state.metrics && state.metrics.combos) || [];
+  return list.find(x => x.combo === comboName) || null;
+}
+
+/** Совпадение участника: провайдер + модель. Активность пишется по
+ *  разрешённой паре шлюза — ровно как карантин, без префиксов. */
+function sameMember(x, providerId, modelId) {
+  return x && x.provider_id === providerId && x.model_id === modelId;
+}
+
 /** Обновить цифры успешности и метки карантина в карточках связок без
  *  перерисовки списка. Вызывается поллингом метрик, пока вкладка «Комбо»
  *  видима, и после рендера.
@@ -127,30 +150,66 @@ export function applyComboStats() {
         parts.push(`из них модель недоступна (404) ${m.model_unavailable}`);
       }
       if (m.cancelled) parts.push(`отменено ${m.cancelled}`);
+      if (m.last_success_age_ms != null) {
+        parts.push(`последний успешный ответ ${fmtAgo(m.last_success_age_ms)}`);
+      }
+      if (m.last_age_ms != null) {
+        parts.push(`последняя попытка ${fmtAgo(m.last_age_ms)}`);
+      }
       el.title = parts.join(' · ');
     }
     // Метка карантина — соседний элемент в той же строке: она не трогает
     // саму цифру и исчезает сама, когда шлюз перестаёт отдавать карантин.
-    const quar = el.parentElement &&
-      el.parentElement.querySelector('[data-combo-quar]');
+    const row = el.parentElement;
+    const quar = row && row.querySelector('[data-combo-quar]');
     if (!quar) return;
     const q = quarantineFor(el.dataset.provider, el.dataset.model);
     if (!q) {
       quar.hidden = true;
       quar.textContent = '';
       quar.removeAttribute('title');
-      return;
+    } else {
+      quar.hidden = false;
+      quar.textContent = `⛔ ${fmtLeft(q.remaining_sec)}`;
+      const qparts = [
+        `Участник в карантине: ${q.reason}`,
+        `отказов подряд ${q.streak}`,
+        `осталось ${fmtLeft(q.remaining_sec)}`,
+      ];
+      if (q.skips) qparts.push(`пропущено запросов ${q.skips}`);
+      qparts.push('к апстриму не обращаемся, пока есть участник ниже');
+      quar.title = qparts.join(' · ');
     }
-    quar.hidden = false;
-    quar.textContent = `⛔ ${fmtLeft(q.remaining_sec)}`;
-    const qparts = [
-      `Участник в карантине: ${q.reason}`,
-      `отказов подряд ${q.streak}`,
-      `осталось ${fmtLeft(q.remaining_sec)}`,
-    ];
-    if (q.skips) qparts.push(`пропущено запросов ${q.skips}`);
-    qparts.push('к апстриму не обращаемся, пока есть участник ниже');
-    quar.title = qparts.join(' · ');
+    // Живые метки «сейчас работает» / «последней сработала»: отдельная
+    // секция снимка по комбо (карточка знает своё имя из шапки). Если в
+    // работе — пульс перекрывает «последней» (правда сейчас важнее).
+    const card = el.closest('.gw-card');
+    const act = card ? activityFor(
+      card.querySelector('.gw-name')?.textContent) : null;
+    const nowEl = row.querySelector('[data-combo-now]');
+    const lastEl = row.querySelector('[data-combo-last]');
+    const isNow = !!(act && (act.now || []).some(x =>
+      sameMember(x, el.dataset.provider, el.dataset.model)));
+    const isLast = !!(act && !isNow && sameMember(
+      act.last_served, el.dataset.provider, el.dataset.model));
+    if (nowEl) {
+      nowEl.hidden = !isNow;
+      nowEl.textContent = isNow ? 'сейчас работает' : '';
+      nowEl.title = isNow
+        ? 'Позиция сейчас обрабатывает запрос связки (с запуска шлюза)' : '';
+    }
+    if (lastEl) {
+      lastEl.hidden = !isLast;
+      if (isLast) {
+        const ago = fmtAgo(Date.now() - (act.last_served.at_ms || 0));
+        lastEl.textContent = ago || 'последней сработала';
+        lastEl.title = 'Последний ответ клиенту в этой связке отдал этот участник' +
+          (ago ? ` (${ago})` : '');
+      } else {
+        lastEl.textContent = '';
+        lastEl.title = '';
+      }
+    }
   });
 }
 
@@ -178,7 +237,11 @@ function comboCard(c) {
       // Метка карантина — ДОПОЛНИТЕЛЬНО к проценту (требование владельца):
       // видна только пока шлюз отдаёт участника в `/api/metrics`.`members`.
       // Класс тона ставит applyComboStats, в шаблоне только базовый вид.
-      `<span class="gw-combo-quar" data-combo-quar hidden></span></div>`;
+      `<span class="gw-combo-quar" data-combo-quar hidden></span>` +
+      // Живые метки: «сейчас работает» (гард в теле ответа) и
+      // «последней сработала» (вспоминает), ставит applyComboStats.
+      `<span class="gw-combo-now" data-combo-now hidden></span>` +
+      `<span class="gw-combo-last" data-combo-last hidden></span></div>`;
   }).join('');
   return (
     `<div class="gw-card">` +

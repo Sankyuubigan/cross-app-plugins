@@ -89,8 +89,16 @@ struct Inner {
     /// Анти-бан мера: бесплатные ключи провайдеров банятся за очередь
     /// параллельных запросов. Ключ карты — `provider\u{1f}key`; пропуск
     /// выдаётся на одну попытку и держится до конца ответа (включая поток),
-    /// см. `proxy::attach_permit`.
+    /// см. `proxy::attach_permits`.
     inflight: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// Семафоры «не больше N одновременных запросов к паре провайдер + модель»
+    /// (`ProviderConfig::max_concurrency`).
+    ///
+    /// Ключ карты — `provider\u{1f}model\u{1f}limit`: смена настройки даёт новый
+    /// семафор, а живые запросы доживают на старом. Отличие от
+    /// [`Self::inflight`] — единица ограничения: там ключ, здесь канал модели,
+    /// который провайдер сам считает занятым при `model_concurrency`.
+    model_inflight: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
     http: reqwest::Client,
     /// Кеш выделенных прокси-клиентов (слоты вида proxy). Ключ — полная спека
     /// «тип|хост|порт|логин|пароль»: пул соединений живёт между запросами.
@@ -113,6 +121,11 @@ struct Inner {
     /// книга: она нужна, чтобы видеть, сколько ключ съел за день и когда
     /// упёрся в лимит. Переживает перезапуск шлюза.
     usage: std::sync::Arc<crate::usage_store::UsageStore>,
+    /// Живая память исполнения связок: кто сейчас обрабатывает запрос и
+    /// кто последним отдал ответ (дашборд, вкладка «Комбо»). Read-only для
+    /// маршрутизации — отсюда ничего не читается при выборе участника.
+    /// `Arc`, потому что гард попытки уезжает в тело ответа.
+    combo_activity: std::sync::Arc<crate::comboactivity::ComboActivity>,
     /// Единая воронка наблюдения попытки: метрики + учёт одним вызовом.
     ///
     /// Один `record`, а не два независимых, чтобы ветка прокси физически не
@@ -203,6 +216,7 @@ impl AppState {
                 rotation: KeyRotation::new(),
                 member_health: MemberHealth::new(),
                 inflight: Mutex::new(std::collections::HashMap::new()),
+                model_inflight: Mutex::new(std::collections::HashMap::new()),
                 http,
                 proxy_clients: Mutex::new(std::collections::BTreeMap::new()),
                 events: EventLog::new(),
@@ -211,6 +225,7 @@ impl AppState {
                 metrics,
                 usage,
                 observe_sink,
+                combo_activity: std::sync::Arc::new(crate::comboactivity::ComboActivity::new()),
                 proxy_inflight: AtomicUsize::new(0),
                 started_at: Instant::now(),
             }),
@@ -295,7 +310,7 @@ impl AppState {
     /// Пропуск на одновременный запрос к ключу (`RetryConfig::max_inflight_per_key`).
     ///
     /// `0` — без ограничения: пропуска нет, запрос не ждёт. Пропуск держится до
-    /// конца тела ответа (см. `proxy::attach_permit`), поэтому значение `1`
+    /// конца тела ответа (см. `proxy::attach_permits`), поэтому значение `1`
     /// сериализует параллельные чаты на всё время генерации — это скрытая
     /// задержка, а не антибан. Ёмкость фиксируется при первом обращении к ключу;
     /// смена настройки на лету применяется к новым ключам (перезапуск шлюза
@@ -326,6 +341,57 @@ impl AppState {
 
     pub fn rotation(&self) -> &KeyRotation {
         &self.inner.rotation
+    }
+
+    /// Пропуск на одновременный запрос к каналу модели, если слот свободен.
+    ///
+    /// Занято — `None`: связка уходит к следующему участнику без ожидания
+    /// (ровно то поведение, которого ждёт решение владельца §3.4). Пропуск
+    /// держится до конца тела ответа (`proxy::attach_permits`).
+    pub fn try_model_permit(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        max: u32,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.model_semaphore(provider_id, model_id, max)?
+            .try_acquire_owned()
+            .ok()
+    }
+
+    /// Пропуск на канал модели с ожиданием слота (одиночный путь: ждать
+    /// дешевле, чем получить отказ из-за собственного же параллельного чата).
+    pub async fn model_permit(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        max: u32,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.model_semaphore(provider_id, model_id, max)?
+            .acquire_owned()
+            .await
+            .ok()
+    }
+
+    fn model_semaphore(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        max: u32,
+    ) -> Option<Arc<tokio::sync::Semaphore>> {
+        if max == 0 {
+            return None;
+        }
+        let mut map = self
+            .inner
+            .model_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(
+            map.entry(format!("{provider_id}\u{1f}{model_id}\u{1f}{max}"))
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(max as usize)))
+                .clone(),
+        )
     }
 
     /// Карантин участников связок: «этот провайдер + эта модель сейчас не работают».
@@ -389,6 +455,11 @@ impl AppState {
     /// Воронка наблюдения попытки: ровно те же метрики и учёт, что в [`Inner`].
     pub fn observe_sink(&self) -> std::sync::Arc<crate::observe::ObserveSink> {
         std::sync::Arc::clone(&self.inner.observe_sink)
+    }
+
+    /// Живая память исполнения связок (дашборд: «кто сейчас работает»).
+    pub fn combo_activity(&self) -> std::sync::Arc<crate::comboactivity::ComboActivity> {
+        std::sync::Arc::clone(&self.inner.combo_activity)
     }
 
     /// Unix-время старта шлюза: подпись «с запуска ЧЧ:ММ» в дашборде.
@@ -615,6 +686,47 @@ mod tests {
         let got =
             tokio::time::timeout(Duration::from_millis(500), st.key_permit("groq", "k1", 1)).await;
         assert!(got.is_ok(), "после освобождения пропуск выдаётся");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn model_permit_skips_only_the_busy_pair() {
+        // Контракт `max_concurrency` (решение владельца §3.4): занятый канал
+        // пары «провайдер + модель» в связке пропускается без ожидания, а
+        // другая модель того же провайдера работает параллельно.
+        let (st, d) = state_with_provider("model_permit");
+        assert!(
+            st.try_model_permit("groq", "m1", 0).is_none(),
+            "0 — без ограничения, пропуска нет"
+        );
+        let held = st
+            .try_model_permit("groq", "m1", 1)
+            .expect("свободный слот выдаётся");
+        assert!(
+            st.try_model_permit("groq", "m1", 1).is_none(),
+            "тот же канал занят — связка уйдёт к следующему участнику"
+        );
+        assert!(
+            st.try_model_permit("groq", "m2", 1).is_some(),
+            "другая модель того же провайдера не блокируется"
+        );
+        assert!(
+            st.try_model_permit("other", "m1", 1).is_some(),
+            "другой провайдер не блокируется"
+        );
+        // Одиночный путь ждёт слот, а не отказывает.
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(100), st.model_permit("groq", "m1", 1))
+                .await;
+        assert!(
+            blocked.is_err(),
+            "пока канал занят, ожидание слота не завершается"
+        );
+        drop(held);
+        let got =
+            tokio::time::timeout(Duration::from_millis(500), st.model_permit("groq", "m1", 1))
+                .await;
+        assert!(got.is_ok(), "освобождённый слот выдаётся ожидающему");
         let _ = std::fs::remove_dir_all(&d);
     }
 

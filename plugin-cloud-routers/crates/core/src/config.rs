@@ -133,6 +133,16 @@ pub struct RetryConfig {
     /// `upstream_busy` в 200-SSE). Генерацию токенов дедлайн не ограничивает:
     /// уже начатый стрим не обрывается. `0` — без лимита.
     pub max_total_secs: u64,
+    /// Потолок **фазы до первого содержательного байта** одиночного пути, се.
+    ///
+    /// У единственного пути нет failover, поэтому `max_total_secs` его не
+    /// ограничивает: там обрыв по таймеру — гарантированный отказ, хотя апстрим
+    /// мог ответить чуть позже. Но и бесконечное ожидание недопустимо — клиент
+    /// в IDE видит «вечное ожидание». Этот лимит режет ТОЛЬКО ожидание ответа
+    /// (сон между попытками, ожидание первого кадра): как только пришёл
+    /// содержательный байт, генерация не ограничивается. `0` — без лимита.
+    /// Рекомендуется 360–600 с: живые замеры думающих моделей — до 289 с.
+    pub sole_max_total_secs: u64,
     /// Jitter ±процент к backoff и +процент к `Retry-After`.
     pub jitter_percent: u8,
     /// Максимум одновременных запросов на один ключ; `0` — без ограничения.
@@ -168,6 +178,10 @@ impl Default for RetryConfig {
             base_delay_ms: 3_500,
             max_delay_ms: 120_000,
             max_total_secs: 120,
+            // Одиночный путь: 600 с ожидания ответа — верхняя граница
+            // рекомендованного диапазона (360–600). Ниже 360 режем живые
+            // думающие модели, у которых первый кадр приходил на 289-й секунде.
+            sole_max_total_secs: 600,
             jitter_percent: 20,
             max_inflight_per_key: 0,
             probe_hard_cap_secs: 180,
@@ -374,6 +388,17 @@ pub struct ProviderConfig {
     /// ключа и ретраи не влияет.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_url: Option<String>,
+    /// Потолок одновременных запросов к паре «провайдер + модель».
+    ///
+    /// `None` (обычный случай и все старые конфиги) — без ограничения.
+    /// `Some(1)` — самый частый выбор владельца: у провайдера жёсткий лимит
+    /// одновременных запросов канала (`model_concurrency`), и второму запросу
+    /// дешевле уйти на следующего участника связки, чем стоять в очереди.
+    /// В связке занятый участник пропускается без ожидания; на одиночном пути
+    /// запрос ждёт освобождения слота (обрывается вместе с клиентом).
+    /// `Some(0)` трактуется как «без ограничения».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
 }
 
 impl Default for ProviderConfig {
@@ -394,6 +419,7 @@ impl Default for ProviderConfig {
             hidden_models: Vec::new(),
             busy_error_codes: Vec::new(),
             health_url: None,
+            max_concurrency: None,
         }
     }
 }
@@ -1213,6 +1239,25 @@ mod tests {
         assert_eq!(c.host, "127.0.0.1");
         assert!(c.auto_start);
         assert_eq!(c.base_url(), "http://127.0.0.1:20131");
+    }
+
+    #[test]
+    fn sole_max_total_secs_defaults_and_parses() {
+        // F1: старый gateway.json без поля получает 600 с (верх рекомендованных
+        // 360–600); явный 0 — «без лимита», это не то же самое, что «не задано».
+        let rt = RetryConfig::default();
+        assert_eq!(rt.sole_max_total_secs, 600);
+
+        let cfg: GatewayConfig =
+            serde_json::from_str(r#"{"retry":{"max_total_secs":0}}"#).expect("parse");
+        assert_eq!(
+            cfg.retry.sole_max_total_secs, 600,
+            "поле не задано — дефолт"
+        );
+
+        let cfg: GatewayConfig =
+            serde_json::from_str(r#"{"retry":{"sole_max_total_secs":0}}"#).expect("parse");
+        assert_eq!(cfg.retry.sole_max_total_secs, 0, "явный 0 — без лимита");
     }
 
     #[test]

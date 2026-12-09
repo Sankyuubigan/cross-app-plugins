@@ -98,6 +98,19 @@ pub enum AttemptOutcomeKind {
 }
 
 impl AttemptOutcomeKind {
+    /// Короткий ключ исхода для API/дашборда (`GET /api/metrics`): подпись
+    /// «последняя попытка …» в карточке комбо. Строки — контракт с JS.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Fail => "fail",
+            Self::KeyFail => "key_fail",
+            Self::Cancelled => "cancelled",
+            Self::BadRequest => "bad_request",
+            Self::ModelUnavailable => "model_unavailable",
+        }
+    }
+
     /// Участвует ли попытка в знаменателе скорости и в доле отказов.
     ///
     /// `ModelUnavailable` входит: статистика должна отражать стабильность
@@ -190,6 +203,14 @@ pub struct SeriesSnapshot {
     pub span_ms: u64,
     /// Возраст самой последней попытки (мс): «когда провайдер работал».
     pub last_age_ms: Option<u64>,
+    /// Возраст самого недавнего УСПЕХА (мс): «когда модель последний раз
+    /// ответила». `None` — успешных попыток в окне не было вовсе. Отдельно от
+    /// `last_age_ms`: свежая попытка-отказ не должна затирать факт, что две
+    /// минуты назад модель работала (дашборд вкладки «Комбо»).
+    pub last_success_age_ms: Option<u64>,
+    /// Исход самой последней попытки в окне (по `at_ms`): мгновенная картина
+    /// «живая сейчас или только что отказала» для той же подписи.
+    pub last_outcome: Option<AttemptOutcomeKind>,
 }
 
 impl SeriesSnapshot {
@@ -613,6 +634,16 @@ fn snapshot(records: Vec<AttemptRecord>) -> SeriesSnapshot {
         .map(|r| r.at_ms)
         .max()
         .map(|at| now_ms().saturating_sub(at));
+    // Последний успех и исход последней попытки — по тому же `at_ms`.
+    // Успех здесь — именно `Success`: `Cancelled` означает «клиент ушёл
+    // посреди ответа», а не «модель ответила».
+    s.last_success_age_ms = records
+        .iter()
+        .filter(|r| r.outcome == AttemptOutcomeKind::Success)
+        .map(|r| r.at_ms)
+        .max()
+        .map(|at| now_ms().saturating_sub(at));
+    s.last_outcome = records.iter().max_by_key(|r| r.at_ms).map(|r| r.outcome);
     s
 }
 
@@ -672,6 +703,38 @@ mod tests {
         let speed = s.speed_eff_tok_min.expect("скорость должна считаться");
         assert!((speed - 6000.0).abs() < 1.0, "speed_eff={speed}");
         assert_eq!(s.no_usage, 3);
+    }
+
+    fn record_at(m: &Metrics, at_ms: u64, outcome: AttemptOutcomeKind) {
+        let mut r = ok(10, 100, 10, 100, 0);
+        r.at_ms = at_ms;
+        r.outcome = outcome;
+        m.record("p", "m", r);
+    }
+
+    #[test]
+    fn snapshot_knows_last_success_age_and_last_outcome() {
+        let now = now_ms();
+        let m = Metrics::new();
+        // Только отказы: успеха нет, исход последней попытки — отказ.
+        record_at(&m, now - 60_000, AttemptOutcomeKind::Fail);
+        let s = m.series("p", "m");
+        assert_eq!(s.last_success_age_ms, None, "успеха ещё не было");
+        assert_eq!(s.last_outcome, Some(AttemptOutcomeKind::Fail));
+
+        // Успех свежее обоих: возраст успеха — от него, исход — успех.
+        record_at(&m, now - 5_000, AttemptOutcomeKind::Success);
+        let s = m.series("p", "m");
+        let age = s.last_success_age_ms.expect("успех был");
+        assert!(age >= 5_000 && age < 65_000, "возраст успеха {age} мс");
+        assert_eq!(s.last_outcome, Some(AttemptOutcomeKind::Success));
+
+        // Отказ после успеха: возраст успеха не должен сдвигаться.
+        record_at(&m, now - 1_000, AttemptOutcomeKind::Fail);
+        let s = m.series("p", "m");
+        let age = s.last_success_age_ms.expect("успех был");
+        assert!(age >= 5_000 && age < 65_000, "возраст успеха {age} мс");
+        assert_eq!(s.last_outcome, Some(AttemptOutcomeKind::Fail));
     }
 
     #[test]

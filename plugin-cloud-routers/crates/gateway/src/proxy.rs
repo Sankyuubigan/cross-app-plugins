@@ -33,8 +33,8 @@ use axum::response::{IntoResponse, Response};
 use cloud_routers_core::config::RetryConfig;
 use cloud_routers_core::config::{trim_base_url, ComboConfig, GatewayConfig, ProviderConfig};
 use cloud_routers_core::keys::{
-    backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, parse_retry_after,
-    positive_jitter, FailureKind,
+    backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, parse_rate_limit_reset,
+    parse_retry_after, positive_jitter, FailureKind,
 };
 use cloud_routers_core::member_health::MemberFailure;
 use cloud_routers_core::models::{resolve_combo, resolve_user_combo};
@@ -67,6 +67,11 @@ const MODEL_UNAVAILABLE_RETRIES: u32 = 2;
 /// Пауза перед повтором после `model_unavailable`: даёт мета-роутеру выбрать
 /// другой бэкенд, не превращая отказ в busy-loop.
 const MODEL_UNAVAILABLE_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Пауза перед повтором, когда канал занят своими же запросами
+/// (`model_concurrency`, очередь допуска). Короткая: занятость отпускает за
+/// секунды, а в связке этот повтор вовсе не делается — идём к следующему.
+const CHANNEL_BUSY_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 /// Порог «долгой» паузы ключей для раннего отказа клиенту.
 ///
@@ -242,11 +247,12 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         None,
         // У единственного пути нет failover: `max_total_secs` — бюджет
         // перехода МЕЖДУ участниками связки, а не срок жизни запроса.
-        // Обрывать единственный путь по времени нельзя: клиент ждёт дольше
-        // 120 с (живой замер: 289 с), а поздний кадр `upstream_busy` должен
-        // быть пойман пробой, иначе поток уйдёт клиенту как 200 и повтор
-        // станет невозможен. Границы пути — `max_attempts` и отмена клиентом.
-        RouteBudget::sole(),
+        // Обрывать единственный путь по времени failover нельзя: клиент ждёт
+        // дольше 120 с (живой замер: 289 с), а поздний кадр `upstream_busy`
+        // должен быть пойман пробой. Но и вечное ожидание недопустимо: потолок
+        // `sole_max_total_secs` режет ТОЛЬКО фазу до первого содержательного
+        // байта (F1); начатая генерация не ограничивается.
+        RouteBudget::sole_with_deadline(sole_deadline(&config.retry)),
     );
     // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
     // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
@@ -345,6 +351,17 @@ enum MemberVerdict {
     Failed(MemberFailure),
 }
 
+/// Маркер ответа: он синтезирован шлюзом, обращения к апстриму не было.
+///
+/// Связке нужно отличать «участник отказал» от «участника даже не спросили»
+/// (все ключи в кулдауне, нет доступных ключей, исчерпан бюджет): во втором
+/// случае нельзя подменять реальную ошибку предыдущей позиции выдуманной и
+/// нельзя считать участника испробованным (это отменило бы ожидание карантина
+/// у остальных). Маркер живёт в расширениях ответа — сигнатуру `route_provider`
+/// менять не нужно.
+#[derive(Debug, Clone, Copy)]
+struct NoUpstreamAttempt;
+
 impl AttemptOutcome {
     /// Ответ отдан клиенту; об участнике ничего не утверждаем.
     fn settled(response: Response) -> Self {
@@ -374,6 +391,21 @@ impl AttemptOutcome {
         }
     }
 
+    /// Участника даже не спросили: ответ — синтетическая ошибка шлюза.
+    /// Карантина нет, `last` предыдущей позиции такой исход не перетирает.
+    fn skipped(mut response: Response) -> Self {
+        response.extensions_mut().insert(NoUpstreamAttempt);
+        Self::exhausted(response)
+    }
+
+    /// Было ли обращение к апстриму в рамках этой попытки.
+    fn upstream_attempted(&self) -> bool {
+        self.response
+            .extensions()
+            .get::<NoUpstreamAttempt>()
+            .is_none()
+    }
+
     /// Участник исчерпан по конкретной причине — она и ставит карантин.
     fn exhausted_by(reason: MemberFailure, response: Response) -> Self {
         Self {
@@ -385,7 +417,8 @@ impl AttemptOutcome {
 
     /// Конфигурация провайдера сломана (нет URL релея, сломан маршрут):
     /// участник ни при чём, и запроса к апстриму не было.
-    fn broken(response: Response) -> Self {
+    fn broken(mut response: Response) -> Self {
+        response.extensions_mut().insert(NoUpstreamAttempt);
         Self {
             kind: AttemptKind::Broken,
             verdict: MemberVerdict::Neutral,
@@ -398,6 +431,17 @@ impl AttemptOutcome {
         Self {
             kind: AttemptKind::MemberUnavailable,
             verdict: MemberVerdict::Failed(reason),
+            response,
+        }
+    }
+
+    /// Участник отверг сам запрос, но это не свойство участника: карантина
+    /// нет, связка просто идёт дальше. Так обрабатывается `413` — размер
+    /// запроса не делает провайдера хуже для всех остальных чатов.
+    fn member_unavailable(response: Response) -> Self {
+        Self {
+            kind: AttemptKind::MemberUnavailable,
+            verdict: MemberVerdict::Neutral,
             response,
         }
     }
@@ -428,30 +472,83 @@ impl AttemptOutcome {
 ///
 /// `max_total_secs=0` по-прежнему означает «без лимита» (явная настройка).
 #[derive(Clone, Copy, Debug)]
-struct RouteBudget {
-    /// Абсолютный дедлайн фазы failover. `None` — только у единственного пути
-    /// (не связки) либо при `max_total_secs=0`. Генерацию не ограничивает:
-    /// уже начатый стрим не обрывается.
-    deadline: Option<Instant>,
-    /// У запроса есть ещё неиспробованные участники связки. Тогда спать на
-    /// текущем нельзя: исчерпание отдаётся наверх, и связка переходит дальше.
-    has_alternatives: bool,
+enum RouteBudget {
+    /// Запрос идёт **не** по связке: заменять исход нечем. Дедлайн есть только
+    /// у фазы до первого содержательного байта (`sole_max_total_secs`), и он
+    /// не обрывает уже начатую генерацию — проверяется только между попытками.
+    Sole {
+        /// `None` — `sole_max_total_secs=0` (явная настройка «без лимита»).
+        deadline: Option<Instant>,
+    },
+    /// Участник пользовательской связки — **любой**, включая последнего.
+    ///
+    /// Участник связки не имеет привилегий: keep-alive ему запрещён (он
+    /// подменяет исход участника), ждать чужой кулдаун нельзя, а дедлайн
+    /// общий на всех (см. `retry_deadline`).
+    ComboMember {
+        /// Абсолютный дедлайн фазы failover. `None` — `max_total_secs=0`
+        /// (явная настройка «без лимита»); генерацию он не ограничивает.
+        deadline: Option<Instant>,
+        /// У запроса есть ещё неиспробованные участники связки: спать на
+        /// текущем нельзя — исчерпание отдаётся наверх, связка идёт дальше.
+        has_alternatives: bool,
+    },
 }
 
 impl RouteBudget {
-    /// Бюджет единственного пути (запрос не к связке): переходить некуда,
-    /// дедлайна нет. Последний участник связки этот конструктор не использует —
-    /// он получает общий дедлайн связки.
+    /// Бюджет единственного пути без лимита ожидания (`sole_max_total_secs=0`).
+    ///
+    /// В маршрутизации не нужен: там единственный путь собирается через
+    /// `sole_with_deadline(sole_deadline(&config.retry))`, который даёт `None`
+    /// при выключенном лимите. Оставлен для тестов инвариантов бюджета.
+    #[cfg(test)]
     fn sole() -> Self {
-        Self {
-            deadline: None,
-            has_alternatives: false,
+        Self::Sole { deadline: None }
+    }
+
+    /// Бюджет единственного пути с потолком фазы до первого содержательного
+    /// байта. Повторять некуда, поэтому по истечении — честная ошибка клиенту.
+    fn sole_with_deadline(deadline: Option<Instant>) -> Self {
+        Self::Sole { deadline }
+    }
+
+    /// Бюджет участника связки. Литерала структуры больше нет: признак
+    /// «это связка» невозможно забыть в новой точке маршрутизации.
+    fn combo_member(deadline: Option<Instant>, has_alternatives: bool) -> Self {
+        Self::ComboMember {
+            deadline,
+            has_alternatives,
+        }
+    }
+
+    /// Запрос обслуживает пользовательская связка (любой её участник).
+    fn in_combo(&self) -> bool {
+        matches!(self, Self::ComboMember { .. })
+    }
+
+    /// Есть ли ещё неиспробованные участники связки после текущего.
+    fn has_alternatives(&self) -> bool {
+        matches!(
+            self,
+            Self::ComboMember {
+                has_alternatives: true,
+                ..
+            }
+        )
+    }
+
+    /// Дедлайн фазы failover; `None` — без лимита (единственный путь или
+    /// `max_total_secs=0` / `sole_max_total_secs=0`).
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Sole { deadline } => *deadline,
+            Self::ComboMember { deadline, .. } => *deadline,
         }
     }
 
     /// Сколько осталось до конца бюджета; `None` — бюджет без лимита.
     fn remaining(&self) -> Option<Duration> {
-        self.deadline
+        self.deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 
@@ -472,6 +569,30 @@ impl RouteBudget {
 /// бюджет, и связка из трёх участников растягивалась бы на три раза дольше.
 fn retry_deadline(retry: &RetryConfig) -> Option<Instant> {
     (retry.max_total_secs > 0).then(|| Instant::now() + Duration::from_secs(retry.max_total_secs))
+}
+
+/// Потолок ожидания единственного пути: фаза до первого содержательного байта.
+///
+/// Отдельно от `max_total_secs`: у одиночного пути нет перехода, и обрыв по
+/// таймеру failover означал бы отказ при живом апстриме. `0` — без лимита.
+fn sole_deadline(retry: &RetryConfig) -> Option<Instant> {
+    (retry.sole_max_total_secs > 0)
+        .then(|| Instant::now() + Duration::from_secs(retry.sole_max_total_secs))
+}
+
+/// Честный таймаут одиночного пути: провайдер не ответил за отведённое время.
+///
+/// Не путать с ошибкой ключа/провайдера: ключ здоров, запрос просто не получил
+/// ответа. Текст называет настройку, чтобы владелец знал, где менять.
+fn sole_timeout(model: &str, secs: u64) -> Response {
+    openai_error(
+        StatusCode::GATEWAY_TIMEOUT,
+        format!(
+            "Провайдер не прислал ответа за {} с: это предел ожидания одиночного пути (`sole_max_total_secs`). Запрос «{}» не получил ни одного содержательного байта — ключ и провайдер не считаются сломанными.",
+            secs, model
+        ),
+        "request_timeout",
+    )
 }
 
 /// Маршрутизация запроса по пользовательской связке: участники в порядке
@@ -586,7 +707,31 @@ async fn route_user_combo(
                 }
                 continue;
             }
-            attempted = true;
+            // Бюджет перехода исчерпан — следующего участника НЕ спрашиваем. Иначе он
+            // выходил бы из цикла без попыток и синтетической ошибкой «не осталось
+            // ключей» перетирал реальный отказ предыдущей позиции.
+            if last.is_some() && deadline.is_some_and(|d| Instant::now() >= d) {
+                state.events().warn(format!(
+                    "связка «{}»: бюджет failover {} с исчерпан — участник {}/{} не вызывается, отдаём ошибку предыдущей позиции",
+                    combo.name,
+                    config.retry.max_total_secs,
+                    idx + 1,
+                    total
+                ));
+                break;
+            }
+            // Живая отметка «позиция N сейчас работает» для дашборда. Гард
+            // живёт до конца попытки; при `Served` переезжает в тело ответа
+            // (`attach`), иначе умирает здесь вместе с исходом участника —
+            // в том числе при обрыве клиентом во время стрима.
+            let combo_guard = state.combo_activity().begin_arc(
+                &combo.name,
+                crate::comboactivity::ComboMemberRef {
+                    provider_id: member.provider_id.clone(),
+                    model_id: member.model_id.clone(),
+                    position: idx + 1,
+                },
+            );
             // Разрешённое подмножество ключей — ДО первой попытки: диагностика
             // «какие ключи были разрешены» не должна восстанавливаться по косвенным
             // признакам после отказа.
@@ -619,14 +764,19 @@ async fn route_user_combo(
                     // Пока есть неиспробованные участники, текущий не спит и не
                     // отдаёт 200 keep-alive: исход возвращается связке сразу.
                     // Дедлайн одинаков для всех — последний участник не исключение.
-                    let has_alternatives = idx + 1 < total;
-                    RouteBudget {
-                        deadline,
-                        has_alternatives,
-                    }
+                    // Бюджет собирается конструктором связки: keep-alive запрещён
+                    // всем её участникам, включая хвост (`in_combo`).
+                    RouteBudget::combo_member(deadline, idx + 1 < total)
                 },
             )
             .await;
+            // «Испробован» — только если участник реально сходил в апстрим:
+            // позиция без доступных ключей не должна отменять ожидание короткого
+            // карантина у остальных (флаг `attempted` ниже).
+            let upstream_attempted = outcome.upstream_attempted();
+            if upstream_attempted {
+                attempted = true;
+            }
             // Единственная точка маппинга «вердикт попытки → память участника»:
             // успех снимает карантин и обнуляет серию, отказ с классом — ставит
             // карантин. Именно здесь, а не в цикле попыток: карантин — свойство
@@ -634,6 +784,16 @@ async fn route_user_combo(
             // принимается тоже в этой функции (см. выше).
             match outcome.verdict {
                 MemberVerdict::Served => {
+                    // Та же воронка: «комбо обслужил участник Y» живёт рядом
+                    // с памятью карантина, отдельной точки записи нет.
+                    state.combo_activity().note_served(
+                        &combo.name,
+                        crate::comboactivity::ComboMemberRef {
+                            provider_id: member.provider_id.clone(),
+                            model_id: member.model_id.clone(),
+                            position: idx + 1,
+                        },
+                    );
                     if state
                         .member_health()
                         .note_success(&member.provider_id, &member.model_id)
@@ -666,7 +826,9 @@ async fn route_user_combo(
                 MemberVerdict::Neutral => {}
             }
             match outcome.kind {
-                AttemptKind::Final => return outcome.response,
+                // Гард переезжает в тело ответа: «сейчас работает» живёт
+                // до последнего байта стрима (или обрыва клиентом).
+                AttemptKind::Final => return combo_guard.attach_to(outcome.response),
                 AttemptKind::Exhausted | AttemptKind::Broken | AttemptKind::MemberUnavailable => {
                     // Причина отказа участника — из вердикта попытки, а не из
                     // HTTP-кода: классификация сделана внутри цикла, и здесь она
@@ -686,7 +848,12 @@ async fn route_user_combo(
                             why
                         ));
                     }
-                    last = Some(outcome.response);
+                    // Пропуск без обращения к апстриму не подменяет реальную
+                    // ошибку предыдущей позиции. Если реальной ошибки ещё нет —
+                    // синтетика нужна: иначе клиенту нечего показать.
+                    if upstream_attempted || last.is_none() {
+                        last = Some(outcome.response);
+                    }
                 }
             }
         }
@@ -839,6 +1006,38 @@ async fn route_provider_inner(
         }
     };
 
+    // ── Размерный лимит участника (E3, 09.12.2026) ──────────────────────────
+    // `413` говорит «этот размер мне велик», а не «я сломан». Порог помнится
+    // на полчаса: следующие запросы ЭТОГО размера и больше пропускаются без
+    // сетевой попытки (быстрый переход к следующему участнику), а короткие
+    // идут к нему как обычно. У хвоста связки альтернатив нет — его реальный
+    // `413` и есть ответ клиенту, поэтому пропуск только там, где есть куда идти.
+    if budget.has_alternatives() {
+        if let Some(limit) = state
+            .member_health()
+            .rejected_above(&provider.id, &upstream_model)
+        {
+            let bytes = payload_bytes(payload);
+            if bytes >= limit {
+                state.events().warn(format!(
+                    "участник «{}» / «{}»: запрос {} КБ ≥ отвергнутого ранее {} КБ — пропускаем без попытки",
+                    provider.id,
+                    upstream_model,
+                    bytes / 1024,
+                    limit / 1024
+                ));
+                return AttemptOutcome::skipped(openai_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Участник «{}» уже отвергал запрос такого размера — переходим к следующему.",
+                        provider.id
+                    ),
+                    "payload_too_large",
+                ));
+            }
+        }
+    }
+
     // ── Кандидаты ────────────────────────────────────────────────────────────
     // API-ключи: ротация с кулдаунами (прежнее поведение). OAuth и «без ключа»:
     // один фиксированный credential, ротации нет. У keyless он пустой, и
@@ -853,7 +1052,7 @@ async fn route_provider_inner(
             match credential_for(&state, &provider).await {
                 Ok(c) => Some(("oauth".to_string(), c)),
                 Err(e) => {
-                    return AttemptOutcome::exhausted(openai_error(
+                    return AttemptOutcome::skipped(openai_error(
                         StatusCode::SERVICE_UNAVAILABLE,
                         e,
                         "insufficient_quota",
@@ -892,7 +1091,7 @@ async fn route_provider_inner(
                 provider_id, total, active
             ),
         };
-        return AttemptOutcome::exhausted(openai_error(
+        return AttemptOutcome::skipped(openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             reason,
             "insufficient_quota",
@@ -942,7 +1141,7 @@ async fn route_provider_inner(
                     "запрос {}: бюджет failover {} с исчерпан до возобновления ретраев — отдаём ошибку",
                     requested_model, config.retry.max_total_secs
                 ));
-                return AttemptOutcome::exhausted(openai_error(
+                return AttemptOutcome::skipped(openai_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!(
                         "Запрос «{}» не уложился в бюджет failover {} с",
@@ -966,11 +1165,28 @@ async fn route_provider_inner(
                     "запрос {}: мягкое обновление — пауза перед ретраем отменена",
                     requested_model
                 ));
-                return AttemptOutcome::exhausted(draining_response());
+                return AttemptOutcome::skipped(draining_response());
             }
-            if !sleep_with_notify(wait, wait_notify.as_ref(), attempts_used + 1, max_attempts).await
+            match sleep_with_notify(
+                wait,
+                wait_notify.as_ref(),
+                attempts_used + 1,
+                max_attempts,
+                || state.is_draining(),
+            )
+            .await
             {
-                return AttemptOutcome::exhausted(cancelled_response(requested_model));
+                WaitOutcome::Elapsed => {}
+                WaitOutcome::ClientGone => {
+                    return AttemptOutcome::skipped(cancelled_response(requested_model))
+                }
+                WaitOutcome::Draining => {
+                    state.events().warn(format!(
+                        "запрос {}: мягкое обновление — пауза перед ретраем отменена",
+                        requested_model
+                    ));
+                    return AttemptOutcome::skipped(draining_response());
+                }
             }
         }
     }
@@ -1007,6 +1223,21 @@ async fn route_provider_inner(
         // отмена клиентом, а не таймер.
         if let Some(remaining) = budget.remaining() {
             if remaining.is_zero() {
+                // У связки исчерпан бюджет failover — отдаём последнюю ошибку
+                // участника. У одиночного пути кончился потолок ожидания:
+                // повторять нечем, честный таймаут вместо «вечного ожидания»
+                // (F1). Начатая генерация сюда не доходит — проверка между
+                // попытками.
+                if !budget.in_combo() {
+                    state.events().warn(format!(
+                        "запрос {}: {} с ожидания без ответа — предел одиночного пути исчерпан",
+                        requested_model, config.retry.sole_max_total_secs
+                    ));
+                    return AttemptOutcome::settled(sole_timeout(
+                        requested_model,
+                        config.retry.sole_max_total_secs,
+                    ));
+                }
                 state.events().warn(format!(
                     "запрос {}: бюджет failover {} с исчерпан — отдаём последнюю ошибку",
                     requested_model, config.retry.max_total_secs
@@ -1033,27 +1264,50 @@ async fn route_provider_inner(
                 );
                 if wait.is_zero() {
                     provider_backoff = None;
-                } else if budget.has_alternatives {
-                    // Не ждём чужой backoff, если связке есть куда перейти: иначе
-                    // 120-секундная пауза первого участника повторяется на каждом
-                    // участнике, хотя следующий может ответить прямо сейчас.
+                } else if budget.has_alternatives() || budget.in_combo() {
+                    // Не ждём чужой backoff внутри связки: transient-отказ — это
+                    // отказ ПРОВАЙДЕРА, а не ключа, и пауза 15→120 с здесь ничего
+                    // не решает. Если связке есть куда перейти («120-секундная
+                    // пауза первого участника повторялась бы на каждом»), исход
+                    // отдаётся наверх; если участник последний — переходить
+                    // некуда, но и держать клиента паузой (до `max_attempts`)
+                    // нельзя: отдаём честную ошибку хвоста (инцидент 09.12.2026).
+                    let tail = !budget.has_alternatives();
                     state.events().warn(format!(
-                        "провайдер «{}»: внутри запроса backoff {} с, но в связке есть следующий участник — не ждём",
+                        "провайдер «{}»: внутри запроса backoff {} с, но запрос идёт по связке — не ждём{}",
                         provider_id,
-                        wait.as_secs().max(1)
+                        wait.as_secs().max(1),
+                        if tail {
+                            " (участник последний, отдаём его ошибку)"
+                        } else {
+                            " (есть следующий участник)"
+                        }
                     ));
                     return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
                         openai_error(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            format!(
-                                "Провайдер «{}» дважды подряд ответил transient-отказом; в связке есть следующий участник",
-                                provider_id
-                            ),
+                            if tail {
+                                format!(
+                                    "Провайдер «{}» дважды подряд ответил transient-отказом; это последний участник связки",
+                                    provider_id
+                                )
+                            } else {
+                                format!(
+                                    "Провайдер «{}» дважды подряд ответил transient-отказом; в связке есть следующий участник",
+                                    provider_id
+                                )
+                            },
                             "insufficient_quota",
                         )
                     }));
                 } else {
                     let Some(wait) = budget.clamp_wait(wait) else {
+                        if !budget.in_combo() {
+                            return AttemptOutcome::settled(sole_timeout(
+                                requested_model,
+                                config.retry.sole_max_total_secs,
+                            ));
+                        }
                         state.events().warn(format!(
                             "запрос {}: бюджет failover {} с исчерпан на backoff провайдера «{}»",
                             requested_model, config.retry.max_total_secs, provider_id
@@ -1075,7 +1329,12 @@ async fn route_provider_inner(
                         ));
                         break;
                     }
-                    if stream_requested && wait_notify.is_none() {
+                    if stream_requested && wait_notify.is_none() && !budget.in_combo() {
+                        // Keep-alive — только у ЕДИНСТВЕННОГО пути: там клиенту
+                        // нечем заменить исход, и 200 «ждём» честен. Участнику
+                        // связки он запрещён: 200 подменяет исход участника,
+                        // связка считает его финальным и не переходит дальше,
+                        // а клиент ждёт до `max_attempts` (см. `in_combo`).
                         return keepalive_retry_response(
                             state,
                             headers,
@@ -1092,15 +1351,22 @@ async fn route_provider_inner(
                         )
                         .await;
                     }
-                    if !sleep_with_notify(
+                    match sleep_with_notify(
                         wait,
                         wait_notify.as_ref(),
                         attempts_used + 1,
                         max_attempts,
+                        || state.is_draining(),
                     )
                     .await
                     {
-                        return AttemptOutcome::exhausted(cancelled_response(requested_model));
+                        WaitOutcome::Elapsed => {}
+                        WaitOutcome::ClientGone => {
+                            return AttemptOutcome::exhausted(cancelled_response(requested_model))
+                        }
+                        WaitOutcome::Draining => {
+                            return AttemptOutcome::exhausted(draining_response())
+                        }
                     }
                     current_wait_ms = wait.as_millis() as u64;
                     attempts_used += 1;
@@ -1132,7 +1398,7 @@ async fn route_provider_inner(
                 continue;
             }
             provider_backoff = Some(std::time::Instant::now() + wait);
-            if budget.has_alternatives {
+            if budget.has_alternatives() {
                 // Пауза остаётся в силе для одиночных запросов этого вызова,
                 // но связке ждать незачем — у неё есть следующий участник.
                 state.events().warn(format!(
@@ -1159,9 +1425,12 @@ async fn route_provider_inner(
             provider_transient_streak = 0;
             continue;
         } else if let Some((label, cred)) = fixed_credential.as_ref() {
-            // OAuth или публичный API без ключа: один credential, ретраить
-            // нечего.
-            if attempts_used > 0 {
+            // OAuth или публичный API без ключа: ротации нет, но
+            // transient-отказ (503/занятость/обрыв) лечится повтором того же
+            // credential — это единственный доступный способ. Нетранзиентные
+            // классы (400, мёртвый ключ) выходят из цикла раньше, поэтому
+            // ориентир здесь — streak: он держится только после transient.
+            if attempts_used > 0 && provider_transient_streak == 0 {
                 break;
             }
             (label.clone(), cred.clone())
@@ -1204,25 +1473,47 @@ async fn route_provider_inner(
                             )
                         }));
                     }
-                    // В связке ждать чужой кулдаун нельзя: пока этот участник
-                    // спит, следующий мог бы уже отдать ответ. Keep-alive здесь
-                    // особенно вреден — он отдаёт клиенту 200, связка считает исход
-                    // финальным и до следующего участника не доходит вовсе.
-                    if budget.has_alternatives {
+                    // В связке ждать чужой кулдаун нельзя — ни в середине, ни на хвосте:
+                    // пока этот участник спит, следующий мог бы уже отдать ответ,
+                    // а хвосту ждать тем более нечего — переходить некуда, честнее
+                    // отдать его ошибку сразу. Keep-alive здесь особенно вреден:
+                    // он отдаёт клиенту 200, связка считает исход финальным и до
+                    // следующего участника не доходит вовсе.
+                    if budget.in_combo() {
+                        let tail = !budget.has_alternatives();
                         state.events().warn(format!(
-                            "провайдер «{}»: все ключи в кулдауне, но в связке есть следующий участник — не ждём",
-                            provider_id
+                            "провайдер «{}»: все ключи в кулдауне, запрос идёт по связке — не ждём{}",
+                            provider_id,
+                            if tail {
+                                " (участник последний, отдаём его ошибку)"
+                            } else {
+                                " (есть следующий участник)"
+                            }
                         ));
-                        return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
+                        let response = last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 format!(
-                                    "У провайдера «{}» все ключи в кулдауне; в связке есть следующий участник",
-                                    provider_id
+                                    "У провайдера «{}» все ключи в кулдауне; {}",
+                                    provider_id,
+                                    if tail {
+                                        "это последний участник связки"
+                                    } else {
+                                        "в связке есть следующий участник"
+                                    }
                                 ),
                                 "insufficient_quota",
                             )
-                        }));
+                        });
+                        // Сетевой попытки не было: это не отказ участника, а
+                        // пропуск. `Neutral`/`skipped` обязателен — иначе
+                        // карантин эскалировал бы от чужого кулдауна ключа
+                        // (15 → 300 с) без единой новой ошибки апстрима.
+                        return if attempted.is_empty() {
+                            AttemptOutcome::skipped(response)
+                        } else {
+                            AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, response)
+                        };
                     }
                     let min_cd = state.rotation().min_cooldown_remaining_for(
                         &provider_id,
@@ -1248,12 +1539,19 @@ async fn route_provider_inner(
                                 human_duration(capacity),
                                 remaining_attempts
                             ));
-                            return AttemptOutcome::exhausted(cooldown_error(
-                                &provider_id,
-                                cd,
-                                last_retry_after,
-                                last_detail.as_deref(),
-                            ));
+                            return {
+                                let response = cooldown_error(
+                                    &provider_id,
+                                    cd,
+                                    last_retry_after,
+                                    last_detail.as_deref(),
+                                );
+                                if attempted.is_empty() {
+                                    AttemptOutcome::skipped(response)
+                                } else {
+                                    AttemptOutcome::exhausted(response)
+                                }
+                            };
                         }
                     }
                     let wait = retry_wait(
@@ -1263,18 +1561,29 @@ async fn route_provider_inner(
                         state.rotation().next_seed(),
                     );
                     if wait.is_zero() {
-                        return AttemptOutcome::exhausted(last.unwrap_or_else(|| {
+                        let response = last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 format!("У провайдера «{}» нет доступных ключей", provider_id),
                                 "insufficient_quota",
                             )
-                        }));
+                        });
+                        return if attempted.is_empty() {
+                            AttemptOutcome::skipped(response)
+                        } else {
+                            AttemptOutcome::exhausted(response)
+                        };
                     }
                     // Пауза не может выйти за бюджет failover: иначе дедлайн
                     // проверялся бы только ДО сна, а сон был бы длиннее
                     // остатка (120 с при остатке 3 с — тот же перерасход).
                     let Some(wait) = budget.clamp_wait(wait) else {
+                        if !budget.in_combo() {
+                            return AttemptOutcome::settled(sole_timeout(
+                                requested_model,
+                                config.retry.sole_max_total_secs,
+                            ));
+                        }
                         state.events().warn(format!(
                             "запрос {}: бюджет failover {} с исчерпан на кулдауне ключей провайдера «{}»",
                             requested_model, config.retry.max_total_secs, provider_id
@@ -1297,7 +1606,9 @@ async fn route_provider_inner(
                         ));
                         break;
                     }
-                    if stream_requested && wait_notify.is_none() {
+                    if stream_requested && wait_notify.is_none() && !budget.in_combo() {
+                        // Участнику связки keep-alive запрещён и здесь: связка
+                        // обязана отдать исход участника (см. `in_combo`).
                         return keepalive_retry_response(
                             state,
                             headers,
@@ -1314,15 +1625,22 @@ async fn route_provider_inner(
                         )
                         .await;
                     }
-                    if !sleep_with_notify(
+                    match sleep_with_notify(
                         wait,
                         wait_notify.as_ref(),
                         attempts_used + 1,
                         max_attempts,
+                        || state.is_draining(),
                     )
                     .await
                     {
-                        return AttemptOutcome::exhausted(cancelled_response(requested_model));
+                        WaitOutcome::Elapsed => {}
+                        WaitOutcome::ClientGone => {
+                            return AttemptOutcome::exhausted(cancelled_response(requested_model))
+                        }
+                        WaitOutcome::Draining => {
+                            return AttemptOutcome::exhausted(draining_response())
+                        }
                     }
                     // Ожидание проснувшегося ключа — такая же попытка бюджета:
                     // иначе при длинном кулдауне цикл ждал бы бесконечно и
@@ -1339,10 +1657,46 @@ async fn route_provider_inner(
         attempted.push(key_id.clone());
 
         // Анти-бан: не больше `max_inflight_per_key` одновременных запросов к
-        // одному ключу. Пропуск держится до конца тела ответа (attach_permit).
-        let permit = state
+        // одному ключу. Пропуск держится до конца тела ответа (attach_permits).
+        let key_permit = state
             .key_permit(&provider_id, &key_id, config.retry.max_inflight_per_key)
             .await;
+
+        // Лимит одновременных запросов к каналу модели (`max_concurrency`).
+        // В связке занятый канал не ждём: свой же параллельный чат не повод
+        // стоять в очереди, когда рядом есть следующий участник. Пропуск —
+        // без карантина: занятость локальная и отпускает за миллисекунды.
+        let model_permit = match provider.max_concurrency.filter(|n| *n > 0) {
+            Some(limit) if budget.in_combo() => {
+                match state.try_model_permit(&provider_id, &upstream_model, limit) {
+                    Some(permit) => Some(permit),
+                    None => {
+                        state.events().warn(format!(
+                            "провайдер «{}»: канал модели «{}» занят собственным лимитом одновременных запросов ({}) — участник пропущен без ожидания",
+                            provider_id, upstream_model, limit
+                        ));
+                        return AttemptOutcome::skipped(with_retry_after(
+                            openai_error(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                format!(
+                                    "Участник «{}» занят: не больше {} одновременных запросов к модели «{}»",
+                                    provider_id, limit, upstream_model
+                                ),
+                                "rate_limit_exceeded",
+                            ),
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Some(Duration::from_secs(5)),
+                        ));
+                    }
+                }
+            }
+            Some(limit) => {
+                state
+                    .model_permit(&provider_id, &upstream_model, limit)
+                    .await
+            }
+            None => None,
+        };
 
         let up = match adapter.chat_request(
             &provider,
@@ -1477,12 +1831,16 @@ async fn route_provider_inner(
         ) {
             Some(kind) => {
                 // ── Отказ, который имеет смысл повторить ────────────────────
+                // Срок берём из заголовков: `Retry-After` авторитетнее, иначе
+                // `X-RateLimit-Reset*` (E5). Заголовки читаем ДО `text()`:
+                // после чтения тела ответ уже не отдаст их.
                 let retry_after = parse_retry_after(
                     response
                         .headers()
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok()),
-                );
+                )
+                .or_else(|| rate_limit_reset_header(response.headers()));
                 let detail = response.text().await.unwrap_or_default();
                 // Тело уже прочитано — классифицируем по паре статус+тело:
                 // 403 insufficient_user_quota (New-API) — исчерпанный ключ,
@@ -1554,7 +1912,7 @@ async fn route_provider_inner(
                         kind,
                         retry_after,
                     );
-                    if !budget.has_alternatives
+                    if !budget.in_combo()
                         && !state.is_draining()
                         && model_unavailable_retries < MODEL_UNAVAILABLE_RETRIES
                         && attempts_used < max_attempts
@@ -1570,15 +1928,24 @@ async fn route_provider_inner(
                             model_unavailable_retries,
                             MODEL_UNAVAILABLE_RETRIES
                         ));
-                        if !sleep_with_notify(
+                        match sleep_with_notify(
                             MODEL_UNAVAILABLE_RETRY_PAUSE,
                             wait_notify.as_ref(),
                             attempts_used,
                             max_attempts,
+                            || state.is_draining(),
                         )
                         .await
                         {
-                            return AttemptOutcome::exhausted(cancelled_response(requested_model));
+                            WaitOutcome::Elapsed => {}
+                            WaitOutcome::ClientGone => {
+                                return AttemptOutcome::exhausted(cancelled_response(
+                                    requested_model,
+                                ))
+                            }
+                            WaitOutcome::Draining => {
+                                return AttemptOutcome::exhausted(draining_response())
+                            }
                         }
                         last = Some(response);
                         continue;
@@ -1627,7 +1994,7 @@ async fn route_provider_inner(
                         provider_id,
                         route_note,
                         status.as_u16(),
-                        if budget.has_alternatives {
+                        if budget.has_alternatives() {
                             ", переходим к следующему участнику связки"
                         } else {
                             ", без повторов"
@@ -1637,17 +2004,37 @@ async fn route_provider_inner(
                     // плох для всех: другой провайдер может принять ту же форму
                     // (разные имена моделей/параметры). Вердикт эксперта Q3:
                     // 400 внутри связки — MemberUnavailable, одиночный — Final.
-                    if budget.has_alternatives {
+                    if budget.has_alternatives() {
+                        let response = upstream_error_response(
+                            status,
+                            &provider_id,
+                            &key_id,
+                            &detail,
+                            kind,
+                            retry_after,
+                        );
+                        // 413 — свойство размера запроса, а не участника: не
+                        // карантиним провайдера, иначе один большой контекст
+                        // выключал бы его и для коротких вопросов.
+                        if status == StatusCode::PAYLOAD_TOO_LARGE {
+                            // Запоминаем размер: следующие запросы такого же и
+                            // большего размера этот участник пропустит без
+                            // сетевой попытки (проверка — в начале попытки).
+                            let bytes = payload_bytes(payload);
+                            state.member_health().note_rejected_above(
+                                &provider_id,
+                                &upstream_model,
+                                bytes,
+                            );
+                            state.events().warn(format!(
+                                "ключ {} провайдера «{}» ({}): HTTP 413 — запрос {} КБ слишком большой для участника, карантина нет, порог запомнен",
+                                key_id, provider_id, route_note, bytes / 1024
+                            ));
+                            return AttemptOutcome::member_unavailable(response);
+                        }
                         return AttemptOutcome::member_unavailable_by(
                             MemberFailure::BadRequest,
-                            upstream_error_response(
-                                status,
-                                &provider_id,
-                                &key_id,
-                                &detail,
-                                kind,
-                                retry_after,
-                            ),
+                            response,
                         );
                     }
                     return AttemptOutcome::settled(upstream_error_response(
@@ -1658,6 +2045,87 @@ async fn route_provider_inner(
                         kind,
                         retry_after,
                     ));
+                }
+                // ── Канал занят своими же запросами (B9, 09.12.2026) ───────────────
+                // `model_concurrency` / очередь допуска — это не лимит ключа и не
+                // поломка провайдера: занята пара «провайдер + модель». Смена
+                // ключа бесполезна, поэтому в связке не ждём ни секунды — идём
+                // к следующему участнику; на одиночном пути короткая пауза и
+                // повтор тем же каналом. Карантин участника — короткий и без
+                // эскалации (`MemberFailure::ChannelBusy`).
+                if kind == FailureKind::ChannelBusy {
+                    observed_attempt.record_failure(
+                        AttemptOutcomeKind::Fail,
+                        attempt_started.elapsed().as_millis() as u64,
+                    );
+                    state.dump().response(
+                        requested_model,
+                        &provider_id,
+                        &key_id,
+                        status.as_u16(),
+                        attempt_started.elapsed().as_millis() as u64,
+                        false,
+                        detail.as_bytes(),
+                        detail.len() as u64,
+                        true,
+                    );
+                    let response = upstream_error_response(
+                        status,
+                        &provider_id,
+                        &key_id,
+                        &detail,
+                        kind,
+                        retry_after,
+                    );
+                    if budget.in_combo() {
+                        state.events().warn(format!(
+                            "ключ {} провайдера «{}» ({}): канал модели «{}» занят (HTTP {}) — ключ не виноват, переходим к следующему участнику без ожидания",
+                            key_id,
+                            provider_id,
+                            route_note,
+                            upstream_model,
+                            status.as_u16()
+                        ));
+                        return AttemptOutcome::member_unavailable_by(
+                            MemberFailure::ChannelBusy,
+                            response,
+                        );
+                    }
+                    if attempts_used < max_attempts {
+                        state.events().warn(format!(
+                            "ключ {} провайдера «{}» ({}): канал модели «{}» занят (HTTP {}) — пауза {} с и повтор тем же ключом",
+                            key_id,
+                            provider_id,
+                            route_note,
+                            upstream_model,
+                            status.as_u16(),
+                            CHANNEL_BUSY_RETRY_PAUSE.as_secs()
+                        ));
+                        match sleep_with_notify(
+                            CHANNEL_BUSY_RETRY_PAUSE,
+                            wait_notify.as_ref(),
+                            attempts_used,
+                            max_attempts,
+                            || state.is_draining(),
+                        )
+                        .await
+                        {
+                            WaitOutcome::Elapsed => {}
+                            WaitOutcome::ClientGone => {
+                                return AttemptOutcome::exhausted(cancelled_response(
+                                    requested_model,
+                                ))
+                            }
+                            WaitOutcome::Draining => {
+                                return AttemptOutcome::exhausted(draining_response())
+                            }
+                        }
+                        last = Some(response);
+                        continue;
+                    }
+                    // Попытки кончились: честный 429 с `Retry-After` и классом
+                    // «канал занят» — дашборд и журнал видят настоящую причину.
+                    return AttemptOutcome::exhausted_by(MemberFailure::ChannelBusy, response);
                 }
                 // Отказ ключа — тоже факт о провайдере: тело ответа (текст квоты,
                 // причина 401) в дампе, чтобы разбирать ротацию по файлам.
@@ -1867,7 +2335,7 @@ async fn route_provider_inner(
                             "upstream_connection_error",
                         )
                     });
-                    if budget.has_alternatives {
+                    if budget.has_alternatives() {
                         state.events().warn(format!(
                             "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, переходим к следующему участнику связки",
                             provider_id
@@ -1983,8 +2451,14 @@ async fn route_provider_inner(
                             // ни байтом — очередь считается занятостью, попытка
                             // повторяется (эксперт 02.12.2026; живой случай
                             // 100milionseek: busy-кадр приходит до ~160 с).
+                            // В связке пустой префикс при `HardCap` — тоже зависание
+                            // канала: заголовки `200` ушли, а байтов нет. Считать это
+                            // «думающей моделью» нельзя, у связки есть следующий
+                            // участник. Одиночному пути проброс оставляем: переходить
+                            // некуда, а поздно пришедший кадр ещё может спасти ответ.
+                            let silent_hard_cap = prefix.is_empty() && budget.in_combo();
                             if matches!(reason, crate::streamprobe::PassReason::HardCap)
-                                && prefix_is_comments_only(&prefix)
+                                && (prefix_is_comments_only(&prefix) || silent_hard_cap)
                             {
                                 let waited = attempt_started.elapsed();
                                 // Очередь апстрима — провайдерная занятость:
@@ -2102,7 +2576,7 @@ async fn route_provider_inner(
                         crate::streamprobe::ProbeOutcome::Error {
                             error,
                             prefix,
-                            rest,
+                            rest: _rest,
                         } => {
                             // Класс отказа — по паре обозначений: строковый код
                             // (`upstream_busy`) или числовой/gRPC (Google кладёт
@@ -2152,20 +2626,25 @@ async fn route_provider_inner(
                                 // сменой ключа, а не отдачей клиенту как
                                 // «успешного» потока.
                                 None => {
-                                    let key_problem = classify_probe_error(
+                                    // Класс первого кадра — всегда решение об исходе
+                                    // участника: до клиента не ушло ни байта, поэтому
+                                    // кадр с ошибкой не может стать «здоровым потоком».
+                                    let kind = classify_probe_error(
                                         &error,
                                         &provider.busy_error_codes,
                                         &config.retry.quota_error_markers,
                                     )
-                                    .filter(|k| {
-                                        matches!(
-                                            k,
-                                            FailureKind::KeyDead
-                                                | FailureKind::KeyExhausted
-                                                | FailureKind::ModelQuotaExhausted
-                                        )
-                                    });
-                                    if let Some(kind) = key_problem {
+                                    .unwrap_or(FailureKind::Unknown);
+                                    // Проблема ключа (включая лимит скорости) лечится
+                                    // сменой ключа, а не отдачей ошибки клиенту.
+                                    let key_problem = matches!(
+                                        kind,
+                                        FailureKind::KeyDead
+                                            | FailureKind::KeyExhausted
+                                            | FailureKind::ModelQuotaExhausted
+                                            | FailureKind::KeyRateLimit
+                                    );
+                                    if key_problem {
                                         let is_fixed = key_id == "oauth" || key_id == "keyless";
                                         observed_attempt.record_failure(
                                             AttemptOutcomeKind::KeyFail,
@@ -2218,20 +2697,45 @@ async fn route_provider_inner(
                                         ));
                                         continue;
                                     }
-                                    // Прочие коды кадра — прежнее поведение:
-                                    // поток отдаётся клиенту как есть.
-                                    build_stream_passthrough(
-                                        final_status,
-                                        content_type,
-                                        prefix,
-                                        rest,
-                                        Some(dump_ctx),
-                                        Some((
-                                            provider.protocol,
-                                            std::sync::Arc::from(provider.busy_error_codes.clone()),
-                                        )),
-                                        Some(observed_attempt.clone().with_inspectable(true)),
-                                    )
+                                    // Не проблема ключа: ошибка первого кадра — отказ участника.
+                                    // Клиенту ещё не ушло ни байта, поэтому исход
+                                    // можно заменить честной ошибкой: связка перейдёт
+                                    // к следующему, одиночный путь получит отказ
+                                    // вместо «успешного» потока с ошибкой внутри.
+                                    provider_transient_streak =
+                                        provider_transient_streak.saturating_add(1);
+                                    observed_attempt.record_failure(
+                                        AttemptOutcomeKind::Fail,
+                                        attempt_started.elapsed().as_millis() as u64,
+                                    );
+                                    state.dump().response(
+                                        requested_model,
+                                        &provider_id,
+                                        &key_id,
+                                        final_status.as_u16(),
+                                        attempt_started.elapsed().as_millis() as u64,
+                                        false,
+                                        &prefix,
+                                        prefix.len() as u64,
+                                        true,
+                                    );
+                                    state.events().warn(format!(
+                                        "ключ {} провайдера «{}» ({}): ошибка в первом кадре HTTP 200 ({:?}): {} — участник не принял запрос, пробуем дальше",
+                                        key_id,
+                                        provider_id,
+                                        route_note,
+                                        kind,
+                                        error.message.chars().take(200).collect::<String>()
+                                    ));
+                                    last = Some(openai_error(
+                                        StatusCode::BAD_GATEWAY,
+                                        format!(
+                                            "[провайдер {}, ключ {}] {}",
+                                            provider_id, key_id, error.message
+                                        ),
+                                        openai_error_type(kind),
+                                    ));
+                                    continue;
                                 }
                             }
                         }
@@ -2267,7 +2771,10 @@ async fn route_provider_inner(
                 state
                     .rotation()
                     .mark_success_for(&provider_id, &key_id, Some(&upstream_model));
-                return AttemptOutcome::served(attach_permit(passthrough.response, permit));
+                return AttemptOutcome::served(attach_permits(
+                    passthrough.response,
+                    key_permit.into_iter().chain(model_permit).collect(),
+                ));
             }
         }
     }
@@ -2300,7 +2807,9 @@ async fn route_provider_inner(
     });
     // Остановка из-за мягкого обновления — не отказ провайдера: вердикт
     // нейтральный, иначе drain навешивал бы карантин на здорового участника.
-    if attempted.is_empty() || state.is_draining() {
+    if attempted.is_empty() {
+        AttemptOutcome::skipped(response)
+    } else if state.is_draining() {
         AttemptOutcome::exhausted(response)
     } else {
         AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, response)
@@ -2468,25 +2977,23 @@ async fn build_passthrough_response(
 /// телу, получаем ровно нужную семантику: слот ключа занят, пока клиент
 /// читает поток (или пока поток не оборвался). Для нестримового ответа то же
 /// самое: пропуск умирает вместе с телом.
-fn attach_permit(
-    response: Response,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Response {
-    let Some(permit) = permit else {
+fn attach_permits(response: Response, permits: Vec<tokio::sync::OwnedSemaphorePermit>) -> Response {
+    if permits.is_empty() {
         return response;
-    };
+    }
     let (parts, body) = response.into_parts();
     let stream = PermitStream {
         inner: body.into_data_stream(),
-        _permit: permit,
+        _permits: permits,
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// Поток, владеющий пропуском семафора: освобождает при завершении/обрыве.
+/// Поток, владеющий пропусками семафоров: освобождает при завершении/обрыве.
+/// Пропусков может быть два — ключа и канала модели; оба живут до конца тела.
 struct PermitStream<S> {
     inner: S,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permits: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<S: futures_util::Stream + Unpin> futures_util::Stream for PermitStream<S> {
@@ -2754,6 +3261,25 @@ fn with_retry_after(
     response
 }
 
+/// Срок лимита из заголовков `X-RateLimit-Reset*` (E5, 09.12.2026).
+///
+/// OpenAI шлёт два бакета (`-requests`, `-tokens`) в формате длительности
+/// (`6m0s`, `20ms`), Groq — `2.5s`. Какой бакет исчерпан, из ответа не видно,
+/// поэтому берём **минимум**: это срок, после которого запрос уже имеет шанс
+/// пройти, а не гарантированно пустой повтор. `Retry-After` сюда не входит —
+/// он читается отдельно и старше.
+fn rate_limit_reset_header(headers: &HeaderMap) -> Option<Duration> {
+    [
+        "x-ratelimit-reset",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+    ]
+    .iter()
+    .filter_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+    .filter_map(|raw| parse_rate_limit_reset(Some(raw)))
+    .min()
+}
+
 /// Человеческая длительность для текстов клиенту и журнала.
 ///
 /// Секунды остаются только в заголовке `Retry-After` — там их требует HTTP.
@@ -2873,6 +3399,8 @@ fn openai_error_type(kind: FailureKind) -> &'static str {
         FailureKind::KeyExhausted => "insufficient_quota",
         FailureKind::ModelQuotaExhausted => "insufficient_quota",
         FailureKind::KeyRateLimit => "rate_limit_error",
+        // Занятость канала — ретраибельный лимит, а не поломка провайдера.
+        FailureKind::ChannelBusy => "rate_limit_error",
         FailureKind::ProviderTransient => "rate_limit_error",
         // Канал заблокирован CDN: клиенту честнее «попробуй позже», чем
         // «неверный запрос» — IDE сделает бэкофф, а не сломает сессию.
@@ -2916,6 +3444,16 @@ fn summarize(body: Option<&str>) -> String {
             }
         }
     }
+}
+
+/// Размер запроса в байтах — так его видит размерный лимит участника (E3).
+///
+/// Считается по тому же `payload`, который уходит апстриму: сравнение
+/// «отвергнутый размер» ↔ «текущий размер» обязано быть в одной шкале.
+fn payload_bytes(payload: &serde_json::Value) -> u64 {
+    serde_json::to_vec(payload)
+        .map(|v| v.len() as u64)
+        .unwrap_or(0)
 }
 
 /// Идентификатор сессии клиента для журнала.
@@ -3094,13 +3632,19 @@ fn probe_hard_cap(retry: &RetryConfig, provider_id: &str, upstream_model: &str) 
 /// - **единственный путь (не связка, дедлайн `None`) — полный `probe_hard_cap`.**
 ///   Там нет фазы failover, и поздний кадр `upstream_busy` (100milionseek
 ///   держит модель в очереди до ~160 с) обязан быть пойман: после `HardCap`
-///   поток уходит клиенту как есть, и повтор уже невозможен (живой лог
+/// Потолок ожидания первого содержательного кадра.
+///
+/// Правила (09.12.2026 — «хвост без привилегий»):
+/// - **единственный путь** (не связка) — полный `probe_hard_cap`: переходить
+///   некуда, а обрыв пробы после первого байта уже невозможен (живой лог
 ///   02.12.2026: проба сдалась за 37 с — «Model request failed»);
-/// - **участник связки, у которого есть следующий** — не больше половины
-///   остатка и не больше 60 с, чтобы следующий участник получил реальное окно;
-/// - **последний участник связки** — весь остаток бюджета (не половина: делить
-///   уже не с кем), но не больше `probe_hard_cap`. Привилегии «жду сколько
-///   угодно» нет: пробa заканчивается вместе с общим дедлайном связки.
+/// - **любой участник связки, включая последнего** — не больше половины
+///   остатка бюджета и не больше 60 с. Последний участник больше не получает
+///   весь остаток: привилегии «мне переходить некуда, поэтому жду дольше»
+///   нет — иначе исчерпанный бюджет первых позиций компенсировался бы
+///   бесконечной пробой хвоста;
+/// - **связка без дедлайна** (`max_total_secs=0`) остаётся связкой: потолок
+///   всё равно 60 с, а не полный `probe_hard_cap`.
 fn probe_cap_for_budget(
     retry: &RetryConfig,
     provider_id: &str,
@@ -3108,18 +3652,25 @@ fn probe_cap_for_budget(
     budget: RouteBudget,
 ) -> Duration {
     let base = probe_hard_cap(retry, provider_id, upstream_model);
-    let Some(left) = budget.remaining() else {
-        // Единственный путь (не связка): дедлайна нет, потолок полный.
-        return base;
-    };
-    let cap = if budget.has_alternatives {
-        // Участник связки со следующим: не больше половины остатка и 60 с,
-        // чтобы следующий получил реальное окно.
-        base.min(left / 2).min(Duration::from_secs(60))
-    } else {
-        // Последний участник связки: делить остаток не с кем — весь остаток,
-        // но не больше `probe_hard_cap`. Привилегии «жду сколько угодно» нет.
-        base.min(left)
+    let cap = match budget {
+        // Единственный путь: полный `probe_hard_cap`, но не дольше остатка
+        // потолка ожидания (`sole_max_total_secs`): иначе проба сама съест
+        // бюджет и таймаут придёт позже заявленного (F1).
+        RouteBudget::Sole { deadline } => match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                base.min(left)
+            }
+            None => base,
+        },
+        RouteBudget::ComboMember { deadline, .. } => match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                base.min(left / 2).min(Duration::from_secs(60))
+            }
+            // Связка без дедлайна: делить нечего, но и полного потолка нет.
+            None => base.min(Duration::from_secs(60)),
+        },
     };
     // Нулевая проба не имеет смысла; единица — минимальное реальное окно.
     cap.max(Duration::from_secs(1))
@@ -3149,37 +3700,69 @@ fn prefix_is_comments_only(prefix: &[u8]) -> bool {
     saw_line
 }
 
+/// Итог паузы перед повтором.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    /// Пауза выдержана — можно пробовать снова.
+    Elapsed,
+    /// Клиент закрыл поток: ретраи и keep-alive ему уже не нужны.
+    ClientGone,
+    /// Началось мягкое обновление: пауза отменена, запрос отдаётся сразу.
+    Draining,
+}
+
 /// Выспаться, не забывая о клиенте: в SSE-режиме шлёт keep-alive-комментарии
 /// каждые ~10 с, чтобы клиент видел живой шлюз, а не молчание.
 ///
-/// `false` — клиент закрыл соединение: продолжать ретраи бессмысленно.
+/// Сон прерывается сразу, как только клиент закрыл канал (не «на следующем
+/// keep-alive», до 10 с позже) или началось мягкое обновление.
 async fn sleep_with_notify(
     wait: Duration,
     notify: Option<&tokio::sync::mpsc::Sender<Bytes>>,
     attempt: usize,
     max_attempts: usize,
-) -> bool {
+    mut draining: impl FnMut() -> bool,
+) -> WaitOutcome {
     if wait.is_zero() {
-        return true;
+        return WaitOutcome::Elapsed;
+    }
+    if draining() {
+        return WaitOutcome::Draining;
     }
     let deadline = Instant::now() + wait;
+    let mut next_keepalive = Instant::now() + Duration::from_secs(10);
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return true;
+            return WaitOutcome::Elapsed;
         }
-        let chunk = (deadline - now).min(Duration::from_secs(10));
-        tokio::time::sleep(chunk).await;
+        if draining() {
+            return WaitOutcome::Draining;
+        }
+        // Спим шагами не длиннее секунды: обрыв клиента и начало обновления
+        // должны замечаться сразу, а не в конце десятисекундного чанка.
+        let step = (deadline - now).min(Duration::from_secs(1));
         if let Some(tx) = notify {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let line = format!(
-                ": gateway retry {}/{} waiting {}s\n\n",
-                attempt,
-                max_attempts,
-                remaining.as_secs().max(1)
-            );
-            if tx.send(Bytes::from(line)).await.is_err() {
-                return false;
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                _ = tx.closed() => return WaitOutcome::ClientGone,
+            }
+        } else {
+            tokio::time::sleep(step).await;
+        }
+        if Instant::now() >= next_keepalive {
+            next_keepalive = Instant::now() + Duration::from_secs(10);
+            if let Some(tx) = notify {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let line = format!(
+                    ": gateway retry {}/{} waiting {}s\n\n",
+                    attempt,
+                    max_attempts,
+                    remaining.as_secs().max(1)
+                );
+                if tx.send(Bytes::from(line)).await.is_err() {
+                    return WaitOutcome::ClientGone;
+                }
             }
         }
     }
@@ -3635,10 +4218,8 @@ mod tests {
     fn route_budget_clamps_wait_to_remaining_deadline() {
         // Сон не может быть длиннее остатка бюджета: дедлайн проверяется ДО
         // сна, поэтому без clamp кулдаун 60 с при остатке 150 мс спал бы все 60.
-        let budget = RouteBudget {
-            deadline: Some(Instant::now() + Duration::from_millis(150)),
-            has_alternatives: false,
-        };
+        let budget =
+            RouteBudget::combo_member(Some(Instant::now() + Duration::from_millis(150)), true);
         let clamped = budget
             .clamp_wait(Duration::from_secs(60))
             .expect("остаток есть — сон ограничен, а не отменён");
@@ -3650,18 +4231,15 @@ mod tests {
 
     #[test]
     fn route_budget_refuses_to_sleep_when_expired_or_unlimited() {
-        let expired = RouteBudget {
-            deadline: Some(Instant::now() - Duration::from_millis(1)),
-            has_alternatives: false,
-        };
+        let expired =
+            RouteBudget::combo_member(Some(Instant::now() - Duration::from_millis(1)), true);
         assert!(
             expired.clamp_wait(Duration::from_secs(5)).is_none(),
             "исчерпанный бюджет — не спать, а отдавать ошибку"
         );
-        let unlimited = RouteBudget {
-            deadline: None,
-            has_alternatives: false,
-        };
+        // Связка без дедлайна (`max_total_secs=0`) — тоже связка: спать
+        // сколько угодно можно, но признак «не связка» не появляется.
+        let unlimited = RouteBudget::combo_member(None, true);
         assert_eq!(
             unlimited.clamp_wait(Duration::from_secs(5)),
             Some(Duration::from_secs(5))
@@ -3669,6 +4247,51 @@ mod tests {
         assert!(
             retry_deadline(&RetryConfig::default()).is_some(),
             "дефолт теперь ограничен"
+        );
+    }
+
+    #[test]
+    fn combo_without_deadline_is_still_a_combo() {
+        // Бюджет — перечисление, а не набор флагов: состояние «связка, но
+        // не связка» или «связка с дедлайном, но флаг забыт» невозможно.
+        let combo: RouteBudget = RouteBudget::combo_member(None, true);
+        assert!(combo.in_combo(), "max_total_secs=0 не отменяет связку");
+        assert!(
+            combo.has_alternatives(),
+            "следующая позиция связки не должна теряться без дедлайна"
+        );
+        assert_eq!(combo.remaining(), None, "без дедлайна — без лимита");
+        let sole: RouteBudget = RouteBudget::sole();
+        assert!(!sole.in_combo());
+        assert!(!sole.has_alternatives());
+        assert_eq!(sole.deadline(), None);
+    }
+
+    #[test]
+    fn keepalive_is_allowed_only_for_a_sole_path() {
+        // 09.12.2026: хвост связки отдавал клиенту `200 keep-alive` с
+        // комментариями `: gateway retry N/20` и ретраил себя до `max_attempts`
+        // («комбо виснет бесконечно»). Разрешение на keep-alive даёт ровно один
+        // признак бюджета — «запрос идёт НЕ по связке» — и задаёт его только
+        // конструктор `sole()`: у бюджетов связки `in_combo` всегда `true`.
+        assert!(
+            !RouteBudget::sole().in_combo(),
+            "единственный путь: исход заменить нечем, keep-alive честен"
+        );
+        let combo_mid =
+            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(30)), true);
+        let combo_tail =
+            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(30)), false);
+        assert!(combo_mid.in_combo(), "середина связки: keep-alive запрещён");
+        assert!(
+            combo_tail.in_combo(),
+            "хвост связки: keep-alive запрещён — 200 подменял исход участника"
+        );
+        // Связка без дедлайна (`max_total_secs=0`) — по-прежнему связка:
+        // признак не выводится из наличия дедлайна.
+        assert!(
+            RouteBudget::combo_member(None, false).in_combo(),
+            "связка без дедлайна остаётся связкой: keep-alive ей запрещён"
         );
     }
 
@@ -3715,19 +4338,15 @@ mod tests {
             Duration::from_secs(180),
             "у единственного пути дедлайна нет — проба использует полный потолок"
         );
-        let last_combo_member = RouteBudget {
-            deadline: Some(Instant::now() + Duration::from_secs(37)),
-            has_alternatives: false,
-        };
+        let last_combo_member =
+            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(37)), false);
         let last_cap = probe_cap_for_budget(&retry, "p", "m", last_combo_member);
         assert!(
-            last_cap <= Duration::from_secs(37) && last_cap > Duration::from_secs(36),
-            "проба последнего участника связки не может выйти за общий дедлайн: {last_cap:?}"
+            last_cap <= Duration::from_secs(19) && last_cap > Duration::from_secs(17),
+            "проба последнего участника — половина остатка (37/2 ≈ 18 с): {last_cap:?}"
         );
-        let expired_last_member = RouteBudget {
-            deadline: Some(Instant::now() - Duration::from_millis(1)),
-            has_alternatives: false,
-        };
+        let expired_last_member =
+            RouteBudget::combo_member(Some(Instant::now() - Duration::from_millis(1)), false);
         assert_eq!(
             probe_cap_for_budget(&retry, "p", "m", expired_last_member),
             Duration::from_secs(1),
@@ -3743,23 +4362,52 @@ mod tests {
             probe_hard_cap_secs: 180,
             ..Default::default()
         };
-        let combo = RouteBudget {
-            deadline: Some(Instant::now() + Duration::from_secs(60)),
-            has_alternatives: true,
-        };
+        let combo = RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(60)), true);
         let cap = probe_cap_for_budget(&retry, "p", "m", combo);
         assert!(
             cap >= Duration::from_secs(28) && cap <= Duration::from_secs(31),
             "min(180, 60/2, 60) ≈ 30 с: {cap:?}"
         );
-        let generous = RouteBudget {
-            deadline: Some(Instant::now() + Duration::from_secs(3600)),
-            has_alternatives: true,
-        };
+        let generous =
+            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(3600)), true);
         assert_eq!(
             probe_cap_for_budget(&retry, "p", "m", generous),
             Duration::from_secs(60),
             "потолок пробы в связке — 60 с"
+        );
+    }
+
+    #[test]
+    fn probe_cap_is_equal_for_every_combo_position() {
+        // Этап «хвост без привилегий»: позиция не получает больше времени на
+        // пробу только потому, что она последняя. Одинаковый остаток бюджета —
+        // одинаковый потолок пробы у середины и у хвоста.
+        let retry = RetryConfig {
+            probe_hard_cap_secs: 180,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mid = RouteBudget::combo_member(Some(deadline), true);
+        let tail = RouteBudget::combo_member(Some(deadline), false);
+        let mid_cap = probe_cap_for_budget(&retry, "p", "m", mid);
+        let tail_cap = probe_cap_for_budget(&retry, "p", "m", tail);
+        let diff = mid_cap.abs_diff(tail_cap);
+        assert!(
+            diff <= Duration::from_millis(1),
+            "проба середины и хвоста при одном остатке должна совпадать: {mid_cap:?} ≠ {tail_cap:?}"
+        );
+        assert!(
+            tail_cap <= Duration::from_secs(20),
+            "min(180, 40/2, 60) = 20 с, а не весь остаток: {tail_cap:?}"
+        );
+
+        // Связка без дедлайна (`max_total_secs=0`) — всё равно связка: полный
+        // потолок пробу получает только единственный путь.
+        let combo_without_deadline = RouteBudget::combo_member(None, false);
+        assert_eq!(
+            probe_cap_for_budget(&retry, "p", "m", combo_without_deadline),
+            Duration::from_secs(60),
+            "связка без дедлайна: потолок 60 с, а не базовые 180"
         );
     }
 
@@ -3786,9 +4434,62 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
         drop(rx);
         let started = Instant::now();
-        let finished = sleep_with_notify(Duration::from_secs(1), Some(&tx), 1, 20).await;
-        assert!(!finished, "отмена клиента должна остановить ожидание");
+        let finished = sleep_with_notify(Duration::from_secs(1), Some(&tx), 1, 20, || false).await;
+        assert_eq!(
+            finished,
+            WaitOutcome::ClientGone,
+            "отмена клиента должна остановить ожидание"
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn sleep_with_notify_returns_on_client_disconnect() {
+        // Клиент закрыл поток посреди длинной паузы. Раньше шлюз узнавал об
+        // этом только на следующем keep-alive — до 10 с сна впустую (а при
+        // `notify = None` не узнавал вовсе). Ожидание обязано обрываться сразу.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(rx);
+        });
+        let started = Instant::now();
+        let outcome = sleep_with_notify(Duration::from_secs(30), Some(&tx), 1, 3, || false).await;
+        closer.await.unwrap();
+        assert_eq!(outcome, WaitOutcome::ClientGone);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "обрыв клиента замечен с опозданием: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn sleep_with_notify_stops_on_draining() {
+        // Мягкое обновление началось посреди паузы: шлюз не держит запрос до
+        // конца кулдауна и не врёт клиенту про «закрытое соединение».
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let draining = Arc::new(AtomicBool::new(false));
+        let setter = draining.clone();
+        let flag = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        // Без keep-alive-канала (обычный JSON-ответ) — обрыв клиента тут не
+        // виден, но начало мягкого обновления обязано прервать сон.
+        let outcome = sleep_with_notify(Duration::from_secs(30), None, 1, 3, || {
+            draining.load(Ordering::SeqCst)
+        })
+        .await;
+        flag.await.unwrap();
+        assert_eq!(outcome, WaitOutcome::Draining);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "начало обновления замечено с опозданием: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

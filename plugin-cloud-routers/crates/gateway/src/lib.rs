@@ -23,6 +23,7 @@
 pub mod admin;
 pub mod app;
 pub mod bodydump;
+pub mod comboactivity;
 pub mod combos_admin;
 pub mod eventstream;
 pub mod key_check;
