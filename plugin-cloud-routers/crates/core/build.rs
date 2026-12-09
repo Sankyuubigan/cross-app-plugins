@@ -4,8 +4,11 @@
 // GATEWAY_HOST_VERSION; прямая сборка без toolkit получает `dev` (не релиз:
 // CARGO_PKG_VERSION давал `0.1.9+hash`, и ручная сборка выглядела как дата).
 // hash8 — FNV-1a 64-bit по отсортированным путям и содержимому:
-//   crates/gateway/src/**, crates/core/src/**, Cargo.toml gateway и core,
-//   build.rs самого core (изменение формулы версии — тоже изменение кода).
+//   crates/gateway/src/**, crates/core/src/**, crates/gateway/assets/** (дашборд
+//   и relay-воркеры вкомпилированы include_str! — их правка меняет бинарь),
+//   Cargo.toml gateway и core, build.rs самого core (изменение формулы версии —
+//   тоже изменение кода). Скрытые файлы/каталоги (кэши .codemap и т.п.) не
+//   хэшируются: это не содержимое шлюза.
 // Не попадают target/, .git, mtime, абсолютные пути и внешнее состояние машины:
 // одинаковые исходники дают одинаковую строку на любой машине (иначе бейдж
 // обновления горел бы вечно).
@@ -13,7 +16,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const HASHED_DIRS: [&str; 2] = ["crates/gateway/src", "crates/core/src"];
+const HASHED_DIRS: [&str; 3] = [
+    "crates/gateway/assets",
+    "crates/gateway/src",
+    "crates/core/src",
+];
 const HASHED_FILES: [&str; 3] = [
     "crates/gateway/Cargo.toml",
     "crates/core/Cargo.toml",
@@ -27,6 +34,13 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
+        let hidden = p
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with('.'))
+            .unwrap_or(false);
+        if hidden {
+            continue;
+        }
         if p.is_dir() {
             collect(&p, out);
         } else if p.is_file() {

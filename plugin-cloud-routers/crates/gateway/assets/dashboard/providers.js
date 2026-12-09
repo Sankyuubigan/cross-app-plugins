@@ -484,6 +484,9 @@ export function renderProviders() {
   applyMetrics();
   // Учёт токенов — та же причина: снимок мог прийти до рендера карточек.
   applyUsage();
+  // Снимки проверок квоты — после карточек: renderProviders пересоздаёт DOM,
+  // и без восстановления плашки исчезали бы после любой перезагрузки/патча.
+  restoreQuotaChecks();
 }
 
 function bindProviderButtons() {
@@ -783,6 +786,75 @@ function fmtTimeLeft(ms) {
   return `${Math.max(mins, 1)} мин`;
 }
 
+// ── снимок последней проверки: пережить перезагрузку страницы ──────────────
+//
+// Плашки квоты живут только в DOM строк ключей. Страницу дашборда может
+// перезагрузить не только F5: хост перезагружает iframe по событию
+// `running:true`, повторный клик «Web UI» открывает тот же URL заново, а
+// `markOffline()` (utils.js) делает location.reload() после кратковременного
+// сетевого отказа. Любая из этих перезагрузок стирала показанную квоту, хотя
+// снимок ещё актуален. Держим последний ответ `/keys/check` в sessionStorage
+// (живёт вкладку, умирает с окном) и возвращаем его при рендере карточек.
+//
+// Это именно снимок: рядом с заголовком пишем время проверки, а источником
+// правды для конфигурации остаётся REST API. Слишком старый снимок (TTL) не
+// показываем — за это время данные заведомо устарели.
+const CHECK_CACHE_PREFIX = 'gw.keys-check.';
+const CHECK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+function checkCacheKey(providerId) {
+  return `${CHECK_CACHE_PREFIX}${providerId}`;
+}
+
+function saveCheckCache(providerId, kind, data) {
+  try {
+    sessionStorage.setItem(checkCacheKey(providerId), JSON.stringify({
+      at: Date.now(), kind, data,
+    }));
+  } catch { /* приватный режим/переполнение: просто не переживём reload */ }
+}
+
+function loadCheckCache(providerId) {
+  try {
+    const raw = sessionStorage.getItem(checkCacheKey(providerId));
+    if (!raw) return null;
+    const c = JSON.parse(raw);
+    if (!c || !c.kind || !c.data || !Array.isArray(c.data.results)) return null;
+    if (!Number.isFinite(c.at) || Date.now() - c.at > CHECK_CACHE_TTL_MS) {
+      sessionStorage.removeItem(checkCacheKey(providerId));
+      return null;
+    }
+    return c;
+  } catch { return null; }
+}
+
+function dropCheckCache(providerId) {
+  try { sessionStorage.removeItem(checkCacheKey(providerId)); } catch { /* ignore */ }
+}
+
+/** Время снимка «ЧЧ:ММ» — подпись к плашкам, чтобы данные не выглядели свежими. */
+function checkTime(at) {
+  const d = new Date(at);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Сдвинуть серверный срез снимка на возраст кэша: countdown считается как
+ * `reset_at − server_now`, и без сдвига после перезагрузки он показывал бы
+ * столько же, сколько в момент проверки, то есть врал бы в большую сторону.
+ */
+function shiftSnapshot(x, at) {
+  const elapsed = Math.max(0, Date.now() - at);
+  if (elapsed < 1000) return;
+  for (const q of [x.allowance, x.sandbase_quota]) {
+    if (!q || !q.server_now) continue;
+    const t = Date.parse(q.server_now);
+    if (Number.isFinite(t)) q.server_now = new Date(t + elapsed).toISOString();
+  }
+}
+
 /**
  * Инлайн-плашка одного ключа: полоса used_pct + остаток % + отсчёт до сброса.
  * Вставляется ПРЯМО В СТРОКУ КЛЮЧА, справа от имени/маски, — второй
@@ -837,6 +909,53 @@ function startThTicker() {
 }
 
 /**
+ * Нарисовать результат проверки TokenHarbor — свежий или восстановленный из
+ * кэша. `at` — когда снят снимок: от него считаются возраст countdown и
+ * подпись «проверено в ЧЧ:ММ».
+ */
+function applyTokenHarborResult(id, r, at) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const byUid = new Map(r.results.map(x => [x.uid, x]));
+  let placed = 0;
+  if (card) {
+    card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
+      const stale = row.querySelector('.gw-th-inline');
+      if (stale) stale.remove();
+      const x = byUid.get(row.dataset.uid);
+      if (!x) return;
+      shiftSnapshot(x, at);
+      // Разметку отдаёт tokenharborInlineHtml — вставляем сам узел, а не
+      // пустой span-контейнер: иначе при каждом «Обновить» в строке копились
+      // бы пустые обёртки.
+      const holder = document.createElement('span');
+      holder.innerHTML = tokenharborInlineHtml(x);
+      const node = holder.firstElementChild;
+      if (!node) return;
+      // До распорки: кнопки «Снять паузу»/«Удалить» остаются у правого края.
+      row.insertBefore(node, row.querySelector('.gw-spacer') || null);
+      placed += 1;
+    });
+  }
+  startThTicker();
+  if (out) {
+    out.hidden = false;
+    const orphans = r.results.filter(x => !placed || !card
+      || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
+    out.innerHTML =
+      `<div class="gw-row"><span class="gw-hint">Квота аккаунта: у ключей одного аккаунта ` +
+      `показания одинаковы — проценты и сброс справа от ключа. ` +
+      `Проверено в ${esc(checkTime(at))}.</span><span class="gw-spacer"></span>` +
+      `<button class="gw-ghost gw-btn-th-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
+      (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
+      orphans.map(checkRowHtml).join('');
+    const rb = out.querySelector('.gw-btn-th-refresh');
+    if (rb) rb.addEventListener('click', () => void runTokenHarborCheck(id));
+  }
+  return placed;
+}
+
+/**
  * Проверить квоту ключей TokenHarbor: `POST …/keys/check` без тела (эндпоинт
  * ключевой, список моделей не принимается). Плашки ложатся в сами строки
  * ключей (по `uid`), блок результатов остаётся для шапки, кнопки «Обновить»
@@ -844,7 +963,6 @@ function startThTicker() {
  */
 async function runTokenHarborCheck(id) {
   const out = $(`#check-results-${CSS.escape(id)}`);
-  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
   const btn = document.querySelector(`.gw-btn-keys-check[data-provider="${CSS.escape(id)}"]`);
   busy(btn, true);
   if (out) {
@@ -853,39 +971,10 @@ async function runTokenHarborCheck(id) {
   }
   try {
     const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
-    const byUid = new Map(r.results.map(x => [x.uid, x]));
-    let placed = 0;
-    if (card) {
-      card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
-        const stale = row.querySelector('.gw-th-inline');
-        if (stale) stale.remove();
-        const x = byUid.get(row.dataset.uid);
-        if (!x) return;
-        // Разметку отдаёт tokenharborInlineHtml — вставляем сам узел, а не
-        // пустой span-контейнер: иначе при каждом «Обновить» в строке копились
-        // бы пустые обёртки.
-        const holder = document.createElement('span');
-        holder.innerHTML = tokenharborInlineHtml(x);
-        const node = holder.firstElementChild;
-        if (!node) return;
-        // До распорки: кнопки «Снять паузу»/«Удалить» остаются у правого края.
-        row.insertBefore(node, row.querySelector('.gw-spacer') || null);
-        placed += 1;
-      });
-    }
-    startThTicker();
-    if (out) {
-      const orphans = r.results.filter(x => !placed || !card
-        || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
-      out.innerHTML =
-        `<div class="gw-row"><span class="gw-hint">Квота аккаунта: у ключей одного аккаунта ` +
-        `показания одинаковы — проценты и сброс справа от ключа.</span><span class="gw-spacer"></span>` +
-        `<button class="gw-ghost gw-btn-th-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
-        (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
-        orphans.map(checkRowHtml).join('');
-      const rb = out.querySelector('.gw-btn-th-refresh');
-      if (rb) rb.addEventListener('click', () => void runTokenHarborCheck(id));
-    }
+    applyTokenHarborResult(id, r, Date.now());
+    // Снимок — только после успешного ответа: при ошибке старые данные
+    // показывать нельзя, иначе они выглядели бы как текущая квота.
+    saveCheckCache(id, 'tokenharbor', r);
     const nValid = r.results.filter(x => x.verdict === 'valid').length;
     const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
     const nBad = r.results.filter(x => x.verdict === 'invalid').length;
@@ -898,6 +987,7 @@ async function runTokenHarborCheck(id) {
     );
   } catch (e) {
     fail('Проверка квоты не удалась', e);
+    dropCheckCache(id);
     if (out) { out.innerHTML = ''; out.hidden = true; }
   } finally { busy(btn, false); }
 }
@@ -947,6 +1037,47 @@ function sandbaseInlineHtml(x) {
     `</span>`;
 }
 
+/** Нарисовать результат проверки SandBase — свежий или из кэша. */
+function applySandBaseResult(id, r, at) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const byUid = new Map(r.results.map(x => [x.uid, x]));
+  let placed = 0;
+  if (card) {
+    card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
+      const stale = row.querySelector('.gw-sb-inline');
+      if (stale) stale.remove();
+      const x = byUid.get(row.dataset.uid);
+      if (!x) return;
+      shiftSnapshot(x, at);
+      // Как у TokenHarbor: вставляем сам узел плашки, а не пустую обёртку.
+      const holder = document.createElement('span');
+      holder.innerHTML = sandbaseInlineHtml(x);
+      const node = holder.firstElementChild;
+      if (!node) return;
+      row.insertBefore(node, row.querySelector('.gw-spacer') || null);
+      placed += 1;
+    });
+  }
+  startThTicker();
+  if (out) {
+    out.hidden = false;
+    const orphans = r.results.filter(x => !placed || !card
+      || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
+    out.innerHTML =
+      `<div class="gw-row"><span class="gw-hint">Бесплатные запросы SandBase: лимит 200/сутки ` +
+      `на организацию (каждый ключ — отдельный аккаунт), сброс в 00:00 UTC. ` +
+      `Проверено в ${esc(checkTime(at))}.</span>` +
+      `<span class="gw-spacer"></span>` +
+      `<button class="gw-ghost gw-btn-sb-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
+      (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
+      orphans.map(checkRowHtml).join('');
+    const rb = out.querySelector('.gw-btn-sb-refresh');
+    if (rb) rb.addEventListener('click', () => void runSandBaseCheck(id));
+  }
+  return placed;
+}
+
 /**
  * Проверить остаток free-запросов SandBase: `POST …/keys/check` без тела.
  * Плашки — в строки ключей по `uid`; блок результатов — под шапку, «Обновить»
@@ -954,7 +1085,6 @@ function sandbaseInlineHtml(x) {
  */
 async function runSandBaseCheck(id) {
   const out = $(`#check-results-${CSS.escape(id)}`);
-  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
   const btn = document.querySelector(`.gw-btn-keys-check[data-provider="${CSS.escape(id)}"]`);
   busy(btn, true);
   if (out) {
@@ -963,37 +1093,8 @@ async function runSandBaseCheck(id) {
   }
   try {
     const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
-    const byUid = new Map(r.results.map(x => [x.uid, x]));
-    let placed = 0;
-    if (card) {
-      card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
-        const stale = row.querySelector('.gw-sb-inline');
-        if (stale) stale.remove();
-        const x = byUid.get(row.dataset.uid);
-        if (!x) return;
-        // Как у TokenHarbor: вставляем сам узел плашки, а не пустую обёртку.
-        const holder = document.createElement('span');
-        holder.innerHTML = sandbaseInlineHtml(x);
-        const node = holder.firstElementChild;
-        if (!node) return;
-        row.insertBefore(node, row.querySelector('.gw-spacer') || null);
-        placed += 1;
-      });
-    }
-    startThTicker();
-    if (out) {
-      const orphans = r.results.filter(x => !placed || !card
-        || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
-      out.innerHTML =
-        `<div class="gw-row"><span class="gw-hint">Бесплатные запросы SandBase: лимит 200/сутки ` +
-        `на организацию (каждый ключ — отдельный аккаунт), сброс в 00:00 UTC.</span>` +
-        `<span class="gw-spacer"></span>` +
-        `<button class="gw-ghost gw-btn-sb-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
-        (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
-        orphans.map(checkRowHtml).join('');
-      const rb = out.querySelector('.gw-btn-sb-refresh');
-      if (rb) rb.addEventListener('click', () => void runSandBaseCheck(id));
-    }
+    applySandBaseResult(id, r, Date.now());
+    saveCheckCache(id, 'sandbase', r);
     const nValid = r.results.filter(x => x.verdict === 'valid').length;
     const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
     const nBad = r.results.filter(x => x.verdict === 'invalid').length;
@@ -1006,8 +1107,30 @@ async function runSandBaseCheck(id) {
     );
   } catch (e) {
     fail('Проверка остатка не удалась', e);
+    dropCheckCache(id);
     if (out) { out.innerHTML = ''; out.hidden = true; }
   } finally { busy(btn, false); }
+}
+
+/**
+ * Вернуть снимки проверок квоты после пересоздания карточек (renderProviders)
+ * или перезагрузки страницы. Свежая проверка кладёт снимок сама; здесь — только
+ * восстановление. При смене типа провайдера кэш не рисуем: плашка не совпадёт
+ * с кнопкой проверки в карточке.
+ */
+function restoreQuotaChecks() {
+  for (const p of (state.config?.providers || [])) {
+    const btn = document.querySelector(
+      `.gw-btn-keys-check[data-provider="${CSS.escape(p.id)}"]`);
+    if (!btn) continue;
+    const c = loadCheckCache(p.id);
+    if (!c) continue;
+    if (c.kind === 'tokenharbor' && btn.dataset.kind === 'tokenharbor') {
+      applyTokenHarborResult(p.id, c.data, c.at);
+    } else if (c.kind === 'sandbase' && btn.dataset.kind === 'sandbase') {
+      applySandBaseResult(p.id, c.data, c.at);
+    }
+  }
 }
 
 // ─────────────────────── OAuth Kiro ───────────────────────

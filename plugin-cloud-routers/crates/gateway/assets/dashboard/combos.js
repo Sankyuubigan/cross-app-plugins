@@ -111,10 +111,14 @@ export function applyComboStats() {
       // 5xx и 404 «модели нет» (ошибки конфигурации — тоже стабильность).
       const okPct = Math.round((1 - (m.fail_rate ?? 0)) * 100);
       const fails = (m.fails || 0) + (m.model_unavailable || 0);
-      el.textContent = `${okPct}% успешных`;
+      // Число запросов на позицию — общее (`attempts`), а не только успешные:
+      // владелец хочет видеть объём статистики, на котором посчитан процент.
+      // Формы после «из» — родительный падеж: «из 1 запроса», «из 110 запросов».
+      el.textContent = `${okPct}% успешных из ${m.attempts} ` +
+        plural(m.attempts, 'запроса', 'запросов', 'запросов');
       el.classList.add(okPct >= 90 ? 'gw-ok' : okPct >= 60 ? 'gw-warn' : 'gw-err');
       const parts = [
-        `попыток ${m.attempts}`,
+        `запросов ${m.attempts}`,
         `отказов ${fails}`,
         'окно — последние 7 суток (история на диске, переживает перезапуск)',
       ];
