@@ -87,14 +87,36 @@ export function refreshModelsModal() {
   if (state.modelsProvider) renderModelsList();
 }
 
+/**
+ * «Обновить модели»: запросить актуальный список у провайдера модалки
+ * (`POST /api/providers/:id/models/refresh`) и перечитать конфиг. Модалка
+ * при этом НЕ закрывается: refreshAll зовёт refreshModelsModal и список
+ * перерисовывается сам. Кнопка «Обновить модели» раньше жила в карточке
+ * провайдера; в модалке её место — список моделей тут, а не шапка карточки.
+ * Видимость новых id не раздаётся: структурно они неотмечены (см. шапку
+ * файла), показ — ручной галочкой.
+ */
+async function refreshModels(btn) {
+  const id = state.modelsProvider;
+  if (!id) return;
+  busy(btn, true);
+  try {
+    const r = await api(`/api/providers/${encodeURIComponent(id)}/models/refresh`, { method: 'POST' });
+    toast(`Получено ${r.count} ${plural(r.count, 'модель', 'модели', 'моделей')} за ${r.latency_ms} мс`);
+    await refreshAll();
+    notifyHost('models-changed');
+  } catch (e) { fail('Не удалось получить модели', e); }
+  finally { busy(btn, false); }
+}
+
 function renderModelsList() {
   const list = $('#models-list');
   const p = state.config.providers.find(x => x.id === state.modelsProvider);
   if (!p) { closeModelsModal(); return; }
   if (!p.models_count) {
     list.innerHTML = '<div class="gw-empty">Моделей пока нет.<br>' +
-      'Закройте окно и нажмите «Обновить модели» в карточке провайдера — ' +
-      'список опрашивается у провайдера, а не берётся из каталога.</div>';
+      'Нажмите «Обновить модели» выше — список опрашивается у провайдера, ' +
+      'а не берётся из каталога.</div>';
     $('#models-hint').textContent = '';
     return;
   }
@@ -718,6 +740,8 @@ export function bindModelExtras() {
   if (health) health.addEventListener('change', applyModelsFilter);
   const close = $('#btn-models-close');
   if (close) close.addEventListener('click', closeModelsModal);
+  const refresh = $('#btn-models-refresh');
+  if (refresh) refresh.addEventListener('click', () => void refreshModels(refresh));
   const modal = $('#models-modal');
   if (modal) {
     modal.addEventListener('click', (e) => { if (e.target.id === 'models-modal') closeModelsModal(); });

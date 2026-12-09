@@ -332,13 +332,13 @@ function providerCard(p, isFirst, isLast) {
     : (!p.is_enabled
         ? '<span class="gw-badge">выключен</span>'
         : (keyless
-            ? '<span class="gw-badge gw-warn">нажмите «Обновить модели»</span>'
+            ? '<span class="gw-badge gw-warn">откройте «Модели» и нажмите «Обновить модели»</span>'
             : ((p.auth && p.auth.kind === 'o_auth')
                 ? '<span class="gw-badge gw-warn">войдите через OAuth</span>'
                 : (!p.keys.length
                     ? '<span class="gw-badge gw-warn">нужен ключ</span>'
                     : (p.keys.some(k => k.is_active)
-                        ? '<span class="gw-badge gw-warn">нажмите «Обновить модели»</span>'
+                        ? '<span class="gw-badge gw-warn">откройте «Модели» и нажмите «Обновить модели»</span>'
                         : '<span class="gw-badge gw-err">все ключи выключены</span>')))));
   const cooldownByKey = new Map(p.cooldowns.map(c => [c.uid, c.remaining_sec]));
 
@@ -445,8 +445,7 @@ function providerCard(p, isFirst, isLast) {
     keyModeSelect +
     `<div class="gw-row">` +
     `<button class="gw-ghost gw-btn-models-open" data-provider="${esc(p.id)}"` +
-    ` title="Список моделей провайдера: видимость в чате, поиск, проверки">Модели</button>` +
-    `<button class="gw-primary gw-btn-models" data-provider="${esc(p.id)}">Обновить модели</button>` +
+    ` title="Список моделей провайдера: видимость в чате, поиск, проверки, обновление списка">Модели</button>` +
     `<button class="gw-ghost gw-btn-test" data-provider="${esc(p.id)}">Проверить связь</button>` +
     checkKeysBtn +
     authModeBtn +
@@ -475,7 +474,7 @@ export function renderProviders() {
         .join('')
     : `<div class="gw-empty">Провайдеров пока нет.<br>` +
       `Нажмите «Добавить провайдера», выберите сервис из каталога, вставьте API-ключ ` +
-      `и нажмите «Обновить модели».</div>`;
+      `и откройте его «Модели» — там кнопка «Обновить модели».</div>`;
   list.innerHTML = problems + body;
   bindProviderButtons();
   // Капсулы метрик — после вставки карточек: снимок мог прийти раньше
@@ -499,7 +498,6 @@ function bindProviderButtons() {
   $$('.gw-prov-key-mode').forEach(el => el.addEventListener('change', () =>
     patchProvider(el.dataset.provider, { key_mode: el.value })));
 
-  $$('.gw-btn-models').forEach(el => el.addEventListener('click', () => refreshModels(el)));
   $$('.gw-btn-models-open').forEach(el => el.addEventListener('click', () => openModelsModal(el.dataset.provider)));
   $$('.gw-btn-move').forEach(el => el.addEventListener('click', () => void moveProvider(el)));
   $$('.gw-btn-test').forEach(el => el.addEventListener('click', () => testProvider(el)));
@@ -573,18 +571,6 @@ async function patchProvider(id, patch) {
   } catch (e) { fail('Не удалось сохранить', e); }
 }
 
-async function refreshModels(btn) {
-  const id = btn.dataset.provider;
-  busy(btn, true);
-  try {
-    const r = await api(`/api/providers/${encodeURIComponent(id)}/models/refresh`, { method: 'POST' });
-    toast(`Получено ${r.count} ${plural(r.count, 'модель', 'модели', 'моделей')} за ${r.latency_ms} мс`);
-    await refreshAll();
-    notifyHost('models-changed');
-  } catch (e) { fail('Не удалось получить модели', e); }
-  finally { busy(btn, false); }
-}
-
 async function testProvider(btn) {
   const id = btn.dataset.provider;
   busy(btn, true);
@@ -601,7 +587,7 @@ async function testProvider(btn) {
  * Клик «Проверить ключи» открывает модалку выбора моделей (запрос 25.10.2026):
  * остаток лимитов зависит от модели, поэтому модель выбирает пользователь.
  * Предвыбран первый `gemini…`; пустой список моделей — подсказка про
- * «Обновить модели» и запасную модель бэкенда.
+ * «Обновить модели» в модалке «Модели» и запасную модель бэкенда.
  */
 let checkKeysFor = null;
 
@@ -623,7 +609,7 @@ function openCheckKeysModal(providerId) {
       : '');
   } else {
     box.innerHTML = '<div class="gw-hint">Список моделей пуст — закройте окно и нажмите ' +
-      '«Обновить модели» в карточке. Иначе проверка пойдёт по запасной модели бэкенда.</div>';
+      '«Обновить модели» в модалке «Модели» этого провайдера. Иначе проверка пойдёт по запасной модели бэкенда.</div>';
   }
   $('#checkkeys-modal').hidden = false;
 }
@@ -1170,7 +1156,7 @@ async function pollOAuth(id, sessionId) {
     });
     if (r.status === 'done') {
       stopOAuthPolling();
-      toast('Kiro подключён. Нажмите «Обновить модели».');
+      toast('Kiro подключён. Откройте «Модели» и нажмите «Обновить модели».');
       await refreshAll();
       notifyHost('provider-patched');
     }
@@ -1393,7 +1379,7 @@ async function saveNewProvider() {
   try {
     await api('/api/providers', { method: 'POST', body: JSON.stringify(body) });
     closeAddModal();
-    toast('Провайдер добавлен. Нажмите «Обновить модели».');
+    toast('Провайдер добавлен. Откройте его «Модели» и нажмите «Обновить модели».');
     await refreshAll();
     notifyHost('provider-added');
   } catch (e) { fail('Не удалось добавить провайдера', e); }
