@@ -9,9 +9,10 @@
 > - Мониторинг раздач, Telegram и GitHub-репозитории: `free_llm_api_sources.md`
 > - Платные API-подписки (крипта / без привязки карт): `paid_api_coding_subscriptions.md`
 
-**Последнее обновление: 2026-12-07 (обновл. 2).** Удалён раздел о чужих харнессах (стратегия:
-только API-ключи для своего софта); `Runcrate` перенесён в Чёрный список (`[ЛИЧНО]` 30 попыток
-подряд = `529 Free capacity is full`, скрытые лимиты); добавлено примечание по `402` на `LLMTR`.
+**Последнее обновление: 2026-12-08.** `LLMTR` (модель вечно недоступна), `Zro` (1–2M/день) и
+`OVHcloud` (2 RPM / ключи без карты отклонены) перенесены в Чёрный список по `[ЛИЧНО]`;
+`aethercomputee.com` (ошибка реги) — в Категорию D; добавлены `Kilo Gateway`, `Intern InkStone`,
+`Dahl Inference` (сеть Gonka), `Nous Portal`, а также крипто-депозитные `Infron AI` и `OpenCheap`.
 
 ## УРОВНИ ДОКАЗАТЕЛЬНОСТИ
 
@@ -33,19 +34,26 @@
   `GET https://tokenharbor.ai/api/cli/free-tier` (`Authorization: Bearer thk_live_...`) — бесплатный, не тратит лимиты (кэш 15с). Показывает `used_pct`, **`exhausted` (`false`/`true`)**, `reset_at`.
 - **Мультиакк и IP-антифрод [ДОКИ]:** квота на аккаунт, но действует лимит 100 RPM / 3 000 RPH на IP и снижение лимитов за массовый шеринг сети. Переключать 5–7 акков **строго по очереди**.
 
-## 1.2. LLMTR (`https://llmtr.com/v1`) — временная бесплатная `Kimi K3.1 Pro` + `Qwen3.8`
+## 1.2. Kilo Gateway (`https://api.kilo.ai/api/gateway`) — тест без регистрации (200 req/ч на IP)
 
-**[ДОКИ + `Free-LLM`, снято 2026-12-07]** Турецкий OpenAI/Anthropic-совместимый шлюз (`https://llmtr.com/v1`).
-- **Модели:** **`moonshot/kimi-k3.1-pro-free`** (добавлена 02.12.2026, вход/вывод/кэш = $0 **до 14.12.2026 23:59 TRT**, reasoning всегда включён), постоянная **`qwen/qwen3.8-27b-free`** (131K ctx, макс вывод 16K).
-- **Профиль:** регистрация по email без карты (по данным `Free-LLM`); дневной лимит и работа из РФ `[НЕ ПРОВЕРЕНО]`. **⚠️ Подвох [ДОКИ]:** при работе без пополнения антифрод может вернуть `402 account_verification_required` (требуя разовый top-up для верификации без списания за free-модель).
+**[ДОКИ + `mnfst` + `freellmapihub`, пров. 2026-12-01]** OpenAI-совместимый шлюз (`/chat/completions`).
+- **Модели:** `nvidia/nemotron-3-ultra-550b-a55b:free` (1M), `nvidia/nemotron-3.5-lightning:free` (1M), `nvidia/nemotron-3.5-super-vl:free` (1M), `kilo-auto/free` (256K), `stealth/glyph-cluster` (256K code).
+- **Доступ и лимит:** без карты, без телефона и **даже без API-ключа** — **200 req/час на IP**.
+- **⚠️ Подвохи [ДОКИ]:** в `kilo-auto/free` промпты логируются и могут использоваться для обучения; пользователи на Reddit жаловались на недоступность моделей после 2–3 промптов — нужен быстрый `curl`-тест под РФ.
 
-## 1.3. Zro (`https://zro.moonmath.ai/v1`) — резервный тест (Zero Retention)
+## 1.3. Intern InkStone / 书生·端砚 (`https://discovery-api.intern-ai.org.cn/v1`) — Китайский OpenAI + Anthropic
 
-**[ПРОВЕРЕНО 2026-11]** OpenAI + Anthropic `/v1/messages`, EU/US хостинг, **Zero Data Retention** (годен для приватного кода). Модель **`DeepSeek V4.1 Flash`** (1M ctx). Ежедневная квота, но её размер, карта и телефон не опубликованы — **`[НЕ ПРОВЕРЕНО]`** (риск микролимита).
+**[ЛИЧНО + ДОКИ, пров. 2026-12-08]** Платформа Shanghai AI Lab, вход по email/телефону OpenXLab. Поддерживает OpenAI (`/v1`) и Anthropic (`/v1/messages`, без `/v1`).
+- **Модели и работа `[ЛИЧНО]`:** `Atria-Dawn`, `DeepSeek-V4.1-Flash-1017`, `GLM-5.3`, `Kimi-K3.1-Pro`, `Sage-S2.1-Flash`, `Agents-A1`. API работает (`GET /v1/models` и чат отдают `200`).
+- **Квота и её проверка `[ЛИЧНО]+[ДОКИ]`:** баланс `墨点` и окна **5 ч / 7 дн** общие на весь аккаунт (до 50 ключей делят один пул, 429 `quota_exceeded`). **⚠️ По `sk-`-ключу эндпоинта/заголовков квоты НЕТ** (все маршруты на `discovery-api` дают 404). Остаток отдаёт только консольный API `discovery.intern-ai.org.cn/api/tokenplan/v1/credits/balance` (JWT `uaa-token` из `localStorage` браузера) и `/keys` (JWT + возможно Cookie браузера).
+- **🔴 Цены в поинтах (`墨点`):** `Atria-Dawn = 80/280`, `DeepSeek-V4.1-Flash-1017 = 1000/4000`, `GLM-5.3 = 8000/28000` при 10 стартовых поинтах/мес — реальный запас смотреть в ЛК.
 
-**[ПРОВЕРЕНО 2026-12-07]** Бесплатно только `deepseek-v4.1-flash`, **дневной лимит без публикации суммы**, сброс ежедневно; free-запросы Zro **может сохранять** (исключение из Zero Retention — `terms#data-handling`). `zro/…` — официальный алиас («same model, pricing, and routing», `docs/models`), не другая модель: в гатевее видно как `zro/deepseek-v4.1-flash` (upstream `deepseek-v4.1-flash`) и `zro/zro/deepseek-v4.1-flash` (upstream-алиас); оба ответили идентично (200, те же 43/36 токенов). **Эндпоинтов квоты/usage нет** — OpenAPI содержит только `/models`, `/chat/completions`, `/messages`, а пробы `/v1/usage|account|me|credits|limits|spend|dashboard`, `/key/info`, `/user/info` → 404. Остаток виден только в кабинете `zro.moonmath.ai/overview`; у ключа может быть свой spend-лимит ($0.01–$10 000, опц. суточный/месячный сброс).
+## 1.4. Dahl Inference (`https://inference.dahl.global/v1`) — ⚠️ ОДНОРАЗОВЫЙ (СЕТЬ GONKA!)
 
-## 1.4. Google Gemini Express Mode (90 дней, Zero Retention)
+**[ДОКИ + `mvalentsev`, пров. 2026-12-04]** Регистрация `POST /v1/auth/signup {"username":"..."}` **без email, телефона, карты и капчи** + `allocate` → **100M токенов разово** на `GLM-5.3-Flash`, `DeepSeek-V4-Flash-0731`, `MiniMax-M2.7`.
+- **🔴 КРАСНЫЙ ФЛАГ:** работает поверх децентрализованной сети **Gonka** (`gonka.ai`); бесплатные запросы стоят в очереди после платных (`429 model_concurrency`). Проверить 1 запросом без почты — при лагах сразу отправить в Чёрный список к остальной Gonka.
+
+## 1.5. Google Gemini Express Mode (90 дней, Zero Retention)
 
 **[ДОКИ 2026-11-28]** На свежий личный `@gmail.com` (без Google Cloud) открывает **90-дневный API-ключ без карты** и без обучения на промптах: `gemini-2.5-pro` (10 RPM), `gemini-3.1-pro-preview`, `gemini-3-flash`. Прохождение из РФ/VPN `[НЕ ПРОВЕРЕНО]`.
 
@@ -53,6 +61,8 @@
 
 # РАЗДЕЛ 2. КРИПТО-ДЕПОЗИТНЫЙ FREE-ТИР
 
+- **`Infron AI` (`https://llm.onerouter.pro/v1`, сайт `infron.ai`)**: принимает **крипту** (комиссия 5% + $0.35), баланс **от $5 не тратится** на `:free`. Даёт **1 000 RPD** на `deepseek/deepseek-v4.1-flash:free`, `deepseek-v4-flash:free`, `qwen3.8-flash:free`, `qwen3.8-27b:free` (+ заявленное промо на `Kimi K3.1 Pro` и `GLM 5.3` до 15.12.2026). **Обязательно до пополнения** проверить наличие `:free` в живом каталоге `infron.ai/models` (встречалась метка устаревания старой доки).
+- **`OpenCheap` (`https://api.opencheap.si/v1`)**: принимает **крипту напрямую** (+5.5% комиссия) / x402 USDC. Баланс **$10 не тратится** на `deepseek-v4.1-flash:free`; **без лимита запросов/токенов от OpenCheap** (при закрытии промо $10 тратятся по PAYG от $0.0075/1M). **⚠️ Риск приватности:** `:free` идёт через комьюнити-ноду (оператор видит промпты).
 - **`OpenRouter` (`openrouter.ai/api/v1`)**: 0 кредитов = 50 RPD (нищета). Одноразовый депозит **$10 USDC** навсегда открывает **1 000 RPD / 20 RPM** на `:free` пул, деньги на `:free` не сгорают. Минусы: блок РФ IP (нужен Vercel-релей США), запрет мультиакка ToS §7.3, постоянная ротация `:free` моделей. *(Для платных API-подписок см. `paid_api_coding_subscriptions.md`.)*
 
 ---
@@ -65,6 +75,7 @@
 - **Mistral AI**: ключ у юзера есть `[ЛИЧНО]`, `mistral-medium-3-5` / `large-2512`, ~1 RPS, скрытый месячный кап, обучается на free.
 - **Google Gemini (AI Studio)**: без карты/телефона, 5–12 проектов/акк (~20 RPD/проект на Flash; Pro закрыт). У юзера ключи глючат 429; 30-дневный хвост удалённых проектов.
 - **Z.AI Standard API**: бесплатны только старые `glm-4.7-flash` / `glm-4.6v-flash` (`glm-5.3-flash` платный!). Требует теста standard-ключа против ошибки 1113.
+- **Nous Portal** (`https://inference-api.nousresearch.com/v1`): без карты/телефона, 50 RPM / 500K TPM на `tencent/hy4-flash:free` (1M ctx), `stepfun/step-3.7-flash:free`, `upstage/solar-mini4:free`; дневной/месячный кап скрыт, в баг-трекере встречались долгие 429; `Hy4 Flash` заметно слабее в кодинге (FrontierCode 20%, T-Bench 4.1 = 11.8%).
 - **DeepSeek API**: только одноразовые 5M токенов на 30 дней при регистрации.
 
 ---
@@ -77,7 +88,11 @@
 | **`JoinGonka` (`gate.joingonka.ai`) & `Gonka Broker`** | **ЭТАЛОН ДНА.** Одноразовые 3M (не сбрасываются!) или 1.2M/мес; жёсткие лаги, зависания и падения на тяжёлых промптах `[ЛИЧНО]` | `[ЛИЧНО]+[ДОКИ]` |
 | **`Coarena` (`coarena.ai`)** | Хватает на **2 минуты** кодинга, затем лимит; заявки на повышение до $5/день висят неделями без ответа `[ЛИЧНО]` + no opt-out | `[ЛИЧНО]` |
 | **`Foglare` (`api.foglare.com`) & `Logfare` (`logfare.ai`)** | `Foglare` постоянно недоступен и падает `[ЛИЧНО]`; родной `Logfare` в деградации (`50.5% uptime`, 8 слабых моделей, 25% тестов) + сбор датасетов через Discord и `/consent` | `[ЛИЧНО]+[ПРОВЕРЕНО]` |
+| **`LLMTR` (`llmtr.com/v1`)** | **НЕРАБОЧИЙ.** Доступна только `kimi-k3.1-pro-free` и она **никогда не отвечает** — вечное требование ждать 1–2 часа каждый раз `[ЛИЧНО]` | `[ЛИЧНО]` |
+| **`Zro` (`zro.moonmath.ai/v1`)** | Нищий лимит **~1–2M токенов/день** `[ЛИЧНО]` (плюс free-запросы исключены из Zero Retention) | `[ЛИЧНО]+[ДОКИ]` |
+| **`OVHcloud AI Endpoints`** | Полный хлам: анонимно **2 RPM** только на мелкие `Olala-v1.0` 7A1B / Qwen3Guard; API-ключи **без привязанного платёжного метода вообще не работают** (`Discovery mode refused`) | `[ЛИЧНО]+[ДОКИ]` |
 | **`SandBase` (`sandbase.ai`)** | Лимит ~200 RPD (очень мало), новые акки не регает / банит за мультиакк с 1 IP `[ЛИЧНО]` | `[ЛИЧНО]` |
+| **`LiteRouter` / `Synap` / `MegaNova` / `Draven` / `Requesty` / `Regolo` / `UncensoredLabs`** | Нищие лимиты: `LiteRouter` (30 msg/д), `Synap` (10–50 req/д), `MegaNova` & `Draven` (50 req/д), `Requesty` (200 RPD), `Regolo` (1M/д 30д), `UncensoredLabs` ($0.10) | `[ДОКИ]` |
 | **`AIHubMix`** | Без $1 — 10 вызовов навсегда; с $1 USDC — всего 100 RPD и **1M TPD суммарно** | `[ДОКИ]` |
 | **`Kado` (`api.kado.so/v1`)** | Новинка 12.2026: макс **2M токенов/день** (нищета для кодинга) + требует `safety_identifier` | `[ДОКИ]` |
 | **`Ant Ling` (`api.ant-ling.com`)** | Всего **500K токенов/день** + привязка Alipay | `[ДОКИ]` |
@@ -96,7 +111,8 @@
 | **`AMD Token Lab`** | Экспортный блок РФ (EAR D/E) + автоматический блок VPN на портале | `[ЛИЧНО]+[ДОКИ]` |
 | **`nRouter` (`nrouter.ai`)** | Промо $100 отклоняет номера РФ `+7` (*«isn't available for numbers in your country»*) | `[ЛИЧНО]` |
 | **`packet.ai Token Factory`** | Блок `+7` (*«isn't available in Russia»*) | `[ЛИЧНО]` |
-| **`NVIDIA NIM`** / **`OVHcloud`** | Не принимают `+7` на SMS (NIM отдаёт HTTP 451) | `[ЛИЧНО]+[ДОКИ]` |
+| **`NVIDIA NIM`** | Не принимает `+7` на SMS и отдаёт HTTP 451 | `[ЛИЧНО]+[ДОКИ]` |
+| **`Perplexity Orchestrator`** / **`Experiential Labs`** | Требуют привязку банковской карты (`Stripe`) | `[ДОКИ]` |
 | **`Cerebras` / `Baseten` / `Modal` / `AxForge` / `CheapLLM` / `Vertex AI` / `Together` / `Nebius` / `Novita` / `BytePlus` / `Alibaba`** | Требуют банковскую карту, либо платные/триал под карту (`CheapLLM` требует карту на триал; `Baseten`/`Modal`/`AxForge` — карту) | `[ДОКИ]` |
 | **`SiliconFlow` / `ModelScope`** | Требуют китайскую верификацию по документам/+86 | `[ДОКИ]` |
 | **`AI21 Labs`** | Блок РФ/СНГ по WAF (403) | `[ДОКИ]` |
@@ -105,6 +121,7 @@
 
 # КАТЕГОРИЯ D — МЁРТВО / ЗАКРЫТО / НЕ РАБОТАЕТ
 
+- **`aethercomputee.com` (`AetherComputee`):** сломанная регистрация (`Error connecting to server. Please try again.`) `[ЛИЧНО]`; подозрительный клон с двойной `e`.
 - **`100milionseek` (`100milionseek.top`):** перестал работать к 07.12.2026 `[ЛИЧНО]` (6.12 включили агрессивную зачистку аккаунтов после перегрузки промо 500M).
 - **`APIX` (`apix.bond`):** запаркован на Sedo, API нет.
 - **`ArliAI Free`:** бесплатный тариф закрыт **28.11.2026** (минимум $15/мес).
