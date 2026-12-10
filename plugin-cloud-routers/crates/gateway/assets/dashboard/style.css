@@ -596,6 +596,28 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   padding-bottom: 3px;
 }
 .gw-combo-member { padding: 10px 12px; }
+/* Перетаскивание участника (combos.js, pointer-drag): ручка «⠿» в шапке
+   карточки, тащимая карточка следует за курсором (transition на время drag
+   снимает JS), соседи плавно раздвигаются. z-index — над соседями, тень
+   отделяет её от списка. */
+.gw-combo-drag {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+  user-select: none;
+  touch-action: none;
+}
+.gw-combo-drag:hover { color: var(--text); }
+.gw-combo-drag:active { cursor: grabbing; }
+.gw-combo-member.gw-dragging {
+  position: relative;
+  z-index: 2;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  border-color: var(--gw-primary);
+  cursor: grabbing;
+}
 .gw-combo-member .gw-row { margin: 0; }
 .gw-combo-member label.gw-inline { align-items: flex-start; }
 .gw-combo-member select { width: auto; min-width: 180px; margin-top: 2px; }
