@@ -327,19 +327,28 @@ function providerCard(p, isFirst, isLast) {
   // Публичный режим — факт конфига, а не догадка: он меняет и бейдж, и состав
   // карточки (ключи у такого провайдера не используются вовсе).
   const keyless = Boolean(p.auth && p.auth.kind === 'none');
+  // Капсула статуса — ОДНОВРЕМЕННО переключатель включённости (заявка владельца
+  // 10.12.2026): чекбокс стоит левее слова внутри капсулы, отдельного
+  // «включён» в шапке больше нет. Слово — состояние маршрутизации (routable),
+  // чекбокс — is_enabled: выключенный провайдер показывает «выключен» с пустым
+  // чекбоксом в той же капсуле, включённый-но-нерабочий — причину + галочку.
+  const toggle =
+    `<input type="checkbox" class="gw-prov-toggle" data-provider="${esc(p.id)}"` +
+    `${p.is_enabled ? ' checked' : ''}` +
+    ` title="Включён: провайдер участвует в маршрутизации">`;
   const status = p.routable
-    ? '<span class="gw-badge gw-ok">используется</span>'
+    ? `<label class="gw-badge gw-ok gw-prov-enable" title="Провайдер используется${p.is_enabled ? '' : ' (выключен — включить чекбоксом слева)'}">${toggle}используется</label>`
     : (!p.is_enabled
-        ? '<span class="gw-badge">выключен</span>'
+        ? `<label class="gw-badge gw-prov-enable" title="Провайдер выключен — включить чекбоксом слева">${toggle}выключен</label>`
         : (keyless
-            ? '<span class="gw-badge gw-warn">откройте «Модели» и нажмите «Обновить модели»</span>'
+            ? `<label class="gw-badge gw-warn gw-prov-enable" title="Откройте «Модели» и нажмите «Обновить модели»">${toggle}откройте «Модели» и обновите модели</label>`
             : ((p.auth && p.auth.kind === 'o_auth')
-                ? '<span class="gw-badge gw-warn">войдите через OAuth</span>'
+                ? `<label class="gw-badge gw-warn gw-prov-enable" title="Войдите через OAuth">${toggle}войдите через OAuth</label>`
                 : (!p.keys.length
-                    ? '<span class="gw-badge gw-warn">нужен ключ</span>'
+                    ? `<label class="gw-badge gw-warn gw-prov-enable" title="Добавьте ключ">${toggle}нужен ключ</label>`
                     : (p.keys.some(k => k.is_active)
-                        ? '<span class="gw-badge gw-warn">откройте «Модели» и нажмите «Обновить модели»</span>'
-                        : '<span class="gw-badge gw-err">все ключи выключены</span>')))));
+                        ? `<label class="gw-badge gw-warn gw-prov-enable" title="Откройте «Модели» и нажмите «Обновить модели»">${toggle}откройте «Модели» и обновите модели</label>`
+                        : `<label class="gw-badge gw-err gw-prov-enable" title="Включите хотя бы один ключ">${toggle}все ключи выключены</label>`)))));
   const cooldownByKey = new Map(p.cooldowns.map(c => [c.uid, c.remaining_sec]));
 
   const keys = p.keys.map(k => keyLine(p, k, cooldownByKey.get(k.uid), usageFor(p.id, k.uid))).join('');
@@ -358,10 +367,19 @@ function providerCard(p, isFirst, isLast) {
   // он уже есть на вкладке «Модели», а в карточке провайдера достаточно
   // счётчика «Моделей: N» ниже. Дублирование съедало высоту плашки без пользы.
 
-  // Релей — селект привязки (27.10.2026): «напрямую» или конкретный слот.
-  // Воркер-слоты без URL показаны заблокированными: привязывать к ним нечего,
-  // маршрут упал бы честной ошибкой «URL релея не задан». Прокси-слот валиден
-  // по host:port — подпись показывает адрес, битый блокируется.
+  // Релей — селект привязки (27.10.2026): «напрямую», «по умолчанию (… )» или
+  // конкретный слот. «По умолчанию» — значение RELAY_ID_DEFAULT: сервер
+  // резолвит его в активный слот на каждый запрос, поэтому смена дефолта на
+  // вкладке «Релей» меняет маршрут провайдера без перепривязки (заявка
+  // 10.12.2026). Воркер-слоты без URL показаны заблокированными: привязывать
+  // к ним нечего, маршрут упал бы честной ошибкой «URL релея не задан».
+  // Прокси-слот валиден по host:port — подпись показывает адрес, битый
+  // блокируется. Опция дефолта заблокирована, пока активного слота нет:
+  // выбирать нечего, а маршрут падал бы ошибкой «активного релея нет».
+  const isDefault = p.relay_id === '__default__';
+  const defaultLabel = state.activeRelay
+    ? `по умолчанию (${state.activeRelay})`
+    : 'по умолчанию (нет активного релея)';
   const relayOptions = (state.relaySlots || [])
     .map(s => {
       const isProxy = s.kind === 'proxy';
@@ -376,7 +394,8 @@ function providerCard(p, isFirst, isLast) {
   const relaySelect =
     `<label class="gw-inline">релей ` +
     `<select class="gw-prov-relay" data-provider="${esc(p.id)}">` +
-    `<option value="" ${p.relay_id ? '' : 'selected'}>напрямую</option>` +
+    `<option value="" ${!p.relay_id ? 'selected' : ''}>напрямую</option>` +
+    `<option value="__default__" ${state.activeRelay ? '' : 'disabled'}${isDefault ? ' selected' : ''}>${esc(defaultLabel)}</option>` +
     relayOptions +
     `</select></label>`;
 
@@ -433,8 +452,6 @@ function providerCard(p, isFirst, isLast) {
     ` title="Переставить ниже"${isLast ? ' disabled' : ''}>↓</button>` +
     `</span>` +
     `<span class="gw-spacer"></span>` +
-    `<label class="gw-inline"><input type="checkbox" class="gw-prov-toggle" data-provider="${esc(p.id)}"` +
-    `${p.is_enabled ? ' checked' : ''}> включён</label>` +
     relaySelect +
     `</div>` +
     `<div class="gw-metrics" id="metrics-${esc(p.id)}" hidden></div>` +

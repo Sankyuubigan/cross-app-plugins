@@ -104,30 +104,31 @@
     прокси — через ваш прокси-сервер.
   </div>
 
-  <div class="gw-card">
-    <h3>Статус релея</h3>
-    <div class="gw-kv"><span>URL</span><b id="relay-url">—</b></div>
-    <div class="gw-kv"><span>Секрет</span><b id="relay-token">—</b></div>
-    <div class="gw-row">
-      <button id="btn-relay-test" class="gw-ghost">Проверить релей по умолчанию</button>
-      <a id="relay-worker-link" class="gw-ghost gw-btn" target="_blank" rel="noopener"
-         href="/api/relay/worker">Исходник воркера (Vercel)</a>
-    </div>
-    <div id="relay-test-result" class="gw-hint"></div>
-  </div>
-
+  <!-- Плашки «Статус релея», «Маршрутизация» и полноразмерные формы создания
+       убраны (заявка владельца 10.12.2026): статус дублировался карточками
+       слотов («Мои релеи» ниже показывает URL/секрет/проверку каждого слота),
+       а создание — три кнопки, открывающие модалки под страницей. -->
   <div class="gw-card">
     <h3>Мои релеи</h3>
     <div id="relay-slots" class="gw-cards"></div>
     <div class="gw-hint">
       Каждый провайдер выбирает свой релей (воркер или прокси) в своей карточке
-      на вкладке «Провайдеры»; новые провайдеры наследуют релей по умолчанию
-      (кнопка «Назначить по умолчанию»). Секрет <code>RELAY_TOKEN</code> общий
-      для всех воркер-релеев.
+      на вкладке «Провайдеры» — или «по умолчанию (… )», тогда применяется слот,
+      назначенный по умолчанию здесь (кнопка «Назначить по умолчанию» в карточке
+      слота; для таких провайдеров смена дефолта меняет маршрут сразу).
+      Секрет <code>RELAY_TOKEN</code> общий для всех воркер-релеев.
+    </div>
+    <div class="gw-row">
+      <button id="btn-open-proxy-modal" class="gw-ghost">Добавить сетевой прокси</button>
+      <button id="btn-open-deploy-modal" class="gw-ghost">Развернуть автоматически</button>
+      <button id="btn-open-manual-modal" class="gw-ghost">Развернуть вручную</button>
     </div>
   </div>
+</section>
 
-  <div class="gw-card">
+<!-- ───────────────── Модалка: добавить сетевой прокси ───────────────── -->
+<div class="gw-modal-backdrop" id="proxy-modal" hidden>
+  <div class="gw-modal">
     <h3>Добавить сетевой прокси</h3>
     <div class="gw-hint">
       Прокси — ещё один вид релея: запросы к привязанному провайдеру идут через
@@ -156,13 +157,17 @@
     <label>Пароль (необязательно)
       <input id="proxy-password-input" type="password" autocomplete="off">
     </label>
-    <div class="gw-row">
+    <div id="proxy-add-result" class="gw-hint"></div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-proxy-modal-cancel" class="gw-ghost">Отмена</button>
       <button id="btn-proxy-add" class="gw-primary">Добавить прокси</button>
     </div>
-    <div id="proxy-add-result" class="gw-hint"></div>
   </div>
+</div>
 
-  <div class="gw-card">
+<!-- ───────────────── Модалка: развернуть релей автоматически ───────────────── -->
+<div class="gw-modal-backdrop" id="relay-deploy-modal" hidden>
+  <div class="gw-modal">
     <h3>Развернуть автоматически</h3>
     <div class="gw-hint">
       Vercel: Access Token (vercel.com/account/tokens). Cloudflare: API-токен с
@@ -187,17 +192,22 @@
     <label id="relay-cf-account" hidden>Account ID (только если токен видит несколько аккаунтов)
       <input id="relay-account-input" type="text" placeholder="необязательно" autocomplete="off">
     </label>
-    <div class="gw-row">
+    <div id="relay-deploy-result" class="gw-hint"></div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-deploy-modal-cancel" class="gw-ghost">Отмена</button>
       <button id="btn-relay-deploy" class="gw-primary">Развернуть на Vercel</button>
     </div>
-    <div id="relay-deploy-result" class="gw-hint"></div>
   </div>
+</div>
 
-  <div class="gw-card">
+<!-- ───────────────── Модалка: развернуть релей вручную ───────────────── -->
+<div class="gw-modal-backdrop" id="relay-manual-modal" hidden>
+  <div class="gw-modal">
     <h3>Развернуть вручную</h3>
     <div class="gw-hint">
-      Ручной путь ниже — про Vercel (для Cloudflare проще авто-деплой выше).
-      Надёжный, если авто-деплой недоступен. Скопируйте исходник воркера,
+      Ручной путь ниже — про Vercel (для Cloudflare проще авто-деплой).
+      Надёжный, если авто-деплой недоступен. Скопируйте
+      <a href="/api/relay/worker" target="_blank" rel="noopener">исходник воркера</a>,
       создайте на Vercel Edge-проект, задайте переменные окружения
       <code>RELAY_TOKEN</code> (обязательно — нажмите «Показать секрет», чтобы
       скопировать его здесь) и, по желанию,
@@ -212,13 +222,11 @@
       <button id="btn-relay-show-token" class="gw-ghost">Показать секрет RELAY_TOKEN</button>
     </div>
     <div id="relay-token-manual" class="gw-hint" hidden></div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-manual-modal-cancel" class="gw-ghost">Закрыть</button>
+    </div>
   </div>
-
-  <div class="gw-card">
-    <h3>Маршрутизация через релей</h3>
-    <div class="gw-hint">Для каждого провайдера — селект «релей» в его карточке на вкладке «Провайдеры».</div>
-  </div>
-</section>
+</div>
 
 <!-- ────────────────────────────── Журнал ────────────────────────────── -->
 <section class="gw-page" id="page-log" hidden>

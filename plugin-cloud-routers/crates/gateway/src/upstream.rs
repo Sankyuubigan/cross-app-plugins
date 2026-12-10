@@ -187,6 +187,19 @@ pub fn provider_relay_slot<'a>(
             provider.id
         ));
     };
+    // «По умолчанию» (заявка 10.12.2026): активный слот резолвится здесь, в
+    // единственном месте маршрутизации, — смена дефолта на вкладке «Релей»
+    // меняет маршрут таких провайдеров на следующий запрос. Жесткая ошибка
+    // без активного слота — по тому же принципу, что и без URL: молчаливой
+    // подмены прямым запросом нет.
+    if slot_id == cloud_routers_core::config::RELAY_ID_DEFAULT {
+        return config.active_slot().ok_or_else(|| {
+            format!(
+                "Провайдер «{}» ходит через релей по умолчанию, но активного релея нет: назначьте слот по умолчанию на вкладке «Релей»",
+                provider.id
+            )
+        });
+    }
     config
         .relays
         .iter()
@@ -589,6 +602,61 @@ mod tests {
         }
         assert!(!r.is_relay());
         assert!(r.proxy().is_some());
+    }
+
+    #[test]
+    fn default_relay_id_resolves_to_active_slot_and_follows_it() {
+        // Заявка 10.12.2026: «по умолчанию (‹имя›)» в селекте провайдера.
+        // Привязка — не копия id активного слота, а ссылка на дефолт: смена
+        // активного релея меняет маршрут провайдера без перепривязки.
+        let p = provider(
+            "https://api.groq.com/openai/v1",
+            Some(cloud_routers_core::config::RELAY_ID_DEFAULT),
+        );
+        let mut cfg = config_with_slots(&[
+            slot("vercel", Some("https://relay.vercel.app"), Some("t1")),
+            slot(
+                "cf-main",
+                Some("https://cf.example.workers.dev"),
+                Some("t2"),
+            ),
+        ]);
+        cfg.active_relay = Some("cf-main".into());
+        let r = resolve_route(&p, &cfg, CHAT_COMPLETIONS_PATH).expect("route");
+        match &r {
+            Route::Relay { url, token, .. } => {
+                assert_eq!(
+                    url,
+                    "https://cf.example.workers.dev/api/gateway/chat/completions"
+                );
+                assert_eq!(token.as_deref(), Some("t2"));
+            }
+            other => panic!("ожидался Relay активного слота, получен {:?}", other),
+        }
+        // Дефолт переключили — провайдер пошёл новым, привязку не трогая.
+        cfg.active_relay = Some("vercel".into());
+        let r = resolve_route(&p, &cfg, CHAT_COMPLETIONS_PATH).expect("route");
+        assert!(
+            matches!(&r, Route::Relay { url, .. } if url.starts_with("https://relay.vercel.app")),
+            "'{r:?}'"
+        );
+    }
+
+    #[test]
+    fn default_relay_id_without_active_slot_is_a_hard_error() {
+        // Молчаливый прямой запрос здесь недопустим по тому же принципу, что
+        // у слота без URL: провайдер явно выбрал «через релей».
+        let p = provider(
+            "https://api.groq.com/openai/v1",
+            Some(cloud_routers_core::config::RELAY_ID_DEFAULT),
+        );
+        let err = resolve_route(
+            &p,
+            &config_with_slots(&[slot("vercel", Some("https://relay.vercel.app"), None)]),
+            CHAT_COMPLETIONS_PATH,
+        )
+        .expect_err("must fail");
+        assert!(err.contains("активного релея нет"), "{err}");
     }
 
     #[test]

@@ -39,6 +39,12 @@ pub const RELAY_KIND_PROXY: &str = "proxy";
 pub const PROXY_TYPE_SOCKS5: &str = "socks5";
 /// Тип сетевого прокси: HTTP CONNECT.
 pub const PROXY_TYPE_HTTP: &str = "http";
+/// Привязка провайдера «по умолчанию» (`ProviderConfig::relay_id`): резолвится
+/// в активный слот (`GatewayConfig::active_slot`) на каждый запрос. Значение
+/// зарезервировано: слот с таким id создать нельзя (да и slug-валлидация
+/// подчёркиваний в начале не пропускает) — иначе «по умолчанию» молча
+/// превратилось бы в обычный слот с этим именем.
+pub const RELAY_ID_DEFAULT: &str = "__default__";
 
 /// Подключённый релей («слот»).
 ///
@@ -324,7 +330,10 @@ pub struct ProviderConfig {
     /// из структуры — и провайдеры потеряли бы привязку без предупреждения).
     pub use_relay: bool,
     /// Слот релея, через который ходит этот провайдер: `None` — напрямую,
-    /// `Some(id)` — слот с таким id в [`GatewayConfig::relays`].
+    /// `Some(id)` — слот с таким id в [`GatewayConfig::relays`],
+    /// `Some(RELAY_ID_DEFAULT)` — слот по умолчанию (`active_relay`,
+    /// резолвится на каждый запрос: смена дефолта на вкладке «Релей»
+    /// меняет маршрут провайдера без перепривязки; заявка 10.12.2026).
     ///
     /// Релеи не универсальны (воркеры на разных платформах под разными
     /// провайдерами), поэтому привязка — свойство провайдера, а не один
@@ -1184,6 +1193,12 @@ impl GatewayConfig {
         }
         for p in &self.providers {
             if let Some(rid) = p.relay_id.as_deref() {
+                // «По умолчанию» — не слот: dangling здесь не ошибка, а честный
+                // статус «дефолта нет» — маршрут упадёт понятной ошибкой в
+                // `provider_relay_slot`, а не молчаливым прямым запросом.
+                if rid == RELAY_ID_DEFAULT {
+                    continue;
+                }
                 if !self.relays.iter().any(|s| s.id == rid) {
                     problems.push(format!(
                         "провайдер «{}» привязан к релею «{rid}», которого нет среди слотов",

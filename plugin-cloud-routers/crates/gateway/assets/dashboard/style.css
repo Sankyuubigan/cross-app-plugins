@@ -210,6 +210,24 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-badge.gw-warn { color: var(--gw-warning); border-color: var(--gw-warning); }
 .gw-badge.gw-err { color: var(--gw-danger); border-color: var(--gw-danger); }
 .gw-badge.gw-info { color: var(--gw-primary); border-color: var(--gw-primary); }
+/* Капсула включения провайдера: чекбокс слева от слова состояния, клик по
+   капсулеlabel'ом тоглит его же. Базовый `label` блочный с margin — здесь
+   капсуле нужна строчная раскладка шапки карточки. */
+label.gw-badge.gw-prov-enable {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+label.gw-badge.gw-prov-enable input.gw-prov-toggle {
+  width: auto;
+  margin: 0;
+  display: inline-block;
+  cursor: pointer;
+}
 
 .gw-kv { display: flex; gap: 10px; padding: 3px 0; font-size: 12px; }
 .gw-kv span { color: var(--muted); min-width: 120px; }
@@ -527,9 +545,20 @@ textarea { font-family: var(--mono); resize: vertical; }
   cursor: help;
 }
 /* Живые метки комбо: «сейчас работает» (пульс) и «последней сработала».
-   Появляются и исчезают по поллингу метрик — новых таймеров в дашборде нет. */
+   Появляются и исчезают по поллингу метрик — новых таймеров в дашборде нет.
+   «Сейчас работает» — КАПСУЛА с фоном (заявка владельца 10.12.2026): голым
+   зелёным текстом она сливалась со статистикой участника справа. Фон —
+   color-mix от токена успеха: в обеих темах (хост/фолбэк) не уходит в грязь,
+   а пульсирует только точка. */
 .gw-combo-now {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--gw-success);
+  background: color-mix(in srgb, var(--gw-success) 18%, transparent);
   font-size: 11px;
   font-weight: 600;
   color: var(--gw-success);
@@ -537,7 +566,7 @@ textarea { font-family: var(--mono); resize: vertical; }
   cursor: help;
 }
 .gw-combo-now::before {
-  content: "● ";
+  content: "●";
   animation: gw-combo-pulse 1.6s ease-in-out infinite;
 }
 @keyframes gw-combo-pulse { 50% { opacity: 0.35; } }

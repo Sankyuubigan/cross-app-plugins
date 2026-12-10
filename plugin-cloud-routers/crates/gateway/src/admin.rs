@@ -769,7 +769,12 @@ async fn patch_provider(
     // повторяется: слот мог быть удалён между чтением и записью — тогда
     // dangling-привязка не запишется никогда (ошибка → конфиг не тронут).
     if let Some(rid) = patch.relay_id.as_ref().and_then(|inner| inner.as_deref()) {
-        if !state.config().relays.iter().any(|s| s.id == rid) {
+        // «По умолчанию» — не слот, а ссылка на активный: проверку существования
+        // пропускает (отсутствие активного слота — проблема маршрутизации
+        // с понятной ошибкой, а не этого PATCH).
+        if rid != cloud_routers_core::config::RELAY_ID_DEFAULT
+            && !state.config().relays.iter().any(|s| s.id == rid)
+        {
             return Err(bad_request(format!(
                 "релей «{rid}» не найден среди слотов (вкладка «Релей»)"
             )));
@@ -790,11 +795,14 @@ async fn patch_provider(
             // Валидация слота ДО мутабельного заёма провайдера: borrow checker
             // не позволяет читать `c.relays`, пока жив заём `p`.
             if let Some(rid) = patch.relay_id.as_ref().and_then(|inner| inner.as_deref()) {
-                // `None` = напрямую, `Some(id)` = слот из `relays`. Несуществующий
+                // `None` = напрямую, `Some(id)` = слот из `relays`,
+                // `Some(RELAY_ID_DEFAULT)` = активный слот. Несуществующий
                 // слот — 400 с его именем, иначе запрос ходил бы ошибкой на
                 // каждом вызове (слоты редактируются в той же вкладке, рука
                 // дёргается легко).
-                if !c.relays.iter().any(|s| s.id == rid) {
+                if rid != cloud_routers_core::config::RELAY_ID_DEFAULT
+                    && !c.relays.iter().any(|s| s.id == rid)
+                {
                     return Err(format!(
                         "релей «{rid}» не найден среди слотов (вкладка «Релей»)"
                     ));
@@ -2149,6 +2157,12 @@ async fn relay_slot_create(
         return Err(bad_request(
             "Имя прокси обязано быть непустым и без «/»".to_string(),
         ));
+    }
+    // Зарезервированное значение привязки «по умолчанию» — не имя слота.
+    if id == cloud_routers_core::config::RELAY_ID_DEFAULT {
+        return Err(bad_request(format!(
+            "Имя «{id}» зарезервировано: это привязка провайдера «по умолчанию», а не слот"
+        )));
     }
     if state.config().relays.iter().any(|s| s.id == id) {
         return Err(bad_request(format!("Слот «{id}» уже существует")));

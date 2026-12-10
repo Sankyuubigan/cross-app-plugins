@@ -64,10 +64,8 @@ function renderHeader() {
   $('#subtitle').textContent =
     `версия ${s.version} · порт ${s.port} · ${s.providers_enabled} из ${s.providers_total} провайдеров · ` +
     `${s.combos_total} ${comboWord} · работает ${Math.floor(s.uptime_sec / 60)} мин`;
-  $('#relay-url').textContent = c.vercel_relay_url || 'не задан';
-  $('#relay-token').textContent = c.vercel_relay_token_set
-    ? 'задан (воркер требует его при каждом запросе)'
-    : 'не задан — релей работать не будет';
+  // Плашка «Статус релея» убрана (10.12.2026): URL/секрет активного слота
+  // показывает его карточка на вкладке «Релей».
   // Путь к полному логу шлюза — как в <logs-panel> плагина log-collector:
   // «Файл: …», чтобы пользователь знал, где лежат ВСЕ события (в RAM-буфере
   // вкладки — только последние, и они сессионные).
@@ -106,23 +104,6 @@ function renderRelay() {
   $('#relay-url-input').value = c.vercel_relay_url || '';
 }
 
-async function testRelay() {
-  const btn = $('#btn-relay-test');
-  const out = $('#relay-test-result');
-  busy(btn, true);
-  out.textContent = 'проверяем…';
-  try {
-    const r = await api('/api/relay/test', { method: 'POST' });
-    out.textContent = r.reachable
-      ? `релей отвечает (${r.status}, ${r.latency_ms} мс) — это наш воркер`
-      : `релей ответил HTTP ${r.status}, но это не наш воркер: ${r.detail}`;
-    out.style.color = r.reachable ? 'var(--gw-success)' : 'var(--gw-warning)';
-  } catch (e) {
-    out.textContent = `проверка не удалась: ${e.message}`;
-    out.style.color = 'var(--gw-danger)';
-  } finally { busy(btn, false); }
-}
-
 async function deployRelay() {
   const btn = $('#btn-relay-deploy');
   const out = $('#relay-deploy-result');
@@ -151,6 +132,8 @@ async function deployRelay() {
     const r = await api('/api/relay/deploy', { method: 'POST', body: JSON.stringify(body) });
     out.textContent = `готово: ${r.url}`;
     out.style.color = 'var(--gw-success)';
+    const deployModal = $('#relay-deploy-modal');
+    if (deployModal) deployModal.hidden = true;
     $('#relay-token-input').value = '';
     $('#relay-account-input').value = '';
     await refreshAll();
@@ -283,6 +266,8 @@ async function addProxySlot(btn) {
       $(sel).value = '';
     }
     $('#proxy-port-input').value = '';
+    const proxyModal = $('#proxy-modal');
+    if (proxyModal) proxyModal.hidden = true;
     toast(`Прокси добавлен: ${id}`);
     await refreshAll();
     notifyHost('relay-slot-created');
@@ -659,7 +644,21 @@ function init() {
   $('#btn-sync-presets').addEventListener('click', (e) => void syncPresets(e.currentTarget));
   $('#btn-modal-sync').addEventListener('click', (e) => void syncPresets(e.currentTarget));
 
-  $('#btn-relay-test').addEventListener('click', () => void testRelay());
+  // Модалки вкладки «Релей» (10.12.2026): кнопки на странице открывают формы;
+  // формы живут в модалках под страницей, их кнопки действий прежние.
+  const openModal = (sel) => { const m = $(sel); if (m) m.hidden = false; };
+  const closeModal = (sel) => { const m = $(sel); if (m) m.hidden = true; };
+  $('#btn-open-proxy-modal')?.addEventListener('click', () => openModal('#proxy-modal'));
+  $('#btn-open-deploy-modal')?.addEventListener('click', () => openModal('#relay-deploy-modal'));
+  $('#btn-open-manual-modal')?.addEventListener('click', () => openModal('#relay-manual-modal'));
+  $('#btn-proxy-modal-cancel')?.addEventListener('click', () => closeModal('#proxy-modal'));
+  $('#btn-deploy-modal-cancel')?.addEventListener('click', () => closeModal('#relay-deploy-modal'));
+  $('#btn-manual-modal-cancel')?.addEventListener('click', () => closeModal('#relay-manual-modal'));
+  // Клик по фону вокруг модалки релеев — закрытие (как у остальных модалок —
+  // только явные кнопки; фон здесь лишь у этих трёх форм создания).
+  for (const sel of ['#proxy-modal', '#relay-deploy-modal', '#relay-manual-modal']) {
+    $(sel)?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeModal(sel); });
+  }
   $('#btn-relay-deploy').addEventListener('click', () => void deployRelay());
   $('#btn-relay-save').addEventListener('click', () => void saveRelayUrl());
   $('#btn-proxy-add').addEventListener('click', (e) => void addProxySlot(e.currentTarget));
