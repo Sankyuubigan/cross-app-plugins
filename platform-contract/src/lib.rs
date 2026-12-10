@@ -9,15 +9,18 @@
 //! - [`path`] — PathLayout / ArtifactKind / LayoutMode (замена current_exe-сайтов).
 //! - [`desktop`] — DesktopPathLayout (Win Portable/Standard, Linux XDG).
 //! - [`android`] — AndroidPathLayout (песочница filesDir/cacheDir, PRP §C5).
+//! - [`process`] — silent_command (запуск без консольного окна; CREATE_NO_WINDOW).
 
 pub mod android;
 pub mod budget;
 pub mod capability;
 pub mod desktop;
 pub mod path;
+pub mod process;
 
 pub use android::AndroidPathLayout;
 pub use budget::{MemoryBudget, MemoryKind};
 pub use capability::{Capability, CapabilityId, FeatureStatus, ReasonCode};
 pub use desktop::DesktopPathLayout;
 pub use path::{ArtifactKind, LayoutMode, PathLayout};
+pub use process::silent_command;
