@@ -188,11 +188,25 @@ impl Element for SelectableText {
         self.styled_text
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
-            .with_document_order(self.document_order)
-            .with_text_bounds(vec![bounds])
-            .with_rendered_element(handle, window, cx);
-        handle.register(registration, window, cx);
+        // Ш3: one reading order for every participant — paint order, assigned
+        // by the window in `finish_registrations`. The manual
+        // `document_order` builder no longer overrides it (hosts used to mix
+        // hand counters with TextView paint order and collide).
+        // Ш4: clip the registered geometry to the visible mask — an element
+        // scrolled out of view must not keep intercepting endpoints.
+        let mask = window.content_mask().bounds;
+        let visible = bounds.intersect(&mask);
+        if f32::from(visible.size.width) > 0. && f32::from(visible.size.height) > 0. {
+            // Clipping moves the origin; compensate via scroll_offset so
+            // participant-relative points stay invariant.
+            let delta = visible.origin - bounds.origin;
+            let registration = TextSelectionRegistration::new(hitbox.clone(), visible)
+                .in_paint_order()
+                .with_scroll_offset(-delta)
+                .with_text_bounds(vec![visible])
+                .with_rendered_element(handle, window, cx);
+            handle.register(registration, window, cx);
+        }
         hitbox
     }
 

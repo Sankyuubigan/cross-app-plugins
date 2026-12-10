@@ -3191,8 +3191,14 @@ impl<M: InputModeKind> InputBaseState<M> {
             .collect()
     }
 
-    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_copyable() {
+            // Ш5: the input holds no selection of its own, but the window may
+            // (a card/board text the user dragged over). Let Copy propagate
+            // to `base::Root` instead of swallowing it and writing "".
+            if crate::TextSelection::has_selection(window, cx) {
+                cx.propagate();
+            }
             return;
         }
 

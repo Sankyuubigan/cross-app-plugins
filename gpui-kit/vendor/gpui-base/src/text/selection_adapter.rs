@@ -352,10 +352,30 @@ impl TextViewSelectionAdapter {
     ) {
         let frame = self.frame.borrow();
         self.selection.set_hit_test_runs(&frame.text_runs, cx);
-        let registration = TextSelectionRegistration::new(hitbox, bounds)
-            .with_scroll_offset(scroll_offset)
+        // Ш4: clip registration geometry to the visible mask — an element
+        // scrolled out of view must not keep intercepting endpoints. The
+        // origin shift is compensated in scroll_offset.
+        let mask = window.content_mask().bounds;
+        let visible = bounds.intersect(&mask);
+        if f32::from(visible.size.width) <= 0. || f32::from(visible.size.height) <= 0. {
+            return;
+        }
+        let delta = visible.origin - bounds.origin;
+        let registration = TextSelectionRegistration::new(hitbox, visible)
+            .with_scroll_offset(scroll_offset - delta)
             .in_paint_order()
-            .with_text_bounds(frame.text_bounds.clone())
+            .with_text_bounds(
+                frame
+                    .text_bounds
+                    .iter()
+                    .filter_map(|b| {
+                        let clipped = b.intersect(&mask);
+                        (f32::from(clipped.size.width) > 0.
+                            && f32::from(clipped.size.height) > 0.)
+                        .then_some(clipped)
+                    })
+                    .collect(),
+            )
             .with_self_scroll(self_scroll)
             .with_rendered_element(&self.selection, window, cx);
         let registration = match frame.selection_edges {

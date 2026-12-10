@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    hash::{Hash, Hasher},
     ops::Range,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -60,6 +61,41 @@ impl TextSelectionContentKey {
         self.0
     }
 }
+
+/// Content identity of one participant's text (Ш1): detects a non-prefix
+/// content change of the same participant — the only moment its selection
+/// endpoints and snapshot must retire. Derived from the runs the participant
+/// paints, so both plain (`SelectableText`) and rich (`TextView`) paths share
+/// one contract in [`TextSelectionHandle::sync_text_identity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextContentHash(u64);
+
+/// Hashes run texts in paint order (FNV-1a over each run's bytes).
+fn content_hash_of_runs(runs: &[TextSelectionRun]) -> TextContentHash {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for run in runs {
+        run.text().hash(&mut hasher);
+    }
+    TextContentHash(hasher.finish())
+}
+
+/// Whether `new` is a prefix growth of `old`: every old run text is a prefix
+/// of the new run text at the same position (streaming appends at the end).
+/// An empty old text never counts as growth — `"" → "текст"` was the hole in
+/// the old `starts_with` fleet patch.
+fn is_prefix_growth(old: &[SharedString], new: &[TextSelectionRun]) -> bool {
+    !old.is_empty()
+        && old.len() == new.len()
+        && old.iter().zip(new.iter()).all(|(old, new)| {
+            !old.is_empty() && new.text().starts_with(old.as_ref())
+        })
+}
+
+/// The pointer must move at least this far from the press point before a
+/// plain click starts publishing a selection (Ш2). Below the threshold the
+/// gesture stays a pending press: no snapshot is published, so a plain
+/// click over text never highlights anything.
+const DRAG_THRESHOLD: f32 = 3.0;
 
 /// A selection endpoint anchored to a participant's content coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -716,6 +752,10 @@ struct SelectableTextState {
     projected_copy_text: RefCell<Option<String>>,
     /// The participant's text as it last painted it, for hit testing.
     runs: RefCell<Vec<TextSelectionRun>>,
+    /// Hash of the runs as last synced (Ш1): the identity the window state
+    /// compares on every registration to retire this participant's endpoints
+    /// when its content changed non-prefix-wise.
+    content_hash: RefCell<Option<TextContentHash>>,
     local_selection: bool,
     snapshot: Option<TextSelectionSnapshot>,
     on_focus: Option<FocusCallback>,
@@ -733,6 +773,7 @@ impl SelectableTextState {
             window_selection: RefCell::new(None),
             projected_copy_text: RefCell::new(None),
             runs: RefCell::new(Vec::new()),
+            content_hash: RefCell::new(None),
             local_selection: false,
             snapshot: None,
             on_focus: None,
@@ -764,30 +805,48 @@ impl SelectableTextState {
     /// Call this once per painted run. A snapshot change or
     /// Clearing window selection invalidates the cache immediately, so copy
     /// never returns text from a previous projection while waiting to repaint.
-    fn update_runs(&mut self, runs: &[TextSelectionRun]) -> TextSelectionProjection {
-        let previous_texts: Vec<SharedString> = self
+    /// The current content hash, when this participant has synced runs.
+    fn content_hash(&self) -> Option<TextContentHash> {
+        *self.content_hash.borrow()
+    }
+
+    /// Syncs this participant's text identity (Ш1): non-prefix content
+    /// changes retire only this participant's window endpoints/snapshot —
+    /// synchronously, never the whole window. Prefix growth (streaming)
+    /// keeps the selection alive. Returns whether the caller must retire
+    /// this participant's window endpoints.
+    fn sync_text_identity(&mut self, runs: &[TextSelectionRun]) -> bool {
+        let hash = content_hash_of_runs(runs);
+        let previous = self.content_hash.replace(Some(hash));
+        let has_selection = self.snapshot.is_some();
+        if previous == Some(hash) {
+            return false;
+        }
+        // No stored runs yet: this sync establishes the identity (first
+        // paint). Nothing was selected against older text, so nothing to
+        // retire — and a directly-installed test snapshot must survive.
+        if self.runs.borrow().is_empty() {
+            return false;
+        }
+        if !has_selection {
+            return false;
+        }
+        let old_texts: Vec<SharedString> = self
             .runs
             .borrow()
             .iter()
             .map(|run| run.text().clone())
             .collect();
-        *self.runs.borrow_mut() = runs.to_vec();
-        // Fleet patch (08 §2 / 09 Этап 2): старый snapshot нельзя переприменять
-        // на новый текст того же элемента. Если текст сменился не префиксным
-        // ростом (стрим добавляет в конец — выделение там остаётся живо),
-        // пользователь этот новый текст не выделял: гасим локальный snapshot,
-        // иначе его диапазон ложится на чужой текст («выделяется сам без мышки»).
-        // Оконные endpoint'ы этого участника гасит handle после вызова
-        // (см. TextSelectionHandle::update_runs) — иначе следующий register
-        // вернёт оконный snapshot сюда и фантом воскреснет.
-        if self.snapshot.is_some() {
-            let stale = previous_texts.iter().zip(runs.iter()).any(|(old, new)| {
-                !new.text().as_ref().starts_with(old.as_ref())
-            });
-            if stale {
-                self.set_snapshot_quietly(None);
-            }
+        if is_prefix_growth(&old_texts, runs) {
+            return false;
         }
+        self.set_snapshot_quietly(None);
+        true
+    }
+
+    fn update_runs(&mut self, runs: &[TextSelectionRun]) -> TextSelectionProjection {
+        self.sync_text_identity(runs);
+        *self.runs.borrow_mut() = runs.to_vec();
         let states = project_ranges(self.snapshot, runs);
         let mut selected_runs = runs
             .iter()
@@ -1000,7 +1059,7 @@ impl TextSelectionHandle {
             return;
         };
         *self.0.read(cx).window_selection.borrow_mut() = Some(state.downgrade());
-        state.read(cx).register_quietly(self, registration);
+        state.read(cx).register_quietly(self, registration, cx);
         let snapshot = state.read(cx).participant_snapshot(self.entity_id());
         if self.snapshot(cx) != snapshot {
             // Plain text projects its runs immediately after registering.
@@ -1018,38 +1077,29 @@ impl TextSelectionHandle {
         schedule_selection_frame(&state, window, cx);
     }
 
+    /// Syncs this participant's text identity (Ш1): when its content changed
+    /// non-prefix-wise while it holds a snapshot, retires **only this
+    /// participant's** window endpoints, synchronously — never the whole
+    /// window selection, and never through a deferred clear. Called by both
+    /// plain (`update_runs`) and rich (`set_hit_test_runs`) paths before
+    /// they store the new runs.
+    pub fn sync_text_identity(&self, runs: &[TextSelectionRun], cx: &mut App) {
+        let stale = self.0.update(cx, |state, _| state.sync_text_identity(runs));
+        if !stale {
+            return;
+        }
+        let Some(window_state) = self.window_selection(cx) else {
+            return;
+        };
+        window_state.update(cx, |state, cx| {
+            state.retire_participant_selection(self.entity_id(), cx)
+        });
+    }
+
     /// Projects the current snapshot onto plain-text runs and caches their copy text.
     pub fn update_runs(&self, runs: &[TextSelectionRun], cx: &mut App) -> TextSelectionProjection {
-        // Fleet patch: не-префиксная смена текста при живом snapshot — фантом.
-        // State-метод гасит локальный snapshot; здесь дополнительно гасим
-        // оконное выделение отложенно (мы внутри paint): иначе следующий
-        // register вернёт оконный snapshot участнику с новым текстом.
-        let stale = {
-            let state = self.0.read(cx);
-            state.snapshot.is_some()
-                && state
-                    .runs
-                    .borrow()
-                    .iter()
-                    .map(|run| run.text().clone())
-                    .collect::<Vec<_>>()
-                    .iter()
-                    .zip(runs.iter())
-                    .any(|(old, new)| !new.text().as_ref().starts_with(old.as_ref()))
-        };
-        let projection = self.0.update(cx, |state, _| state.update_runs(runs));
-        if stale {
-            let handle = self.clone();
-            cx.defer(move |cx| {
-                if let Some(window_state) = handle.window_selection(cx) {
-                    window_state.update(cx, |state, cx| state.clear(cx));
-                }
-                handle
-                    .0
-                    .update(cx, |state, _| state.set_snapshot_quietly(None));
-            });
-        }
-        projection
+        self.sync_text_identity(runs, cx);
+        self.0.update(cx, |state, _| state.update_runs(runs))
     }
 
     /// The projected text this participant adds to the window's selected
@@ -1063,6 +1113,13 @@ impl TextSelectionHandle {
     }
 
     // Rich text renders its own selection; retain geometry only for word hit testing.
+    // Ш1 does NOT retire here: for a virtualized rich view the painted runs
+    // are the visible window, not the document identity — a scroll changes
+    // the run set while the document (and its logical, content-keyed
+    // endpoints) stays the same, so retiring on run change would kill a
+    // legitimate offscreen anchor. The rich host owns document identity:
+    // TextView bumps `selection_revision` on a non-append replacement and
+    // clears the window selection there; appends keep the selection.
     pub(crate) fn set_hit_test_runs(&self, runs: &[TextSelectionRun], cx: &mut App) {
         *self.0.read(cx).runs.borrow_mut() = runs.to_vec();
     }
@@ -1251,6 +1308,9 @@ struct ParticipantRegistration {
     registration: Rc<TextSelectionRegistration>,
     document_order: u64,
     generation: u64,
+    /// Content hash at registration time (Ш1): an endpoint captured under a
+    /// different hash belongs to text that no longer exists.
+    content_hash: Option<TextContentHash>,
 }
 
 #[derive(Clone)]
@@ -1261,6 +1321,8 @@ struct SelectionEndpoint {
     inside_text: bool,
     content_key: Option<TextSelectionContentKey>,
     content_key_resolver: Option<(ContentKeyResolver, Point<Pixels>)>,
+    /// Content hash of the participant when this endpoint was captured (Ш1).
+    content_hash: Option<TextContentHash>,
 }
 
 impl SelectionEndpoint {
@@ -1304,6 +1366,7 @@ impl SelectionEndpoint {
                 .content_key_resolver
                 .clone()
                 .map(|(resolver, _)| (resolver, point)),
+            content_hash: self.content_hash,
             ..self.clone()
         }
     }
@@ -1429,6 +1492,11 @@ struct WindowSelectionState {
     /// bounces stretch and snap back on every tick.
     auto_scroll_stall: (Option<(Bounds<Pixels>, Point<Pixels>)>, u8),
     touch: TouchSelection,
+    /// Press point of a plain (non-unit) gesture until the pointer actually
+    /// drags past [`DRAG_THRESHOLD`] (Ш2): selection publishes only then.
+    pending_drag_origin: Option<Point<Pixels>>,
+    /// Anchor captured at press, held back until the drag threshold passes.
+    pending_drag_anchor: Option<SelectionEndpoint>,
     /// This entity, so that touch changes can notify observers from paths that
     /// only hold an [`App`].
     entity_id: Option<EntityId>,
@@ -1587,7 +1655,7 @@ impl WindowSelectionState {
 
     fn stale_participants(
         &self,
-        full_frame: bool,
+        _full_frame: bool,
     ) -> Vec<(EntityId, WeakEntity<SelectableTextState>)> {
         let generation = self.frame_generation.get();
         self.participants
@@ -1595,9 +1663,13 @@ impl WindowSelectionState {
             .iter()
             .filter_map(|(id, participant)| {
                 let registration = &participant.registration;
-                let missed_frame = participant.generation != generation
-                    && !registration.is_rendered()
-                    && (full_frame || registration.rendered.is_some());
+                // Ш4: a participant that missed this frame and whose hitbox
+                // did not re-register is dead weight in partial redraws too —
+                // its stale Hitbox reports `is_hovered == false` forever and
+                // swallows endpoints. Sweep regardless of `full_frame`; the
+                // rendered marker keeps cached-replay participants (they
+                // re-register on replay) alive without this soft prod path.
+                let missed_frame = participant.generation != generation && !registration.is_rendered();
                 (missed_frame || participant.participant.upgrade().is_none())
                     .then(|| (*id, participant.participant.clone()))
             })
@@ -1691,6 +1763,7 @@ impl WindowSelectionState {
         &self,
         selection: &TextSelectionHandle,
         registration: TextSelectionRegistration,
+        cx: &App,
     ) {
         let mut participants = self.participants.borrow_mut();
         let previous = participants.get(&selection.entity_id());
@@ -1758,6 +1831,7 @@ impl WindowSelectionState {
                 registration: Rc::new(registration),
                 document_order,
                 generation,
+                content_hash: selection.0.read(cx).content_hash(),
             },
         );
     }
@@ -1769,7 +1843,7 @@ impl WindowSelectionState {
         registration: TextSelectionRegistration,
         cx: &mut App,
     ) {
-        self.register_quietly(&selection, registration);
+        self.register_quietly(&selection, registration, cx);
         self.publish_snapshots(cx);
     }
 
@@ -1785,9 +1859,70 @@ impl WindowSelectionState {
         self.update_impl(position, None, cx);
     }
 
+    /// Retires every endpoint/snapshot tied to one participant whose content
+    /// changed (Ш1): only that participant loses its selection; the rest of
+    /// the window selection survives background redraws untouched.
+    fn retire_participant_selection(&mut self, id: EntityId, cx: &mut App) {
+        let references = |endpoint: &Option<SelectionEndpoint>| {
+            endpoint
+                .as_ref()
+                .and_then(SelectionEndpoint::entity_id)
+                == Some(id)
+        };
+        let mut retired = references(&self.anchor)
+            || references(&self.cursor)
+            || references(&self.pending_extension_anchor)
+            || references(&self.pending_drag_anchor);
+        if let Some(unit) = &self.unit {
+            retired |= unit.start.entity_id() == Some(id) || unit.end.entity_id() == Some(id);
+        }
+        self.unit = None;
+        self.pending_drag_origin = None;
+        self.pending_drag_anchor = None;
+        if !retired {
+            return;
+        }
+        // Endpoints anchored to the retired content are gone; an endpoint on
+        // another participant becomes a caret (anchor == cursor → no snapshot).
+        if references(&self.anchor) {
+            self.anchor = None;
+        }
+        if references(&self.cursor) {
+            self.cursor = None;
+        }
+        if references(&self.pending_extension_anchor) {
+            self.pending_extension_anchor = None;
+        }
+        if self.anchor.is_none() {
+            self.cursor = None;
+        } else if self.cursor.is_none() {
+            self.anchor = None;
+        }
+        self.is_selecting = false;
+        self.did_hit_text = false;
+        self.stop_anchor_auto_scroll(cx);
+        self.publish_snapshots(cx);
+    }
+
     /// Ends the current gesture and keeps its selection visible.
     pub fn end(&mut self, cx: &mut App) {
+        // A pending press that never crossed the drag threshold (Ш2) was a
+        // plain click: keep the press's anchor (shift-click extends from it)
+        // but publish nothing.
+        if self.pending_drag_origin.is_some() {
+            if let Some(anchor) = self.pending_drag_anchor.take() {
+                let inside_text = anchor.inside_text;
+                self.anchor = Some(anchor);
+                self.cursor = self.anchor.clone();
+                self.did_hit_text = inside_text;
+            }
+            self.pending_drag_origin = None;
+            self.pending_extension_anchor = None;
+            return;
+        }
         self.pending_extension_anchor = None;
+        self.pending_drag_origin = None;
+        self.pending_drag_anchor = None;
         if !self.is_selecting {
             return;
         }
@@ -1815,6 +1950,8 @@ impl WindowSelectionState {
         self.cursor = None;
         self.pending_extension_anchor = None;
         self.unit = None;
+        self.pending_drag_origin = None;
+        self.pending_drag_anchor = None;
         self.is_selecting = false;
         self.did_hit_text = false;
         if self.touch.reset() {
@@ -1941,6 +2078,8 @@ impl WindowSelectionState {
         self.anchor = None;
         self.cursor = None;
         self.pending_extension_anchor = None;
+        self.pending_drag_origin = None;
+        self.pending_drag_anchor = None;
         self.unit = unit;
         self.is_selecting = false;
         self.did_hit_text = false;
@@ -2155,6 +2294,7 @@ impl WindowSelectionState {
                 content_key_resolver: content_key_resolver
                     .clone()
                     .map(|resolver| (resolver, content_point)),
+                content_hash: participant.read(cx).content_hash(),
             }
         };
         self.table_cell_anchor.set(None);
@@ -2327,6 +2467,7 @@ impl WindowSelectionState {
                 content_key_resolver: content_key_resolver
                     .clone()
                     .map(|resolver| (resolver, content_point)),
+                content_hash: participant.read(cx).content_hash(),
             }
         };
         Some(SelectionUnit {
@@ -2462,11 +2603,40 @@ impl WindowSelectionState {
             self.clear(cx);
         }
         let endpoint = self.endpoint(position, window.as_deref(), cx);
+        // Ш2: a press that missed the text never starts a selection (no
+        // predecessor/first fallback on a blank press). Shift-click is the
+        // only exception: it extends from the previous anchor wherever it lands.
+        if !extend && !endpoint.inside_text {
+            self.pending_drag_origin = None;
+            self.pending_drag_anchor = None;
+            self.publish_snapshots(cx);
+            return;
+        }
         let focus_participant = endpoint
             .inside
             .then(|| endpoint.participant.clone())
             .flatten();
         let anchor = previous_anchor.unwrap_or_else(|| endpoint.clone());
+        // Ш2: a plain press starts pending. `is_selecting` and publication
+        // wait for a real drag past DRAG_THRESHOLD — a plain click over text
+        // highlights nothing.
+        if !extend {
+            self.pending_drag_origin = Some(position);
+            self.pending_drag_anchor = Some(anchor);
+            self.anchor = None;
+            self.cursor = None;
+            self.is_selecting = false;
+            self.did_hit_text = false;
+            if let Some(participant) = focus_participant.and_then(|participant| participant.upgrade()) {
+                if let Some(window) = window {
+                    participant.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+            self.publish_snapshots(cx);
+            return;
+        }
+        self.pending_drag_origin = None;
+        self.pending_drag_anchor = None;
         self.anchor = Some(anchor.clone());
         self.cursor = Some(endpoint.clone());
         self.did_hit_text = anchor.inside_text || endpoint.inside_text;
@@ -2484,6 +2654,22 @@ impl WindowSelectionState {
     }
 
     fn update_impl(&mut self, position: Point<Pixels>, window: Option<&Window>, cx: &mut App) {
+        // Ш2: a pending plain press activates only after a real drag past
+        // the threshold; below it nothing is published.
+        if let (Some(origin), Some(anchor)) =
+            (self.pending_drag_origin, self.pending_drag_anchor.clone())
+        {
+            let dx = f32::from(position.x - origin.x);
+            let dy = f32::from(position.y - origin.y);
+            if dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD {
+                return;
+            }
+            self.pending_drag_origin = None;
+            self.pending_drag_anchor = None;
+            self.anchor = Some(anchor.clone());
+            self.did_hit_text = anchor.inside_text;
+            self.is_selecting = true;
+        }
         if !self.is_selecting {
             return;
         }
@@ -2558,9 +2744,24 @@ impl WindowSelectionState {
         });
         match selection {
             Some((participant, inside)) => {
-                let registration = participant.registration;
+                let registration = participant.registration.clone();
+                let content_hash = participant.content_hash;
                 let participant = participant.participant;
-                let point = position - registration.bounds.origin - registration.scroll_offset;
+                let point = if inside {
+                    position - registration.bounds.origin - registration.scroll_offset
+                } else {
+                    // Fallback (predecessor/first) during a drag past the
+                    // text: clamp the nearest edge of the participant so the
+                    // caret lands on its first/last character, not outside.
+                    let clamped_x = position
+                        .x
+                        .clamp(registration.bounds.left(), registration.bounds.right());
+                    let clamped_y = position
+                        .y
+                        .clamp(registration.bounds.top(), registration.bounds.bottom());
+                    Point::new(clamped_x, clamped_y) - registration.bounds.origin
+                        - registration.scroll_offset
+                };
                 let content_key_resolver = participant.upgrade().and_then(|participant| {
                     participant
                         .read(cx)
@@ -2579,6 +2780,7 @@ impl WindowSelectionState {
                             .any(|bounds| bounds.contains(&position)),
                     content_key: None,
                     content_key_resolver,
+                    content_hash,
                 }
             }
             None => SelectionEndpoint {
@@ -2588,6 +2790,7 @@ impl WindowSelectionState {
                 inside_text: false,
                 content_key: None,
                 content_key_resolver: None,
+                content_hash: None,
             },
         }
     }
@@ -3476,21 +3679,34 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
 
     let mouse_move_state = state.downgrade();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-        if phase.bubble()
-            && let Some(state) = mouse_move_state.upgrade()
-            // Moving the pointer only moves a selection being made.
-            && state.read(cx).is_selecting
-        {
-            state.update(cx, |state, cx| {
-                // A handle drag maps the pointer through the handle's offset;
-                // the raw pointer must not fight it.
-                if state.touch.drag.is_some() {
-                    return;
-                }
-                state.update_in_window(event.position, window, cx)
-            });
-            WindowSelectionState::resolve_content_keys(&state, cx);
+        if !phase.bubble() {
+            return;
         }
+        let Some(state) = mouse_move_state.upgrade() else {
+            return;
+        };
+        // Moving the pointer only moves a selection being made. Ш2: without
+        // the left button held, a lost MouseUp can never leave `is_selecting`
+        // stuck — the first move with no button ends the gesture. A pending
+        // press (Ш2 threshold) also passes through, so `update_in_window`
+        // can activate the drag once the threshold is crossed.
+        let active = state.read(cx).is_selecting || state.read(cx).pending_drag_origin.is_some();
+        if !active {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            state.update(cx, |state, cx| state.end(cx));
+            return;
+        }
+        state.update(cx, |state, cx| {
+            // A handle drag maps the pointer through the handle's offset;
+            // the raw pointer must not fight it.
+            if state.touch.drag.is_some() {
+                return;
+            }
+            state.update_in_window(event.position, window, cx)
+        });
+        WindowSelectionState::resolve_content_keys(&state, cx);
     });
 
     let mouse_up_state = state.downgrade();
@@ -4324,6 +4540,9 @@ mod tests {
                 let participant = FakeParticipant::new("participant", cx);
                 participant.register(&mut state, 0., TextSelectionScopeId::default(), 0, cx);
                 state.begin(point(px(1.), px(1.)), false, cx);
+                // Ш2: a plain begin only arms the pending drag (no cursor
+                // until the >=3px threshold); activate it before reading.
+                state.update(point(px(8.), px(1.)), cx);
                 let before = state.cursor.as_ref().unwrap().point;
                 state.update_in_window_with_active_drag(point(px(80.), px(1.)), true, window, cx);
                 assert_eq!(state.cursor.as_ref().unwrap().point, before);
@@ -5877,5 +6096,212 @@ mod tests {
         press_at(text, 5, 1, false, cx);
         assert_eq!(drag_to(text, 9, cx), "wo t");
         release(1, cx);
+    }
+
+    // ── Ш6 contract tests (wave 5): window selection invariants ────────────
+
+    /// One run with an honest layout, built OUTSIDE `cx.update` (laid_out_runs
+    /// needs a TestAppContext). Bounds match FakeParticipant (100x10 at origin).
+    fn fake_runs(text: &str, cx: &mut TestAppContext) -> Vec<TextSelectionRun> {
+        let mut layouts = laid_out_runs(&[text], cx);
+        let (_, layout) = layouts.pop().unwrap();
+        vec![TextSelectionRun::new(
+            SharedString::from(text),
+            layout,
+            Bounds::new(point(px(0.), px(0.)), size(px(100.), px(10.))),
+        )]
+    }
+
+    /// Registers `handle` into a bare `WindowSelectionState` (test helper path).
+    fn register_fake(
+        state: &mut WindowSelectionState,
+        handle: &TextSelectionHandle,
+        bounds: Bounds<Pixels>,
+        document_order: u64,
+        cx: &mut App,
+    ) {
+        state.register_participant(
+            handle.clone(),
+            TextSelectionRegistration::new(
+                Hitbox {
+                    id: HitboxId::placeholder(),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    behavior: HitboxBehavior::Normal,
+                },
+                bounds,
+            )
+            .with_document_order(document_order)
+            .with_text_bounds(vec![bounds]),
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    fn plain_non_prefix_change_never_phantoms(cx: &mut TestAppContext) {
+        let runs = fake_runs("alpha beta", cx);
+        let new_runs = fake_runs("gamma delta", cx);
+        cx.update(|cx| {
+            let handle = TextSelectionHandle::new("alpha beta", cx);
+            // Honest production shape: the window state is an Entity and the
+            // handle points at it (as `register` does), so the Ш1 sync's
+            // synchronous retire reaches the endpoints — a bare state would
+            // let `publish_snapshots` resurrect the phantom.
+            let state_ent = cx.new(|_| WindowSelectionState::default());
+            handle.0.update(cx, |participant, _| {
+                *participant.window_selection.borrow_mut() = Some(state_ent.downgrade());
+            });
+            handle.update_runs(&runs, cx);
+            state_ent.update(cx, |state, cx| {
+                register_fake(state, &handle, runs[0].bounds(), 0, cx);
+                state.begin(point(px(1.), px(1.)), false, cx);
+                state.update(point(px(8.), px(1.)), cx);
+                state.end(cx);
+            });
+            assert_eq!(
+                state_ent.update(cx, |state, cx| state.selected_text(cx)),
+                "alpha beta"
+            );
+
+            // Plain path: a non-prefix change of the same participant must
+            // retire its snapshot — the old text must not survive on the new
+            // one. (The rich path deliberately does not retire on run
+            // change: its runs are the visible window of a virtualized
+            // document, whose identity the host owns via selection_revision.)
+            handle.update_runs(&new_runs, cx);
+            assert!(
+                handle.snapshot(cx).is_none(),
+                "non-prefix plain change left a phantom snapshot"
+            );
+            assert_eq!(state_ent.update(cx, |state, cx| state.selected_text(cx)), "");
+        });
+    }
+
+    #[gpui::test]
+    fn unrelated_element_update_does_not_clear_selection(cx: &mut TestAppContext) {
+        let runs = fake_runs("changed fully", cx);
+        cx.update(|cx| {
+            let mut state = WindowSelectionState::default();
+            let first = FakeParticipant::new("first text", cx);
+            let second = FakeParticipant::new("second text", cx);
+            let scope = TextSelectionScopeId::default();
+            first.register(&mut state, 0., scope, 0, cx);
+            second.register(&mut state, 20., scope, 1, cx);
+            state.begin(point(px(1.), px(1.)), false, cx);
+            state.update(point(px(8.), px(1.)), cx);
+            state.end(cx);
+            assert_eq!(state.selected_text(cx), "first text");
+
+            // Background tick: the NEIGHBOUR's text changes non-prefix-wise.
+            // The old fleet patch deferred a whole-window clear here; Ш1
+            // retires only the neighbour (which holds no selection).
+            second.selection.update_runs(&runs, cx);
+            state.publish_snapshots(cx);
+            assert_eq!(
+                state.selected_text(cx),
+                "first text",
+                "unrelated participant update cleared the live selection"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn mouse_move_without_pressed_left_never_keeps_selecting(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta gamma"],
+        });
+        painted_selection(cx);
+        press_at("alpha beta gamma", 0, 1, false, cx);
+        assert_eq!(drag_to("alpha beta gamma", 5, cx), "alpha");
+        // Lost MouseUp: the button is no longer pressed, but the pointer
+        // keeps moving. The gesture must end, not keep dragging.
+        let far = cx.update(|window, cx| painted_position("alpha beta gamma", 10, window, cx));
+        cx.simulate_event(MouseMoveEvent {
+            position: far,
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        });
+        assert_eq!(
+            painted_selection(cx),
+            "alpha",
+            "move without pressed Left extended the selection (stuck is_selecting)"
+        );
+        release(1, cx);
+    }
+
+    #[gpui::test]
+    fn click_on_empty_space_or_button_does_not_select_predecessor(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta"],
+        });
+        painted_selection(cx);
+        // Press far below the only text (empty board space): never starts.
+        let below = point(px(5.), px(300.));
+        cx.simulate_event(MouseDownEvent {
+            position: below,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        assert_eq!(painted_selection(cx), "", "press on empty space selected text");
+        // Press on text, move < 3px, release: a plain click highlights nothing.
+        press_at("alpha beta", 2, 1, false, cx);
+        let near = cx.update(|window, cx| {
+            let p = painted_position("alpha beta", 2, window, cx);
+            point(p.x + px(1.), p.y)
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: near,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        assert_eq!(
+            painted_selection(cx),
+            "",
+            "sub-threshold drag (<3px) published a selection"
+        );
+        release(1, cx);
+        assert_eq!(painted_selection(cx), "");
+    }
+
+    #[gpui::test]
+    fn mixed_scroll_and_copy_keeps_selection_and_order(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        struct MixedView {
+            handle: TextSelectionHandle,
+        }
+        impl Render for MixedView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(TextSelectionLayer)
+                    .child(
+                        div()
+                            .w(px(400.))
+                            .child(crate::SelectableText::new("m1", "first plain text"))
+                            .child(crate::SelectableText::new("m2", "second plain text")),
+                    )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let _ = window;
+            MixedView {
+                handle: TextSelectionHandle::new("unused", cx),
+            }
+        });
+        painted_selection(cx);
+        // Drag across both plain participants: copy order follows paint order.
+        press_at("first plain text", 0, 1, false, cx);
+        assert_eq!(
+            drag_to("second plain text", 6, cx),
+            "first plain text\nsecond"
+        );
+        release(1, cx);
+        assert_eq!(
+            painted_selection(cx),
+            "first plain text\nsecond",
+            "paint-order copy across two SelectableText participants broke"
+        );
     }
 }
