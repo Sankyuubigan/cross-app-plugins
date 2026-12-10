@@ -116,10 +116,10 @@ async function testRelay() {
     out.textContent = r.reachable
       ? `релей отвечает (${r.status}, ${r.latency_ms} мс) — это наш воркер`
       : `релей ответил HTTP ${r.status}, но это не наш воркер: ${r.detail}`;
-    out.style.color = r.reachable ? 'var(--success)' : 'var(--warning)';
+    out.style.color = r.reachable ? 'var(--gw-success)' : 'var(--gw-warning)';
   } catch (e) {
     out.textContent = `проверка не удалась: ${e.message}`;
-    out.style.color = 'var(--danger)';
+    out.style.color = 'var(--gw-danger)';
   } finally { busy(btn, false); }
 }
 
@@ -130,7 +130,7 @@ async function deployRelay() {
   const token = $('#relay-token-input').value.trim();
   if (!token) {
     out.textContent = kind === 'cloudflare' ? 'Введите Cloudflare API-токен' : 'Введите токен Vercel';
-    out.style.color = 'var(--warning)';
+    out.style.color = 'var(--gw-warning)';
     return;
   }
   busy(btn, true);
@@ -150,7 +150,7 @@ async function deployRelay() {
         };
     const r = await api('/api/relay/deploy', { method: 'POST', body: JSON.stringify(body) });
     out.textContent = `готово: ${r.url}`;
-    out.style.color = 'var(--success)';
+    out.style.color = 'var(--gw-success)';
     $('#relay-token-input').value = '';
     $('#relay-account-input').value = '';
     await refreshAll();
@@ -159,7 +159,7 @@ async function deployRelay() {
     // Ошибку показываем целиком: в ней текст ответа платформы (нет прав,
     // неверный токен, «несколько аккаунтов»…), по которому видно, что не так.
     out.textContent = `не удалось: ${e.message}`;
-    out.style.color = 'var(--danger)';
+    out.style.color = 'var(--gw-danger)';
   } finally { busy(btn, false); }
 }
 
@@ -261,7 +261,7 @@ async function addProxySlot(btn) {
   const port = Number($('#proxy-port-input').value);
   if (!id || !host || !port || port < 1 || port > 65535) {
     out.textContent = 'Заполните имя, хост и порт (1–65535).';
-    out.style.color = 'var(--danger)';
+    out.style.color = 'var(--gw-danger)';
     return;
   }
   busy(btn, true);
@@ -288,7 +288,7 @@ async function addProxySlot(btn) {
     notifyHost('relay-slot-created');
   } catch (e) {
     out.textContent = `не удалось: ${e.message}`;
-    out.style.color = 'var(--danger)';
+    out.style.color = 'var(--gw-danger)';
   } finally { busy(btn, false); }
 }
 
@@ -375,7 +375,7 @@ async function showRelayToken() {
     btn.textContent = 'Скрыть секрет';
   } catch (e) {
     out.textContent = `Не удалось получить секрет: ${e.message}`;
-    out.style.color = 'var(--danger)';
+    out.style.color = 'var(--gw-danger)';
     out.hidden = false;
   } finally { busy(btn, false); }
 }

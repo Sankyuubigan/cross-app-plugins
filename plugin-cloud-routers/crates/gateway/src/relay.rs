@@ -625,23 +625,29 @@ fn save_deployed_url(state: &AppState, url: &str, relay_secret: &str) -> Result<
     let secret = relay_secret.to_string();
     state.update_config(move |c| {
         c.migrate_relay_slots();
-        let activated = if let Some(slot) = c.vercel_slot_mut() {
-            slot.url = Some(url.clone());
-            slot.relay_secret = Some(secret);
-            slot.id.clone()
-        } else {
-            c.relays.push(cloud_routers_core::config::RelaySlot {
-                id: "vercel".to_string(),
-                kind: cloud_routers_core::config::RELAY_KIND_VERCEL.to_string(),
-                url: Some(url.clone()),
-                relay_secret: Some(secret),
-                cf_account_id: None,
-                cf_script_name: None,
-                ..Default::default()
-            });
-            "vercel".to_string()
-        };
-        c.active_relay = Some(activated);
+        // Деплой ВСЕГДА создаёт новый слот, а не перезаписывает имеющийся:
+        // второй релей рядом с первым, иначе развёртывание второго молча
+        // затирало первый (url+secret) — живой баг 10.12.2026, старый
+        // релей терялся из конфига безвозвратно. Привязки провайдеров
+        // (`relay_id`) на старый слот при этом продолжают работать: слот
+        // жив, его url/секрет целы. Новый слот становится активным —
+        // дефолтом для новых привязок.
+        let mut candidate = "vercel".to_string();
+        let mut n = 2u32;
+        while c.relays.iter().any(|s| s.id == candidate) {
+            candidate = format!("vercel-{n}");
+            n += 1;
+        }
+        c.relays.push(cloud_routers_core::config::RelaySlot {
+            id: candidate.clone(),
+            kind: cloud_routers_core::config::RELAY_KIND_VERCEL.to_string(),
+            url: Some(url.clone()),
+            relay_secret: Some(secret),
+            cf_account_id: None,
+            cf_script_name: None,
+            ..Default::default()
+        });
+        c.active_relay = Some(candidate);
         c.vercel_relay_url = None;
         c.vercel_relay_token = None;
         Ok(())
@@ -1115,9 +1121,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Существующий слот обновляется (URL + секрет), соседние слоты не трогаются.
+    /// Второй деплой Vercel — НОВЫЙ слот рядом со старым, а не перезапись.
+    /// Живой баг 10.12.2026: владелец развернул второй релей, а первый
+    /// молча заменился (url+secret затёрты в том же слоте) — старый релей
+    /// потерян из конфига. Существующие слоты деплой не трогает никогда.
     #[test]
-    fn save_deployed_url_updates_existing_slot_and_keeps_others() {
+    fn save_deployed_url_second_deploy_adds_slot_and_keeps_first() {
         let dir = std::env::temp_dir().join("cr_gw_relay_save_upd");
         let _ = std::fs::remove_dir_all(&dir);
         let state = AppState::new(&dir).expect("state");
@@ -1144,12 +1153,28 @@ mod tests {
                 Ok(())
             })
             .expect("подготовка");
-        save_deployed_url(&state, "https://new.vercel.app", "new-tok").expect("обновлено");
+        save_deployed_url(&state, "https://new.vercel.app", "new-tok").expect("добавлен");
 
         let config = state.config();
-        let slot = config.vercel_slot().expect("слот");
-        assert_eq!(slot.url.as_deref(), Some("https://new.vercel.app"));
-        assert_eq!(slot.relay_secret.as_deref(), Some("new-tok"));
+        let old = config
+            .relays
+            .iter()
+            .find(|s| s.id == "vercel")
+            .expect("старый слот обязан выжить");
+        assert_eq!(
+            old.url.as_deref(),
+            Some("https://old.vercel.app"),
+            "первый релей не затирается вторым деплоем (баг 10.12.2026)"
+        );
+        assert_eq!(old.relay_secret.as_deref(), Some("old-tok"));
+        let added = config
+            .relays
+            .iter()
+            .filter(|s| s.kind == cloud_routers_core::config::RELAY_KIND_VERCEL)
+            .find(|s| s.url.as_deref() == Some("https://new.vercel.app"))
+            .expect("новый слот рядом со старым");
+        assert_eq!(added.relay_secret.as_deref(), Some("new-tok"));
+        assert_ne!(added.id, "vercel", "новый деплой получает собственный id");
         let cf = config
             .relays
             .iter()
@@ -1160,7 +1185,7 @@ mod tests {
             Some("https://cf.workers.dev"),
             "соседний слот не трогается"
         );
-        assert_eq!(config.active_relay.as_deref(), Some("vercel"));
+        assert_eq!(config.active_relay.as_deref(), Some(added.id.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

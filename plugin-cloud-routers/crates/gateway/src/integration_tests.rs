@@ -45,7 +45,7 @@ use axum::Router;
 
 use cloud_routers_core::config::{
     AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, ProviderConfig,
-    RetryConfig,
+    RelaySlot, RetryConfig,
 };
 use tower::ServiceExt;
 
@@ -297,6 +297,12 @@ fn mock_router(state: Arc<MockState>) -> Router {
         .route("/models", get(mock_models))
         .route("/chat/completions", post(mock_chat))
         .route("/v1/chat/completions", post(mock_chat))
+        // Путь через Vercel-релей: gateway шлёт на слот релея с префиксом
+        // `/api/gateway` (RELAY_PATH_PREFIX). Тест RelayDown ставит url
+        // слота на этот мок — запрос обязан дойти сюда же.
+        .route("/api/gateway/chat/completions", post(mock_chat))
+        .route("/api/gateway/v1/chat/completions", post(mock_chat))
+        .route("/api/gateway/models", get(mock_models))
         // Нативный путь проверки Gemini-ключей: сегмент начинается с буквы —
         // это литерал для axum 0.7, а не параметр. Другие тесты по нему не ходят.
         .route(
@@ -319,6 +325,70 @@ async fn start_mock(behavior: MockBehavior) -> (String, Arc<MockState>) {
         let _ = axum::serve(listener, router).await;
     });
     (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+/// Доказательство фактического транспорта, а не только выбранного `Route`:
+/// HTTP-прокси получает absolute-form URI; отвечает он сам, не проксируя origin.
+#[derive(Default)]
+struct HttpProxyObserved {
+    targets: Mutex<Vec<(String, String)>>,
+}
+
+async fn http_proxy_handler(
+    State(observed): State<Arc<HttpProxyObserved>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> Response {
+    observed
+        .targets
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((method.to_string(), uri.to_string()));
+    let body = if uri.path().ends_with("/chat/completions") {
+        r#"{"id":"via-http-proxy","choices":[{"message":{"content":"ok"}}]}"#.to_string()
+    } else {
+        models_body_json()
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+async fn start_http_proxy() -> (SocketAddr, Arc<HttpProxyObserved>) {
+    let observed = Arc::new(HttpProxyObserved::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind HTTP proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let router = Router::new()
+        .fallback(http_proxy_handler)
+        .with_state(observed.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (addr, observed)
+}
+
+/// «Чёрная дыра»: принимает соединение и сразу закрывает его, не отвечая.
+/// Возвращает базовый URL и счётчик принятых соединений — так проверяем, что
+/// участник связки получает ровно одну сетевую попытку при транспортном отказе.
+async fn start_black_hole() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind black hole");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), count)
 }
 
 /// Поднять мок, где первые `fail_first` вызовов чата отдают `failure`.
@@ -582,6 +652,75 @@ async fn json_passthrough_preserves_status_and_body() {
         "многобайтный ответ обязан дойти без искажений: {text}"
     );
     assert_eq!(mock.chat_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn proxy_client_executes_chat_models_ping_and_model_check() {
+    // Живой регрессия proxy1 (10.12.2026): build_reqwest создавал клиент с
+    // прокси, но возвращал только Request. Chat/models/ping исполняли его
+    // общим state.http() и уходили напрямую. Успешный origin-ответ это скрывал.
+    let (origin_url, origin) = start_mock(ok_chat_behavior()).await;
+    let (proxy_addr, observed) = start_http_proxy().await;
+    let (state, dir) = state_for(&origin_url, vec![key("k1", "sk-1", true)]);
+    state
+        .update_config(|cfg| {
+            cfg.relays.push(RelaySlot {
+                id: "http-observer".into(),
+                kind: cloud_routers_core::config::RELAY_KIND_PROXY.into(),
+                proxy_type: Some(cloud_routers_core::config::PROXY_TYPE_HTTP.into()),
+                host: Some(proxy_addr.ip().to_string()),
+                port: Some(proxy_addr.port()),
+                ..Default::default()
+            });
+            let provider = cfg.provider_mut("mock").expect("mock provider");
+            provider.relay_id = Some("http-observer".into());
+            Ok(())
+        })
+        .expect("bind HTTP proxy");
+
+    let response = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "mock/m1",
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": false
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chat_body = body_string(response).await;
+
+    let cfg = state.config();
+    let provider = cfg.provider("mock").expect("mock provider").clone();
+    let models = proxy::fetch_provider_models(&state, &provider, &cfg)
+        .await
+        .expect("models through proxy");
+    assert_eq!(models.len(), 2);
+    let ping = proxy::ping_provider(&state, &provider, &cfg)
+        .await
+        .expect("ping through proxy");
+    assert!(ping.via_relay);
+    let checks = crate::model_check::check_models(&state, &provider, &cfg, &["m1".into()])
+        .await
+        .expect("model check through proxy");
+    assert_eq!(checks.len(), 1);
+
+    assert!(chat_body.contains("via-http-proxy"));
+    let requests = observed
+        .targets
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(requests.len(), 4, "каждый путь обязан пройти через proxy");
+    for (method, uri) in &requests {
+        assert!(
+            uri.starts_with(&origin_url),
+            "HTTP proxy должен получить absolute-form URI origin: {method} {uri}"
+        );
+    }
+    assert_eq!(origin.chat_count(), 0, "chat не должен уйти напрямую");
+    assert_eq!(origin.models_calls.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1187,6 +1326,636 @@ async fn member_413_does_not_quarantine_provider_for_small_requests() {
     );
     assert_eq!(mock_b.chat_count(), 2, "второй участник принял оба запроса");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_member_400_is_client_fault_without_member_quarantine() {
+    // Дефект (разбор спеца §6.3, 09.12.2026): `400` — вина клиента, но середина
+    // связки карантинила участника (`MemberFailure::BadRequest`), а хвост — нет.
+    // Один битый промпт выключал провайдера и для остальных чатов. Теперь 400 в
+    // связке — пропуск без памяти (как у `413`): следующий участник получает
+    // запрос, а первый остаётся доступным.
+    let (base_a, mock_a) = start_mock(MockBehavior {
+        chat_status: 400,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"error":{"message":"bad request","code":"invalid_request_error"}}"#
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model":"fast",
+            "messages":[{"role":"user","content":"hi"}],
+            "stream":true
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "ответ дал второй участник");
+    let text = body_string(r).await;
+    assert!(text.contains("\"ok\""), "{text}");
+    assert!(
+        state.member_health().cooling("a", "m1").is_none(),
+        "400 — вина клиента, участник не выключается"
+    );
+
+    // Второй запрос снова идёт к первому участнику: карантина после 400 нет.
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 2, "первый участник не пропускается");
+    assert_eq!(mock_b.chat_count(), 2, "второй участник принял оба запроса");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_member_transient_fails_over_after_single_attempt() {
+    // ТЗ спеца 09.12.2026 (баг 1): внутри связки участник НЕ повторяется.
+    // Раньше `502`/пустой `200`/тихий `HardCap` растили серию transient
+    // (`streak < 2`), ключ не кулдаунился, и цикл снова бил в ту же сломанную
+    // пару `(провайдер, ключ, модель)` — один зависший участник съедал до 75%
+    // бюджета связки. Инвариант PRP §1: «внутри связки не спим, не повторяем,
+    // не держим клиента — участник честно сообщает свой класс отказа».
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        502,
+        r#"{"error":{"message":"bad gateway","type":"api_error"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        // 20 попыток как в production: без правки первый участник получил бы
+        // до 20 ударов подряд.
+        20,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "ответ дал второй участник");
+    let text = body_string(r).await;
+    assert!(text.contains("\"ok\""), "{text}");
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "ровно одна попытка: в связке transient не повторяется"
+    );
+    assert_eq!(mock_b.chat_count(), 1, "переход ко второму участнику");
+    let cooling = state
+        .member_health()
+        .cooling("a", "m1")
+        .expect("transient — отказ участника, карантин обязан быть");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ProviderTransient
+    );
+
+    // Контроль: одиночный путь тот же `502` по-прежнему повторяет.
+    let (base_s, mock_s) = start_mock(MockBehavior::error(
+        502,
+        r#"{"error":{"message":"bad gateway","type":"api_error"}}"#,
+    ))
+    .await;
+    let (state_s, dir_s) = state_for_retry(
+        &base_s,
+        vec![key("k1", "sk-1", true)],
+        RetryConfig {
+            max_attempts: 3,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+    let r = post_chat(
+        state_s,
+        serde_json::json!({"model":"mock/m1","messages":[]}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        mock_s.chat_count() > 1,
+        "одиночный путь повторяет transient: {}",
+        mock_s.chat_count()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_s);
+}
+
+#[tokio::test]
+async fn combo_member_transport_error_fails_over_after_single_attempt() {
+    // ТЗ спеца 09.12.2026 (баг 1, первый пункт списка): транспортная ошибка
+    // («не удалось связаться», обрыв соединения) — тот же `ProviderTransient`.
+    // Раньше в связке она делала `continue` и цикл бил в тот же мёртвый адрес
+    // до `max_attempts`, а участник уходил без класса отказа (Neutral, без
+    // карантина). Теперь — класс отказа сразу и переход ко второму участнику.
+    //
+    // Провайдер `a` смотрит в «чёрную дыру»: соединение принимается и сразу
+    // закрывается, ответа нет — это транспортный отказ. Счётчик принятых
+    // соединений и есть число сетевых попыток участника.
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (base_a, attempts_a) = start_black_hole().await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        20,
+    );
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "ответ дал второй участник");
+    let text = body_string(r).await;
+    assert!(text.contains("\"ok\""), "{text}");
+    assert_eq!(mock_b.chat_count(), 1, "переход ко второму участнику");
+    assert_eq!(
+        attempts_a.load(Ordering::SeqCst),
+        1,
+        "ровно одна сетевая попытка: в связке транспортный отказ не повторяется"
+    );
+    let cooling = state
+        .member_health()
+        .cooling("a", "m1")
+        .expect("транспортный отказ — отказ участника, карантин обязан быть");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ProviderTransient
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "в связке транспортный отказ не пережидается повторами: {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_member_busy_frame_fails_over_after_single_attempt() {
+    // ТЗ спеца 09.12.2026 (баг 1): `upstream_busy` внутри `200 SSE` — тот же
+    // `ProviderTransient`. На одиночном пути его правильно пережидают паузой и
+    // повторяют тем же ключом (ТЗ 08.12.2026), но в связке это второй удар в
+    // ту же сломанную пару: участник обязан отдать класс отказа сразу.
+    let (base_a, mock_a) = start_mock(busy_sse_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        20,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "ответ дал второй участник");
+    let text = body_string(r).await;
+    assert!(text.contains("\"ok\""), "{text}");
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "ровно одна попытка: busy-кадр в связке не повторяется"
+    );
+    assert_eq!(mock_b.chat_count(), 1, "переход ко второму участнику");
+    let cooling = state
+        .member_health()
+        .cooling("a", "m1")
+        .expect("transient-кадр — отказ участника, карантин обязан быть");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ProviderTransient
+    );
+    // Контроль: одиночный путь тот же busy-кадр по-прежнему повторяет тем же
+    // ключом (поведение ТЗ 08.12.2026 не сломано).
+    let (base_s, mock_s) = start_mock_with(ok_sse_behavior(), busy_sse_behavior(), 1).await;
+    let (state_s, dir_s) = state_for(
+        &base_s,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+    );
+    let r = post_chat(
+        state_s,
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "после повтора ответ прошёл");
+    assert_eq!(
+        mock_s.chat_count(),
+        2,
+        "одиночный путь повторил тем же ключом"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_s);
+}
+
+#[tokio::test]
+async fn combo_bad_request_has_same_class_on_every_position() {
+    // ТЗ спеца (Q2): `400` — свойство ЗАПРОСА, а не позиции. Хвост связки
+    // обязан вести себя как середина: `MemberUnavailable` с нейтральным
+    // вердиктом (карантина нет), а клиент получает то же тело хвостового
+    // участника через `last`.
+    let (base_a, _mock_a) = start_mock(MockBehavior::error(
+        502,
+        r#"{"error":{"message":"bad gateway","type":"api_error"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(MockBehavior {
+        chat_status: 400,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"error":{"message":"bad request","code":"invalid_request_error"}}"#
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model":"fast",
+            "messages":[{"role":"user","content":"hi"}],
+            "stream":true
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "хвост отдаёт клиенту свой реальный 400"
+    );
+    let text = body_string(r).await;
+    assert!(text.contains("bad request"), "тело хвоста: {text}");
+    assert_eq!(mock_b.chat_count(), 1, "хвост спросили ровно один раз");
+    assert!(
+        state.member_health().cooling("b", "m1").is_none(),
+        "400 — вина клиента: хвост связки в карантин не уходит"
+    );
+    assert!(
+        state.member_health().cooling("a", "m1").is_some(),
+        "transient первого участника — его отказ, карантин есть"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_tail_413_remembers_size_limit() {
+    // ТЗ спеца (Q4): порог размера запоминается у ЛЮБОЙ позиции связки.
+    // Раньше `note_rejected_above` вызывался только внутри позиционной ветки
+    // середины, а `413` хвоста уходил в `settled`: хвостовой участник заново
+    // получал тот же `413` по сети на каждый большой запрос.
+    let (base_a, _mock_a) = start_mock(MockBehavior::error(
+        502,
+        r#"{"error":{"message":"bad gateway","type":"api_error"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(MockBehavior::error(
+        413,
+        r#"{"error":{"message":"payload too large"}}"#,
+    ))
+    .await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model":"fast",
+            "messages":[{"role":"user","content":"hi"}],
+            "stream":true
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let _ = body_string(r).await;
+    assert_eq!(mock_b.chat_count(), 1);
+    assert!(
+        state.member_health().rejected_above("b", "m1").is_some(),
+        "порог размера обязан помниться и на хвосте связки"
+    );
+    assert!(
+        state.member_health().cooling("b", "m1").is_none(),
+        "413 — свойство размера запроса, карантина нет"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_rejected_above_skips_member_only_when_another_one_remains() {
+    // ТЗ спеца (Q3+Q7): пропуск по размеру переехал в `route_user_combo` и
+    // работает только если дальше есть хотя бы один потенциально пригодный
+    // участник. Участник, оставшийся единственным, обязан честно сходить в
+    // апстрим (лимит мог вырасти) и отдать реальный `413` — синтетики
+    // «переходим к следующему» на хвосте быть не должно.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        413,
+        r#"{"error":{"message":"payload too large"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    let big = serde_json::json!({
+        "model":"fast",
+        "messages":[{"role":"user","content":"hi"}],
+        "stream":true
+    });
+
+    // 1) Первый запрос: `a` отвечает `413`, связка идёт к `b`, порог запомнен.
+    let r = post_chat(state.clone(), big.clone()).await;
+    assert_eq!(r.status(), StatusCode::OK, "поток дал второй участник");
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 1);
+    assert!(
+        state.member_health().rejected_above("a", "m1").is_some(),
+        "порог размера запомнен"
+    );
+
+    // 2) Тот же размер, `b` пригоден → `a` пропускается БЕЗ сетевой попытки.
+    let r = post_chat(state.clone(), big.clone()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "пропуск по размеру: второй раз в `a` не ходим"
+    );
+    assert_eq!(mock_b.chat_count(), 2);
+
+    // 3) `b` выключен — `a` остался единственным: пропуска нет.
+    state
+        .update_config(|cfg| {
+            cfg.provider_mut("b").expect("b есть").is_enabled = false;
+            Ok(())
+        })
+        .expect("disable b");
+    let r = post_chat(state.clone(), big).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "единственный оставшийся участник отдаёт честный 413, а не синтетику"
+    );
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        2,
+        "единственный оставшийся участник обязан сходить в апстрим"
+    );
+    assert!(
+        state.member_health().cooling("a", "m1").is_none(),
+        "413 — не отказ участника"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_tail_cdn_blocked_member_is_quarantined_like_middle() {
+    // ТЗ спеца (Q1): `CdnBlocked` — отказ УЧАСТНИКА в любой позиции. Раньше
+    // середина получала `exhausted_by(ProviderTransient)` (карантин), а хвост —
+    // `exhausted` (Neutral): один и тот же заблокированный канал «наказывался»
+    // только в середине и получал запросы снова и снова на каждой итерации.
+    let (base_a, _mock_a) = start_mock(MockBehavior::error(
+        502,
+        r#"{"error":{"message":"bad gateway","type":"api_error"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(MockBehavior {
+        chat_status: 403,
+        chat_content_type: "text/html".into(),
+        chat_body: concat!(
+            "<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare",
+            "</title></head><body><h1>error code: 1010</h1></body></html>"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_ne!(r.status(), StatusCode::OK, "CDN-блок — не успех");
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_b.chat_count(),
+        1,
+        "в CDN-заблокированный канал ходим один раз"
+    );
+    let cooling = state
+        .member_health()
+        .cooling("b", "m1")
+        .expect("CDN-блок на хвосте — карантин участника, как в середине");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ProviderTransient
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_in_stream_channel_busy_and_model_unavailable_fail_over_immediately() {
+    // ТЗ спеца (баг 2): ошибки внутри `200 SSE` классифицируются по смыслу, а
+    // не «всё в transient»: `model_concurrency` → `ChannelBusy`,
+    // `404 model not found` → `ModelUnavailable`, `KeyRateLimit` → `429`
+    // (раньше любой не-ключевой класс становился `ProviderTransient`, а
+    // лимит скорости отдавался как `402 Payment Required`).
+    let busy_frame = MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: concat!(
+            "data: {\"error\":{\"message\":\"concurrency limit reached\",",
+            "\"code\":\"model_concurrency\"}}\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    };
+    let (base_a, mock_a) = start_mock(busy_frame).await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        20,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "поток дал второй участник");
+    let text = body_string(r).await;
+    assert!(text.contains("\"ok\""), "{text}");
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "busy внутри потока в связке не повторяется"
+    );
+    assert_eq!(mock_b.chat_count(), 1);
+    let cooling = state
+        .member_health()
+        .cooling("a", "m1")
+        .expect("занятость канала — карантин участника");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ChannelBusy,
+        "класс обязан быть ChannelBusy, а не ProviderTransient"
+    );
+
+    // «Модель недоступна» внутри потока: кадр с числовым `404`.
+    let not_found = MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: concat!(
+            "data: {\"error\":{\"code\":404,",
+            "\"message\":\"model not found\"}}\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    };
+    let (base_c, mock_c) = start_mock(not_found).await;
+    let (base_d, mock_d) = start_mock(ok_sse_behavior()).await;
+    let (state2, dir2) = state_combo_with_attempts(
+        &base_c,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_d),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        20,
+    );
+    let r = post_chat(
+        state2.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "поток дал второй участник");
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_c.chat_count(),
+        1,
+        "модель недоступна — повтор в связке не нужен"
+    );
+    assert_eq!(mock_d.chat_count(), 1);
+    let cooling = state2
+        .member_health()
+        .cooling("a", "m1")
+        .expect("модель недоступна — карантин участника");
+    assert_eq!(
+        cooling.class,
+        cloud_routers_core::member_health::MemberFailure::ModelUnavailable
+    );
+
+    // Лимит скорости внутри потока: клиенту `429`, а не `402`.
+    let rate_frame = MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: concat!(
+            "data: {\"error\":{\"message\":\"Rate limit exceeded\",",
+            "\"type\":\"rate_limit_exceeded\",\"code\":\"rate_limit_exceeded\"}}\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    };
+    let (base_e, mock_e) = start_mock(rate_frame).await;
+    let (state3, dir3) = state_combo(
+        &base_e,
+        vec![key("ka1", "sk-a1", true)],
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    let r = post_chat(
+        state3.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "лимит скорости — 429, а не 402 Payment Required"
+    );
+    let text = body_string(r).await;
+    assert!(text.contains("rate_limit"), "{text}");
+    assert_eq!(mock_e.chat_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+    let _ = std::fs::remove_dir_all(&dir3);
 }
 
 #[tokio::test]
@@ -3687,6 +4456,86 @@ async fn cdn_block_does_not_try_other_keys() {
 }
 
 #[tokio::test]
+async fn relay_deployment_disabled_does_not_burn_keys_or_lie_to_client() {
+    // Живой случай 10.12.2026: Vercel-релей мёртв (DEPLOYMENT_DISABLED,
+    // 402 plain-text до воркера). Провайдер не вызывался, но шлюз писал
+    // «квота/баланс исчерпаны», клиенту отдавал insufficient_quota и
+    // перебирал весь пул ключей по мёртвому релею — комбо висло, владелец
+    // чинил живые ключи. Требуем: один вызов, ключ на диске жив, ответ
+    // клиенту — не insufficient_quota и называет релей.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior {
+            chat_status: 402,
+            chat_body: b"Payment required\n\nDEPLOYMENT_DISABLED\n\narn1::test-123\n".to_vec(),
+            ..Default::default()
+        },
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+    );
+    let relay_base = base.clone();
+    state
+        .update_config(move |c| {
+            // Провайдер идёт через релей, а слот релея смотрит на мок:
+            // gateway шлёт запрос на `{slot.url}/api/gateway/chat/completions`
+            // с x-target-url — мок отвечает тем же plain-text 402, что
+            // живая платформа Vercel. Сеть на настоящий vercel.app в тесте
+            // не ходим.
+            c.relays.push(cloud_routers_core::config::RelaySlot {
+                id: "vercel".into(),
+                kind: cloud_routers_core::config::RELAY_KIND_VERCEL.into(),
+                url: Some(relay_base),
+                relay_secret: Some("tok".into()),
+                ..Default::default()
+            });
+            c.providers[0].relay_id = Some("vercel".into());
+            c.retry.max_attempts = 1;
+            Ok(())
+        })
+        .expect("config");
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    let status = r.status();
+    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+
+    assert_eq!(
+        mock.chat_count(),
+        1,
+        "мёртвый релей не перебирает пул ключей: {text}"
+    );
+    assert!(
+        !text.contains("insufficient_quota"),
+        "клиенту нельзя врать про квоту ключа, когда мёртв релей: {text}"
+    );
+    assert!(
+        text.to_lowercase().contains("релей") || text.to_lowercase().contains("relay"),
+        "ответ клиенту обязан называть релей как причину: {text}"
+    );
+    assert!(
+        status == StatusCode::BAD_GATEWAY || status == StatusCode::SERVICE_UNAVAILABLE,
+        "отказ канала — 502/503, а не {status}: {text}"
+    );
+    let on_disk = cloud_routers_core::load_config(&dir);
+    assert!(
+        on_disk.providers[0].keys.iter().all(|k| k.is_active),
+        "ключи обязаны остаться включёнными на диске"
+    );
+    let _ = dir;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn healthy_stream_passes_through_probe_unchanged() {
     // Проба не имеет права ни задержать, ни испортить здоровый поток:
     // байты доходят те же, в том же порядке, с тем же content-type.
@@ -4431,6 +5280,269 @@ async fn hard_quota_exhausts_all_keys_without_time_retries() {
         mock.chat_count(),
         2,
         "по одному обращению на ключ, без повторов во времени"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Интерновское тело голого `429 quota_exceeded` (201 байт, 10.12.2026).
+const INTERN_UNHINTED_QUOTA: &str = r#"{"error":{"message":"quota exceeded","type":"quota_exceeded","param":null,"code":"quota_exceeded","trace_id":"t"},"request_id":"r"}"#;
+
+#[tokio::test]
+async fn two_unhinted_quota_exceeded_stop_key_cascade_and_preserve_remaining_keys() {
+    // ТЗ спеца 10.12.2026 (09): два разных ключа подряд словили неподсказанный
+    // `429 quota_exceeded` в одном запросе — перебор останавливаем: k3/k4 в эту
+    // секунду не трогаем (волна перегруза апстрима сожгла бы все аккаунты).
+    let (base, mock) = start_mock(MockBehavior::error(429, INTERN_UNHINTED_QUOTA)).await;
+    let keys = vec![
+        key("k1", "sk-1", true),
+        key("k2", "sk-2", true),
+        key("k3", "sk-3", true),
+        key("k4", "sk-4", true),
+    ];
+    let (state, dir) = state_for_retry(
+        &base,
+        keys,
+        RetryConfig {
+            max_attempts: 20,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[]}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "каскад стопорится, а не спит кулдауны по кругу: {elapsed:?}"
+    );
+    assert_eq!(
+        r.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "исходный 429 сохранён"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        2,
+        "ровно два ключа получили отказ — перебор остановлен до k3"
+    );
+    let rot = state.rotation();
+    for id in ["k1", "k2"] {
+        let cd = rot
+            .cooldown_remaining("mock", id)
+            .expect("отказавший ключ в кулдауне");
+        assert!(
+            cd.as_secs() >= 58 && cd.as_secs() <= 60,
+            "{id}: ступень 1 мягкой эскалации ~60 с, осталось {cd:?}"
+        );
+    }
+    for id in ["k3", "k4"] {
+        assert!(
+            rot.cooldown_remaining("mock", id).is_none(),
+            "{id}: нетронутый ключ обязан остаться чистым"
+        );
+    }
+    assert_eq!(mock.auths().len(), 2, "обращения были именно к k1 и k2");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Контроль: отказ только первого ключа не мешает живому второму ответить.
+    let (base2, mock2) = start_mock_with(
+        ok_sse_behavior(),
+        MockBehavior::error(429, INTERN_UNHINTED_QUOTA),
+        1,
+    )
+    .await;
+    let (state2, dir2) = state_for_retry(
+        &base2,
+        vec![
+            key("k1", "sk-1", true),
+            key("k2", "sk-2", true),
+            key("k3", "sk-3", true),
+        ],
+        RetryConfig {
+            max_attempts: 20,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+    let r2 = post_chat(state2, serde_json::json!({"model":"mock/m1","messages":[]})).await;
+    assert_eq!(r2.status(), StatusCode::OK, "k2 живой — запрос проходит");
+    assert_eq!(mock2.chat_count(), 2, "отказ k1, успех k2");
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn rate_limit_reset_prefers_second_level_bucket_over_subsecond_unused_bucket() {
+    // Баг №3 ТЗ спеца: `20ms` от полного соседнего бакета не должен побеждать
+    // `6m0s`; `Retry-After: 0` не должен глушить валидный `X-RateLimit-Reset`.
+    let (base, mock) = start_mock(MockBehavior {
+        chat_status: 429,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"error":{"message":"Rate limit reached","type":"rate_limit_error"}}"#
+            .to_vec(),
+        chat_headers: vec![
+            ("retry-after".into(), "0".into()),
+            ("x-ratelimit-reset-requests".into(), "6m0s".into()),
+            ("x-ratelimit-reset-tokens".into(), "20ms".into()),
+        ],
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true)],
+        RetryConfig {
+            max_attempts: 1,
+            base_delay_ms: 1,
+            max_delay_ms: 1,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+    let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("360"),
+        "срок — секундной бакет 6m0s, а не 20ms и не ноль"
+    );
+    assert_eq!(mock.chat_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diagnostic_4xx_logs_whitelisted_rate_headers_only_and_never_auth() {
+    use axum::http::HeaderMap;
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "120".parse().unwrap());
+    headers.insert("x-ratelimit-reset-requests", "6m0s".parse().unwrap());
+    headers.insert("cf-ray", "abc123".parse().unwrap());
+    headers.insert("authorization", "Bearer SECRETTOKEN".parse().unwrap());
+    headers.insert("x-api-key", "SECRETKEY".parse().unwrap());
+    headers.insert("cookie", "session=SECRET".parse().unwrap());
+    headers.insert("set-cookie", "id=SECRET".parse().unwrap());
+    let line = crate::proxy::format_whitelisted_rate_headers(&headers);
+    assert!(
+        line.contains("retry-after=120"),
+        "виден retry-after: {line}"
+    );
+    assert!(
+        line.contains("x-ratelimit-reset-requests=6m0s"),
+        "виден x-ratelimit-*: {line}"
+    );
+    assert!(line.contains("cf-ray=abc123"), "виден cf-ray: {line}");
+    for forbidden in [
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "SECRETTOKEN",
+        "SECRETKEY",
+        "SECRET",
+    ] {
+        assert!(
+            !line
+                .to_ascii_lowercase()
+                .contains(&forbidden.to_ascii_lowercase()),
+            "среда утечки {forbidden}: {line}"
+        );
+    }
+    // Источник срока — отдельный ярлык для лога (без него «21600» не отличить
+    // от дефолта шлюза, 10.12.2026).
+    assert_eq!(
+        crate::proxy::RetrySource::HeaderRetryAfter.label(),
+        "header:retry-after"
+    );
+    assert_eq!(
+        crate::proxy::RetrySource::HeaderReset.label(),
+        "header:ratelimit-reset"
+    );
+    assert_eq!(crate::proxy::RetrySource::Body.label(), "body");
+    assert_eq!(crate::proxy::RetrySource::None.label(), "none");
+}
+
+#[tokio::test]
+async fn all_keys_terminal_without_upstream_attempt_returns_skipped_and_does_not_clobber_last() {
+    // Баг №1 ТЗ спеца: повторный заход в терминально спящего участника
+    // (`attempted` пуст) обязан вернуть `skipped`, а не
+    // `exhausted_by(KeysExhausted)`: иначе связка помечает его «испробованным»,
+    // перетирает реальную ошибку предыдущего участника синтетикой 402 и
+    // накручивает карантин MemberHealth без единого похода в сеть.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        503,
+        r#"{"error":{"message":"upstream busy"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(MockBehavior::error(429, INTERN_UNHINTED_QUOTA)).await;
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        1,
+    );
+    // Участник B терминально исчерпан ДО запроса: три жёстких отказа подряд.
+    for _ in 0..3 {
+        state.rotation().mark_failure_for(
+            "b",
+            "kb1",
+            cloud_routers_core::FailureKind::QuotaExceededUnhinted,
+            None,
+            None,
+        );
+    }
+    assert!(
+        state.rotation().all_keys_terminal_for(
+            "b",
+            &state.config().providers[1].keys,
+            None,
+            Some("m1")
+        ),
+        "предусловие: B терминален"
+    );
+    let health_before = state.member_health().snapshot();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    // A отдал реальный 503; B не спрашивался вовсе — его синтетика не должна
+    // заменить ответ предыдущего участника. Тело A несёт его имя: синтетика
+    // B была бы про провайдера «b» и закончилась бы иначе.
+    assert_eq!(
+        r.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "реальная ошибка A сохранена"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("провайдер a") && !text.contains("провайдер b"),
+        "тело ошибки A не затёрто: {text}"
+    );
+    assert_eq!(mock_b.chat_count(), 0, "B не вызывался в сеть");
+    assert!(mock_a.chat_count() >= 1, "A вызывался");
+    let health_after = state.member_health().snapshot();
+    // Единственный допустимый рост — карантин самого A за его реальный 503.
+    // Карантина B от повторного захода без апстрима быть не должно.
+    assert!(
+        health_after
+            .iter()
+            .all(|c| c.provider_id == "a" && c.model_id == "m1"),
+        "карантин не вырос от повторного захода без апстрима: {health_before:?} -> {health_after:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

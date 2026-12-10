@@ -26,6 +26,7 @@ pub mod bodydump;
 pub mod comboactivity;
 pub mod combos_admin;
 pub mod eventstream;
+pub mod infron_check;
 pub mod key_check;
 pub mod kiro_oauth;
 pub mod kiro_stream;

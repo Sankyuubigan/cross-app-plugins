@@ -34,7 +34,7 @@ use cloud_routers_core::config::RetryConfig;
 use cloud_routers_core::config::{trim_base_url, ComboConfig, GatewayConfig, ProviderConfig};
 use cloud_routers_core::keys::{
     backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, parse_rate_limit_reset,
-    parse_retry_after, positive_jitter, FailureKind,
+    parse_retry_after, positive_jitter, prefer_second_level_bucket, FailureKind,
 };
 use cloud_routers_core::member_health::MemberFailure;
 use cloud_routers_core::models::{resolve_combo, resolve_user_combo};
@@ -483,15 +483,15 @@ enum RouteBudget {
     /// Участник пользовательской связки — **любой**, включая последнего.
     ///
     /// Участник связки не имеет привилегий: keep-alive ему запрещён (он
-    /// подменяет исход участника), ждать чужой кулдаун нельзя, а дедлайн
-    /// общий на всех (см. `retry_deadline`).
+    /// подменяет исход участника), ждать чужой кулдаун нельзя, повторять
+    /// transient нельзя, а дедлайн общий на всех (см. `retry_deadline`).
+    /// Позиция и «есть ли следующий участник» здесь **не хранятся** (ТЗ спеца
+    /// 09.12.2026): решение «идти к следующему или отдать последнюю ошибку»
+    /// принимает `route_user_combo` — там, где вся цепочка и видна.
     ComboMember {
         /// Абсолютный дедлайн фазы failover. `None` — `max_total_secs=0`
         /// (явная настройка «без лимита»); генерацию он не ограничивает.
         deadline: Option<Instant>,
-        /// У запроса есть ещё неиспробованные участники связки: спать на
-        /// текущем нельзя — исчерпание отдаётся наверх, связка идёт дальше.
-        has_alternatives: bool,
     },
 }
 
@@ -514,11 +514,11 @@ impl RouteBudget {
 
     /// Бюджет участника связки. Литерала структуры больше нет: признак
     /// «это связка» невозможно забыть в новой точке маршрутизации.
-    fn combo_member(deadline: Option<Instant>, has_alternatives: bool) -> Self {
-        Self::ComboMember {
-            deadline,
-            has_alternatives,
-        }
+    ///
+    /// Позиция не передаётся намеренно: все участники связки равны, а выбор
+    /// «следующий участник или последняя ошибка» делает `route_user_combo`.
+    fn combo_member(deadline: Option<Instant>) -> Self {
+        Self::ComboMember { deadline }
     }
 
     /// Запрос обслуживает пользовательская связка (любой её участник).
@@ -526,23 +526,12 @@ impl RouteBudget {
         matches!(self, Self::ComboMember { .. })
     }
 
-    /// Есть ли ещё неиспробованные участники связки после текущего.
-    fn has_alternatives(&self) -> bool {
-        matches!(
-            self,
-            Self::ComboMember {
-                has_alternatives: true,
-                ..
-            }
-        )
-    }
-
     /// Дедлайн фазы failover; `None` — без лимита (единственный путь или
     /// `max_total_secs=0` / `sole_max_total_secs=0`).
     fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Sole { deadline } => *deadline,
-            Self::ComboMember { deadline, .. } => *deadline,
+            Self::ComboMember { deadline } => *deadline,
         }
     }
 
@@ -603,6 +592,23 @@ fn sole_timeout(model: &str, secs: u64) -> Response {
 /// или модель больше не обнаружена: конфиг мог измениться после сохранения
 /// связки, и молча отправить запрос «в никуда» нельзя, но и ронять всю связку
 /// из-за одного участника не нужно — на это и fallback.
+/// Есть ли после позиции `idx` хотя бы один потенциально пригодный участник.
+///
+/// «Потенциально пригодный» = провайдер есть в конфигурации, включён и модель у
+/// него всё ещё обнаружена. Карантин намеренно **не** учитывается: участник,
+/// который сейчас в коротком кулдауне, всё равно даёт смысл пропустить текущего
+/// — ожидание `ALL_QUARANTINED_WAIT_MAX` обработает это дальше.
+///
+/// Нужен пропуску по размеру (`413`): синтетика «переходим к следующему»
+/// законна только тогда, когда идти действительно есть куда.
+fn has_suitable_member_after(config: &GatewayConfig, combo: &ComboConfig, idx: usize) -> bool {
+    combo.members.iter().skip(idx + 1).any(|m| {
+        config
+            .provider(&m.provider_id)
+            .is_some_and(|p| p.is_enabled && p.models.iter().any(|mm| mm.id == m.model_id))
+    })
+}
+
 async fn route_user_combo(
     state: &AppState,
     headers: &HeaderMap,
@@ -707,6 +713,46 @@ async fn route_user_combo(
                 }
                 continue;
             }
+            // ── Размерный лимит участника (E3; перенос в связку 09.12.2026) ──
+            // `413` говорит «этот РАЗМЕР мне велик», а не «я сломан»: порог
+            // помнится полчаса, и запрос такого размера и больше пропускается
+            // без сетевой попытки. Но пропуск — решение о ЦЕПОЧКЕ, а не об
+            // участнике (ТЗ спеца Q3+Q7), поэтому он только здесь и только
+            // когда дальше есть куда идти. Участник, оставшийся единственным
+            // пригодным, обязан сходить в апстрим: лимит мог вырасти, а
+            // синтетика «переходим к следующему» не имеет права подменять
+            // клиенту реальный `413`.
+            if let Some(limit) = state
+                .member_health()
+                .rejected_above(&member.provider_id, &member.model_id)
+            {
+                let bytes = payload_bytes(payload);
+                if bytes >= limit && has_suitable_member_after(config, combo, idx) {
+                    state.events().warn(format!(
+                        "связка «{}»: участник {}/{} («{}») уже отвергал запрос {} КБ (порог {} КБ) — пропускаем без попытки, дальше есть пригодный участник",
+                        combo.name,
+                        idx + 1,
+                        total,
+                        member.provider_id,
+                        bytes / 1024,
+                        limit / 1024
+                    ));
+                    // Пропуск без обращения к апстриму не подменяет реальную
+                    // ошибку предыдущей позиции (как и прежде: синтетика нужна
+                    // только если показать клиенту больше нечего).
+                    if last.is_none() {
+                        last = Some(openai_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "Участник «{}» уже отвергал запрос такого размера — переходим к следующему.",
+                                member.provider_id
+                            ),
+                            "payload_too_large",
+                        ));
+                    }
+                    continue;
+                }
+            }
             // Бюджет перехода исчерпан — следующего участника НЕ спрашиваем. Иначе он
             // выходил бы из цикла без попыток и синтетической ошибкой «не осталось
             // ключей» перетирал реальный отказ предыдущей позиции.
@@ -761,12 +807,12 @@ async fn route_user_combo(
                 None,
                 None,
                 {
-                    // Пока есть неиспробованные участники, текущий не спит и не
-                    // отдаёт 200 keep-alive: исход возвращается связке сразу.
-                    // Дедлайн одинаков для всех — последний участник не исключение.
-                    // Бюджет собирается конструктором связки: keep-alive запрещён
-                    // всем её участникам, включая хвост (`in_combo`).
-                    RouteBudget::combo_member(deadline, idx + 1 < total)
+                    // Участник связки не спит, не повторяет transient и не
+                    // отдаёт `200 keep-alive`: исход возвращается связке сразу,
+                    // а она решает — идти дальше или отдать последнюю ошибку.
+                    // Дедлайн одинаков для всех: позиции равны (ТЗ спеца Q1–Q7),
+                    // поэтому бюджет несёт только «это связка» + дедлайн.
+                    RouteBudget::combo_member(deadline)
                 },
             )
             .await;
@@ -1006,37 +1052,12 @@ async fn route_provider_inner(
         }
     };
 
-    // ── Размерный лимит участника (E3, 09.12.2026) ──────────────────────────
-    // `413` говорит «этот размер мне велик», а не «я сломан». Порог помнится
-    // на полчаса: следующие запросы ЭТОГО размера и больше пропускаются без
-    // сетевой попытки (быстрый переход к следующему участнику), а короткие
-    // идут к нему как обычно. У хвоста связки альтернатив нет — его реальный
-    // `413` и есть ответ клиенту, поэтому пропуск только там, где есть куда идти.
-    if budget.has_alternatives() {
-        if let Some(limit) = state
-            .member_health()
-            .rejected_above(&provider.id, &upstream_model)
-        {
-            let bytes = payload_bytes(payload);
-            if bytes >= limit {
-                state.events().warn(format!(
-                    "участник «{}» / «{}»: запрос {} КБ ≥ отвергнутого ранее {} КБ — пропускаем без попытки",
-                    provider.id,
-                    upstream_model,
-                    bytes / 1024,
-                    limit / 1024
-                ));
-                return AttemptOutcome::skipped(openai_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!(
-                        "Участник «{}» уже отвергал запрос такого размера — переходим к следующему.",
-                        provider.id
-                    ),
-                    "payload_too_large",
-                ));
-            }
-        }
-    }
+    // Размерный лимит участника (E3, 09.12.2026) здесь больше **не** проверяется:
+    // пропуск по `rejected_above` — решение о ЦЕПОЧКЕ («есть куда идти?»), а не
+    // об участнике, поэтому оно живёт в `route_user_combo` рядом с проверкой
+    // карантина (ТЗ спеца 09.12.2026, Q3+Q7). `route_provider` не знает своей
+    // позиции вовсе: на последней позиции синтетика «переходим к следующему»
+    // подменила бы клиенту реальный `413`.
 
     // ── Кандидаты ────────────────────────────────────────────────────────────
     // API-ключи: ротация с кулдаунами (прежнее поведение). OAuth и «без ключа»:
@@ -1120,10 +1141,20 @@ async fn route_provider_inner(
     // `provider_until` больше нет — ошибка одного запроса не блокирует другие).
     let mut provider_transient_streak: u32 = 0;
     let mut provider_backoff: Option<std::time::Instant> = None;
+    // Два РАЗНЫХ ключа подряд с неподсказанным `429 quota_exceeded` в одном
+    // запросе = общий сбой апстрима/релея, а не вымершие аккаунты (ТЗ спеца
+    // 10.12.2026): остальные ключи пула не жжём, останавливаем перебор.
+    let mut unhinted_quota_streak: u32 = 0;
     // Повторы одной и той же модели после `model_unavailable` (см.
     // `MODEL_UNAVAILABLE_RETRIES`). Счётчик локальный: следующий запрос клиента
     // начинает с нуля и не наследует чужие отказы.
     let mut model_unavailable_retries: u32 = 0;
+    // Таргетный повтор после `400 Reasoning is mandatory` (P5, 09.12.2026):
+    // один раз снимаем отключающие thinking-флаги и отправляем тот же запрос
+    // заново. `stripped_payload` — клон, который уходит апстриму после этого;
+    // исходный `payload` не трогаем (нужен дампу, сессии и другим участникам).
+    let mut reasoning_retried = false;
+    let mut stripped_payload: Option<serde_json::Value> = None;
     // Ожидание, отсчитанное ПЕРЕД текущей попыткой. Попадает в запись метрики:
     // без него провайдер, пять раз поспавший по 60 с, выглядел бы быстрым —
     // ретраи сделали бы его скорость бесплатной.
@@ -1264,42 +1295,30 @@ async fn route_provider_inner(
                 );
                 if wait.is_zero() {
                     provider_backoff = None;
-                } else if budget.has_alternatives() || budget.in_combo() {
+                } else if budget.in_combo() {
                     // Не ждём чужой backoff внутри связки: transient-отказ — это
                     // отказ ПРОВАЙДЕРА, а не ключа, и пауза 15→120 с здесь ничего
-                    // не решает. Если связке есть куда перейти («120-секундная
-                    // пауза первого участника повторялась бы на каждом»), исход
-                    // отдаётся наверх; если участник последний — переходить
-                    // некуда, но и держать клиента паузой (до `max_attempts`)
-                    // нельзя: отдаём честную ошибку хвоста (инцидент 09.12.2026).
-                    let tail = !budget.has_alternatives();
+                    // не решает. Участник связки честно сообщает свой класс
+                    // отказа, а «идти дальше или отдать последнюю ошибку» решает
+                    // `route_user_combo` (ТЗ спеца 09.12.2026: позиции равны).
                     state.events().warn(format!(
-                        "провайдер «{}»: внутри запроса backoff {} с, но запрос идёт по связке — не ждём{}",
+                        "провайдер «{}»: внутри запроса backoff {} с, но запрос идёт по связке — не ждём, отдаём класс отказа участника",
                         provider_id,
                         wait.as_secs().max(1),
-                        if tail {
-                            " (участник последний, отдаём его ошибку)"
-                        } else {
-                            " (есть следующий участник)"
-                        }
                     ));
-                    return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
-                        openai_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            if tail {
+                    return AttemptOutcome::exhausted_by(
+                        MemberFailure::ProviderTransient,
+                        last.unwrap_or_else(|| {
+                            openai_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
                                 format!(
-                                    "Провайдер «{}» дважды подряд ответил transient-отказом; это последний участник связки",
+                                    "Провайдер «{}» дважды подряд ответил transient-отказом",
                                     provider_id
-                                )
-                            } else {
-                                format!(
-                                    "Провайдер «{}» дважды подряд ответил transient-отказом; в связке есть следующий участник",
-                                    provider_id
-                                )
-                            },
-                            "insufficient_quota",
-                        )
-                    }));
+                                ),
+                                "insufficient_quota",
+                            )
+                        }),
+                    );
                 } else {
                     let Some(wait) = budget.clamp_wait(wait) else {
                         if !budget.in_combo() {
@@ -1398,24 +1417,28 @@ async fn route_provider_inner(
                 continue;
             }
             provider_backoff = Some(std::time::Instant::now() + wait);
-            if budget.has_alternatives() {
+            if budget.in_combo() {
                 // Пауза остаётся в силе для одиночных запросов этого вызова,
-                // но связке ждать незачем — у неё есть следующий участник.
+                // но связке ждать незачем: участник сообщает свой класс отказа,
+                // решение «дальше» — за `route_user_combo`.
                 state.events().warn(format!(
-                    "провайдер «{}»: два transient-отказа подряд — пауза {} с, но в связке есть следующий участник — переходим",
+                    "провайдер «{}»: два transient-отказа подряд — пауза {} с, но запрос идёт по связке — не ждём, отдаём класс отказа участника",
                     provider_id,
                     wait.as_secs().max(1)
                 ));
-                return AttemptOutcome::exhausted_by(MemberFailure::ProviderTransient, last.unwrap_or_else(|| {
-                    openai_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!(
-                            "Провайдер «{}» дважды подряд ответил transient-отказом; в связке есть следующий участник",
-                            provider_id
-                        ),
-                        "insufficient_quota",
-                    )
-                }));
+                return AttemptOutcome::exhausted_by(
+                    MemberFailure::ProviderTransient,
+                    last.unwrap_or_else(|| {
+                        openai_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(
+                                "Провайдер «{}» дважды подряд ответил transient-отказом",
+                                provider_id
+                            ),
+                            "insufficient_quota",
+                        )
+                    }),
+                );
             }
             state.events().warn(format!(
                 "провайдер «{}»: два transient-отказа подряд — пауза {} с, остальные ключи не перебираем",
@@ -1462,7 +1485,7 @@ async fn route_provider_inner(
                             "провайдер «{}»: все ключи исчерпаны/мертвы для модели «{}» — без повторов",
                             provider_id, upstream_model
                         ));
-                        return AttemptOutcome::exhausted_by(MemberFailure::KeysExhausted, last.unwrap_or_else(|| {
+                        let response = last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::PAYMENT_REQUIRED,
                                 format!(
@@ -1471,37 +1494,35 @@ async fn route_provider_inner(
                                 ),
                                 "insufficient_quota",
                             )
-                        }));
+                        });
+                        // Баг №1 ТЗ спеца 10.12.2026: если в ЭТОМ вызове к
+                        // апстриму не ходили (все ключи уже спали до запроса),
+                        // это не отказ участника, а пропуск. `exhausted_by`
+                        // помечал позицию «испробованной», перетирал ошибку
+                        // предыдущего участника синтетикой 402 и накручивал
+                        // карантин MemberHealth без единой новой ошибки.
+                        // Класс KeysExhausted — только когда последний живой
+                        // ключ упал именно в этом вызове.
+                        return if attempted.is_empty() {
+                            AttemptOutcome::skipped(response)
+                        } else {
+                            AttemptOutcome::exhausted_by(MemberFailure::KeysExhausted, response)
+                        };
                     }
-                    // В связке ждать чужой кулдаун нельзя — ни в середине, ни на хвосте:
-                    // пока этот участник спит, следующий мог бы уже отдать ответ,
-                    // а хвосту ждать тем более нечего — переходить некуда, честнее
-                    // отдать его ошибку сразу. Keep-alive здесь особенно вреден:
-                    // он отдаёт клиенту 200, связка считает исход финальным и до
-                    // следующего участника не доходит вовсе.
+                    // В связке ждать чужой кулдаун нельзя: пока этот участник спит,
+                    // следующий мог бы уже отдать ответ, а решение «дальше» принимает
+                    // `route_user_combo` (все позиции связки равны — ТЗ спеца 09.12.2026).
+                    // Keep-alive здесь особенно вреден: он отдаёт клиенту 200, связка
+                    // считает исход финальным и до следующего участника не доходит вовсе.
                     if budget.in_combo() {
-                        let tail = !budget.has_alternatives();
                         state.events().warn(format!(
-                            "провайдер «{}»: все ключи в кулдауне, запрос идёт по связке — не ждём{}",
+                            "провайдер «{}»: все ключи в кулдауне, запрос идёт по связке — не ждём, отдаём класс отказа участника",
                             provider_id,
-                            if tail {
-                                " (участник последний, отдаём его ошибку)"
-                            } else {
-                                " (есть следующий участник)"
-                            }
                         ));
                         let response = last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
-                                format!(
-                                    "У провайдера «{}» все ключи в кулдауне; {}",
-                                    provider_id,
-                                    if tail {
-                                        "это последний участник связки"
-                                    } else {
-                                        "в связке есть следующий участник"
-                                    }
-                                ),
+                                format!("У провайдера «{}» все ключи в кулдауне", provider_id),
                                 "insufficient_quota",
                             )
                         });
@@ -1698,12 +1719,15 @@ async fn route_provider_inner(
             None => None,
         };
 
+        // Payload этой попытки: обычно исходный, но после 400 «reasoning is
+        // mandatory» уходит очищенный клон (см. `strip_disabling_thinking_fields`).
+        let attempt_payload = stripped_payload.as_ref().unwrap_or(&payload);
         let up = match adapter.chat_request(
             &provider,
             &config,
             &api_key,
             &headers,
-            &payload,
+            attempt_payload,
             &upstream_model,
         ) {
             Ok(u) => u,
@@ -1782,7 +1806,7 @@ async fn route_provider_inner(
                     .unwrap_or_else(|_| Box::new(crate::protocol::OpenAiProtocol)),
             ),
         };
-        let response = match state.http().execute(req).await {
+        let response = match req.execute().await {
             Ok(r) => r,
             Err(e) => {
                 observed_attempt.record_failure(
@@ -1803,11 +1827,16 @@ async fn route_provider_inner(
                 // уровень, чтобы «релей нестабилен / работает через раз» было
                 // видно (запрос владельца 24.11.2026).
                 state.events().error(format!(
-                    "ключ {} провайдера «{}» ({}): транспортная ошибка ({}), повторяем тем же ключом",
+                    "ключ {} провайдера «{}» ({}): транспортная ошибка ({}){}",
                     key_id,
                     provider_id,
                     route_note,
-                    crate::neterr::describe(&e)
+                    crate::neterr::describe(&e),
+                    if budget.in_combo() {
+                        " — в связке не повторяем, отдаём класс отказа участника"
+                    } else {
+                        ", повторяем тем же ключом"
+                    }
                 ));
                 last = Some(openai_error(
                     StatusCode::BAD_GATEWAY,
@@ -1818,6 +1847,22 @@ async fn route_provider_inner(
                     ),
                     "upstream_connection_error",
                 ));
+                // Баг 1 (ТЗ спеца 09.12.2026): транспортная ошибка — тот же
+                // `ProviderTransient`. В связке второго удара в ту же пару
+                // `(provider, key, model)` нет: участник сообщает класс отказа,
+                // решение «дальше» принимает `route_user_combo`.
+                if budget.in_combo() {
+                    return AttemptOutcome::exhausted_by(
+                        MemberFailure::ProviderTransient,
+                        last.take().unwrap_or_else(|| {
+                            openai_error(
+                                StatusCode::BAD_GATEWAY,
+                                format!("Провайдер «{}» недоступен", provider_id),
+                                "upstream_connection_error",
+                            )
+                        }),
+                    );
+                }
                 continue;
             }
         };
@@ -1834,22 +1879,43 @@ async fn route_provider_inner(
                 // Срок берём из заголовков: `Retry-After` авторитетнее, иначе
                 // `X-RateLimit-Reset*` (E5). Заголовки читаем ДО `text()`:
                 // после чтения тела ответ уже не отдаст их.
-                let retry_after = parse_retry_after(
+                // `Retry-After: 0` (истёкшая дата) — не срок: он не должен
+                // глушить валидный `X-RateLimit-Reset` (баг №2 ТЗ спеца).
+                let retry_after_header = parse_retry_after(
                     response
                         .headers()
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok()),
                 )
-                .or_else(|| rate_limit_reset_header(response.headers()));
+                .filter(|d| !d.is_zero());
+                let retry_after_reset = if retry_after_header.is_some() {
+                    None
+                } else {
+                    rate_limit_reset_header(response.headers())
+                };
+                let retry_after = retry_after_header.or(retry_after_reset);
+                let mut retry_source = if retry_after_header.is_some() {
+                    RetrySource::HeaderRetryAfter
+                } else if retry_after_reset.is_some() {
+                    RetrySource::HeaderReset
+                } else {
+                    RetrySource::None
+                };
+                let whitelisted_headers = format_whitelisted_rate_headers(response.headers());
                 let detail = response.text().await.unwrap_or_default();
                 // Тело уже прочитано — классифицируем по паре статус+тело:
                 // 403 insufficient_user_quota (New-API) — исчерпанный ключ,
                 // 429 upstream_busy — нестабильность провайдера.
-                let kind = classify_failure_with_body(
+                // Срок из заголовков несём классификатору: голый
+                // `quota_exceeded` со сроком — жёсткая квота, без — мягкая
+                // эскалация (ТЗ спеца 10.12.2026). Классификатор без срока
+                // вернул бы мягкую корзину и для ответа со сроком.
+                let kind = cloud_routers_core::keys::classify_with_retry_after(
                     status.as_u16(),
                     &detail,
                     &provider.busy_error_codes,
                     &config.retry.quota_error_markers,
+                    retry_after,
                 )
                 .unwrap_or(kind);
                 // Срок ожидания — единая точка: заголовок `Retry-After` или
@@ -1857,9 +1923,15 @@ async fn route_provider_inner(
                 // Дальше он идёт в кулдаун ключа, карантин участника, журнал и
                 // `Retry-After` клиенту — иначе сроки разъедутся (sandbase:
                 // тело просило ждать до 00:00, а ключ спал фиксированные 6 ч).
-                let retry_after = kind.retry_after_with_body(retry_after, &detail);
-                // Диагностика 4xx: форма запроса и голова ответа. Текст
-                // промптов сюда не попадает — только метаданные (вердикт Q3).
+                let retry_after_from_body = kind.retry_after_with_body(retry_after, &detail);
+                if retry_after.is_none() && retry_after_from_body.is_some() {
+                    retry_source = RetrySource::Body;
+                }
+                let retry_after = retry_after_from_body;
+                // Диагностика 4xx: форма запроса, голова ответа и — с
+                // 10.12.2026 — источник срока: иначе «21600» в журнале нельзя
+                // отличить от дефолта шлюза. Текст промптов сюда не попадает —
+                // только метаданные (вердикт Q3) и whitelist заголовков.
                 if status.is_client_error() {
                     log_4xx_diagnostic(
                         state,
@@ -1869,6 +1941,11 @@ async fn route_provider_inner(
                         &key_id,
                         &detail,
                         payload,
+                        RetryDiagnostic {
+                            source: retry_source,
+                            raw: retry_after,
+                            whitelisted_headers: &whitelisted_headers,
+                        },
                     );
                 }
                 let is_busy_body = detail.contains("upstream_busy")
@@ -1884,10 +1961,11 @@ async fn route_provider_inner(
                 // Но 404 не всегда постоянен: у мета-роутеров (foglare) это
                 // «сейчас не нашёл живой бэкенд». Живой замер 04.12.2026:
                 // 8 одинаковых запросов подряд — 4×200, 2×404, 1×502, 1×400.
-                // Поэтому у одиночного/последнего участника (альтернативы
-                // нет) повторяем ту же модель пару раз с короткой паузой.
-                // В связке с альтернативами повтор не нужен: следующий
-                // участник ответит быстрее, чем три таймаута foglare.
+                // Поэтому на одиночном пути (не связке: альтернативы нет)
+                // повторяем ту же модель пару раз с короткой паузой.
+                // В связке повтор не нужен: `MemberUnavailable` сразу отдаётся
+                // связке, и следующий участник ответит быстрее, чем три
+                // таймаута foglare.
                 if kind == FailureKind::ModelUnavailable {
                     observed_attempt.record_failure(
                         AttemptOutcomeKind::ModelUnavailable,
@@ -1970,6 +2048,27 @@ async fn route_provider_inner(
                 }
                 // Ошибка запроса: другой ключ даст тот же ответ — сразу клиенту.
                 if kind == FailureKind::BadRequest {
+                    // OpenRouter (09.12.2026, P5): `400 Reasoning is mandatory
+                    // for this endpoint and cannot be disabled` — это конфликт
+                    // с НАШИМИ отключающими thinking-флагами, а не битый промпт
+                    // клиента. Снимаем только их и повторяем ровно один раз;
+                    // карантина участнику нет — он здоров.
+                    if !reasoning_retried
+                        && attempts_used < max_attempts
+                        && detail
+                            .to_ascii_lowercase()
+                            .contains("reasoning is mandatory")
+                    {
+                        if let Some(stripped) = strip_disabling_thinking_fields(attempt_payload) {
+                            reasoning_retried = true;
+                            stripped_payload = Some(stripped);
+                            state.events().warn(format!(
+                                "ключ {} провайдера «{}» ({}): HTTP 400 «reasoning is mandatory» — убрали отключающие thinking-флаги, повтор 1 раз (карантина участнику нет)",
+                                key_id, provider_id, route_note
+                            ));
+                            continue;
+                        }
+                    }
                     // Вина клиента: в `fail_rate` провайдера не входит — иначе
                     // правка промпта или битый JSON выглядели бы как «провайдер
                     // сломался».
@@ -1994,17 +2093,18 @@ async fn route_provider_inner(
                         provider_id,
                         route_note,
                         status.as_u16(),
-                        if budget.has_alternatives() {
-                            ", переходим к следующему участнику связки"
+                        if budget.in_combo() {
+                            ", участник сообщает класс отказа, решение «дальше» — за связкой"
                         } else {
                             ", без повторов"
                         }
                     ));
                     // В связке 400 одного участника не доказывает, что запрос
                     // плох для всех: другой провайдер может принять ту же форму
-                    // (разные имена моделей/параметры). Вердикт эксперта Q3:
-                    // 400 внутри связки — MemberUnavailable, одиночный — Final.
-                    if budget.has_alternatives() {
+                    // (разные имена моделей/параметры). Вердикт эксперта Q3/Q2
+                    // (ТЗ 09.12.2026): 400 внутри связки — MemberUnavailable на
+                    // ЛЮБОЙ позиции, включая последнюю; одиночный — Final.
+                    if budget.in_combo() {
                         let response = upstream_error_response(
                             status,
                             &provider_id,
@@ -2032,10 +2132,14 @@ async fn route_provider_inner(
                             ));
                             return AttemptOutcome::member_unavailable(response);
                         }
-                        return AttemptOutcome::member_unavailable_by(
-                            MemberFailure::BadRequest,
-                            response,
-                        );
+                        // 400 — вина КЛИЕНТА, а не свойство участника: карантина
+                        // нет — ровно как у 413 выше, и одинаково для ЛЮБОЙ
+                        // позиции связки (ТЗ спеца 09.12.2026). Раньше карантин
+                        // зависел от позиции: битый промпт одного чата выключал
+                        // провайдера для всех остальных (разбор спеца §6.3).
+                        // Переход к следующему участнику сохранён: другой
+                        // провайдер может принять ту же форму запроса.
+                        return AttemptOutcome::member_unavailable(response);
                     }
                     return AttemptOutcome::settled(upstream_error_response(
                         status,
@@ -2143,10 +2247,14 @@ async fn route_provider_inner(
                 // OAuth-сессия и публичный API без ключа: «ключа» как объекта
                 // ротации нет — ни кулдаун, ни деактивация к ним не применимы.
                 let is_fixed = key_id == "oauth" || key_id == "keyless";
-                if !is_fixed && kind != FailureKind::ProviderTransient {
-                    // Transient — отказ провайдера, а не ключа: кулдаун ключу
-                    // не навешиваем, иначе fill-first уйдёт на следующий ключ и
-                    // мы начнём гонять весь пул по кругу (ТЗ 08.12).
+                if !is_fixed
+                    && kind != FailureKind::ProviderTransient
+                    && kind != FailureKind::RelayDown
+                {
+                    // Transient и RelayDown — отказ не ключа: провайдера
+                    // самого канала (см. ниже). Кулдаун ключу не навешиваем,
+                    // иначе fill-first уйдёт на следующий ключ и мы начнём
+                    // гонять весь пул по кругу (ТЗ 08.12, баг релея 10.12).
                     state.rotation().mark_failure_for(
                         &provider_id,
                         &key_id,
@@ -2162,6 +2270,14 @@ async fn route_provider_inner(
                     provider_transient_streak = provider_transient_streak.saturating_add(1);
                 } else {
                     provider_transient_streak = 0;
+                }
+                // Серия неподсказанных квотных отказов: любой другой исход
+                // (успех другого ключа, доказанная квота со сроком, transient)
+                // серию рвёт — волна именно «подряд, в одну секунду».
+                if kind == FailureKind::QuotaExceededUnhinted {
+                    unhinted_quota_streak = unhinted_quota_streak.saturating_add(1);
+                } else {
+                    unhinted_quota_streak = 0;
                 }
 
                 if kind.deactivates_key() && !is_fixed {
@@ -2209,6 +2325,25 @@ async fn route_provider_inner(
                         status.as_u16(),
                         cooldown.as_secs()
                     ));
+                } else if kind == FailureKind::RelayDown {
+                    // Сама платформа релея отказала до запуска воркера
+                    // (Vercel DEPLOYMENT_DISABLED): провайдер не вызывался,
+                    // ключ не проверялся. Зовём релей по имени — владелец
+                    // чинит/редеплоит релей, а не живые ключи (10.12.2026).
+                    if let Some(relay) = provider.relay_id.as_deref() {
+                        state.events().error(format!(
+                            "релей «{}» провайдера «{}» мёртв: платформа релея отказала до запуска воркера (DEPLOYMENT_DISABLED, HTTP {}) — ключ и провайдер не виноваты, передеплойте или смените релей",
+                            relay,
+                            provider_id,
+                            status.as_u16()
+                        ));
+                    } else {
+                        state.events().error(format!(
+                            "провайдер «{}»: платформа релея отказала до запуска воркера (DEPLOYMENT_DISABLED, HTTP {}) — ключ не виноват, передеплойте или смените релей",
+                            provider_id,
+                            status.as_u16()
+                        ));
+                    }
                 } else if kind == FailureKind::CdnBlocked {
                     // Канал заблокирован CDN-защитой: HTML-страница пришла до
                     // API, ключ не проверялся. Виноват транспорт — зовём его
@@ -2231,15 +2366,26 @@ async fn route_provider_inner(
                 } else if kind == FailureKind::ProviderTransient {
                     // «Занято» статусом (503/529 с busy-кодом в теле): ключ не
                     // виноват, апстрим просит подождать — жёлтый уровень, как у
-                    // 429, а не красный «провайдер сломался».
-                    state.events().warn(format!(
-                        "ключ {} провайдера «{}» ({}): апстрим временно недоступен (HTTP {}), пауза {} с, повторяем тем же ключом",
-                        key_id,
-                        provider_id,
-                        route_note,
-                        status.as_u16(),
-                        cooldown.as_secs()
-                    ));
+                    // 429, а не красный «провайдер сломался». В связке повтора
+                    // не будет (баг 1 ТЗ спеца 09.12.2026) — не обещаем его.
+                    if budget.in_combo() {
+                        state.events().warn(format!(
+                            "ключ {} провайдера «{}» ({}): апстрим временно недоступен (HTTP {}) — в связке не повторяем, отдаём класс отказа участника",
+                            key_id,
+                            provider_id,
+                            route_note,
+                            status.as_u16()
+                        ));
+                    } else {
+                        state.events().warn(format!(
+                            "ключ {} провайдера «{}» ({}): апстрим временно недоступен (HTTP {}), пауза {} с, повторяем тем же ключом",
+                            key_id,
+                            provider_id,
+                            route_note,
+                            status.as_u16(),
+                            cooldown.as_secs()
+                        ));
+                    }
                 } else if kind == FailureKind::Unknown {
                     state.events().error(format!(
                         "ключ {} провайдера «{}» ({}): UNKNOWN HTTP {} — {}",
@@ -2284,7 +2430,10 @@ async fn route_provider_inner(
                 // Первый 402/429 по ключу за сутки: «ключ упёрся в лимит».
                 // Это не то же самое, что мёртвый ключ (401/403), и владельцу
                 // важно видеть, в какой день ключ перестал влезать в квоту.
-                if matches!(status.as_u16(), 402 | 429) {
+                if matches!(status.as_u16(), 402 | 429) && kind != FailureKind::RelayDown {
+                    // RelayDown по 402 — это мёртвая платформа релея, а не
+                    // «ключ упёрся в лимит»: limit-hit в книгу учёта ключа не
+                    // пишется (10.12.2026).
                     observed_attempt.note_limit_hit();
                 }
                 observed_attempt
@@ -2321,6 +2470,35 @@ async fn route_provider_inner(
                         retry_after,
                     )
                 });
+                // Мёртвая платформа релея — свойство канала: остальные ключи
+                // пойдут через тот же релей и получат тот же отказ. Не
+                // перебираем пул (10.12.2026: перебор по мёртвому релею
+                // вешал комбо и жег все ключи ложной квотой).
+                if kind == FailureKind::RelayDown {
+                    let response = openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "Релей провайдера «{}» недоступен: платформа релея отказала до запуска воркера (DEPLOYMENT_DISABLED) — ключ не при чём, передеплойте или смените релей",
+                            provider_id
+                        ),
+                        "upstream_connection_error",
+                    );
+                    if budget.in_combo() {
+                        state.events().warn(format!(
+                            "провайдер «{}»: релей мёртв (DEPLOYMENT_DISABLED) — остальные ключи не перебираем, отдаём класс отказа участника",
+                            provider_id
+                        ));
+                        return AttemptOutcome::exhausted_by(
+                            MemberFailure::ProviderTransient,
+                            response,
+                        );
+                    }
+                    state.events().warn(format!(
+                        "провайдер «{}»: релей мёртв (DEPLOYMENT_DISABLED) — остальные ключи не перебираем, отдаём ошибку клиенту",
+                        provider_id
+                    ));
+                    return AttemptOutcome::exhausted(response);
+                }
                 // Блок CDN — свойство канала: остальные ключи пойдут через тот
                 // же заблокированный релей/прокси и получат тот же HTML. Не
                 // перебираем пул и не крутим 20 пауз по 120 с.
@@ -2335,9 +2513,13 @@ async fn route_provider_inner(
                             "upstream_connection_error",
                         )
                     });
-                    if budget.has_alternatives() {
+                    // ТЗ спеца 09.12.2026 (Q1): и середина, и последняя позиция
+                    // связки возвращают один и тот же класс отказа участника —
+                    // иначе многоключевой провайдер без карантина сожжёт весь
+                    // пул об тот же Cloudflare следующими запросами.
+                    if budget.in_combo() {
                         state.events().warn(format!(
-                            "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, переходим к следующему участнику связки",
+                            "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, отдаём класс отказа участника",
                             provider_id
                         ));
                         return AttemptOutcome::exhausted_by(
@@ -2350,6 +2532,66 @@ async fn route_provider_inner(
                         provider_id
                     ));
                     return AttemptOutcome::exhausted(response);
+                }
+                // ── Каскад-стоп (ТЗ спеца 10.12.2026): два разных ключа подряд ──
+                // с неподсказанным `429 quota_exceeded` в одном запросе.
+                // Нетронутые ключи пула (k3, k4…) остаются чистыми: волна
+                // спадает за секунды, а сожжённые за 0 мс все аккаунты лежали
+                // бы по 6 часов. В связке — следующему участнику с классом
+                // ProviderTransient; в одиночном — конец запроса с последней
+                // ошибкой, чистый ключ возьмёт уже следующий запрос после
+                // спада волны.
+                if kind == FailureKind::QuotaExceededUnhinted && unhinted_quota_streak >= 2 {
+                    state.events().warn(format!(
+                        "провайдер «{}»: два ключа подряд с неподсказанным 429 quota_exceeded — остальные ключи пула не трогаем, перебор в этом запросе остановлен",
+                        provider_id
+                    ));
+                    if budget.in_combo() {
+                        return AttemptOutcome::exhausted_by(
+                            MemberFailure::ProviderTransient,
+                            last.take().unwrap_or_else(|| {
+                                openai_error(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    format!(
+                                        "Провайдер «{}» временно недоступен (HTTP 429)",
+                                        provider_id
+                                    ),
+                                    "insufficient_quota",
+                                )
+                            }),
+                        );
+                    }
+                    return AttemptOutcome::exhausted(last.take().unwrap_or_else(|| {
+                        openai_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            format!("Провайдер «{}» временно недоступен (HTTP 429)", provider_id),
+                            "insufficient_quota",
+                        )
+                    }));
+                }
+                // ── Баг 1 (ТЗ спеца 09.12.2026): в связке transient не повторяем ──
+                // Иначе один зависший участник бьётся в ту же пару
+                // `(provider, key, model)` дважды: при `streak < 2` ключ в
+                // кулдаун не ставится и `continue` уходит в ту же позицию с
+                // паузой 0 мс — 504 съедает 30 с, тихий `HardCap` 60+30 с, до
+                // 75 % бюджета связки на участника, который уже не отвечает.
+                // Класс отказа участника отдаём сразу — решение «дальше» за
+                // `route_user_combo`.
+                if kind == FailureKind::ProviderTransient && budget.in_combo() {
+                    return AttemptOutcome::exhausted_by(
+                        MemberFailure::ProviderTransient,
+                        last.take().unwrap_or_else(|| {
+                            openai_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!(
+                                    "Провайдер «{}» временно недоступен (HTTP {})",
+                                    provider_id,
+                                    status.as_u16()
+                                ),
+                                "insufficient_quota",
+                            )
+                        }),
+                    );
                 }
                 continue;
             }
@@ -2424,8 +2666,15 @@ async fn route_provider_inner(
                                 provider_transient_streak =
                                     provider_transient_streak.saturating_add(1);
                                 state.events().warn(format!(
-                                    "ключ {} провайдера «{}» ({}): пустой HTTP 200 (поток закрылся без контента), повторяем тем же ключом",
-                                    key_id, provider_id, route_note
+                                    "ключ {} провайдера «{}» ({}): пустой HTTP 200 (поток закрылся без контента){}",
+                                    key_id,
+                                    provider_id,
+                                    route_note,
+                                    if budget.in_combo() {
+                                        " — в связке не повторяем, отдаём класс отказа участника"
+                                    } else {
+                                        ", повторяем тем же ключом"
+                                    }
                                 ));
                                 // Метрика: пустой 200 — отказ провайдера, а не
                                 // «ответ без usage».
@@ -2441,6 +2690,23 @@ async fn route_provider_inner(
                                     ),
                                     "upstream_empty_response",
                                 ));
+                                // Баг 1 ТЗ 09.12.2026: в связке второй удар в ту
+                                // же пару не делаем.
+                                if budget.in_combo() {
+                                    return AttemptOutcome::exhausted_by(
+                                        MemberFailure::ProviderTransient,
+                                        last.take().unwrap_or_else(|| {
+                                            openai_error(
+                                                StatusCode::BAD_GATEWAY,
+                                                format!(
+                                                    "Провайдер «{}» вернул пустой ответ",
+                                                    provider_id
+                                                ),
+                                                "upstream_empty_response",
+                                            )
+                                        }),
+                                    );
+                                }
                                 continue;
                             }
                             // Потолок пробы, а в префиксе — только SSE-комментарии
@@ -2477,11 +2743,16 @@ async fn route_provider_inner(
                                     true,
                                 );
                                 state.events().warn(format!(
-                                    "ключ {} провайдера «{}» ({}): апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных — считаем занятостью, повторяем тем же ключом",
+                                    "ключ {} провайдера «{}» ({}): апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных — считаем занятостью{}",
                                     key_id,
                                     provider_id,
                                     route_note,
                                     waited.as_secs(),
+                                    if budget.in_combo() {
+                                        ", в связке не повторяем — отдаём класс отказа участника"
+                                    } else {
+                                        ", повторяем тем же ключом"
+                                    }
                                 ));
                                 observed_attempt.record_failure(
                                     AttemptOutcomeKind::Fail,
@@ -2499,6 +2770,24 @@ async fn route_provider_inner(
                                         ),
                                     },
                                 ));
+                                // Баг 1 ТЗ 09.12.2026: 60 с + 30 с повтора — до
+                                // 75 % бюджета связки на участника, который уже
+                                // молчит. В связке выходим сразу.
+                                if budget.in_combo() {
+                                    return AttemptOutcome::exhausted_by(
+                                        MemberFailure::ProviderTransient,
+                                        last.take().unwrap_or_else(|| {
+                                            openai_error(
+                                                StatusCode::TOO_MANY_REQUESTS,
+                                                format!(
+                                                    "Провайдер «{}» держал запрос в очереди и не ответил",
+                                                    provider_id
+                                                ),
+                                                "insufficient_quota",
+                                            )
+                                        }),
+                                    );
+                                }
                                 continue;
                             }
                             // Сдача пробы по тишине/потолку — не ошибка, но и не
@@ -2556,11 +2845,16 @@ async fn route_provider_inner(
                             // ключа: не кулдауним и растим серию (пункт ТЗ).
                             provider_transient_streak = provider_transient_streak.saturating_add(1);
                             state.events().warn(format!(
-                                "ключ {} провайдера «{}» ({}): поток оборвался до первого кадра ({}), повторяем тем же ключом",
+                                "ключ {} провайдера «{}» ({}): поток оборвался до первого кадра ({}){}",
                                 key_id,
                                 provider_id,
                                 route_note,
-                                crate::neterr::describe(&e)
+                                crate::neterr::describe(&e),
+                                if budget.in_combo() {
+                                    " — в связке не повторяем, отдаём класс отказа участника"
+                                } else {
+                                    ", повторяем тем же ключом"
+                                }
                             ));
                             last = Some(openai_error(
                                 StatusCode::BAD_GATEWAY,
@@ -2571,6 +2865,23 @@ async fn route_provider_inner(
                                 ),
                                 "upstream_read_error",
                             ));
+                            // Баг 1 ТЗ 09.12.2026: в связке второй удар в ту же
+                            // пару не делаем — участник честно сообщает класс.
+                            if budget.in_combo() {
+                                return AttemptOutcome::exhausted_by(
+                                    MemberFailure::ProviderTransient,
+                                    last.take().unwrap_or_else(|| {
+                                        openai_error(
+                                            StatusCode::BAD_GATEWAY,
+                                            format!(
+                                                "Провайдер «{}» оборвал поток до первого кадра",
+                                                provider_id
+                                            ),
+                                            "upstream_read_error",
+                                        )
+                                    }),
+                                );
+                            }
                             continue;
                         }
                         crate::streamprobe::ProbeOutcome::Error {
@@ -2592,6 +2903,15 @@ async fn route_provider_inner(
                                     // подождать. Ключ не кулдауним, растим серию
                                     // (иначе после первого busy уходим на другой
                                     // ключ и гоняем пул по кругу), наружу — 429.
+                                    // В связке повтора нет (баг 1 ТЗ 09.12.2026):
+                                    // второй удар в ту же пару съедал бюджет.
+                                    // Класс отказа участника берём из самого
+                                    // класса кадра, а не из константы.
+                                    let member_failure = if kind == FailureKind::ChannelBusy {
+                                        MemberFailure::ChannelBusy
+                                    } else {
+                                        MemberFailure::ProviderTransient
+                                    };
                                     provider_transient_streak =
                                         provider_transient_streak.saturating_add(1);
                                     state.dump().response(
@@ -2606,12 +2926,16 @@ async fn route_provider_inner(
                                         true,
                                     );
                                     state.events().warn(format!(
-                                        "ключ {} провайдера «{}» ({}): апстрим занят ({}), пауза {} с, повторяем тем же ключом",
+                                        "ключ {} провайдера «{}» ({}): апстрим занят ({}){}",
                                         key_id,
                                         provider_id,
                                         route_note,
                                         error.code.as_deref().unwrap_or("busy"),
-                                        kind.cooldown(None).as_secs()
+                                        if budget.in_combo() {
+                                            " — в связке не повторяем, отдаём класс отказа участника"
+                                        } else {
+                                            ", пауза и повтор тем же ключом"
+                                        }
                                     ));
                                     observed_attempt.record_failure(
                                         AttemptOutcomeKind::Fail,
@@ -2619,6 +2943,23 @@ async fn route_provider_inner(
                                     );
                                     last =
                                         Some(upstream_busy_response(&provider_id, &key_id, &error));
+                                    // Баг 1 ТЗ 09.12.2026: busy-кадр в связке —
+                                    // это тоже transient, повторять его нельзя.
+                                    if budget.in_combo() {
+                                        return AttemptOutcome::exhausted_by(
+                                            member_failure,
+                                            last.take().unwrap_or_else(|| {
+                                                openai_error(
+                                                    StatusCode::TOO_MANY_REQUESTS,
+                                                    format!(
+                                                        "Апстрим провайдера «{}» занят",
+                                                        provider_id
+                                                    ),
+                                                    "insufficient_quota",
+                                                )
+                                            }),
+                                        );
+                                    }
                                     continue;
                                 }
                                 // Не «занято»: кадр может быть квотой или
@@ -2682,8 +3023,15 @@ async fn route_provider_inner(
                                             error.code.as_deref().unwrap_or("error"),
                                             error.message.chars().take(200).collect::<String>()
                                         ));
+                                        // Баг 2 (ТЗ спеца 09.12.2026): статус наружу
+                                        // должен совпадать с классом. Раньше всё,
+                                        // что не `deactivates_key()`, становилось
+                                        // `402`, и лимит скорости ключа (`429`)
+                                        // выглядел для клиента как «оплатите счёт».
                                         let status = if kind.deactivates_key() {
                                             StatusCode::UNAUTHORIZED
+                                        } else if kind == FailureKind::KeyRateLimit {
+                                            StatusCode::TOO_MANY_REQUESTS
                                         } else {
                                             StatusCode::PAYMENT_REQUIRED
                                         };
@@ -2696,6 +3044,163 @@ async fn route_provider_inner(
                                             openai_error_type(kind),
                                         ));
                                         continue;
+                                    }
+                                    // ── Канал модели занят внутри `200 SSE` ─────────
+                                    // `model_concurrency` / `admission_queue_timeout` /
+                                    // «channel rate limit reached for model»: занята
+                                    // пара «провайдер + модель», смена ключа бесполезна.
+                                    // Баг 2 (ТЗ спеца 09.12.2026): раньше такой кадр
+                                    // падал в ветку transient (502 + повтор) и класс
+                                    // участника терялся. В связке — класс участника и
+                                    // сразу дальше; на одиночном пути — короткая пауза
+                                    // и повтор тем же каналом (как в ветке HTTP-статуса).
+                                    if kind == FailureKind::ChannelBusy {
+                                        observed_attempt.record_failure(
+                                            AttemptOutcomeKind::Fail,
+                                            attempt_started.elapsed().as_millis() as u64,
+                                        );
+                                        state.dump().response(
+                                            requested_model,
+                                            &provider_id,
+                                            &key_id,
+                                            final_status.as_u16(),
+                                            attempt_started.elapsed().as_millis() as u64,
+                                            false,
+                                            &prefix,
+                                            prefix.len() as u64,
+                                            true,
+                                        );
+                                        let response =
+                                            upstream_busy_response(&provider_id, &key_id, &error);
+                                        if budget.in_combo() {
+                                            state.events().warn(format!(
+                                                "ключ {} провайдера «{}» ({}): канал модели «{}» занят внутри 200 SSE ({}) — ключ не виноват, отдаём класс отказа участника",
+                                                key_id,
+                                                provider_id,
+                                                route_note,
+                                                upstream_model,
+                                                error.code.as_deref().unwrap_or("busy")
+                                            ));
+                                            return AttemptOutcome::member_unavailable_by(
+                                                MemberFailure::ChannelBusy,
+                                                response,
+                                            );
+                                        }
+                                        if attempts_used < max_attempts {
+                                            state.events().warn(format!(
+                                                "ключ {} провайдера «{}» ({}): канал модели «{}» занят внутри 200 SSE — пауза {} с и повтор тем же ключом",
+                                                key_id,
+                                                provider_id,
+                                                route_note,
+                                                upstream_model,
+                                                CHANNEL_BUSY_RETRY_PAUSE.as_secs()
+                                            ));
+                                            match sleep_with_notify(
+                                                CHANNEL_BUSY_RETRY_PAUSE,
+                                                wait_notify.as_ref(),
+                                                attempts_used,
+                                                max_attempts,
+                                                || state.is_draining(),
+                                            )
+                                            .await
+                                            {
+                                                WaitOutcome::Elapsed => {}
+                                                WaitOutcome::ClientGone => {
+                                                    return AttemptOutcome::exhausted(
+                                                        cancelled_response(requested_model),
+                                                    )
+                                                }
+                                                WaitOutcome::Draining => {
+                                                    return AttemptOutcome::exhausted(
+                                                        draining_response(),
+                                                    )
+                                                }
+                                            }
+                                            last = Some(response);
+                                            continue;
+                                        }
+                                        return AttemptOutcome::exhausted_by(
+                                            MemberFailure::ChannelBusy,
+                                            response,
+                                        );
+                                    }
+                                    // ── Модель недоступна внутри `200 SSE` ──────────
+                                    // `404 model not found` числом/строкой в кадре:
+                                    // это свойство провайдера/тарифа, а не ключа.
+                                    // Баг 2 (ТЗ спеца 09.12.2026): в комбо — класс
+                                    // участника и сразу дальше, на одиночном пути —
+                                    // штатные `MODEL_UNAVAILABLE_RETRIES`.
+                                    if kind == FailureKind::ModelUnavailable {
+                                        observed_attempt.record_failure(
+                                            AttemptOutcomeKind::Fail,
+                                            attempt_started.elapsed().as_millis() as u64,
+                                        );
+                                        state.dump().response(
+                                            requested_model,
+                                            &provider_id,
+                                            &key_id,
+                                            final_status.as_u16(),
+                                            attempt_started.elapsed().as_millis() as u64,
+                                            false,
+                                            &prefix,
+                                            prefix.len() as u64,
+                                            true,
+                                        );
+                                        let response = openai_error(
+                                            StatusCode::BAD_GATEWAY,
+                                            format!(
+                                                "[провайдер {}, ключ {}] {}",
+                                                provider_id, key_id, error.message
+                                            ),
+                                            openai_error_type(kind),
+                                        );
+                                        if !budget.in_combo()
+                                            && !state.is_draining()
+                                            && model_unavailable_retries < MODEL_UNAVAILABLE_RETRIES
+                                            && attempts_used < max_attempts
+                                        {
+                                            model_unavailable_retries += 1;
+                                            state.events().warn(format!(
+                                                "ключ {} провайдера «{}» ({}): модель «{}» недоступна внутри 200 SSE — временный отказ роутера, повтор {}/{}",
+                                                key_id,
+                                                provider_id,
+                                                route_note,
+                                                upstream_model,
+                                                model_unavailable_retries,
+                                                MODEL_UNAVAILABLE_RETRIES
+                                            ));
+                                            match sleep_with_notify(
+                                                MODEL_UNAVAILABLE_RETRY_PAUSE,
+                                                wait_notify.as_ref(),
+                                                attempts_used,
+                                                max_attempts,
+                                                || state.is_draining(),
+                                            )
+                                            .await
+                                            {
+                                                WaitOutcome::Elapsed => {}
+                                                WaitOutcome::ClientGone => {
+                                                    return AttemptOutcome::exhausted(
+                                                        cancelled_response(requested_model),
+                                                    )
+                                                }
+                                                WaitOutcome::Draining => {
+                                                    return AttemptOutcome::exhausted(
+                                                        draining_response(),
+                                                    )
+                                                }
+                                            }
+                                            last = Some(response);
+                                            continue;
+                                        }
+                                        state.events().warn(format!(
+                                            "ключ {} провайдера «{}» ({}): модель «{}» недоступна внутри 200 SSE — участник исчерпан, ключ не виноват",
+                                            key_id, provider_id, route_note, upstream_model
+                                        ));
+                                        return AttemptOutcome::member_unavailable_by(
+                                            MemberFailure::ModelUnavailable,
+                                            response,
+                                        );
                                     }
                                     // Не проблема ключа: ошибка первого кадра — отказ участника.
                                     // Клиенту ещё не ушло ни байта, поэтому исход
@@ -2720,12 +3225,17 @@ async fn route_provider_inner(
                                         true,
                                     );
                                     state.events().warn(format!(
-                                        "ключ {} провайдера «{}» ({}): ошибка в первом кадре HTTP 200 ({:?}): {} — участник не принял запрос, пробуем дальше",
+                                        "ключ {} провайдера «{}» ({}): ошибка в первом кадре HTTP 200 ({:?}): {} — участник не принял запрос{}",
                                         key_id,
                                         provider_id,
                                         route_note,
                                         kind,
-                                        error.message.chars().take(200).collect::<String>()
+                                        error.message.chars().take(200).collect::<String>(),
+                                        if budget.in_combo() {
+                                            ", в связке не повторяем — отдаём класс отказа участника"
+                                        } else {
+                                            ", пробуем дальше"
+                                        }
                                     ));
                                     last = Some(openai_error(
                                         StatusCode::BAD_GATEWAY,
@@ -2735,6 +3245,24 @@ async fn route_provider_inner(
                                         ),
                                         openai_error_type(kind),
                                     ));
+                                    // Баг 1 ТЗ 09.12.2026: в связке transient-кадр
+                                    // не повторяем — второй удар в ту же пару
+                                    // (provider, key, model) съедал бы бюджет связки.
+                                    if budget.in_combo() {
+                                        return AttemptOutcome::exhausted_by(
+                                            MemberFailure::ProviderTransient,
+                                            last.take().unwrap_or_else(|| {
+                                                openai_error(
+                                                    StatusCode::BAD_GATEWAY,
+                                                    format!(
+                                                        "[провайдер {}] {}",
+                                                        provider_id, error.message
+                                                    ),
+                                                    "upstream_error",
+                                                )
+                                            }),
+                                        );
+                                    }
                                     continue;
                                 }
                             }
@@ -3150,26 +3678,31 @@ fn upstream_busy_response(
     (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response()
 }
 
-/// Собрать `reqwest::Request` из запроса адаптера — тонкая склейка.
+/// Запрос вместе с клиентом, которому принадлежат его транспортные настройки.
 ///
-/// Вся политика (метод, путь, заголовки, `content-type` только при непустом
-/// теле) живёт в адаптерах (`protocol.rs`). Здесь только перенос в `reqwest`:
-/// дублировать политику в двух местах запрещено. Клиент берётся по маршруту:
-/// прокси-маршрут идёт выделенным клиентом (`AppState::http_for`), остальные —
-/// общим.
+/// Сам `reqwest::Request` не хранит клиента: если вернуть только его, вызывающий
+/// может случайно выполнить запрос общим `state.http()` и обойти прокси маршрута.
+/// Публичная операция только одна — выполнить связку собственным клиентом.
+pub(crate) struct PreparedRequest {
+    client: reqwest::Client,
+    request: reqwest::Request,
+}
+
+impl PreparedRequest {
+    pub(crate) async fn execute(self) -> reqwest::Result<reqwest::Response> {
+        self.client.execute(self.request).await
+    }
+}
+
+/// Собрать запрос из [`crate::protocol::UpstreamRequest`] вместе с его клиентом.
 ///
-/// `accept-encoding` намеренно не пересылается: клиентский клиент сжатия не
-/// должен влиять на то, что получит шлюз. Ответ приходит без сжатия, и поток
-/// читается без распаковки на лету.
-/// Собрать `reqwest::Request` из [`crate::protocol::UpstreamRequest`].
-///
-/// `pub(crate)`: этим же путём идёт диагностическая проверка моделей
-/// (`crate::model_check`) — она обязана повторять маршрут/заголовки/прокси
-/// боевого запроса, а не собирать клиент второй раз.
+/// Политика метода, пути и заголовков живёт в адаптерах. `AppState::http_for`
+/// выбирает выделенный клиент для прокси и общий для прямого/воркер-маршрута;
+/// diagnostics используют ровно этот же связанный путь боевого запроса.
 pub(crate) fn build_reqwest(
     state: &AppState,
     up: &crate::protocol::UpstreamRequest,
-) -> Result<reqwest::Request, String> {
+) -> Result<PreparedRequest, String> {
     let client = state.http_for(up.route.proxy())?;
     let mut req = client.request(up.method.clone(), up.route.request_url());
     for (name, value) in up.headers.iter() {
@@ -3177,13 +3710,14 @@ pub(crate) fn build_reqwest(
     }
     // Тело — `Vec<u8>`, ошибка сборки при этом не ожидается; на всякий случай
     // она конвертируется честно (panic в сервере — не вариант).
-    req.body(up.body.clone()).build().map_err(|e| {
+    let request = req.body(up.body.clone()).build().map_err(|e| {
         format!(
             "не собрался запрос к {}: {}",
             up.route.request_url(),
             crate::neterr::chain_text(&e)
         )
-    })
+    })?;
+    Ok(PreparedRequest { client, request })
 }
 
 /// Ответ клиенту по последней неуспешной попытке.
@@ -3269,15 +3803,78 @@ fn with_retry_after(
 /// пройти, а не гарантированно пустой повтор. `Retry-After` сюда не входит —
 /// он читается отдельно и старше.
 fn rate_limit_reset_header(headers: &HeaderMap) -> Option<Duration> {
-    [
-        "x-ratelimit-reset",
-        "x-ratelimit-reset-requests",
-        "x-ratelimit-reset-tokens",
-    ]
-    .iter()
-    .filter_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
-    .filter_map(|raw| parse_rate_limit_reset(Some(raw)))
-    .min()
+    // Выбор бакета — SSOT в `core::prefer_second_level_bucket`: минимум среди
+    // сроков ≥1 с; субсекундное значение (20ms у полного соседнего бакета)
+    // бывает только фолбэком, если секундных нет вовсе (ТЗ спеца 10.12.2026).
+    prefer_second_level_bucket(
+        [
+            "x-ratelimit-reset",
+            "x-ratelimit-reset-requests",
+            "x-ratelimit-reset-tokens",
+        ]
+        .iter()
+        .filter_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+        .filter_map(|raw| parse_rate_limit_reset(Some(raw))),
+    )
+}
+
+/// Откуда взялся срок ожидания отказа — для 4xx-диагностики (ТЗ спеца
+/// 10.12.2026, Q6): «21600» в журнале без источника нельзя отличить от
+/// дефолта шлюза.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetrySource {
+    HeaderRetryAfter,
+    HeaderReset,
+    Body,
+    None,
+}
+
+impl RetrySource {
+    pub fn label(self) -> &'static str {
+        match self {
+            RetrySource::HeaderRetryAfter => "header:retry-after",
+            RetrySource::HeaderReset => "header:ratelimit-reset",
+            RetrySource::Body => "body",
+            RetrySource::None => "none",
+        }
+    }
+}
+
+/// Диагностика срока отказа для `log_4xx_diagnostic`: источник, сырой срок
+/// до клампов и whitelist-строка заголовков ответа.
+#[derive(Clone, Copy)]
+struct RetryDiagnostic<'a> {
+    source: RetrySource,
+    raw: Option<Duration>,
+    whitelisted_headers: &'a str,
+}
+
+/// Whitelist заголовков ответа для 4xx-диагностики (ТЗ спеца 10.12.2026, Q6):
+/// только rate-limit-семантика и `cf-ray`; значение ≤80 символов, переводы
+/// строки вырезаны. `authorization`/`cookie`/`set-cookie`/`x-api-key` сюда
+/// физически не попадают — их имён здесь нет.
+pub fn format_whitelisted_rate_headers(headers: &HeaderMap) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (name, value) in headers.iter() {
+        let name_lower = name.as_str().to_ascii_lowercase();
+        let allowed = name_lower == "retry-after"
+            || name_lower == "cf-ray"
+            || name_lower.starts_with("x-ratelimit-")
+            || name_lower.starts_with("ratelimit-");
+        if !allowed {
+            continue;
+        }
+        let raw = value.to_str().unwrap_or("");
+        let truncated: String = raw
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
+            .take(80)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        parts.push(format!("{}={}", name_lower, truncated));
+    }
+    parts.join(", ")
 }
 
 /// Человеческая длительность для текстов клиенту и журнала.
@@ -3398,6 +3995,9 @@ fn openai_error_type(kind: FailureKind) -> &'static str {
         FailureKind::KeyDead => "authentication_error",
         FailureKind::KeyExhausted => "insufficient_quota",
         FailureKind::ModelQuotaExhausted => "insufficient_quota",
+        // Неподсказанная квота — тоже «in sufficient quota» для IDE, но
+        // ретраибельная: клиент сделает backoff сам.
+        FailureKind::QuotaExceededUnhinted => "insufficient_quota",
         FailureKind::KeyRateLimit => "rate_limit_error",
         // Занятость канала — ретраибельный лимит, а не поломка провайдера.
         FailureKind::ChannelBusy => "rate_limit_error",
@@ -3405,6 +4005,10 @@ fn openai_error_type(kind: FailureKind) -> &'static str {
         // Канал заблокирован CDN: клиенту честнее «попробуй позже», чем
         // «неверный запрос» — IDE сделает бэкофф, а не сломает сессию.
         FailureKind::CdnBlocked => "rate_limit_error",
+        // Платформа релея мертва до воркера: клиенту — недоступность
+        // апстрима, а НЕ insufficient_quota (иначе IDE покажет «нет денег»
+        // там, где мёртв наш релей, 10.12.2026).
+        FailureKind::RelayDown => "upstream_connection_error",
         FailureKind::Unknown => "api_error",
     }
 }
@@ -3456,6 +4060,71 @@ fn payload_bytes(payload: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// Убрать из `payload` поля, которые ОТКЛЮЧАЮТ thinking, оставив всё остальное.
+///
+/// OpenRouter отвечает `400 Reasoning is mandatory for this endpoint and cannot
+/// be disabled`, когда мы гасим thinking сразу пачкой флагов, а эндпоинт его
+/// требует (`step-3.5-flash`, `muse-ember-1.1`, Claude 5.5). Вырезать эти поля
+/// у ВСЕХ запросов нельзя: на моделях, где thinking выключать разрешено
+/// (deepseek), пользователь потерял бы эту возможность. Поэтому снимаем ровно
+/// отключающие значения и только как реакцию на конкретный 400 (P5, 09.12.2026).
+///
+/// `None` — снимать нечего (флагов нет, либо они ВКЛЮЧАЮТ thinking): повторять
+/// нечем, ошибку отдаём клиенту как есть.
+fn strip_disabling_thinking_fields(payload: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut cleaned = payload.as_object()?.clone();
+    let mut changed = false;
+    let is_none_word = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .map(|s| s.trim().eq_ignore_ascii_case("none"))
+            .unwrap_or(false)
+    };
+
+    // `reasoning: {enabled: false}` (OpenAI-стиль) или `{effort: "none"}`.
+    // Голый `reasoning: false` — та же семантика, тоже снимаем.
+    match cleaned.get("reasoning") {
+        Some(serde_json::Value::Object(r)) => {
+            let disabling = r.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                || is_none_word(r.get("effort"));
+            if disabling {
+                cleaned.remove("reasoning");
+                changed = true;
+            }
+        }
+        Some(serde_json::Value::Bool(false)) => {
+            cleaned.remove("reasoning");
+            changed = true;
+        }
+        _ => {}
+    }
+
+    // `thinking: {type: "disabled"}` (Anthropic-стиль).
+    if let Some(serde_json::Value::Object(t)) = cleaned.get("thinking") {
+        let disabled = t
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().eq_ignore_ascii_case("disabled"))
+            .unwrap_or(false);
+        if disabled {
+            cleaned.remove("thinking");
+            changed = true;
+        }
+    }
+
+    // `enable_thinking: false` (qwen/zhipu-стиль) и верхнеуровневый
+    // `reasoning_effort: "none"` — тоже гасят thinking.
+    if cleaned.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+        cleaned.remove("enable_thinking");
+        changed = true;
+    }
+    if is_none_word(cleaned.get("reasoning_effort")) {
+        cleaned.remove("reasoning_effort");
+        changed = true;
+    }
+
+    changed.then(|| serde_json::Value::Object(cleaned))
+}
+
 /// Идентификатор сессии клиента для журнала.
 ///
 /// `X-Session-Id` — если клиент его прислал: так параллельные чаты одного
@@ -3463,7 +4132,9 @@ fn payload_bytes(payload: &serde_json::Value) -> u64 {
 /// `(model + первый system + первый user)`: у каждой сессии своя первая пара
 /// сообщений, поэтому три параллельных чата различимы и без заголовка.
 ///
-/// Идентификатор нужен ТОЛЬКО для диагностики: на выбор ключа и на кэш
+/// Идентификатор нужен и для диагностики, и для выбора ключа: в режиме
+/// `equal_distribution` за парой `(провайдер, сессия)` закрепляется ключ, чтобы
+/// параллельные чаты одного приложения не сбивались в один ключ. На кэш
 /// провайдера он не влияет (кэш префиксный, а не сессионный).
 fn session_key(headers: &HeaderMap, payload: &serde_json::Value, model: &str) -> String {
     if let Some(raw) = headers.get("x-session-id").and_then(|v| v.to_str().ok()) {
@@ -3539,6 +4210,7 @@ fn log_4xx_diagnostic(
     key_id: &str,
     body: &str,
     payload: &serde_json::Value,
+    retry: RetryDiagnostic<'_>,
 ) {
     let stream = payload
         .get("stream")
@@ -3561,7 +4233,7 @@ fn log_4xx_diagnostic(
     top_keys.sort_unstable();
     let head: String = body.chars().take(400).collect();
     state.events().warn(format!(
-        "4xx {} от провайдера «{}» модель «{}» ключ {}: stream={} msg_count={} total_chars={} max_tokens={} has_tools={} top_level_keys=[{}] тело(≤400): {}",
+        "4xx {} от провайдера «{}» модель «{}» ключ {}: stream={} msg_count={} total_chars={} max_tokens={} has_tools={} top_level_keys=[{}] retry_src={} retry_raw_s={} headers=[{}] тело(≤400): {}",
         status.as_u16(),
         provider_id,
         upstream_model,
@@ -3572,6 +4244,12 @@ fn log_4xx_diagnostic(
         max_tokens.map(|v| v.to_string()).unwrap_or_else(|| "нет".to_string()),
         has_tools,
         top_keys.join(","),
+        retry.source.label(),
+        retry
+            .raw
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|| "нет".to_string()),
+        retry.whitelisted_headers,
         head.replace('\n', " ")
     ));
 }
@@ -3634,15 +4312,14 @@ fn probe_hard_cap(retry: &RetryConfig, provider_id: &str, upstream_model: &str) 
 ///   держит модель в очереди до ~160 с) обязан быть пойман: после `HardCap`
 /// Потолок ожидания первого содержательного кадра.
 ///
-/// Правила (09.12.2026 — «хвост без привилегий»):
+/// Правила (09.12.2026 — позиции связки равны):
 /// - **единственный путь** (не связка) — полный `probe_hard_cap`: переходить
 ///   некуда, а обрыв пробы после первого байта уже невозможен (живой лог
 ///   02.12.2026: проба сдалась за 37 с — «Model request failed»);
-/// - **любой участник связки, включая последнего** — не больше половины
-///   остатка бюджета и не больше 60 с. Последний участник больше не получает
-///   весь остаток: привилегии «мне переходить некуда, поэтому жду дольше»
-///   нет — иначе исчерпанный бюджет первых позиций компенсировался бы
-///   бесконечной пробой хвоста;
+/// - **любой участник связки** — не больше половины остатка бюджета и не
+///   больше 60 с. Привилегии «мне переходить некуда, поэтому жду дольше» нет:
+///   иначе исчерпанный бюджет одних участников компенсировался бы бесконечной
+///   пробой другого;
 /// - **связка без дедлайна** (`max_total_secs=0`) остаётся связкой: потолок
 ///   всё равно 60 с, а не полный `probe_hard_cap`.
 fn probe_cap_for_budget(
@@ -3663,7 +4340,7 @@ fn probe_cap_for_budget(
             }
             None => base,
         },
-        RouteBudget::ComboMember { deadline, .. } => match deadline {
+        RouteBudget::ComboMember { deadline } => match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 base.min(left / 2).min(Duration::from_secs(60))
@@ -3919,7 +4596,7 @@ pub async fn fetch_provider_models(
     let credential = credential_for(state, provider).await?;
     let up = adapter.models_request(provider, config, &credential)?;
     let req = build_reqwest(state, &up)?;
-    let response = state.http().execute(req).await.map_err(|e| {
+    let response = req.execute().await.map_err(|e| {
         format!(
             "Не удалось получить список моделей у «{}»: {}",
             provider.name,
@@ -4022,7 +4699,7 @@ pub async fn ping_provider(
     let up = adapter.models_request(provider, config, &credential)?;
     let started = std::time::Instant::now();
     let req = build_reqwest(state, &up)?;
-    let response = state.http().execute(req).await.map_err(|e| {
+    let response = req.execute().await.map_err(|e| {
         format!(
             "Не удалось связаться с провайдером «{}»: {}",
             provider.name,
@@ -4055,6 +4732,56 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use cloud_routers_core::config::AccountKey;
+
+    #[test]
+    fn disabling_thinking_fields_are_stripped_only_when_disabling() {
+        // P5 (09.12.2026): OpenRouter 400 «reasoning is mandatory» приходит на
+        // пачку наших отключающих флагов. Повтор должен уходить БЕЗ них, но со
+        // всем остальным запросом нетронутым.
+        let payload = serde_json::json!({
+            "model": "step-3.5-flash:free",
+            "messages": [{"role": "user", "content": "привет"}],
+            "stream": true,
+            "reasoning": {"enabled": false},
+            "thinking": {"type": "disabled"},
+            "enable_thinking": false,
+            "reasoning_effort": "none"
+        });
+        let cleaned = strip_disabling_thinking_fields(&payload).expect("есть что снимать");
+        assert!(cleaned.get("reasoning").is_none(), "reasoning снят");
+        assert!(cleaned.get("thinking").is_none(), "thinking снят");
+        assert!(
+            cleaned.get("enable_thinking").is_none(),
+            "enable_thinking снят"
+        );
+        assert!(
+            cleaned.get("reasoning_effort").is_none(),
+            "reasoning_effort снят"
+        );
+        // Остальное на месте: повтор — тот же запрос, только без гашения.
+        assert_eq!(cleaned["model"], "step-3.5-flash:free");
+        assert_eq!(cleaned["stream"], true);
+        assert_eq!(cleaned["messages"][0]["content"], "привет");
+        // Исходный payload не портим: он нужен дампу и другим участникам.
+        assert!(payload.get("reasoning").is_some());
+
+        // ВКЛЮЧАЮЩИЕ thinking-флаги не снимаем: иначе у моделей, где thinking
+        // выключать разрешено (deepseek), пользователь потерял бы эту опцию.
+        let on = serde_json::json!({
+            "model": "deepseek-chat",
+            "reasoning": {"enabled": true},
+            "reasoning_effort": "high",
+            "enable_thinking": true
+        });
+        assert!(strip_disabling_thinking_fields(&on).is_none());
+        // Голый `reasoning: false` — тоже гашение, его снимаем.
+        let bare = serde_json::json!({"model": "m", "reasoning": false});
+        let cleaned = strip_disabling_thinking_fields(&bare).expect("снимать есть что");
+        assert!(cleaned.get("reasoning").is_none());
+        // Ничего отключающего — повторять нечем.
+        let plain = serde_json::json!({"model": "m", "messages": []});
+        assert!(strip_disabling_thinking_fields(&plain).is_none());
+    }
 
     #[tokio::test]
     async fn openai_error_shape_is_parseable_by_ides() {
@@ -4218,8 +4945,7 @@ mod tests {
     fn route_budget_clamps_wait_to_remaining_deadline() {
         // Сон не может быть длиннее остатка бюджета: дедлайн проверяется ДО
         // сна, поэтому без clamp кулдаун 60 с при остатке 150 мс спал бы все 60.
-        let budget =
-            RouteBudget::combo_member(Some(Instant::now() + Duration::from_millis(150)), true);
+        let budget = RouteBudget::combo_member(Some(Instant::now() + Duration::from_millis(150)));
         let clamped = budget
             .clamp_wait(Duration::from_secs(60))
             .expect("остаток есть — сон ограничен, а не отменён");
@@ -4231,15 +4957,14 @@ mod tests {
 
     #[test]
     fn route_budget_refuses_to_sleep_when_expired_or_unlimited() {
-        let expired =
-            RouteBudget::combo_member(Some(Instant::now() - Duration::from_millis(1)), true);
+        let expired = RouteBudget::combo_member(Some(Instant::now() - Duration::from_millis(1)));
         assert!(
             expired.clamp_wait(Duration::from_secs(5)).is_none(),
             "исчерпанный бюджет — не спать, а отдавать ошибку"
         );
         // Связка без дедлайна (`max_total_secs=0`) — тоже связка: спать
         // сколько угодно можно, но признак «не связка» не появляется.
-        let unlimited = RouteBudget::combo_member(None, true);
+        let unlimited = RouteBudget::combo_member(None);
         assert_eq!(
             unlimited.clamp_wait(Duration::from_secs(5)),
             Some(Duration::from_secs(5))
@@ -4253,23 +4978,19 @@ mod tests {
     #[test]
     fn combo_without_deadline_is_still_a_combo() {
         // Бюджет — перечисление, а не набор флагов: состояние «связка, но
-        // не связка» или «связка с дедлайном, но флаг забыт» невозможно.
-        let combo: RouteBudget = RouteBudget::combo_member(None, true);
+        // не связка» невозможно, а позиция участника в бюджете не хранится
+        // вовсе (ТЗ спеца 09.12.2026) — все позиции связки равны.
+        let combo: RouteBudget = RouteBudget::combo_member(None);
         assert!(combo.in_combo(), "max_total_secs=0 не отменяет связку");
-        assert!(
-            combo.has_alternatives(),
-            "следующая позиция связки не должна теряться без дедлайна"
-        );
         assert_eq!(combo.remaining(), None, "без дедлайна — без лимита");
         let sole: RouteBudget = RouteBudget::sole();
         assert!(!sole.in_combo());
-        assert!(!sole.has_alternatives());
         assert_eq!(sole.deadline(), None);
     }
 
     #[test]
     fn keepalive_is_allowed_only_for_a_sole_path() {
-        // 09.12.2026: хвост связки отдавал клиенту `200 keep-alive` с
+        // 09.12.2026: участник связки отдавал клиенту `200 keep-alive` с
         // комментариями `: gateway retry N/20` и ретраил себя до `max_attempts`
         // («комбо виснет бесконечно»). Разрешение на keep-alive даёт ровно один
         // признак бюджета — «запрос идёт НЕ по связке» — и задаёт его только
@@ -4278,19 +4999,15 @@ mod tests {
             !RouteBudget::sole().in_combo(),
             "единственный путь: исход заменить нечем, keep-alive честен"
         );
-        let combo_mid =
-            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(30)), true);
-        let combo_tail =
-            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(30)), false);
-        assert!(combo_mid.in_combo(), "середина связки: keep-alive запрещён");
-        assert!(
-            combo_tail.in_combo(),
-            "хвост связки: keep-alive запрещён — 200 подменял исход участника"
-        );
+        // Позиция участника в бюджете не хранится (ТЗ спеца 09.12.2026):
+        // и середина, и последняя позиция связки дают один и тот же признак —
+        // keep-alive запрещён на всей связке без исключений.
+        let combo = RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(30)));
+        assert!(combo.in_combo(), "участник связки: keep-alive запрещён");
         // Связка без дедлайна (`max_total_secs=0`) — по-прежнему связка:
         // признак не выводится из наличия дедлайна.
         assert!(
-            RouteBudget::combo_member(None, false).in_combo(),
+            RouteBudget::combo_member(None).in_combo(),
             "связка без дедлайна остаётся связкой: keep-alive ей запрещён"
         );
     }
@@ -4326,8 +5043,8 @@ mod tests {
         // сдалась за 37 с при потолке 180 с, поздний busy-кадр 100milionseek
         // (~160 с) ушёл клиенту в 200-SSE, повтор стал невозможен.
         //
-        // Фикс 07.12.2026: последний участник СВЯЗКИ дедлайн имеет, и его
-        // проба ограничена остатком — привилегии «жду сколько угодно» нет.
+        // Фикс 07.12.2026: у СВЯЗКИ дедлайн есть, и проба её участника
+        // ограничена остатком — привилегии «жду сколько угодно» нет.
         let retry = RetryConfig {
             probe_hard_cap_secs: 180,
             ..Default::default()
@@ -4338,17 +5055,17 @@ mod tests {
             Duration::from_secs(180),
             "у единственного пути дедлайна нет — проба использует полный потолок"
         );
-        let last_combo_member =
-            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(37)), false);
-        let last_cap = probe_cap_for_budget(&retry, "p", "m", last_combo_member);
+        let combo_member =
+            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(37)));
+        let combo_cap = probe_cap_for_budget(&retry, "p", "m", combo_member);
         assert!(
-            last_cap <= Duration::from_secs(19) && last_cap > Duration::from_secs(17),
-            "проба последнего участника — половина остатка (37/2 ≈ 18 с): {last_cap:?}"
+            combo_cap <= Duration::from_secs(19) && combo_cap > Duration::from_secs(17),
+            "проба участника связки — половина остатка (37/2 ≈ 18 с): {combo_cap:?}"
         );
-        let expired_last_member =
-            RouteBudget::combo_member(Some(Instant::now() - Duration::from_millis(1)), false);
+        let expired_member =
+            RouteBudget::combo_member(Some(Instant::now() - Duration::from_millis(1)));
         assert_eq!(
-            probe_cap_for_budget(&retry, "p", "m", expired_last_member),
+            probe_cap_for_budget(&retry, "p", "m", expired_member),
             Duration::from_secs(1),
             "исчерпанный бюджет — минимальное окно, а не бесконечность"
         );
@@ -4362,14 +5079,13 @@ mod tests {
             probe_hard_cap_secs: 180,
             ..Default::default()
         };
-        let combo = RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(60)), true);
+        let combo = RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(60)));
         let cap = probe_cap_for_budget(&retry, "p", "m", combo);
         assert!(
             cap >= Duration::from_secs(28) && cap <= Duration::from_secs(31),
             "min(180, 60/2, 60) ≈ 30 с: {cap:?}"
         );
-        let generous =
-            RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(3600)), true);
+        let generous = RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(3600)));
         assert_eq!(
             probe_cap_for_budget(&retry, "p", "m", generous),
             Duration::from_secs(60),
@@ -4379,31 +5095,32 @@ mod tests {
 
     #[test]
     fn probe_cap_is_equal_for_every_combo_position() {
-        // Этап «хвост без привилегий»: позиция не получает больше времени на
-        // пробу только потому, что она последняя. Одинаковый остаток бюджета —
-        // одинаковый потолок пробы у середины и у хвоста.
+        // Позиция участника не получает больше времени на пробу. После ТЗ
+        // спеца 09.12.2026 позиции в бюджете нет вовсе: два участника с одним
+        // остатком дают один и тот же потолок по построению, а не по совпадению
+        // веток.
         let retry = RetryConfig {
             probe_hard_cap_secs: 180,
             ..Default::default()
         };
         let deadline = Instant::now() + Duration::from_secs(40);
-        let mid = RouteBudget::combo_member(Some(deadline), true);
-        let tail = RouteBudget::combo_member(Some(deadline), false);
-        let mid_cap = probe_cap_for_budget(&retry, "p", "m", mid);
-        let tail_cap = probe_cap_for_budget(&retry, "p", "m", tail);
-        let diff = mid_cap.abs_diff(tail_cap);
+        let first = RouteBudget::combo_member(Some(deadline));
+        let second = RouteBudget::combo_member(Some(deadline));
+        let first_cap = probe_cap_for_budget(&retry, "p", "m", first);
+        let second_cap = probe_cap_for_budget(&retry, "p", "m", second);
+        let diff = first_cap.abs_diff(second_cap);
         assert!(
             diff <= Duration::from_millis(1),
-            "проба середины и хвоста при одном остатке должна совпадать: {mid_cap:?} ≠ {tail_cap:?}"
+            "проба любых позиций связки при одном остатке совпадает: {first_cap:?} ≠ {second_cap:?}"
         );
         assert!(
-            tail_cap <= Duration::from_secs(20),
-            "min(180, 40/2, 60) = 20 с, а не весь остаток: {tail_cap:?}"
+            second_cap <= Duration::from_secs(20),
+            "min(180, 40/2, 60) = 20 с, а не весь остаток: {second_cap:?}"
         );
 
         // Связка без дедлайна (`max_total_secs=0`) — всё равно связка: полный
         // потолок пробу получает только единственный путь.
-        let combo_without_deadline = RouteBudget::combo_member(None, false);
+        let combo_without_deadline = RouteBudget::combo_member(None);
         assert_eq!(
             probe_cap_for_budget(&retry, "p", "m", combo_without_deadline),
             Duration::from_secs(60),

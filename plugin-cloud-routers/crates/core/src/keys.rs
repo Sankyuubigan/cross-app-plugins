@@ -52,6 +52,15 @@ pub enum FailureKind {
     KeyDead,
     /// Кончилась квота/баланс/дневной лимит. Ключ жив, но не заработает сам.
     KeyExhausted,
+    /// Голый `429 quota_exceeded` без биллинг/дневных маркеров и без срока от
+    /// провайдера (живой случай Intern, 10.12.2026): такой ответ одинаково
+    /// означает и исчерпание, и секундный перегруз апстрима/окна TPM. Слепые
+    /// 6 ч на первом отказе здесь вредны, поэтому кулдаун эскалируется серией
+    /// (60 с → 5 мин → 30 мин → 2 ч → 6 ч, сброс при первом успехе), а
+    /// терминальным ключ считается только с третьей ступени. Доказанная
+    /// квота (402, биллинг-слова, явный срок) сюда не попадает — она
+    /// [`FailureKind::KeyExhausted`].
+    QuotaExceededUnhinted,
     /// Квота исчерпана только для конкретной модели (бесплатный тариф `:free`
     /// у tokenharbor: «remove ':free' from the model name … to run on your
     /// plan or balance»). Ключ здоров для других моделей, поэтому карантин —
@@ -70,6 +79,16 @@ pub enum FailureKind {
     ChannelBusy,
     /// Нестабильность самого провайдера: 5xx/408/529, busy, transport.
     ProviderTransient,
+    /// Сама платформа релея отказала до запуска воркера (Vercel
+    /// `DEPLOYMENT_DISABLED`: 402 plain-text `Payment required\n\n…`).
+    ///
+    /// Провайдер не вызывался, ключ не проверялся — виноват релей, не ключ
+    /// и не провайдер. Живой случай 10.12.2026: мёртвый Vercel-релей при
+    ///писывался ключам как `insufficient_quota` (6 ч карантина, перебор
+    /// пула, «виснущее» комбо), владелец сам искал причину. Ключ не
+    /// наказывается, пул в запросе не перебирается, в связке — класс
+    /// `ProviderTransient` участника (прецедент `CdnBlocked`).
+    RelayDown,
     /// Канал заблокирован CDN-защитой (Cloudflare «Attention Required!»,
     /// challenge, `error code: 1010`): 401/403 с HTML-страницей до API.
     ///
@@ -98,12 +117,30 @@ pub const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(15);
 /// transient: блок по отпечатку/IP сам не рассосётся за 15 с, но и не вечен
 /// (смена IP/релея, отпускание защиты).
 pub const CDN_BLOCK_COOLDOWN: Duration = Duration::from_secs(120);
+/// Кулдаун для отказа самой платформы релея (`RelayDown`): деплой мёртв,
+/// пока владелец не передеплоит/не сменит релей, но и не вечен — смена
+/// релея или оживление проекта отпускают автоматически.
+pub const RELAY_DOWN_COOLDOWN: Duration = Duration::from_secs(120);
 /// Кулдаун для `429` RPM/TPM без `Retry-After`.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 /// Нижняя граница кулдауна RPM/TPM, когда провайдер сам назвал `Retry-After`:
 /// короткий срок — сигнал «лимит на секунды», а не повод держать ключ минуту.
 /// Без заголовка остаётся [`DEFAULT_RATE_LIMIT_COOLDOWN`].
 pub const MIN_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5);
+/// Ступени эскалации неподсказанной квоты (`QuotaExceededUnhinted`) по числу
+/// подряд идущих отказов ключа: 1→60 с, 2→5 мин, 3→30 мин, 4→2 ч, 5+→6 ч.
+/// Последняя ступень совпадает с жёстким `EXHAUSTED_COOLDOWN`: серия, дошедшая
+/// сюда без единого успеха, честно считается исчерпанием. Сброс — первый `200`.
+pub const SOFT_QUOTA_COOLDOWN_STEPS: [Duration; 5] = [
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+    Duration::from_secs(1800),
+    Duration::from_secs(7200),
+    EXHAUSTED_COOLDOWN,
+];
+/// Ступень серии, начиная с которой мягкая квота считается терминальной:
+/// ключ перестаёт маскироваться под «просто занят» для ротации и связки.
+pub const SOFT_QUOTA_TERMINAL_STREAK: u32 = 3;
 /// Нижняя граница карантина исчерпанной квоты: за минуту квота не вернётся,
 /// даже если провайдер прислал абсурдно короткий `Retry-After`.
 pub const MIN_QUOTA_COOLDOWN: Duration = Duration::from_secs(60);
@@ -170,7 +207,10 @@ pub const QUOTA_MARKERS: &[&str] = &[
     "spend_limit",
     "spending_limit",
     "spending limit",
-    "quota_exceeded",
+    // `"quota_exceeded"` здесь намеренно НЕТ (ТЗ спеца 10.12.2026): голый
+    // `429 quota_exceeded` без срока и биллинг-слов — не доказанное исчерпание,
+    // а кандидат в мягкую эскалацию `QuotaExceededUnhinted`. Он разбирается
+    // отдельно (`UNHINTED_QUOTA_CODES`) после проверки биллинг/дневных маркеров.
     "requests_per_day",
     "tokens_per_day",
     "free_tier_requests",
@@ -192,6 +232,10 @@ pub const MODEL_QUOTA_CODES: &[&str] = &[
     // (`rate_limit_error`) защищает от квотных маркеров — без явного кода
     // дневная квота жила как минутный лимит ключа.
     "free_quota_exhausted",
+    // OpenRouter (09.12.2026): `metadata.limit_source`. Дневная квота :free-
+    // моделей аккаунта — модельная, а не «ключ исчерпан»: платные и
+    // освобождённые эндпоинты того же ключа продолжают работать.
+    "openrouter_free_tier_daily",
 ];
 
 /// Текстовые маркеры той же корзины — запасной путь, когда кода в теле нет.
@@ -210,20 +254,36 @@ pub const MODEL_QUOTA_MARKERS: &[&str] = &[
     // хотя квота не вернётся до сброса.
     "free_tier_input_token_count",
     "generate_content_free_tier",
+    // OpenRouter (09.12.2026): живой 429 «Rate limit exceeded:
+    // free-models-per-day-high-balance … requests per day». В самой фразе
+    // дефис (`per-day`), поэтому общего маркера `per day` мало — без явной
+    // строки квота `:free`-модели читалась как исчерпанный КЛЮЧ (карантин
+    // гасил и платные модели того же аккаунта до полуночи UTC).
+    "free-models-per-day",
     // infron (09.12.2026, разбор спеца B10): 403 «This model requires team
     // balance». Это нехватка денег на аккаунте под конкретную модель, ключ жив
     // — `KeyDead` выключал бы рабочий ключ на диске.
     "requires team balance",
+    // infron (10.12.2026, ТЗ спеца): 429 «Free model requires account balance
+    // greater than $4.999999» — free-модели недоступны при балансе < $5; ключ
+    // жив, квота именно :free. Без маркера уводило в `KeyExhausted` (6 ч без
+    // проверки) вместо модельной квоты до 00:00 UTC.
+    "requires account balance",
     // llmtr (09.12.2026, B10): 403 «anti-bot check failed» — защита провайдера
     // отдаёт отказ на уровне канала, ключ не виноват.
     "anti-bot check",
 ];
 
+/// Коды «голой» квоты без доказательств биллинга: `429` с таким кодом и без
+/// срока/маркеров — мягкая эскалация (`QuotaExceededUnhinted`), а не слепые 6 ч.
+/// Intern (10.12.2026): 201-байтный `quota_exceeded` отпускает за 8–11 с —
+/// это перегруз канала/окна, а не смерть аккаунта.
+pub const UNHINTED_QUOTA_CODES: &[&str] = &["quota_exceeded"];
+
 /// Коды ошибок в теле ответа, означающие «исчерпана квота/баланс ключа».
 pub const KEY_QUOTA_CODES: &[&str] = &[
     "insufficient_quota",
     "insufficient_user_quota",
-    "quota_exceeded",
     "free_tier_requests",
     // LLMTR: `402 {"code":"spending_limit_exceeded","message":"This API key's
     // spending limit has been reached"}`. Без этого кода 402 базово попадал
@@ -240,6 +300,12 @@ pub const RATE_LIMIT_CODES: &[&str] = &[
     // dahl: `parallel_key_limit` — лимит одновременных запросов НА КЛЮЧ.
     // Лечится сменой ключа, а не ожиданием занятости модели.
     "parallel_key_limit",
+    // OpenRouter (09.12.2026): `metadata.limit_source` минутного лимита
+    // :free-моделей. Это RPM аккаунта — лечится ротацией ключа/повтором.
+    "openrouter_free_tier_per_minute",
+    // infron (10.12.2026, ТЗ спеца): всплеск TPM аккаунта — минутный лимит
+    // скорости, а не исчерпание квоты; лечится паузой/ротацией ключа.
+    "tpm_rate_limit_exceeded",
 ];
 
 /// Коды «занята сама модель / очередь к ней», а не лимит ключа.
@@ -259,6 +325,10 @@ pub const RATE_LIMIT_MARKERS: &[&str] = &[
     "tokens per min",
     "slow_down",
     "resource_exhausted",
+    // infron (10.12.2026, ТЗ спеца): «Request rate increased too quickly» —
+    // per-account rate limit из официальной доки. Без маркера падал в
+    // `Unknown`/`ProviderTransient` вместо минутной паузы ключа.
+    "request rate increased",
 ];
 
 /// Маркеры «занят/перегружен» для `429`.
@@ -402,6 +472,21 @@ fn body_error_codes(body: &str) -> Vec<String> {
                 codes.push(code);
             }
         }
+        // OpenRouter: `metadata.limit_source` называет, ЧЕЙ лимит исчерпан
+        // (`openrouter_free_tier_daily` / `…_per_minute`). Без него оба кода
+        // не доходили до классификатора и дневная квота `:free`-модели
+        // гасила ключ целиком (09.12.2026).
+        if let Some(code) = obj
+            .get("metadata")
+            .and_then(|m| m.as_object())
+            .and_then(|m| m.get("limit_source"))
+            .and_then(|v| v.as_str())
+        {
+            let code = code.trim().to_ascii_lowercase();
+            if !code.is_empty() && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
     }
     codes
 }
@@ -443,6 +528,23 @@ pub fn classify_failure_with_body(
     busy_extra: &[String],
     quota_extra: &[String],
 ) -> Option<FailureKind> {
+    classify_with_retry_after(status, body, busy_extra, quota_extra, None)
+}
+
+/// Классификация отказа с учётом срока, который уже назвал апстрим (заголовок).
+///
+/// Срок обязателен классификатору: голый `429 quota_exceeded` со сроком
+/// (`Retry-After`/`X-RateLimit-Reset`) — доказанная квота, без срока и без
+/// биллинг/дневных маркеров — мягкая эскалация (ТЗ спеца 10.12.2026). Без
+/// этого знания вызывающий (`proxy.rs`) не мог отличить «провайдер назвал
+/// срок» от «шлюз взял дефолт», и оба пути вели к слепым 6 ч.
+pub fn classify_with_retry_after(
+    status: u16,
+    body: &str,
+    busy_extra: &[String],
+    quota_extra: &[String],
+    retry_after: Option<Duration>,
+) -> Option<FailureKind> {
     let base = classify_failure(status)?;
     let lower = body.to_lowercase();
 
@@ -451,6 +553,15 @@ pub fn classify_failure_with_body(
     // маркеры из HTML извлекать нельзя (foglare, 08.12.2026).
     if is_cdn_block_page(status, body) {
         return Some(FailureKind::CdnBlocked);
+    }
+
+    // Отказ самой платформы релея раньше кодов квоты: Vercel отвечает
+    // plain-text `Payment required\n\nDEPLOYMENT_DISABLED…` (402) ДО запуска
+    // воркера — провайдер не вызывался, и базовый класс 402 → KeyExhausted
+    // вешал на ключ чужую вину (10.12.2026, живой дамп: 44 случая по всем
+    // провайдерам разом).
+    if is_relay_platform_failure(status, body) {
+        return Some(FailureKind::RelayDown);
     }
 
     // Точные коды — раньше текста: провайдер может упомянуть «quota» в
@@ -465,6 +576,18 @@ pub fn classify_failure_with_body(
         return Some(FailureKind::ModelQuotaExhausted);
     }
     if codes.iter().any(|c| KEY_QUOTA_CODES.contains(&c.as_str())) {
+        return Some(FailureKind::KeyExhausted);
+    }
+    // Голый `quota_exceeded` — только после доказанной квоты выше: явный срок
+    // от апстрима или пользовательский квотный маркер превращают его в жёсткую
+    // квоту; без них это мягкая эскалация, а не слепые 6 ч (Intern, 10.12.2026).
+    if codes
+        .iter()
+        .any(|c| UNHINTED_QUOTA_CODES.contains(&c.as_str()))
+        && (retry_after.is_some()
+            || retry_after_from_body(body).is_some()
+            || contains_extra(&lower, quota_extra))
+    {
         return Some(FailureKind::KeyExhausted);
     }
     // Известный rate-код защищает от общих квотных слов в тексте: базовый
@@ -489,6 +612,16 @@ pub fn classify_failure_with_body(
         && codes.iter().any(|c| RATE_LIMIT_CODES.contains(&c.as_str()));
     if !rate_code && (contains_any(&lower, QUOTA_MARKERS) || contains_extra(&lower, quota_extra)) {
         return Some(FailureKind::KeyExhausted);
+    }
+    // Текстовый `quota_exceeded` без биллинга/маркеров/срока — в ту же мягкую
+    // корзину, что и кодовый (текст может прийти без поля `code`).
+    if base == FailureKind::KeyRateLimit
+        && !rate_code
+        && retry_after.is_none()
+        && retry_after_from_body(body).is_none()
+        && contains_any(&lower, UNHINTED_QUOTA_CODES)
+    {
+        return Some(FailureKind::QuotaExceededUnhinted);
     }
     if rate_code {
         return Some(FailureKind::KeyRateLimit);
@@ -543,17 +676,34 @@ pub fn classify_failure_with_body(
     }
 }
 
-/// Тело — HTML-интерстишиал CDN-защиты (Cloudflare и подобных)?
+/// Тело — отказ CDN-защиты (Cloudflare и подобных)?
 ///
-/// Признаки: статус 401/403, тело начинается с HTML-тега и содержит маркер
-/// защиты. Такой ответ означает, что запрос не дошёл до API — ключ не
-/// проверялся, и «мёртвым» его считать нельзя.
+/// Признаки: статус 401/403 и либо HTML-интерстишиал с маркером защиты, либо
+/// точная JSON-форма отказа Cloudflare `Access denied by security policy`.
+/// Оба ответа приходят ДО API — ключ не проверялся, и «мёртвым» его считать
+/// нельзя. Одного слова `policy` в произвольном JSON недостаточно: это может
+/// быть настоящий content-filter провайдера.
 pub fn is_cdn_block_page(status: u16, body: &str) -> bool {
     if !matches!(status, 401 | 403) {
         return false;
     }
-    if !body.trim_start().starts_with('<') {
+    let trimmed = body.trim_start();
+    let cloudflare_access_denied = trimmed.starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|value| {
+                value["success"].as_bool() == Some(false)
+                    && value["error"].as_str().is_some_and(|error| {
+                        error
+                            .trim()
+                            .eq_ignore_ascii_case("Access denied by security policy.")
+                    })
+            });
+    if !trimmed.starts_with('<') && !cloudflare_access_denied {
         return false;
+    }
+    if cloudflare_access_denied {
+        return true;
     }
     // Смотрим только начало тела: маркеры интерстишиала живут в <head>/первом
     // экране, а `to_lowercase()` на мегабайтном HTML — лишняя аллокация на
@@ -564,6 +714,42 @@ pub fn is_cdn_block_page(status: u16, body: &str) -> bool {
     }
     let lower = body[..cap].to_lowercase();
     contains_any(&lower, CDN_BLOCK_MARKERS)
+}
+
+/// Маркеры отказа самой платформы релея до запуска воркера.
+///
+/// Vercel на отключённый деплой отвечает не-JSON plain-text:
+/// `Payment required\n\nDEPLOYMENT_DISABLED\n\narn1::…` (402). Провайдеры
+/// отвечают JSON — поэтому не-JSON + этот маркер однозначно означает
+/// «воркер релея не стартовал», а не квоту/баланс ключа.
+pub const RELAY_DOWN_MARKERS: &[&str] = &["deployment_disabled"];
+
+/// Тело — отказ самой платформы релея (Vercel `DEPLOYMENT_DISABLED`)?
+///
+/// Признаки: статус ошибки (4xx/5xx), тело НЕ JSON (провайдеры отвечают
+/// JSON; plain-text приходит от платформы) и содержит маркер отключённого
+/// деплоя. Такой ответ означает, что запрос не дошёл до провайдера —
+/// ключ не проверялся, и наказывать его нельзя.
+///
+/// Узкий детект намеренно: настоящий `402` с балансом у провайдера —
+/// JSON с кодом, и он сюда не попадает (проверено тестом).
+pub fn is_relay_platform_failure(status: u16, body: &str) -> bool {
+    if !(400..600).contains(&status) {
+        return false;
+    }
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('<') {
+        // JSON провайдера или HTML (CDN) — не plain-text платформы релея.
+        return false;
+    }
+    // Смотрим только начало тела, как в `is_cdn_block_page`: маркер стоит
+    // в первых строках, а `to_lowercase()` на мегабайтах — лишняя работа.
+    let mut cap = body.len().min(CDN_BLOCK_BODY_LIMIT);
+    while cap > 0 && !body.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let lower = body[..cap].to_lowercase();
+    contains_any(&lower, RELAY_DOWN_MARKERS)
 }
 
 /// Классифицировать код ошибки из тела ответа как «апстрим занят».
@@ -624,6 +810,13 @@ impl FailureKind {
                 Some(ra) => ra.clamp(MIN_QUOTA_COOLDOWN, MAX_QUOTA_COOLDOWN),
                 None => EXHAUSTED_COOLDOWN,
             },
+            // Первый шаг мягкой эскалации; дальше — `cooldown_with_streak`.
+            // Со сроком сюда не попадают (классификатор уводит в KeyExhausted),
+            // но если срок всё же пришёл — уважаем его как у жёсткой квоты.
+            FailureKind::QuotaExceededUnhinted => match retry_after {
+                Some(ra) => ra.clamp(MIN_QUOTA_COOLDOWN, MAX_QUOTA_COOLDOWN),
+                None => SOFT_QUOTA_COOLDOWN_STEPS[0],
+            },
             // RPM/TPM: короткий Retry-After — законный сигнал (5 с … 1 ч);
             // без заголовка — прежняя минута.
             FailureKind::KeyRateLimit => match retry_after {
@@ -638,6 +831,10 @@ impl FailureKind {
                 let ra = retry_after.unwrap_or(CDN_BLOCK_COOLDOWN);
                 std::cmp::max(ra, CDN_BLOCK_COOLDOWN).min(Duration::from_secs(600))
             }
+            FailureKind::RelayDown => {
+                let ra = retry_after.unwrap_or(RELAY_DOWN_COOLDOWN);
+                std::cmp::max(ra, RELAY_DOWN_COOLDOWN).min(Duration::from_secs(600))
+            }
             // Канал занят своими же запросами: ключ не виноват, смена ключа
             // не поможет — кулдаун ключа только расширил бы простой.
             FailureKind::ChannelBusy => Duration::ZERO,
@@ -651,14 +848,21 @@ impl FailureKind {
     /// предохранитель против «дичи» ноунеймов, которую нельзя распознать по
     /// тексту. Штатные корзины уже несут правильную длительность.
     pub fn cooldown_with_streak(self, retry_after: Option<Duration>, streak: u32) -> Duration {
-        if self != FailureKind::Unknown {
-            return self.cooldown(retry_after);
-        }
-        match streak {
-            0 | 1 => Duration::from_secs(60),
-            2 => Duration::from_secs(300),
-            3 => Duration::from_secs(1800),
-            _ => Duration::from_secs(7200),
+        match self {
+            FailureKind::Unknown => match streak {
+                0 | 1 => Duration::from_secs(60),
+                2 => Duration::from_secs(300),
+                3 => Duration::from_secs(1800),
+                _ => Duration::from_secs(7200),
+            },
+            // Неподсказанный `quota_exceeded` без срока эскалирует серией;
+            // со сроком (shouldn't happen — классификатор уводит в жёсткую
+            // квоту) уважаем срок как у `KeyExhausted`.
+            FailureKind::QuotaExceededUnhinted if retry_after.is_none() => {
+                let idx = streak.saturating_sub(1).min(4) as usize;
+                SOFT_QUOTA_COOLDOWN_STEPS[idx]
+            }
+            other => other.cooldown(retry_after),
         }
     }
 
@@ -695,7 +899,11 @@ impl FailureKind {
                 | FailureKind::ChannelBusy
                 | FailureKind::ProviderTransient
                 | FailureKind::CdnBlocked
+                | FailureKind::RelayDown
                 | FailureKind::Unknown
+                // Неподсказанная квота — временное окно: повтор другим ключом
+                // или после кулдауна лечит (в отличие от жёсткой квоты).
+                | FailureKind::QuotaExceededUnhinted
         )
     }
 }
@@ -775,10 +983,12 @@ fn utc_seconds(
 
 /// Разобрать заголовок `X-RateLimit-Reset` (E5, 09.12.2026).
 ///
-/// Провайдеры пишут в него разное, и оба смысла встречаются живьём:
+/// Провайдеры пишут в него разное, и все смыслы встречаются живьём:
 /// - **длительность** — OpenAI: `x-ratelimit-reset-requests: 6m0s`,
 ///   `x-ratelimit-reset-tokens: 20ms`, Groq: `2.5s`;
-/// - **момент времени** — unix-секунды (число ≥ 1e9), тогда срок = `now -`;
+/// - **момент времени в секундах** — unix-секунды (число ≥ 1e9);
+/// - **момент времени в миллисекундах** — OpenRouter: `1796860800000`
+///   (число ≥ 1e12; открытый баг 09.12.2026 — мс читались как секунды);
 /// - голое число секунд.
 ///
 /// `None` — пусто/неразборчиво: лучше не спать вовсе, чем спать «сколько-то».
@@ -791,15 +1001,31 @@ pub fn parse_rate_limit_reset(raw: Option<&str>) -> Option<Duration> {
         return Some(dur);
     }
     let secs: u64 = raw.parse().ok()?;
-    if secs >= 1_000_000_000 {
-        // Unix-эпоха: сколько ещё ждать. Часы апстрима впереди наших — срок 0.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        return Some(Duration::from_secs(secs.saturating_sub(now)));
+    Some(duration_from_reset_number(secs))
+}
+
+/// Срок до сброса из «голого» числа заголовка/поля сброса.
+///
+/// Порог `1e12` однозначен и пересечений не имеет: `1e12` секунд — это 33 658
+/// год, `1e12` миллисекунд — 2001 год, а unix-секунды живут в `1e9..1e12`.
+/// Без разделения OpenRouter-овы миллисекунды (`1796860800000`) превращались в
+/// ~1.79e12 секунд и зажимались потолком карантина в **24 ч** вместо реальных
+/// `00:00 UTC` (живой инцидент 09.12.2026: ключ простаивал лишние сутки).
+fn duration_from_reset_number(value: u64) -> Duration {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if value >= 1_000_000_000_000 {
+        // Миллисекунды: срок = сколько мс осталось до момента сброса.
+        return Duration::from_millis(value.saturating_sub(now_ms));
     }
-    Some(Duration::from_secs(secs))
+    if value >= 1_000_000_000 {
+        // Unix-секунды: сколько ещё ждать. Часы апстрима впереди наших — срок 0.
+        return Duration::from_secs(value.saturating_sub(now_ms / 1000));
+    }
+    // Малые числа — уже длительность в секундах (`retry-after: 42`).
+    Duration::from_secs(value)
 }
 
 /// Длительность в записи провайдера: `20ms`, `2.5s`, `6m0s`, `1h2m3s`, `1d`.
@@ -865,13 +1091,32 @@ fn duration_unit(num: &str, unit: &str) -> Option<f64> {
 /// Срок из `error.metadata.headers` (OpenRouter и совместимые): провайдер
 /// кладёт в тело те же заголовки, что и в HTTP-ответ. Ищем только известные
 /// имена — никаких текстовых регулярок по всему телу.
+/// Выбор срока из нескольких бакетов `reset`: минимум среди сроков ≥ 1 с,
+/// и только если их нет — минимум среди всех (субсекундных).
+///
+/// Наивный `.min()` проигрывает: `20ms` от нетронутого токен-бакета побеждал
+/// `6m0s` исчерпанного запрашиваемого, и кулдаун зажимался до секунд (баг №3
+/// ТЗ спеца 10.12.2026).
+pub fn prefer_second_level_bucket(values: impl Iterator<Item = Duration>) -> Option<Duration> {
+    let mut second_level: Option<Duration> = None;
+    let mut subsecond: Option<Duration> = None;
+    for v in values {
+        if v >= Duration::from_secs(1) {
+            second_level = Some(second_level.map_or(v, |b| b.min(v)));
+        } else {
+            subsecond = Some(subsecond.map_or(v, |b| b.min(v)));
+        }
+    }
+    second_level.or(subsecond)
+}
+
 pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
     if body.len() > 64 * 1024 {
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let headers = value.pointer("/error/metadata/headers")?.as_object()?;
-    let mut best: Option<Duration> = None;
+    let mut values: Vec<Duration> = Vec::new();
     for (name, raw) in headers {
         let name = name.to_ascii_lowercase();
         if !matches!(
@@ -883,17 +1128,16 @@ pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
         ) {
             continue;
         }
-        let Some(secs) = raw.as_str().and_then(|s| parse_rate_limit_reset(Some(s))) else {
-            if raw.as_u64().is_some() {
-                // Число в metadata — секунды, а не epoch (OpenRouter так пишет).
-                let secs = Duration::from_secs(raw.as_u64().unwrap_or(0));
-                best = Some(best.map_or(secs, |b| b.min(secs)));
-            }
-            continue;
-        };
-        best = Some(best.map_or(secs, |b| b.min(secs)));
+        if let Some(secs) = raw.as_str().and_then(|s| parse_rate_limit_reset(Some(s))) {
+            values.push(secs);
+        } else if let Some(n) = raw.as_u64() {
+            // Число в metadata — тот же язык, что и строка: эпоха-мс у
+            // OpenRouter, эпоха-с у прочих, иначе голые секунды. Слепой
+            // `from_secs(1.79e12)` давал 24-часовой карантин (баг 09.12.2026).
+            values.push(duration_from_reset_number(n));
+        }
     }
-    best
+    prefer_second_level_bucket(values.into_iter())
 }
 
 /// Срок ожидания из тела ответа: `retryAfterSeconds` (JSON) либо текст
@@ -1618,7 +1862,11 @@ impl KeyRotation {
             let key_terminal = matches!(
                 state.last_kind.get(&ck),
                 Some(FailureKind::KeyDead | FailureKind::KeyExhausted)
-            );
+            ) || (matches!(
+                state.last_kind.get(&ck),
+                Some(FailureKind::QuotaExceededUnhinted)
+            ) && state.failures.get(&ck).copied().unwrap_or(0)
+                >= SOFT_QUOTA_TERMINAL_STREAK);
             let model_terminal = match model {
                 Some(model) => {
                     let mk = (provider_id.to_string(), k.id.clone(), model.to_string());
@@ -1794,6 +2042,82 @@ mod tests {
         assert!(
             k.cooldown(Some(Duration::from_secs(9999))) <= Duration::from_secs(600),
             "потолок CDN-кулдауна — 600 с"
+        );
+    }
+
+    #[test]
+    fn cloudflare_json_403_is_channel_block_not_bad_request() {
+        // Живой OpenRouter через запрещённый прямой канал (10.12.2026):
+        // WAF отвечает JSON. Общий CONTENT_FILTER-маркер «policy» раньше
+        // объявлял это ошибкой запроса, хотя ключ/API вообще не проверялись.
+        let body = r#"{"success":false,"error":"Access denied by security policy."}"#;
+        assert_eq!(
+            classify_failure_with_body(403, body, &[], &[]),
+            Some(FailureKind::CdnBlocked)
+        );
+        assert!(is_cdn_block_page(403, body));
+        assert!(is_cdn_block_page(401, body));
+        assert!(!is_cdn_block_page(503, body));
+
+        let kind = FailureKind::CdnBlocked;
+        assert!(!kind.deactivates_key());
+        assert!(kind.is_retryable());
+        assert_eq!(kind.cooldown(None), CDN_BLOCK_COOLDOWN);
+
+        // Узкое исключение не ослабляет ни auth, ни настоящий content-filter:
+        // простое слово policy в JSON само по себе не доказывает Cloudflare.
+        assert_eq!(
+            classify_failure_with_body(403, r#"{"error":{"code":"invalid_api_key"}}"#, &[], &[]),
+            Some(FailureKind::KeyDead)
+        );
+        assert_eq!(
+            classify_failure_with_body(
+                403,
+                r#"{"error":{"message":"Content violates the usage policy"}}"#,
+                &[],
+                &[],
+            ),
+            Some(FailureKind::BadRequest)
+        );
+    }
+
+    #[test]
+    fn vercel_deployment_disabled_plain_text_is_relay_down_not_key_quota() {
+        // Живой случай 10.12.2026: Vercel отвечает 402 plain-text
+        // «Payment required\n\nDEPLOYMENT_DISABLED\n\narn1::…» ДО запуска
+        // воркера — провайдер не вызывался, ключ не проверялся. Раньше это
+        // уходило в KeyExhausted (6 ч карантина ключа + ложный
+        // insufficient_quota клиенту) и перебирало весь пул по мёртвому
+        // релею. Корзина RelayDown — прецедент CdnBlocked.
+        let body =
+            "Payment required\n\nDEPLOYMENT_DISABLED\n\narn1::wvftb-1796865718554-423ff83090b5\n";
+        assert_eq!(
+            classify_failure_with_body(402, body, &[], &[]),
+            Some(FailureKind::RelayDown)
+        );
+        assert!(is_relay_platform_failure(402, body));
+        // Настоящий 402 с балансом (JSON провайдера) поведение не меняет:
+        let json402 = r#"{"error":{"code":"insufficient_quota","message":"balance exhausted"}}"#;
+        assert_eq!(
+            classify_failure_with_body(402, json402, &[], &[]),
+            Some(FailureKind::KeyExhausted)
+        );
+        assert!(!is_relay_platform_failure(402, json402));
+        // Маркеры квоты внутри plain-text Vercel всё равно RelayDown:
+        // воркер не стартовал, провайдер эти слова не говорил.
+        let with_quota_word = "Payment required\n\nDEPLOYMENT_DISABLED insufficient_quota\n";
+        assert_eq!(
+            classify_failure_with_body(402, with_quota_word, &[], &[]),
+            Some(FailureKind::RelayDown)
+        );
+        // Флаги класса: ключ жив, повторяется, кулдаун — минуты, не 6 ч.
+        let k = FailureKind::RelayDown;
+        assert!(!k.deactivates_key());
+        assert!(k.is_retryable());
+        assert_eq!(k.cooldown(None), RELAY_DOWN_COOLDOWN);
+        assert!(
+            k.cooldown(Some(Duration::from_secs(9999))) <= Duration::from_secs(600),
+            "потолок RelayDown-кулдауна — 600 с"
         );
     }
 
@@ -2007,6 +2331,48 @@ mod tests {
     }
 
     #[test]
+    fn infron_free_markers_classify_as_quota_and_rate_limit() {
+        // 10.12.2026, ТЗ спеца (10-ответ.md п.2.3) по официальной доке Infron:
+        // баланс < $5 → «Free model requires account balance greater than
+        // $4.999999» — это нехватка денег под free-моделью, а не мёртвый ключ.
+        // Кода у этого отказа дока не называет, а живой трафик Infron шлёт
+        // `tpm_rate_limit_exceeded`/`rate_limit_error` (02:46:34 в логе) —
+        // фикстура без поля code, текст — дословно из доки.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"Free model requires account balance greater than $4.999999","type":"rate_limit_error"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::ModelQuotaExhausted),
+            "infron: «requires account balance» — квота модели/free-гейт, не мёртвый ключ"
+        );
+        // Всплеск TPM на аккаунте — минутный лимит ключа, лечится паузой/ротацией.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"rate limit reached","code":"tpm_rate_limit_exceeded"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyRateLimit),
+            "infron: код «tpm_rate_limit_exceeded» — KeyRateLimit"
+        );
+        // Текстовый маркер скорости из доки: «Request rate increased too quickly».
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"Request rate increased too quickly","code":"rate_limit_exceeded"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyRateLimit),
+            "infron: «request rate increased» — KeyRateLimit"
+        );
+    }
+
+    #[test]
     fn google_free_tier_is_model_quota_even_next_to_rate_code() {
         // Google/Gemini (08.12.2026): дневная квота бесплатного тарифа модели.
         // Маркер конкретнее общего rate-кода, поэтому смотрит раньше него.
@@ -2108,6 +2474,83 @@ mod tests {
         assert_eq!(
             FailureKind::KeyRateLimit.retry_after_with_body(Some(Duration::from_secs(7)), body),
             Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn epoch_milliseconds_in_reset_are_not_read_as_seconds() {
+        // Живой баг OpenRouter (09.12.2026): `X-RateLimit-Reset` = 1796860800000
+        // (10.12.2026 00:00 UTC, 13 знаков) — это МИЛЛИСЕКУНДЫ. Старый разбор
+        // видел секунды → ~1.79e12 с → карантин упирался в потолок 24 ч вместо
+        // реальных ~4.5 ч до полуночи UTC.
+        let ms = parse_rate_limit_reset(Some("1796860800000")).expect("эпоха-мс");
+        assert!(
+            ms < Duration::from_secs(86_400),
+            "эпоха-мс не должна превращаться в сутки: {ms:?}"
+        );
+        // «Сейчас + 90 с» в миллисекундах — это ровно 90 с ожидания.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let soon = (now_ms + 90_000).to_string();
+        let wait = parse_rate_limit_reset(Some(&soon)).expect("эпоха-мс рядом");
+        assert!(
+            wait >= Duration::from_secs(85) && wait <= Duration::from_secs(90),
+            "мс → остаток до сброса: {wait:?}"
+        );
+
+        // Тот же разбор для JSON-ЧИСЛА в `metadata.headers` — второй такой же
+        // баг: та ветка обходила `parse_rate_limit_reset` и делала `from_secs`.
+        let body =
+            r#"{"error":{"code":429,"metadata":{"headers":{"X-RateLimit-Reset":1796860800000}}}}"#;
+        let wait = rate_limit_reset_from_body(body).expect("число в metadata");
+        assert!(
+            wait < Duration::from_secs(86_400),
+            "число-эпоха-мс в теле тоже не сутки: {wait:?}"
+        );
+        // Число-эпоха-С в теле: срок = остаток до момента, а не 1.79e9 секунд.
+        let now = now_ms / 1000;
+        let body = format!(
+            r#"{{"error":{{"metadata":{{"headers":{{"X-RateLimit-Reset":{}}}}}}}}}"#,
+            now + 300
+        );
+        let wait = rate_limit_reset_from_body(&body).expect("число-эпоха-с");
+        assert!(
+            wait >= Duration::from_secs(295) && wait <= Duration::from_secs(300),
+            "число-эпоха-с → остаток: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn openrouter_free_models_per_day_is_a_model_quota() {
+        // Живой 429 OpenRouter (09.12.2026). До правки здесь выходил
+        // `KeyExhausted` (в тексте есть `per day`): карантин гасил ВСЕ модели
+        // аккаунта — включая платные и освобождённые от лимита — до 00:00 UTC.
+        let live = r#"{"error":{"code":429,"message":"Rate limit exceeded: free-models-per-day-high-balance. Add 10 credits to unlock 1000 free model requests per day","metadata":{"headers":{"X-RateLimit-Limit":"1000","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"1796860800000"}}}}"#;
+        assert_eq!(
+            classify_failure_with_body(429, live, &[], &[]),
+            Some(FailureKind::ModelQuotaExhausted),
+            "дневная квота :free-модели — модельный карантин, не ключевой"
+        );
+        // С пользовательским маркером квоты (`remedy_hint` → «daily limit»)
+        // вердикт тот же: явный маркер модели проверяется раньше текстовых.
+        let hint = vec!["daily limit".to_string()];
+        assert_eq!(
+            classify_failure_with_body(429, live, &[], &hint),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        // `metadata.limit_source` — тоже источник кода: дневной и минутный.
+        let daily = r#"{"error":{"code":429,"message":"rate limited","metadata":{"limit_source":"openrouter_free_tier_daily"}}}"#;
+        assert_eq!(
+            classify_failure_with_body(429, daily, &[], &[]),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        let minute = r#"{"error":{"code":429,"message":"rate limited","metadata":{"limit_source":"openrouter_free_tier_per_minute"}}}"#;
+        assert_eq!(
+            classify_failure_with_body(429, minute, &[], &[]),
+            Some(FailureKind::KeyRateLimit),
+            "минутный лимит аккаунта — по-прежнему лимит ключа: лечится ротацией"
         );
     }
 
@@ -2419,6 +2862,98 @@ mod tests {
         assert_eq!(
             FailureKind::ProviderTransient.cooldown_with_streak(None, 9),
             TRANSIENT_COOLDOWN
+        );
+    }
+
+    #[test]
+    fn unhinted_429_quota_exceeded_escalates_instead_of_immediate_6h() {
+        // ТЗ спеца 10.12.2026 (08+09): живой Intern-ответ — 201 байт, голый
+        // `429 quota_exceeded` без биллинг/дневных слов и без срока. Раньше код
+        // `"quota_exceeded"` безусловно сидел в `KEY_QUOTA_CODES`, и первый же
+        // отказ вешал ключу 6 ч. Теперь: доказанная квота — прежний жёсткий путь,
+        // голый неподсказанный — эскалация по ключу.
+        const INTERN: &str = r#"{"error":{"message":"quota exceeded","type":"quota_exceeded","param":null,"code":"quota_exceeded","trace_id":"t"},"request_id":"r"}"#;
+        let keys = vec![key("a", true)];
+        let rot = KeyRotation::new();
+        let kind = classify_failure_with_body(429, INTERN, &[], &[]).expect("класс");
+        assert_eq!(kind, FailureKind::QuotaExceededUnhinted);
+        assert!(!kind.deactivates_key());
+        assert!(kind.is_retryable(), "мягкая квота лечится повтором");
+        let steps = [60u64, 300, 1800, 7200, 21600];
+        for (i, &secs) in steps.iter().enumerate() {
+            rot.mark_failure_for("intern", "a", kind, None, None);
+            let remaining = rot
+                .cooldown_remaining("intern", "a")
+                .expect("кулдаун поставлен");
+            assert!(
+                remaining.as_secs() >= secs - 2 && remaining.as_secs() <= secs,
+                "ступень {}: ждали ~{secs} с, осталось {:?}",
+                i + 1,
+                remaining
+            );
+            // Терминальность — только с 3-й ступени (streak >= 3).
+            assert_eq!(
+                rot.all_keys_terminal("intern", &keys, None),
+                i + 1 >= 3,
+                "ступень {}: all_keys_terminal",
+                i + 1
+            );
+        }
+        // Успех сбрасывает серию: следующий отказ снова ступень 1.
+        rot.mark_success_for("intern", "a", None);
+        rot.mark_failure_for("intern", "a", kind, None, None);
+        let remaining = rot.cooldown_remaining("intern", "a").expect("кулдаун");
+        assert!(
+            remaining.as_secs() >= 58 && remaining.as_secs() <= 60,
+            "после успеха серия с нуля: {:?}",
+            remaining
+        );
+        assert!(!rot.all_keys_terminal("intern", &keys, None));
+
+        // Доказанная квота по-прежнему жёсткая.
+        assert_eq!(
+            classify_failure_with_body(402, r#"{"error":{"code":"insufficient_quota"}}"#, &[], &[]),
+            Some(FailureKind::KeyExhausted)
+        );
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"code":"insufficient_user_quota"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyExhausted)
+        );
+        // Биллинг-слово в тексте — тоже доказанная квота, не мягкая.
+        assert_eq!(
+            classify_failure_with_body(
+                429,
+                r#"{"error":{"message":"quota exceeded: credit balance too low"}}"#,
+                &[],
+                &[]
+            ),
+            Some(FailureKind::KeyExhausted)
+        );
+        // Явный срок от провайдера превращает голый quota_exceeded в жёсткую квоту.
+        assert_eq!(
+            classify_with_retry_after(429, INTERN, &[], &[], Some(Duration::from_secs(3600))),
+            Some(FailureKind::KeyExhausted)
+        );
+        // Пользовательский маркер квоты — доказанная квота.
+        assert_eq!(
+            classify_failure_with_body(429, INTERN, &[], &["quota_exceeded".to_string()]),
+            Some(FailureKind::KeyExhausted)
+        );
+    }
+
+    #[test]
+    fn rate_limit_reset_from_body_prefers_second_level_bucket() {
+        // ТЗ спеца проверка №3: `20ms` от полного соседнего бакета не должен
+        // побеждать `6m0s` в общем минимуме.
+        let body = r#"{"error":{"metadata":{"headers":{"x-ratelimit-reset-requests":"6m0s","x-ratelimit-reset-tokens":"20ms"}}}}"#;
+        assert_eq!(
+            rate_limit_reset_from_body(body),
+            Some(Duration::from_secs(360))
         );
     }
 

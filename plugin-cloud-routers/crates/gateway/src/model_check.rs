@@ -508,11 +508,8 @@ async fn probe_model(
     let started = Instant::now();
     let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
         use futures_util::StreamExt;
-        let client = state
-            .http_for(up.route.proxy())
-            .map_err(|e| e.to_string())?;
-        let response = client
-            .execute(req)
+        let response = req
+            .execute()
             .await
             .map_err(|e| format!("сеть: {}", crate::neterr::describe(&e)))?;
         let status = response.status();

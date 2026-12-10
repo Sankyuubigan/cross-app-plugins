@@ -93,6 +93,12 @@ pub struct KeyCheckResult {
     /// Лежит в результате ключа, потому что показания **per-org**: каждый ключ
     /// SandBase — отдельная организация со своим счётчиком 200/сутки.
     pub sandbase_quota: Option<crate::sandbase_check::SandBaseFreeQuotaDto>,
+    /// Баланс и оценка дневного пула `:free` Infron — только для
+    /// [`KeyCheckKind::InfronBalance`], иначе `None`.
+    ///
+    /// Баланс — платформа; счётчик — локальная оценка через шлюз
+    /// (группируется по `account_name`, см. [`crate::infron_check`]).
+    pub infron_quota: Option<crate::infron_check::InfronQuotaDto>,
 }
 
 /// Вердикт по ключу.
@@ -162,6 +168,10 @@ pub enum KeyCheckKind {
     /// SandBase: `GET /v1/account/history` за текущие UTC-сутки
     /// (см. [`crate::sandbase_check`]) — использовано/осталось free-запросов.
     SandBaseFreeQuota,
+    /// Infron: `GET api.onerouter.pro/v1/balance` с `Authorization: Bearer`
+    /// (см. [`crate::infron_check`]) — баланс-гейт ≥ $5 + локальная оценка
+    /// дневного пула `:free` (1000/аккаунт) из книги учёта шлюза.
+    InfronBalance,
 }
 
 impl KeyCheckKind {
@@ -172,6 +182,7 @@ impl KeyCheckKind {
             KeyCheckKind::OpenRouterKeyInfo => "openrouter",
             KeyCheckKind::TokenHarborAllowance => "tokenharbor",
             KeyCheckKind::SandBaseFreeQuota => "sandbase",
+            KeyCheckKind::InfronBalance => "infron",
         }
     }
 }
@@ -187,6 +198,8 @@ pub fn key_check_kind(p: &ProviderConfig) -> Option<KeyCheckKind> {
         Some(KeyCheckKind::TokenHarborAllowance)
     } else if crate::sandbase_check::is_sandbase_provider(p) {
         Some(KeyCheckKind::SandBaseFreeQuota)
+    } else if crate::infron_check::is_infron_provider(p) {
+        Some(KeyCheckKind::InfronBalance)
     } else {
         None
     }
@@ -308,8 +321,11 @@ pub fn build_check_plan(
         Some(KeyCheckKind::SandBaseFreeQuota) => {
             crate::sandbase_check::build_sandbase_plan(provider, config)
         }
+        Some(KeyCheckKind::InfronBalance) => {
+            crate::infron_check::build_infron_plan(provider, config)
+        }
         None => Err(format!(
-            "«{}» — проверка ключей для этого апстрима не поддерживается (нужен Gemini, OpenRouter, TokenHarbor или SandBase)",
+            "«{}» — проверка ключей для этого апстрима не поддерживается (нужен Gemini, OpenRouter, TokenHarbor, SandBase или Infron)",
             provider.name
         )),
     }
@@ -447,7 +463,21 @@ pub async fn run_plan(
         KeyCheckKind::OpenRouterKeyInfo => (reqwest::Method::GET, CheckAuth::Bearer, None),
         KeyCheckKind::TokenHarborAllowance => (reqwest::Method::GET, CheckAuth::Bearer, None),
         KeyCheckKind::SandBaseFreeQuota => (reqwest::Method::GET, CheckAuth::Bearer, None),
+        KeyCheckKind::InfronBalance => (reqwest::Method::GET, CheckAuth::Bearer, None),
     };
+
+    // Infron: локальная оценка дневного пула — снимок книги учёта ОДИН раз
+    // перед циклом (не на каждом ключе), день — UTC (сброс пула 00:00 UTC).
+    let infron_snapshot = if plan.kind == KeyCheckKind::InfronBalance {
+        Some(state.usage().snapshot())
+    } else {
+        None
+    };
+    let infron_ymd = crate::usage_store::today_utc();
+    // account_name по uid — только для группировки после прогона; наружу
+    // (дашборд/журнал) почта аккаунта не уходит.
+    let mut infron_accounts: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
 
     let mut results = Vec::with_capacity(keys.len() * plan.models.len());
     for item in &keys {
@@ -472,7 +502,8 @@ pub async fn run_plan(
                 KeyCheckKind::OpenRouterKeyInfo => crate::openrouter_check::parse_key_info(&body),
                 KeyCheckKind::GeminiCountTokens
                 | KeyCheckKind::TokenHarborAllowance
-                | KeyCheckKind::SandBaseFreeQuota => None,
+                | KeyCheckKind::SandBaseFreeQuota
+                | KeyCheckKind::InfronBalance => None,
             };
             // Остаток квоты TokenHarbor: сырой ответ + серверный срез времени
             // на момент разбора (по нему дашборд считает тикающий отсчёт).
@@ -482,8 +513,10 @@ pub async fn run_plan(
                         crate::tokenharbor_check::allowance_dto(&raw, chrono::Utc::now())
                     })
                 }
-                KeyCheckKind::GeminiCountTokens | KeyCheckKind::OpenRouterKeyInfo => None,
-                KeyCheckKind::SandBaseFreeQuota => None,
+                KeyCheckKind::GeminiCountTokens
+                | KeyCheckKind::OpenRouterKeyInfo
+                | KeyCheckKind::SandBaseFreeQuota
+                | KeyCheckKind::InfronBalance => None,
             };
             // Остаток free-запросов SandBase: `total` истории за UTC-сутки →
             // DTO с лимитом и отсчётом до 00:00 UTC.
@@ -499,7 +532,38 @@ pub async fn run_plan(
                 }
                 KeyCheckKind::GeminiCountTokens
                 | KeyCheckKind::OpenRouterKeyInfo
-                | KeyCheckKind::TokenHarborAllowance => None,
+                | KeyCheckKind::TokenHarborAllowance
+                | KeyCheckKind::InfronBalance => None,
+            };
+            // Infron: баланс с платформы + локальная оценка из снимка книги.
+            // DTO строится ДАЖЕ при сбое чтения баланса (Q6): плашка покажет
+            // «баланс не прочитан» и локальный счётчик через шлюз.
+            let infron_quota_dto = match plan.kind {
+                KeyCheckKind::InfronBalance => {
+                    let parsed = crate::infron_check::parse_balance(&body);
+                    infron_accounts.insert(
+                        item.uid.clone(),
+                        parsed.as_ref().and_then(|b| b.account_name.clone()),
+                    );
+                    let totals = infron_snapshot.as_ref().and_then(|ledger| {
+                        crate::infron_check::totals_for_key(
+                            ledger,
+                            &provider.id,
+                            &item.uid,
+                            &infron_ymd,
+                        )
+                    });
+                    let balance = parsed.map(|b| b.credit_balance);
+                    Some(crate::infron_check::quota_dto(
+                        balance,
+                        totals.as_ref(),
+                        chrono::Utc::now(),
+                    ))
+                }
+                KeyCheckKind::GeminiCountTokens
+                | KeyCheckKind::OpenRouterKeyInfo
+                | KeyCheckKind::TokenHarborAllowance
+                | KeyCheckKind::SandBaseFreeQuota => None,
             };
             let verdict = match plan.kind {
                 KeyCheckKind::GeminiCountTokens => classify_key_check(status, &body),
@@ -512,6 +576,7 @@ pub async fn run_plan(
                 KeyCheckKind::SandBaseFreeQuota => {
                     crate::sandbase_check::classify_sandbase(status, &body)
                 }
+                KeyCheckKind::InfronBalance => crate::infron_check::classify_infron(status, &body),
             };
             let masked = mask_secret(&item.key);
             // Лейбл ключа в журнале: uid + id/имя + маска секрета. Без uid
@@ -531,7 +596,20 @@ pub async fn run_plan(
                         .and_then(|i| i.is_free_tier)
                         .map(|f| if f { "free" } else { "paid" })
                         .unwrap_or("неизвестен");
-                    format!("/key, тир {tier}")
+                    // Дневную квоту :free-моделей печатаем рядом с тиром (по
+                    // образцу TokenHarbor/SandBase): из журнала видно, откуда
+                    // взялись «0 из 1000» и 429. Секретов тут нет — только
+                    // счётчики аккаунта.
+                    match openrouter_info
+                        .as_ref()
+                        .and_then(|i| i.free_model_daily_requests.as_ref())
+                    {
+                        Some(q) => format!(
+                            "/key, тир {tier}, free-запросы: {}/{} (осталось {})",
+                            q.used, q.limit, q.remaining
+                        ),
+                        None => format!("/key, тир {tier}"),
+                    }
                 }
                 KeyCheckKind::TokenHarborAllowance => match allowance_info.as_ref() {
                     Some(a) => format!(
@@ -551,6 +629,25 @@ pub async fn run_plan(
                     ),
                     None => "/account/history".to_string(),
                 },
+                KeyCheckKind::InfronBalance => match infron_quota_dto.as_ref() {
+                    // В журнале — только баланс и счётчики: account_name
+                    // (почта аккаунта) в лог не пишем.
+                    Some(q) => match q.credit_balance {
+                        Some(b) if q.limit_known => format!(
+                            "/v1/balance, баланс ${b:.2}, через шлюз: {}/{} (осталось ≈ {}, сброс через {})",
+                            q.used, q.limit, q.remaining, q.time_left_text
+                        ),
+                        Some(b) => format!(
+                            "/v1/balance, баланс ${b:.2}, через шлюз: {} (лимит выше {}, сброс через {})",
+                            q.used, q.limit, q.time_left_text
+                        ),
+                        None => format!(
+                            "/v1/balance не прочитан, через шлюз: {}/{} (сброс через {})",
+                            q.used, q.limit, q.time_left_text
+                        ),
+                    },
+                    None => "/v1/balance".to_string(),
+                },
             };
             // Для валидного ключа структурированных проверок (OpenRouter,
             // TokenHarbor) тело 200 — распарсенный JSON: в detail его не тащим
@@ -561,6 +658,7 @@ pub async fn run_plan(
                 KeyCheckKind::OpenRouterKeyInfo
                     | KeyCheckKind::TokenHarborAllowance
                     | KeyCheckKind::SandBaseFreeQuota
+                    | KeyCheckKind::InfronBalance
             );
             let detail = if structured && verdict == CheckVerdict::Valid {
                 String::new()
@@ -603,6 +701,7 @@ pub async fn run_plan(
                 openrouter: openrouter_info,
                 allowance: allowance_info,
                 sandbase_quota,
+                infron_quota: infron_quota_dto,
             });
         }
     }
@@ -635,6 +734,49 @@ pub async fn run_plan(
         }
     }
 
+    // Infron: пул 1000/день — аккаунтный. Ключи с одинаковым account_name
+    // суммируем в общий счётчик (Q1 спеца); разный/непрочитанный — отдельно.
+    if plan.kind == KeyCheckKind::InfronBalance {
+        if let Some(ledger) = infron_snapshot.as_ref() {
+            let mut totals_by_uid: std::collections::HashMap<String, (u64, u64, Option<u64>)> =
+                std::collections::HashMap::new();
+            for r in &results {
+                let t =
+                    crate::infron_check::totals_for_key(ledger, &provider.id, &r.uid, &infron_ymd);
+                let (used, failed, first) = match &t {
+                    Some(x) => (
+                        x.requests.saturating_sub(x.failed_requests),
+                        x.failed_requests,
+                        x.first_limit_hit_unix,
+                    ),
+                    None => (0, 0, None),
+                };
+                totals_by_uid.insert(r.uid.clone(), (used, failed, first));
+            }
+            let mut grouped: Vec<(String, Option<String>, crate::infron_check::InfronQuotaDto)> =
+                results
+                    .iter()
+                    .filter_map(|r| {
+                        r.infron_quota.as_ref().map(|q| {
+                            (
+                                r.uid.clone(),
+                                infron_accounts.get(&r.uid).cloned().flatten(),
+                                q.clone(),
+                            )
+                        })
+                    })
+                    .collect();
+            crate::infron_check::apply_account_group(&mut grouped, &totals_by_uid);
+            for (uid, _, dto) in grouped {
+                if let Some(r) = results.iter_mut().find(|r| r.uid == uid) {
+                    if let Some(q) = r.infron_quota.as_mut() {
+                        *q = dto;
+                    }
+                }
+            }
+        }
+    }
+
     let (valid, limited, invalid, unknown) = counts(&results);
     let through = match plan.proxy.as_ref() {
         Some(spec) => format!("прокси {}", spec.describe()),
@@ -660,8 +802,10 @@ pub async fn run_plan(
                 limit: q.limit,
                 remaining: q.remaining,
             }),
-        KeyCheckKind::GeminiCountTokens | KeyCheckKind::TokenHarborAllowance => None,
-        KeyCheckKind::SandBaseFreeQuota => None,
+        KeyCheckKind::GeminiCountTokens
+        | KeyCheckKind::TokenHarborAllowance
+        | KeyCheckKind::SandBaseFreeQuota
+        | KeyCheckKind::InfronBalance => None,
     };
 
     Ok(KeyCheckSummary {

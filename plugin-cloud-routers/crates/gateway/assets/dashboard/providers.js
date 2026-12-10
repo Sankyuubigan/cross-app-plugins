@@ -388,7 +388,9 @@ function providerCard(p, isFirst, isLast) {
     ? 'Остаток бесплатной квоты и время до сброса'
     : p.key_check === 'sandbase'
       ? 'Сколько free-запросов сделано за сегодня (UTC) и сколько осталось'
-      : 'Проверить ключи';
+      : p.key_check === 'infron'
+        ? 'Баланс аккаунта (гейт ≥ $5 для :free) и оценка остатка дневных запросов через шлюз'
+        : 'Проверить ключи';
   const checkKeysBtn = p.key_check && !keyless
     ? `<button class="gw-ghost gw-btn-keys-check" data-provider="${esc(p.id)}"` +
       ` data-kind="${esc(p.key_check)}" title="${esc(checkTitle)}"` +
@@ -507,6 +509,7 @@ function bindProviderButtons() {
     if (el.dataset.kind === 'openrouter') runOpenRouterCheck(el.dataset.provider);
     else if (el.dataset.kind === 'tokenharbor') runTokenHarborCheck(el.dataset.provider);
     else if (el.dataset.kind === 'sandbase') runSandBaseCheck(el.dataset.provider);
+    else if (el.dataset.kind === 'infron') runInfronCheck(el.dataset.provider);
     else openCheckKeysModal(el.dataset.provider);
   }));
   $$('.gw-btn-prov-del').forEach(el => el.addEventListener('click', () => deleteProvider(el)));
@@ -709,6 +712,20 @@ function openrouterRowHtml(x) {
 }
 
 /**
+ * Дата СЛЕДУЮЩИХ суток UTC по `ymd` окна квоты (`2026-12-09` → `2026-12-10`).
+ * Счётчик `free_model_daily_requests` живёт в окне текущих UTC-суток, значит
+ * ближайший сброс — 00:00 UTC следующей даты. Печатать рядом со словом «сброс»
+ * дату самого окна (как было) — враньё: читается как «сброс уже прошёл».
+ * Неразобранную дату возвращаем как есть, а не «Invalid Date».
+ */
+function nextUtcDay(ymd) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || ''));
+  if (!m) return String(ymd || '');
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1));
+  return d.toISOString().slice(0, 10);
+}
+
+/**
  * Проверить ключи OpenRouter (`GET /key`, лимит генерации не расходуется) —
  * сразу POST без тела: эндпоинт ключевой, моделей выбирать не из чего.
  * Результаты + строка сводки счётчика бесплатных запросов.
@@ -731,8 +748,10 @@ async function runOpenRouterCheck(id) {
       if (fu) {
         out.innerHTML +=
           `<div class="gw-check-model-title">Бесплатные запросы сегодня</div>` +
-          `<div class="gw-hint gw-check-detail">Осталось ${esc(String(fu.remaining))} из ` +
-          `${esc(String(fu.limit))} · сброс в 00:00 UTC (${esc(fu.ymd)}).</div>`;
+          `<div class="gw-hint gw-check-detail">Использовано ${esc(String(fu.used))} из ` +
+          `${esc(String(fu.limit))} (осталось ${esc(String(fu.remaining))}). ` +
+          `Сброс в 00:00 UTC ${esc(nextUtcDay(fu.ymd))} — квота аккаунта для :free-моделей; ` +
+          `партнёрские, освобождённые от лимита и платные модели могут отвечать и при нуле.</div>`;
       }
     }
     const nValid = r.results.filter(x => x.verdict === 'valid').length;
@@ -834,7 +853,7 @@ function checkTime(at) {
 function shiftSnapshot(x, at) {
   const elapsed = Math.max(0, Date.now() - at);
   if (elapsed < 1000) return;
-  for (const q of [x.allowance, x.sandbase_quota]) {
+  for (const q of [x.allowance, x.sandbase_quota, x.infron_quota]) {
     if (!q || !q.server_now) continue;
     const t = Date.parse(q.server_now);
     if (Number.isFinite(t)) q.server_now = new Date(t + elapsed).toISOString();
@@ -1098,6 +1117,144 @@ async function runSandBaseCheck(id) {
   } finally { busy(btn, false); }
 }
 
+// ─────────────── баланс и остаток free-запросов Infron ───────────────
+//
+// Бэкенд (infron_check.rs) читает `GET api.onerouter.pro/v1/balance`
+// (`{account_name, credit_balance}`) — истина платформы по обычному ключу.
+// Точного остатка дневных запросов платформа не отдаёт, поэтому `used` —
+// локальная оценка из учёта шлюза: успешные запросы за UTC-сутки по ключам
+// этого аккаунта (пул 1000/день на аккаунт, не на ключ). Плашка честно
+// подписывает оценку «через шлюз». Баланс < $5 — красный: :free-модели
+// недоступны, но вердикт ключа остаётся валиден (Q3 спеца).
+
+/** Инлайн-плашка одного ключа Infron: баланс + полоса оценки + отсчёт. */
+function infronInlineHtml(x) {
+  const q = x.infron_quota;
+  if (!q) {
+    const why = x.detail ? `: ${esc(x.detail)}` : '';
+    return `<span class="gw-inf-inline">` + checkBadge(x.verdict) +
+      `<span class="gw-th-note">баланс не прочитан${why}</span></span>`;
+  }
+  const limit = Math.max(0, Number(q.limit) || 0);
+  const used = Math.max(0, Number(q.used) || 0);
+  const pct = limit > 0 ? Math.min(100, Math.round((used * 100) / limit)) : 0;
+  const resetMs = q.reset_at ? Date.parse(q.reset_at) : NaN;
+  const nowMs = q.server_now ? Date.parse(q.server_now) : NaN;
+  const left = (Number.isFinite(resetMs) && Number.isFinite(nowMs))
+    ? { deadline: Date.now() + Math.max(0, resetMs - nowMs) }
+    : null;
+  const exhausted = q.limit_known && q.remaining === 0;
+  const countdown = left
+    ? `<span class="gw-th-countdown${exhausted ? ' gw-th-exhausted' : ''}"` +
+      ` data-deadline="${left.deadline}">до сброса ${esc(fmtTimeLeft(left.deadline - Date.now()))}</span>`
+    : `<span class="gw-th-countdown gw-th-idle">время сброса неизвестно</span>`;
+  const balanceText = q.credit_balance == null
+    ? 'баланс неизвестен'
+    : `баланс $${Number(q.credit_balance).toFixed(2)}` +
+      (q.balance_ok ? '' : ' (< $5 — :free недоступны)');
+  const fact = q.limit_known
+    ? `через шлюз: ≈ ост. ${esc(String(q.remaining))} из ${esc(String(limit))}`
+    : `через шлюз: ${esc(String(used))} (выше ${esc(String(limit))})`;
+  const tip = [
+    `День пула :free Infron (UTC): использовано через шлюз ${used}`
+      + (q.limit_known ? ` из ${limit}` : ` — выше лимита ${limit}, остаток не оцениваем`)
+      + (Number(q.account_keys) > 1
+        ? `, сумма по ${q.account_keys} ключам этого аккаунта` : ''),
+    q.credit_balance == null
+      ? 'Баланс не прочитан (причина — в вердикте ключа)'
+      : `Баланс аккаунта $${Number(q.credit_balance).toFixed(2)}`
+        + (q.balance_ok ? '' : ' — ниже гейта $5: :free-модели недоступны'),
+    `Успешных ${used}, упавших попыток сегодня ${Number(q.failed_today) || 0}`
+      + (q.first_limit_hit_unix
+        ? `, первый limit-hit ${esc(new Date(Number(q.first_limit_hit_unix) * 1000).toISOString())}`
+        : ''),
+    'Запросы мимо шлюза в оценку не входят — это оценка снизу.',
+  ].join('. ');
+  const gateBad = q.credit_balance != null && !q.balance_ok;
+  const balanceCls = gateBad || exhausted ? ' gw-inf-bal--err' : '';
+  return `<span class="gw-inf-inline" title="${esc(tip)}">` +
+    `<span class="gw-inf-bal${balanceCls}">${esc(balanceText)}</span>` +
+    `<span class="gw-th-bar"><span class="gw-th-fill${exhausted ? ' gw-th-fill--err' : ''}"` +
+    ` style="width:${pct}%"></span></span>` +
+    `<span class="gw-th-pct${exhausted ? ' gw-th-pct--err' : ''}">${fact}</span>` +
+    countdown +
+    `</span>`;
+}
+
+/** Нарисовать результат проверки Infron — свежий или из кэша. */
+function applyInfronResult(id, r, at) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const byUid = new Map(r.results.map(x => [x.uid, x]));
+  let placed = 0;
+  if (card) {
+    card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
+      const stale = row.querySelector('.gw-inf-inline');
+      if (stale) stale.remove();
+      const x = byUid.get(row.dataset.uid);
+      if (!x) return;
+      shiftSnapshot(x, at);
+      const holder = document.createElement('span');
+      holder.innerHTML = infronInlineHtml(x);
+      const node = holder.firstElementChild;
+      if (!node) return;
+      row.insertBefore(node, row.querySelector('.gw-spacer') || null);
+      placed += 1;
+    });
+  }
+  startThTicker();
+  if (out) {
+    out.hidden = false;
+    const orphans = r.results.filter(x => !placed || !card
+      || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
+    out.innerHTML =
+      `<div class="gw-row"><span class="gw-hint">Баланс Infron и оценка дневного пула :free ` +
+      `(1000/аккаунт, сброс 00:00 UTC): баланс ≥ $5 нужен для :free; «через шлюз» — ` +
+      `локальная оценка успешных запросов. Проверено в ${esc(checkTime(at))}.</span>` +
+      `<span class="gw-spacer"></span>` +
+      `<button class="gw-ghost gw-btn-inf-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
+      (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
+      orphans.map(checkRowHtml).join('');
+    const rb = out.querySelector('.gw-btn-inf-refresh');
+    if (rb) rb.addEventListener('click', () => void runInfronCheck(id));
+  }
+  return placed;
+}
+
+/**
+ * Проверить баланс и оценку пула Infron: `POST …/keys/check` без тела.
+ * Плашки — в строки ключей по `uid`; блок результатов — под шапку, «Обновить»
+ * и сирот-результаты (ключ удалили между запросом и отрисовкой).
+ */
+async function runInfronCheck(id) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const btn = document.querySelector(`.gw-btn-keys-check[data-provider="${CSS.escape(id)}"]`);
+  busy(btn, true);
+  if (out) {
+    out.hidden = false;
+    out.innerHTML = '<div class="gw-hint">читаем баланс Infron и считаем запросы через шлюз…</div>';
+  }
+  try {
+    const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
+    applyInfronResult(id, r, Date.now());
+    saveCheckCache(id, 'infron', r);
+    const nValid = r.results.filter(x => x.verdict === 'valid').length;
+    const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
+    const nBad = r.results.filter(x => x.verdict === 'invalid').length;
+    const nUnknown = r.results.filter(x => x.verdict === 'unknown').length;
+    toast(
+      `Баланс Infron (${r.results.length} ${plural(r.results.length, 'ключ', 'ключа', 'ключей')}): ` +
+      `валидных ${nValid}, невалидных ${nBad}, в лимите ${nLimited}, неизвестно ${nUnknown}` +
+      `${r.via_relay ? ' (через релей)' : ''}`,
+      (nValid + nLimited) === r.results.length ? 'ok' : 'err',
+    );
+  } catch (e) {
+    fail('Проверка баланса не удалась', e);
+    dropCheckCache(id);
+    if (out) { out.innerHTML = ''; out.hidden = true; }
+  } finally { busy(btn, false); }
+}
+
 /**
  * Вернуть снимки проверок квоты после пересоздания карточек (renderProviders)
  * или перезагрузки страницы. Свежая проверка кладёт снимок сама; здесь — только
@@ -1115,6 +1272,8 @@ function restoreQuotaChecks() {
       applyTokenHarborResult(p.id, c.data, c.at);
     } else if (c.kind === 'sandbase' && btn.dataset.kind === 'sandbase') {
       applySandBaseResult(p.id, c.data, c.at);
+    } else if (c.kind === 'infron' && btn.dataset.kind === 'infron') {
+      applyInfronResult(p.id, c.data, c.at);
     }
   }
 }

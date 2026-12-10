@@ -19,10 +19,18 @@
   --text: var(--text-primary, #e6e6e6);
   --muted: var(--text-muted, #9aa0a6);
   --border: var(--border-color, #33383f);
-  --primary: var(--primary, #4a90d9);
-  --success: var(--success, #3fa45b);
-  --warning: var(--warning, #d8a13a);
-  --danger: var(--danger, #b54242);
+  /* Токены хоста `--primary/--success/--warning/--danger` читаем в СВОИ имена.
+     Запись вида `--success: var(--success, #3fa45b)` — самоссылка: CSS делает
+     её invalid at computed-value time, и `var(--success)` в правилах ниже (без
+     fallback) тихо отбрасывается — цвет наследуется от родителя. Живой баг
+     09.12.2026: метка «сейчас работает» рисовалась белым текстом (`--text`),
+     а не зелёным.
+     Хост (king_orch_3/src/styles.css) объявляет ровно те же имена, а связать
+     их напрямую из-за самоссылки нельзя — поэтому псевдоним `--gw-*`. */
+  --gw-primary: var(--primary, #4a90d9);
+  --gw-success: var(--success, #3fa45b);
+  --gw-warning: var(--warning, #d8a13a);
+  --gw-danger: var(--danger, #b54242);
   --font: var(--font-family, system-ui, -apple-system, "Segoe UI", sans-serif);
   --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
 }
@@ -94,19 +102,19 @@ button, .gw-btn {
   text-decoration: none;
   display: inline-block;
 }
-button:hover:not(:disabled), .gw-btn:hover { border-color: var(--primary); }
+button:hover:not(:disabled), .gw-btn:hover { border-color: var(--gw-primary); }
 button:disabled { opacity: .5; cursor: default; }
-button.gw-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+button.gw-primary { background: var(--gw-primary); border-color: var(--gw-primary); color: #fff; }
 button.gw-ghost { background: transparent; }
-button.gw-danger { border-color: var(--danger); color: var(--danger); background: transparent; }
-button.gw-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
+button.gw-danger { border-color: var(--gw-danger); color: var(--gw-danger); background: transparent; }
+button.gw-danger:hover:not(:disabled) { background: var(--gw-danger); color: #fff; }
 
 button.gw-busy { position: relative; pointer-events: none; color: transparent !important; }
 button.gw-busy::after {
   content: '';
   position: absolute; top: 50%; left: 50%;
   width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px;
-  border: 2px solid var(--primary);
+  border: 2px solid var(--gw-primary);
   border-top-color: transparent;
   border-radius: 50%;
   animation: spin .7s linear infinite;
@@ -128,9 +136,9 @@ button.gw-busy::after {
   display: none;
 }
 .gw-test-result:not(:empty) { display: block; }
-.gw-test-result-ok { border-left-color: var(--success); color: var(--success); }
-.gw-test-result-warn { border-left-color: var(--warning); color: var(--warning); }
-.gw-test-result-err { border-left-color: var(--danger); color: var(--danger); }
+.gw-test-result-ok { border-left-color: var(--gw-success); color: var(--gw-success); }
+.gw-test-result-warn { border-left-color: var(--gw-warning); color: var(--gw-warning); }
+.gw-test-result-err { border-left-color: var(--gw-danger); color: var(--gw-danger); }
 
 label { display: block; margin: 10px 0; color: var(--muted); font-size: 12px; }
 label.gw-inline { display: inline-flex; align-items: center; gap: 5px; margin: 0; }
@@ -145,13 +153,13 @@ input, select, textarea {
   color: var(--text);
   font: inherit;
 }
-input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary); }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--gw-primary); }
 textarea { font-family: var(--mono); resize: vertical; }
 
 .gw-hint { color: var(--muted); font-size: 12px; }
 .gw-note {
   padding: 9px 12px;
-  border-left: 3px solid var(--primary);
+  border-left: 3px solid var(--gw-primary);
   background: var(--bg-panel);
   border-radius: 0 6px 6px 0;
   color: var(--muted);
@@ -198,10 +206,10 @@ textarea { font-family: var(--mono); resize: vertical; }
   border: 1px solid var(--border);
   color: var(--muted);
 }
-.gw-badge.gw-ok { color: var(--success); border-color: var(--success); }
-.gw-badge.gw-warn { color: var(--warning); border-color: var(--warning); }
-.gw-badge.gw-err { color: var(--danger); border-color: var(--danger); }
-.gw-badge.gw-info { color: var(--primary); border-color: var(--primary); }
+.gw-badge.gw-ok { color: var(--gw-success); border-color: var(--gw-success); }
+.gw-badge.gw-warn { color: var(--gw-warning); border-color: var(--gw-warning); }
+.gw-badge.gw-err { color: var(--gw-danger); border-color: var(--gw-danger); }
+.gw-badge.gw-info { color: var(--gw-primary); border-color: var(--gw-primary); }
 
 .gw-kv { display: flex; gap: 10px; padding: 3px 0; font-size: 12px; }
 .gw-kv span { color: var(--muted); min-width: 120px; }
@@ -230,8 +238,8 @@ textarea { font-family: var(--mono); resize: vertical; }
   cursor: default;
 }
 .gw-capsule--gray { color: var(--muted); border-color: var(--border); }
-.gw-capsule--warn { color: var(--warning); border-color: var(--warning); }
-.gw-capsule--err { color: var(--danger); border-color: var(--danger); }
+.gw-capsule--warn { color: var(--gw-warning); border-color: var(--gw-warning); }
+.gw-capsule--err { color: var(--gw-danger); border-color: var(--gw-danger); }
 
 .gw-mono { font-family: var(--mono); }
 .gw-break { word-break: break-all; }
@@ -306,16 +314,30 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-th-fill {
   display: block;
   height: 100%;
-  background: var(--success);
+  background: var(--gw-success);
   transition: width .3s ease;
 }
-.gw-th-fill.gw-th-fill--err { background: var(--danger); }
+.gw-th-fill.gw-th-fill--err { background: var(--gw-danger); }
 .gw-th-pct { color: var(--muted); }
-.gw-th-pct.gw-th-pct--err { color: var(--danger); }
+.gw-th-pct.gw-th-pct--err { color: var(--gw-danger); }
 .gw-th-countdown { color: var(--text); font-weight: 600; }
-.gw-th-countdown.gw-th-exhausted { color: var(--danger); }
+.gw-th-countdown.gw-th-exhausted { color: var(--gw-danger); }
 .gw-th-countdown.gw-th-idle { font-weight: 400; color: var(--muted); }
 .gw-th-note { color: var(--muted); }
+
+/* ── Баланс Infron (в строке ключа) ────────────────────────────────────
+ * Баланс — истина платформы; красная плашка баланса (< $5) означает, что
+ * :free-модели недоступны, хотя сам ключ валиден (см. infronInlineHtml). */
+.gw-inf-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.gw-inf-bal { color: var(--text); font-weight: 600; }
+.gw-inf-bal--err { color: var(--gw-danger); }
 
 /* ── Выбор моделей проверки ключей (gw-check-models) ────────────────── */
 .gw-check-models {
@@ -376,7 +398,7 @@ textarea { font-family: var(--mono); resize: vertical; }
   cursor: copy;
 }
 .gw-model-item > span[data-model-copy]:hover {
-  color: var(--primary);
+  color: var(--gw-primary);
   text-decoration: underline dotted;
 }
 .gw-model-item.gw-filter-hidden { display: none; }
@@ -390,14 +412,14 @@ textarea { font-family: var(--mono); resize: vertical; }
   flex: 0 0 auto;
   cursor: help;
 }
-.gw-model-item.gw-model-ok > span[data-model-copy] { color: var(--success); }
-.gw-model-item.gw-model-warn > span[data-model-copy] { color: var(--warning); }
-.gw-model-item.gw-model-dead > span[data-model-copy] { color: var(--danger); opacity: 0.75; }
+.gw-model-item.gw-model-ok > span[data-model-copy] { color: var(--gw-success); }
+.gw-model-item.gw-model-warn > span[data-model-copy] { color: var(--gw-warning); }
+.gw-model-item.gw-model-dead > span[data-model-copy] { color: var(--gw-danger); opacity: 0.75; }
 .gw-model-item.gw-model-na { opacity: 0.6; }
-.gw-model-ok .gw-model-mark { color: var(--success); }
-.gw-model-warn .gw-model-mark { color: var(--warning); }
-.gw-model-dead .gw-model-mark { color: var(--danger); }
-.gw-model-na .gw-model-mark { color: var(--warning); }
+.gw-model-ok .gw-model-mark { color: var(--gw-success); }
+.gw-model-warn .gw-model-mark { color: var(--gw-warning); }
+.gw-model-dead .gw-model-mark { color: var(--gw-danger); }
+.gw-model-na .gw-model-mark { color: var(--gw-warning); }
 .gw-model-check-summary { margin-top: 8px; }
 
 /* ── Стабильность одной модели (⚡ в строке модели) ──────────────────────
@@ -420,7 +442,7 @@ textarea { font-family: var(--mono); resize: vertical; }
   margin: 6px 0 10px;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--primary);
+  border-left: 3px solid var(--gw-primary);
   border-radius: 6px;
   background: var(--bg);
   font-size: 12px;
@@ -449,8 +471,8 @@ textarea { font-family: var(--mono); resize: vertical; }
   white-space: nowrap;
 }
 .gw-stability-table tr:last-child td { border-bottom: 0; }
-.gw-stability-table tr.gw-stability-ok td { color: var(--success); }
-.gw-stability-table tr.gw-stability-bad td { color: var(--danger); }
+.gw-stability-table tr.gw-stability-ok td { color: var(--gw-success); }
+.gw-stability-table tr.gw-stability-bad td { color: var(--gw-danger); }
 .gw-stability-detail {
   max-width: 420px;
   overflow: hidden;
@@ -466,9 +488,9 @@ textarea { font-family: var(--mono); resize: vertical; }
   background: var(--bg-panel);
   word-break: break-word;
 }
-.gw-stability-verdict--ok { border-left-color: var(--success); color: var(--success); }
-.gw-stability-verdict--warn { border-left-color: var(--warning); color: var(--warning); }
-.gw-stability-verdict--err { border-left-color: var(--danger); color: var(--danger); }
+.gw-stability-verdict--ok { border-left-color: var(--gw-success); color: var(--gw-success); }
+.gw-stability-verdict--warn { border-left-color: var(--gw-warning); color: var(--gw-warning); }
+.gw-stability-verdict--err { border-left-color: var(--gw-danger); color: var(--gw-danger); }
 .gw-stability-verdict--muted { border-left-color: var(--border); color: var(--muted); }
 
 /* ── Комбо-связки (gw-combo) ─────────────────────────────────────────── */
@@ -488,9 +510,9 @@ textarea { font-family: var(--mono); resize: vertical; }
   cursor: help;
   padding-left: 8px;
 }
-.gw-combo-stat.gw-ok { color: var(--success); }
-.gw-combo-stat.gw-warn { color: var(--warning); }
-.gw-combo-stat.gw-err { color: var(--danger); }
+.gw-combo-stat.gw-ok { color: var(--gw-success); }
+.gw-combo-stat.gw-warn { color: var(--gw-warning); }
+.gw-combo-stat.gw-err { color: var(--gw-danger); }
 .gw-combo-stat.gw-muted { color: var(--muted); }
 /* Метка карантина участника: ДОПОЛНИТЕЛЬНА к проценту (процент виден всегда,
    требование владельца 07.12.26). Тон — предупреждение, не ошибка: карантин
@@ -500,7 +522,7 @@ textarea { font-family: var(--mono); resize: vertical; }
   margin-left: 6px;
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--warning);
+  color: var(--gw-warning);
   white-space: nowrap;
   cursor: help;
 }
@@ -510,7 +532,7 @@ textarea { font-family: var(--mono); resize: vertical; }
   margin-left: 6px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--success);
+  color: var(--gw-success);
   white-space: nowrap;
   cursor: help;
 }
@@ -580,8 +602,8 @@ textarea { font-family: var(--mono); resize: vertical; }
   font-size: 12px;
 }
 .gw-log .gw-line { padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
-.gw-log .gw-line.gw-warn { color: var(--warning); }
-.gw-log .gw-line.gw-error { color: var(--danger); }
+.gw-log .gw-line.gw-warn { color: var(--gw-warning); }
+.gw-log .gw-line.gw-error { color: var(--gw-danger); }
 .gw-log .gw-time { color: var(--muted); margin-right: 6px; }
 
 /* ── Тост ────────────────────────────────────────────────────────────── */
@@ -598,8 +620,8 @@ textarea { font-family: var(--mono); resize: vertical; }
   color: #fff;
   font: 13px var(--font);
 }
-.gw-toast.gw-ok { background: var(--primary); }
-.gw-toast.gw-err { background: var(--danger); }
+.gw-toast.gw-ok { background: var(--gw-primary); }
+.gw-toast.gw-err { background: var(--gw-danger); }
 
 /* ── Офлайн-режим (gw-offline) ────────────────────────────────────────── */
 
@@ -613,7 +635,7 @@ textarea { font-family: var(--mono); resize: vertical; }
   right: 0;
   z-index: 60;
   padding: 10px 16px;
-  background: var(--danger);
+  background: var(--gw-danger);
   color: #fff;
   font: 13px var(--font);
   text-align: center;
@@ -676,8 +698,8 @@ textarea { font-family: var(--mono); resize: vertical; }
   border-radius: 8px;
 }
 
-.gw-problems { border-color: var(--danger); }
-.gw-problems h3 { color: var(--danger); }
+.gw-problems { border-color: var(--gw-danger); }
+.gw-problems h3 { color: var(--gw-danger); }
 
 /* ── Мобильный адаптив (D3, PRP 261128_0153 King Orch) ──────────────────
  * Дашборд открывается в WebView телефона и в iframe хоста. На узком экране:
