@@ -2,9 +2,9 @@
 use crate::input::Copy;
 use crate::{StyledExt, TextSelectionLayer};
 use gpui::{
-    AnyElement, AnyView, App, AppContext, ClipboardItem, Context, Div, Entity, Global,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Stateful, StyleRefinement,
-    Styled, Window, actions, div,
+    AnyElement, AnyView, App, AppContext, Context, Div, Entity, Global, InteractiveElement,
+    IntoElement, KeyBinding, ParentElement, Render, Stateful, StyleRefinement, Styled, Window,
+    actions, div,
 };
 use std::{any::TypeId, rc::Rc};
 
@@ -43,10 +43,15 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", Tab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", TabPrev, Some(CONTEXT)),
+        // Wave 6 (С1b): no key context — a window copy must fire even when
+        // focus sits outside every Root-keyed element (no Input focused,
+        // none at all). The Input's own Copy handler still wins when the
+        // focused element handles it; Root::on_action_copy propagates on an
+        // empty window selection.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
+        KeyBinding::new("cmd-c", Copy, None),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-c", Copy, Some(CONTEXT)),
+        KeyBinding::new("ctrl-c", Copy, None),
     ]);
 }
 
@@ -228,14 +233,12 @@ impl Root {
     }
 
     fn on_action_copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
-        let text = crate::TextSelection::selected_text(window, cx)
-            .trim()
-            .to_string();
-        if text.is_empty() {
+        // Wave 6 (С1b): single copy SSOT shared with the layer's
+        // right-click menu. Empty selection propagates so an Input/Textarea
+        // with its own selection keeps the action (Ш5 lives on that side).
+        if !crate::TextSelection::copy_selection(window, cx) {
             cx.propagate();
-            return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 }
 impl Styled for Root {

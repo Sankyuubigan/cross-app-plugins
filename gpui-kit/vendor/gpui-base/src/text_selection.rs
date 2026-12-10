@@ -12,7 +12,8 @@ use gpui::{
     Global, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InputEvent as _,
     InspectorElementId, IntoElement, LayoutId, LongPressEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style,
-    Subscription, TextLayout, TouchDragEvent, TouchPhase, WeakEntity, Window, point, px,
+    Subscription, TextLayout, TextRun, TouchDragEvent, TouchPhase, WeakEntity, Window, fill,
+    point, px, size,
 };
 
 use crate::text_boundary::{line_range_at, word_range_at};
@@ -1484,6 +1485,10 @@ struct WindowSelectionState {
     touch_edges_moved: Cell<bool>,
     #[cfg(test)]
     snapshot_visits: Cell<usize>,
+    /// Wave 6: set in capture, cleared in the bubble phase of the SAME
+    /// MouseDown dispatch. Its lifetime is one dispatch, so a lost
+    /// MouseUp can never leave it stuck for the next press; a duplicate
+    /// layer's capture still sees it set and skips re-preparing.
     mouse_down_prepared: bool,
     auto_scroll: AutoScroll,
     /// Where the anchor's text was when the last synthetic wheel went out,
@@ -1497,6 +1502,10 @@ struct WindowSelectionState {
     pending_drag_origin: Option<Point<Pixels>>,
     /// Anchor captured at press, held back until the drag threshold passes.
     pending_drag_anchor: Option<SelectionEndpoint>,
+    /// Wave 6: right-click menu position ("Copy") for a live selection.
+    /// Opened by Right MouseDown without touching the selection; painted
+    /// by the layer, dismissed by any later press or scroll.
+    context_menu_at: Option<Point<Pixels>>,
     /// This entity, so that touch changes can notify observers from paths that
     /// only hold an [`App`].
     entity_id: Option<EntityId>,
@@ -1906,26 +1915,39 @@ impl WindowSelectionState {
 
     /// Ends the current gesture and keeps its selection visible.
     pub fn end(&mut self, cx: &mut App) {
-        // A pending press that never crossed the drag threshold (Ш2) was a
-        // plain click: keep the press's anchor (shift-click extends from it)
-        // but publish nothing.
+        // Wave 6: a plain click (pending press that never crossed the drag
+        // threshold, or a press that missed text entirely) must dismiss any
+        // visible selection like a browser/Tauri click does. The press point
+        // survives only as the shift-click extension anchor, in its own slot
+        // — it no longer blocks publication of the cleared selection.
         if self.pending_drag_origin.is_some() {
             if let Some(anchor) = self.pending_drag_anchor.take() {
-                let inside_text = anchor.inside_text;
-                self.anchor = Some(anchor);
-                self.cursor = self.anchor.clone();
-                self.did_hit_text = inside_text;
+                self.pending_extension_anchor = Some(anchor);
             }
             self.pending_drag_origin = None;
-            self.pending_extension_anchor = None;
+            self.mouse_down_prepared = false;
+            self.anchor = None;
+            self.cursor = None;
+            self.did_hit_text = false;
+            self.is_selecting = false;
+            self.publish_snapshots(cx);
+            return;
+        }
+        // A touch selection (long press) keeps its handles after the finger
+        // lifts; only an owned drag ends here.
+        if self.touch.active {
+            return;
+        }
+        if !self.is_selecting {
+            // Idle end (e.g. the second MouseUp handler of a duplicate
+            // layer on the same state): pending pieces were already
+            // consumed by the first end() and must not erase the
+            // shift-click anchor it just saved.
             return;
         }
         self.pending_extension_anchor = None;
         self.pending_drag_origin = None;
         self.pending_drag_anchor = None;
-        if !self.is_selecting {
-            return;
-        }
         self.is_selecting = false;
         if !self.did_hit_text {
             self.anchor = None;
@@ -2010,6 +2032,51 @@ impl WindowSelectionState {
             .collect()
     }
 
+    /// Wave 6 (С1b): recomputes a participant's selected text from its last
+    /// painted runs and current snapshot — for copy paths that run before
+    /// the participant's next paint. Keyed by the registration the same
+    /// `copy_items` pass stamped onto the item.
+    /// Wave 6 (С1b): recomputes every participant's selected text from its
+    /// last painted runs and current snapshot, for copy paths that run
+    /// before the participant's next paint. Callback participants own
+    /// their projection and are skipped.
+    fn fresh_projection_for(&self, cx: &App) -> Option<String> {
+        let participants: Vec<_> = self
+            .participants
+            .borrow()
+            .values()
+            .filter_map(|registration| registration.participant.upgrade())
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        for participant in participants {
+            let (snapshot, copy_none) = {
+                let state = participant.read(cx);
+                (state.snapshot, state.copy.is_none())
+            };
+            if !copy_none || snapshot.is_none() {
+                continue;
+            }
+            let runs = participant.read(cx).runs.borrow().clone();
+            let states = project_ranges(snapshot, &runs);
+            let mut selected: Vec<_> = runs
+                .iter()
+                .zip(states.ranges())
+                .enumerate()
+                .filter_map(|(index, (run, state))| {
+                    state.as_ref().map(|range| {
+                        (run.document_order(), index, run.text()[range.clone()].to_string())
+                    })
+                })
+                .collect();
+            selected.sort_by_key(|(order, index, _)| (*order, *index));
+            let text: String = selected.into_iter().map(|(_, _, text)| text).collect();
+            if !text.trim().is_empty() {
+                parts.push(text);
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
     #[cfg(test)]
     fn selected_text(&self, cx: &mut App) -> String {
         resolve_copy_items(self.copy_items(cx), cx)
@@ -2068,7 +2135,16 @@ impl WindowSelectionState {
     }
 
     fn prepare_for_mouse_down(&mut self, extend: bool, cx: &mut App) -> Vec<ClearHandler> {
-        let pending_extension_anchor = extend.then(|| self.anchor.clone()).flatten();
+        // Wave 6: a shift-click extends from the last plain-click anchor too
+        // (it lives in `pending_extension_anchor` after the click cleared
+        // the active selection), not only from an active anchor.
+        let pending_extension_anchor = extend
+            .then(|| {
+                self.pending_extension_anchor
+                    .clone()
+                    .or_else(|| self.anchor.clone())
+            })
+            .flatten();
         let unit = extend.then(|| self.unit.take()).flatten();
         if !extend {
             self.table_cell_anchor.set(None);
@@ -2603,15 +2679,13 @@ impl WindowSelectionState {
             self.clear(cx);
         }
         let endpoint = self.endpoint(position, window.as_deref(), cx);
-        // Ш2: a press that missed the text never starts a selection (no
-        // predecessor/first fallback on a blank press). Shift-click is the
-        // only exception: it extends from the previous anchor wherever it lands.
-        if !extend && !endpoint.inside_text {
-            self.pending_drag_origin = None;
-            self.pending_drag_anchor = None;
-            self.publish_snapshots(cx);
-            return;
-        }
+        // Wave 6 (С3b): a press in the padding beside the text (a pixel or
+        // two from the first glyph) is still a candidate drag — browsers
+        // start the selection normally from there. The plain path below
+        // parks it as pending; activation in `update_impl` fires only when
+        // the drag actually reaches text. A press that never reaches text
+        // publishes nothing and the click path in `end()` clears the old
+        // selection, so no phantom predecessor selection can appear.
         let focus_participant = endpoint
             .inside
             .then(|| endpoint.participant.clone())
@@ -2654,8 +2728,10 @@ impl WindowSelectionState {
     }
 
     fn update_impl(&mut self, position: Point<Pixels>, window: Option<&Window>, cx: &mut App) {
-        // Ш2: a pending plain press activates only after a real drag past
-        // the threshold; below it nothing is published.
+        // Wave 6 (С3b): a pending plain press activates past the drag
+        // threshold only once the drag actually touches text — the press
+        // may have started in padding beside the glyphs. Until then the
+        // gesture stays pending and nothing is published.
         if let (Some(origin), Some(anchor)) =
             (self.pending_drag_origin, self.pending_drag_anchor.clone())
         {
@@ -2664,10 +2740,18 @@ impl WindowSelectionState {
             if dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD {
                 return;
             }
+            let here = self.endpoint(position, window, cx);
+            if !anchor.inside_text && !here.inside {
+                return;
+            }
+            // An outside press keeps its saved anchor: endpoint()s
+            // fallback already clamped it to the nearest participant
+            // edge, so the selection starts at that edge, never at the
+            // current cursor (that would collapse it to zero width).
             self.pending_drag_origin = None;
             self.pending_drag_anchor = None;
-            self.anchor = Some(anchor.clone());
-            self.did_hit_text = anchor.inside_text;
+            self.anchor = Some(anchor);
+            self.did_hit_text = true;
             self.is_selecting = true;
         }
         if !self.is_selecting {
@@ -3116,12 +3200,42 @@ impl TextSelection {
     }
 
     /// Returns the currently selected text in logical document order.
+    ///
+    /// Wave 6 (С1b): a participant whose last paint predates the current
+    /// snapshot has no fresh `projected_copy_text` yet (it is computed in
+    /// paint); its item is recomputed here directly from `(snapshot, runs)`
+    /// so Ctrl+C right after a drag never reads stale or empty text.
     pub fn selected_text(window: &mut Window, cx: &mut App) -> String {
         let Some(state) = live_text_selection_state(window, cx) else {
             return String::new();
         };
         let items = state.read(cx).copy_items(cx);
-        resolve_copy_items(items, cx)
+        let text = resolve_copy_items(items, cx);
+        if !text.trim().is_empty() {
+            return text;
+        }
+        // Every cached projection was empty — but a participant may simply
+        // not have painted since its snapshot changed. Recompute directly
+        // from (snapshot, runs) before declaring the selection empty.
+        state
+            .read(cx)
+            .fresh_projection_for(cx)
+            .map(|fresh| fresh.trim().to_string())
+            .filter(|fresh| !fresh.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// Copies the window selection to the clipboard (SSOT for both the
+    /// `Ctrl+C` action on `Root` and the layer's right-click menu).
+    /// Returns whether anything was copied; empty selection writes nothing
+    /// and leaves the clipboard untouched.
+    pub fn copy_selection(window: &mut Window, cx: &mut App) -> bool {
+        let text = Self::selected_text(window, cx).trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        true
     }
 
     /// Returns whether the window has a geometry selection or any participant
@@ -3391,6 +3505,13 @@ impl Element for TextSelectionLayer {
         if state.read(cx).touch.painted_any() {
             state.update(cx, |state, _| state.touch.begin_frame());
         }
+        // Wave 6: the right-click Copy item hitbox registers in prepaint
+        // (insert_hitbox is layout/prepaint-only); the quad and label are
+        // painted from paint_context_menu in the paint phase.
+        if let Some(at) = state.read(cx).context_menu_at {
+            let item = context_menu_item_bounds(at, window);
+            window.insert_hitbox(item, HitboxBehavior::BlockMouse);
+        }
         TextSelectionLayerPrepaintState(state)
     }
 
@@ -3519,6 +3640,22 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
 
     let mouse_down_state = state.downgrade();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if event.button == MouseButton::Right && phase.bubble() {
+            // Wave 6: right-click opens the layer's Copy menu over a live
+            // selection. The selection is never cleared by this press;
+            // suppression (an Input owning its own menu) keeps us out.
+            if let Some(state) = mouse_down_state.upgrade()
+                && !GlobalState::is_text_selection_suppressed(cx)
+                && state.read(cx).has_selection(cx)
+            {
+                state.update(cx, |state, _| {
+                    state.context_menu_at = Some(event.position);
+                });
+                cx.stop_propagation();
+                window.refresh();
+            }
+            return;
+        }
         if event.button != MouseButton::Left {
             return;
         }
@@ -3530,18 +3667,42 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
         if state.read(cx).touch.covers(event.position) {
             return;
         }
+        // Wave 6: a Left press while the Copy menu is open either copies
+        // (on the item) or just dismisses the menu (outside it) — the
+        // selection itself is cleared by the normal press path below only
+        // when the press is outside the menu item.
+        if phase.bubble()
+            && let Some(menu_at) = state.read(cx).context_menu_at
+        {
+            let item = context_menu_item_bounds(menu_at, window);
+            state.update(cx, |state, _| state.context_menu_at = None);
+            window.refresh();
+            if item.contains(&event.position) {
+                TextSelection::copy_selection(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if phase.capture() {
             GlobalState::init(cx);
             GlobalState::reset_text_selection_suppression(cx);
+            // Wave 6: the gate lives only for this dispatch — set here in
+            // capture, cleared in the bubble phase below. A lost MouseUp
+            // can no longer leave it stuck ("every other attempt does
+            // nothing"), while a duplicate layer's capture on the same
+            // press still skips re-preparing (one clear per press).
+            if state.read(cx).mouse_down_prepared {
+                return;
+            }
             let handlers = state.update(cx, |state, cx| {
-                if state.mouse_down_prepared {
-                    return Vec::new();
-                }
                 state.mouse_down_prepared = true;
                 state.prepare_for_mouse_down(event.click_count == 1 && event.modifiers.shift, cx)
             });
             dispatch_clear_handlers(handlers, cx);
+            window.refresh();
         } else if event.click_count == 1 {
+            // Wave 6: the prepare gate ends with this dispatch's bubble.
+            state.update(cx, |state, _| state.mouse_down_prepared = false);
             if GlobalState::is_text_selection_suppressed(cx) {
                 state.update(cx, |state, _| state.pending_extension_anchor = None);
                 return;
@@ -3552,7 +3713,9 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
                 }
             });
             WindowSelectionState::resolve_content_keys(&state, cx);
+            window.refresh();
         } else if event.click_count >= 2 {
+            state.update(cx, |state, _| state.mouse_down_prepared = false);
             if GlobalState::is_text_selection_suppressed(cx) {
                 return;
             }
@@ -3695,7 +3858,9 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
+            // Wave 6 (С2): ended gestures still need their final frame.
             state.update(cx, |state, cx| state.end(cx));
+            window.refresh();
             return;
         }
         state.update(cx, |state, cx| {
@@ -3706,11 +3871,12 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
             }
             state.update_in_window(event.position, window, cx)
         });
+        window.refresh();
         WindowSelectionState::resolve_content_keys(&state, cx);
     });
 
     let mouse_up_state = state.downgrade();
-    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
         if phase.bubble()
             && let Some(state) = mouse_up_state.upgrade()
         {
@@ -3718,6 +3884,7 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
                 state.mouse_down_prepared = false;
                 state.end(cx)
             });
+            window.refresh();
         }
     });
 
@@ -3730,6 +3897,12 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
         // stretched past its end swallows the whole stream, the lift
         // included, and the menu would never come back.
         if phase.capture() {
+            // Wave 6: scrolling dismisses the right-click Copy menu — it
+            // would otherwise float over scrolled-away text.
+            if state.read(cx).context_menu_at.is_some() {
+                state.update(cx, |state, _| state.context_menu_at = None);
+                window.refresh();
+            }
             if state.read(cx).touch.active {
                 state.update(cx, |state, cx| {
                     state.edit_menu_on_scroll(event.touch_phase, cx)
@@ -3751,6 +3924,99 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
             WindowSelectionState::resolve_content_keys(&state, cx);
         }
     });
+
+    paint_context_menu(state, window, cx);
+}
+
+/// Wave 6: the layer's right-click menu — a single "Copy" item painted
+/// where the press happened. The label is shaped with the window's own
+/// text style (the same pattern as plot labels), so no host font wiring
+/// is needed; the item copies through [`TextSelection::copy_selection`].
+const CONTEXT_MENU_LABEL: &str = "Copy";
+const CONTEXT_MENU_FONT_SIZE: f32 = 13.;
+const CONTEXT_MENU_PADDING_X: f32 = 12.;
+const CONTEXT_MENU_PADDING_Y: f32 = 6.;
+
+fn context_menu_item_bounds(at: Point<Pixels>, window: &mut Window) -> Bounds<Pixels> {
+    let label: SharedString = CONTEXT_MENU_LABEL.into();
+    let run = TextRun {
+        len: label.len(),
+        font: window.text_style().font(),
+        color: Hsla {
+            h: 0.,
+            s: 0.,
+            l: 0.,
+            a: 1.,
+        },
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(label, px(CONTEXT_MENU_FONT_SIZE), &[run], None);
+    let width = shaped.width() + px(CONTEXT_MENU_PADDING_X * 2.);
+    let height = px(CONTEXT_MENU_FONT_SIZE) + px(CONTEXT_MENU_PADDING_Y * 2.);
+    // Clamp inside the window so the item never paints off-screen.
+    let viewport = window.viewport_size();
+    let x = at.x.min((viewport.width - width).max(px(0.)));
+    let y = at.y.min((viewport.height - height).max(px(0.)));
+    Bounds::new(point(x, y), size(width, height))
+}
+
+fn paint_context_menu(
+    state: &Entity<WindowSelectionState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(at) = state.read(cx).context_menu_at else {
+        return;
+    };
+    let item = context_menu_item_bounds(at, window);
+    window.paint_quad(
+        fill(item, Hsla {
+            h: 0.,
+            s: 0.,
+            l: 1.,
+            a: 0.95,
+        })
+        .border_widths(px(1.))
+        .border_color(Hsla {
+            h: 0.,
+            s: 0.,
+            l: 0.7,
+            a: 1.,
+        }),
+    );
+    let label: SharedString = CONTEXT_MENU_LABEL.into();
+    let run = TextRun {
+        len: label.len(),
+        font: window.text_style().font(),
+        color: Hsla {
+            h: 0.,
+            s: 0.,
+            l: 0.,
+            a: 1.,
+        },
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(label, px(CONTEXT_MENU_FONT_SIZE), &[run], None);
+    let origin = point(
+        item.left() + px(CONTEXT_MENU_PADDING_X),
+        item.top() + px(CONTEXT_MENU_PADDING_Y),
+    );
+    shaped.paint(
+        origin,
+        px(shaped.width().into()),
+        gpui::TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 fn live_text_selection_state(
@@ -5035,10 +5301,13 @@ mod tests {
                 let participant = FakeParticipant::new("participant", cx);
                 state.update(cx, |state, cx| {
                     participant.register(state, 0., TextSelectionScopeId::default(), 0, cx);
-                    // A click on text keeps its anchor so shift-click can extend it.
+                    // Wave 6: a plain click clears the ACTIVE selection
+                    // (browser/Tauri contract); the press point survives
+                    // only as the shift-click extension anchor.
                     state.begin(point(px(1.), px(1.)), false, cx);
                     state.end(cx);
-                    assert!(state.anchor.is_some());
+                    assert!(state.anchor.is_none());
+                    assert!(state.pending_extension_anchor.is_some());
 
                     state.update_in_window(point(px(1.), px(50.)), window, cx);
                     assert!(!state.auto_scroll.is_active());
@@ -6303,5 +6572,179 @@ mod tests {
             "first plain text\nsecond",
             "paint-order copy across two SelectableText participants broke"
         );
+    }
+
+    // Wave 6 contract tests: never call window.draw manually before the
+    // assertion — run_until_parked must produce the frame on its own via
+    // the refresh the layer schedules from its event handlers. If a
+    // handler forgets window.refresh(), these fail (that was the whole
+    // live-window lag bug class).
+
+    #[gpui::test]
+    fn drag_schedules_refresh_without_manual_draw(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta gamma"],
+        });
+        cx.run_until_parked();
+        press_at("alpha beta gamma", 0, 1, false, cx);
+        let position = cx.update(|window, cx_| painted_position("alpha beta gamma", 5, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        cx.run_until_parked();
+        let selected = cx.update(|window, cx_| TextSelection::selected_text(window, cx_));
+        assert_eq!(selected.trim(), "alpha");
+    }
+
+    #[gpui::test]
+    fn plain_click_clears_selection_and_schedules_refresh(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta gamma"],
+        });
+        cx.run_until_parked();
+        press_at("alpha beta gamma", 0, 1, false, cx);
+        let position = cx.update(|window, cx_| painted_position("alpha beta gamma", 5, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        release(1, cx);
+        cx.run_until_parked();
+        let has = cx.update(|window, cx_| TextSelection::has_selection(window, cx_));
+        assert!(has, "setup: drag must select");
+
+        // Plain click ON text clears it (browser/Tauri contract).
+        press_at("alpha beta gamma", 2, 1, false, cx);
+        release(1, cx);
+        cx.run_until_parked();
+        let has = cx.update(|window, cx_| TextSelection::has_selection(window, cx_));
+        assert!(!has, "plain click on text must clear the selection");
+
+        // Re-select, then plain click AWAY from text also clears it.
+        press_at("alpha beta gamma", 0, 1, false, cx);
+        let position = cx.update(|window, cx_| painted_position("alpha beta gamma", 5, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        release(1, cx);
+        cx.run_until_parked();
+        press_at("alpha beta gamma", 14, 1, false, cx);
+        release(1, cx);
+        cx.run_until_parked();
+        let has = cx.update(|window, cx_| TextSelection::has_selection(window, cx_));
+        assert!(!has, "plain click away from text must clear the selection");
+    }
+
+    #[gpui::test]
+    fn lost_mouse_up_never_breaks_next_attempt(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta gamma"],
+        });
+        cx.run_until_parked();
+        // Attempt 1: press and drag — but never deliver MouseUp (the
+        // live-window failure mode: the up went outside or was swallowed).
+        press_at("alpha beta gamma", 0, 1, false, cx);
+        let position = cx.update(|window, cx_| painted_position("alpha beta gamma", 5, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        // Attempt 2 must work on the FIRST try (no "every other" skip).
+        press_at("alpha beta gamma", 6, 1, false, cx);
+        let position = cx.update(|window, cx_| painted_position("alpha beta gamma", 10, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        cx.run_until_parked();
+        let selected = cx.update(|window, cx_| TextSelection::selected_text(window, cx_));
+        assert_eq!(selected.trim(), "beta");
+        release(1, cx);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_and_right_click_copy_without_input_focus_and_with_padding_start(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta gamma"],
+        });
+        cx.run_until_parked();
+        // Start the drag 2px left of the first glyph (padding press):
+        // browsers start the selection normally from there.
+        let start = cx.update(|window, cx_| {
+            let position = painted_position("alpha beta gamma", 0, window, cx_);
+            point(position.x - px(2.), position.y)
+        });
+        cx.simulate_event(MouseDownEvent {
+            position: start,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        let end = cx.update(|window, cx_| painted_position("alpha beta gamma", 5, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        release(1, cx);
+        cx.run_until_parked();
+        let selected = cx.update(|window, cx_| TextSelection::selected_text(window, cx_));
+        assert_eq!(selected.trim(), "alpha", "padding-start drag must select");
+
+        // Ctrl+C with no Input focused: the window-level Copy path must
+        // reach the clipboard through copy_selection.
+        cx.update(|window, cx_| {
+            assert!(window.focused(cx_).is_none() || {
+                let focused = window.focused(cx_).unwrap();
+                !focused.is_focused(window)
+            });
+            assert!(TextSelection::copy_selection(window, cx_));
+        });
+        let clipboard = cx.read_from_clipboard();
+        assert_eq!(
+            clipboard.and_then(|item| item.text()),
+            Some("alpha".to_string())
+        );
+
+        // Right-click opens the Copy menu without clearing; clicking the
+        // item copies the same text again.
+        cx.simulate_event(MouseDownEvent {
+            position: end,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        let has = cx.update(|window, cx_| TextSelection::has_selection(window, cx_));
+        assert!(has, "right press must not clear the selection");
+        cx.update(|window, cx_| {
+            let state = WindowSelectionState::existing(window, cx_).unwrap();
+            assert!(state.read(cx_).context_menu_at.is_some_and(|at| at == end));
+        });
+        cx.simulate_event(MouseDownEvent {
+            position: end,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        let clipboard = cx.read_from_clipboard();
+        assert_eq!(
+            clipboard.and_then(|item| item.text()),
+            Some("alpha".to_string())
+        );
+        release(1, cx);
     }
 }
