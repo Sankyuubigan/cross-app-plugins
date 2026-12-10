@@ -3192,11 +3192,20 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        // Wave 8 diag (ТЗ спеца 07, Шаг 0): живой замер copy-пути.
+        crate::text_selection::sel_diag(format!(
+            "[FLEET_SEL_DIAG] InputState::copy entered is_copyable={} has_window_selection={}",
+            self.is_copyable(),
+            crate::TextSelection::has_selection(window, cx),
+        ));
         if !self.is_copyable() {
             // Ш5: the input holds no selection of its own, but the window may
             // (a card/board text the user dragged over). Let Copy propagate
             // to `base::Root` instead of swallowing it and writing "".
             if crate::TextSelection::has_selection(window, cx) {
+                crate::text_selection::sel_diag(
+                    "[FLEET_SEL_DIAG] InputState::copy propagate -> Root",
+                );
                 cx.propagate();
             }
             return;

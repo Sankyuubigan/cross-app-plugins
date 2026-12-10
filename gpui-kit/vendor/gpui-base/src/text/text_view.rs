@@ -872,12 +872,15 @@ impl Element for TextView {
             .relative()
             .text_color(foreground)
             .on_action(move |_: &crate::input::Copy, window, cx| {
-                let text = TextSelection::selected_text(window, cx).trim().to_string();
-                if text.is_empty() {
+                // Wave 9 (TZ speca 08): no private copy path — the single
+                // SSOT is TextSelection::copy_selection (same as Root and
+                // the layer's right-click menu). Empty propagates onward.
+                crate::text_selection::sel_diag(
+                    "[FLEET_SEL_DIAG] TextView::on_action_copy entered",
+                );
+                if !TextSelection::copy_selection(window, cx) {
                     cx.propagate();
-                    return;
                 }
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             })
             .on_action(window.listener_for(&state, TextViewState::on_action_select_all))
             .map(|this| {

@@ -68,3 +68,36 @@
 3. `window-icon` фича кита включается в `my-gpui-kit` корневого Cargo.toml хоста.
 4. Если иконка пустая: проверить ресурс `1 ICON` в exe, затем лог `[WINDOW_ICON]`;
    не «пробовать ещё один вариант API» наугад. Контракт — `window-icon-core/README.md`.
+
+## 5. Клавиатура, фокус и Copy (урок волны 9, ТЗ спеца 08)
+
+GPUI диспатчит `on_key_down`, события клавиш и `on_action(...)` **только вдоль
+focus_path** — цепочки от `window.focused(cx)` к корню окна. Элемент вне этой
+цепочки мышь слышит, а клавиатуру — нет вообще.
+
+1. **Root обязан иметь FocusHandle.** В `gpui-base` Root несёт
+   `focus_handle: FocusHandle` (`cx.focus_handle().tab_stop(false)` в `Root::new`,
+   сразу `focus_handle.focus(window, cx)`), а корневой `div().id("root")` —
+   `.track_focus(&self.focus_handle)`. Без этого при пустом фокусе
+   (`window.focused(cx) == None`, напр. клик по SelectableText/пузырю чата)
+   focus_path пуст, и корневые `on_key_down`/`on_action(Copy)` мертвы в живом
+   Win32-диспетче — при зелёных headless-тестах (`simulate_keystrokes` с прямым
+   фокусом маскирует баг). Мышь при этом работает (hit-test не требует фокуса).
+2. **Диагностика клавиш — на уровне Window.** `window.on_key_event(...)` в paint
+   (рядом с `window.on_mouse_event` слоя) действует один кадр на всё окно и
+   **не зависит от focus_path** — показывает факт прихода keystroke, его имя
+   и `window.focused(cx)`/`window.is_window_active()`. `div().on_key_down` без
+   фокуса для диагностики бесполезен.
+3. **RU-раскладка на Windows/Linux.** `Ctrl+C` часто приходит кириллической
+   «с» (U+0441), а не латинской «c». В `Root::init` биндятся оба:
+   `KeyBinding::new("ctrl-c", Copy, None)` и `KeyBinding::new("ctrl-с", Copy, None)`
+   (кириллическая с). На macOS — `cmd-c`.
+4. **Один SSOT копирования.** `TextSelection::copy_selection(window, cx)` —
+   единая точка (Root::on_action_copy и ПКМ-меню слоя). Частные обработчики
+   Copy (напр. в TextView) обязаны звать её и пробрасывать при `false`,
+   а не писать свой `selected_text + write_to_clipboard`. Input — только
+   когда выделено внутри поля ввода, иначе `cx.propagate()`.
+5. **Тесты клавиш — через реальный dispatch.** Регресс-тест обязан идти через
+   `simulate_keystrokes("ctrl-c")` в окне с настоящим `Root` и без фокуса в
+   Input (не прямым вызовом copy_selection), плюс вариант с кириллическим
+   keystroke. Прямой вызов маскирует отсутствие focus_path.

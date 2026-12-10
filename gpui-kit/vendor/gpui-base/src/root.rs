@@ -3,7 +3,8 @@ use crate::input::Copy;
 use crate::{StyledExt, TextSelectionLayer};
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Div, Entity, Global, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Render, Stateful, StyleRefinement, Styled, Window,
+    FocusHandle, IntoElement, KeyBinding, ParentElement, Render, Stateful, StyleRefinement,
+    Styled, Window,
     actions, div,
 };
 use std::{any::TypeId, rc::Rc};
@@ -52,6 +53,11 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("cmd-c", Copy, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", Copy, None),
+        // Wave 9 (TZ speca 08, H3): on RU layout Ctrl+C often arrives with
+        // Cyrillic "с" (U+0441) instead of Latin "c" — bind it too so the
+        // binding matches on Windows/Linux regardless of layout.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-с", Copy, None),
     ]);
 }
 
@@ -126,6 +132,13 @@ pub struct Root {
     view: AnyView,
     style: StyleRefinement,
     plugins: Vec<Plugin>,
+    // Wave 9 (TZ speca 08): GPUI dispatches key events/actions ONLY along
+    // the focus_path from window.focused(cx) to the root. Without a focus
+    // handle on Root, an unfocused window (focused == None) heard NEITHER
+    // on_key_down NOR on_action(Copy) in live Win32 dispatch — the live
+    // Ctrl+C bug (headless simulate_keystrokes masked it). tab_stop(false):
+    // Root is a fallback focus sink, not a tab stop.
+    focus_handle: FocusHandle,
 }
 
 impl Root {
@@ -180,6 +193,10 @@ impl Root {
     pub fn new(view: impl Into<AnyView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         #[cfg(all(target_os = "macos", not(test)))]
         crate::install_window_hit_test_forwarder(window);
+        // Wave 9: focus Root immediately so it stands on every focus_path
+        // even before any Input/Textarea is focused.
+        let focus_handle = cx.focus_handle().tab_stop(false);
+        focus_handle.focus(window, cx);
         let factories = cx
             .try_global::<PluginRegistry>()
             .map(|e| e.0.clone())
@@ -187,6 +204,7 @@ impl Root {
         Self {
             view: view.into(),
             style: StyleRefinement::default(),
+            focus_handle,
             plugins: factories
                 .into_iter()
                 .map(|(_, build)| build(window, cx))
@@ -233,10 +251,19 @@ impl Root {
     }
 
     fn on_action_copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        // Wave 8 diag (ТЗ спеца 07, Шаг 0): живой замер copy-пути.
+        crate::text_selection::sel_diag(format!(
+            "[FLEET_SEL_DIAG] Root::on_action_copy entered focused={}",
+            window.focused(cx).is_some(),
+        ));
         // Wave 6 (С1b): single copy SSOT shared with the layer's
         // right-click menu. Empty selection propagates so an Input/Textarea
         // with its own selection keeps the action (Ш5 lives on that side).
-        if !crate::TextSelection::copy_selection(window, cx) {
+        let copied = crate::TextSelection::copy_selection(window, cx);
+        crate::text_selection::sel_diag(format!(
+            "[FLEET_SEL_DIAG] Root::on_action_copy copy_selection={copied}",
+        ));
+        if !copied {
             cx.propagate();
         }
     }
@@ -256,6 +283,9 @@ impl Render for Root {
         let mut content = div()
             .id("root")
             .key_context(CONTEXT)
+            // Wave 9: Root must be on the focus_path for key dispatch to
+            // reach on_action(Copy) even when nothing else is focused.
+            .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_action_tab))
             .on_action(cx.listener(Self::on_action_tab_prev))
             .on_action(cx.listener(Self::on_action_copy))

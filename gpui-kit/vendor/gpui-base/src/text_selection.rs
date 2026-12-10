@@ -10,7 +10,8 @@ use std::{
 use gpui::{
     App, AppContext as _, Bounds, Context, Element, ElementId, Entity, EntityId, EventEmitter,
     Global, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InputEvent as _,
-    InspectorElementId, IntoElement, LayoutId, LongPressEvent, MouseButton, MouseDownEvent,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, LongPressEvent, MouseButton,
+    MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style,
     Subscription, TextLayout, TextRun, TouchDragEvent, TouchPhase, WeakEntity, Window, fill,
     point, px, size,
@@ -737,7 +738,7 @@ struct CopyItem {
 }
 
     /// Wave 8 (TZ speca 07, Shag 0): diag copy-puti tolko pod env FLEET_SEL_DIAG.
-    fn sel_diag_enabled() -> bool {
+    pub(crate) fn sel_diag_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         ENABLED
             .get_or_init(|| {
@@ -746,6 +747,30 @@ struct CopyItem {
                     .unwrap_or(false)
             })
             .to_owned()
+    }
+
+    /// Диаг-строка copy-пути в файл (путь — env FLEET_SEL_DIAG_FILE, по
+    /// умолчанию рядом с exe: sel-diag.log). Голый eprintln в живом окне
+    /// теряется (консоли нет, stderr может быть перенаправлен), а живой
+    /// замер Шага 0 требует видимого канала — поэтому файл.
+    pub(crate) fn sel_diag(msg: impl std::fmt::Display) {
+        if !sel_diag_enabled() {
+            return;
+        }
+        let path = std::env::var_os("FLEET_SEL_DIAG_FILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|p| p.join("sel-diag.log")))
+                    .unwrap_or_else(|| std::path::PathBuf::from("sel-diag.log"))
+            });
+        let line = format!("{msg}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
     }
 
 fn resolve_copy_items(mut items: Vec<CopyItem>, cx: &mut App) -> String {
@@ -2097,7 +2122,7 @@ impl WindowSelectionState {
             let text = match participant.kind {
                 CollectedKind::Callback(callback) => {
                     if diag {
-                        eprintln!(
+                        sel_diag(format!(
                             "[FLEET_SEL_DIAG] compute participant id={:?} order={} callback=true participates={} own_snapshot={} effective={} local={}",
                             participant.id,
                             participant.document_order,
@@ -2105,7 +2130,7 @@ impl WindowSelectionState {
                             participant.own_snapshot.is_some(),
                             participant.effective_snapshot.is_some(),
                             participant.local_selection,
-                        );
+                        ));
                     }
                     callback(cx)
                 }
@@ -2125,12 +2150,12 @@ impl WindowSelectionState {
                     selected.sort_by_key(|(order, index, _)| (*order, *index));
                     let text: String = selected.into_iter().map(|(_, _, text)| text).collect();
                     if diag {
-                        eprintln!(
+                        sel_diag(format!(
                             "[FLEET_SEL_DIAG] compute participant id={:?} order={} callback=false runs={} picked={text:?}",
                             participant.id,
                             participant.document_order,
                             runs.len(),
-                        );
+                        ));
                     }
                     text
                 }
@@ -2141,11 +2166,11 @@ impl WindowSelectionState {
         }
         let joined = parts.join("\n");
         if diag {
-            eprintln!(
+            sel_diag(format!(
                 "[FLEET_SEL_DIAG] compute_selected_text parts={} len={}",
                 parts.len(),
                 joined.len(),
-            );
+            ));
         }
         joined
     }
@@ -3784,6 +3809,21 @@ fn schedule_selection_frame(
 
 fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Window, cx: &mut App) {
     schedule_selection_frame(state, window, cx);
+
+    // Wave 9 diag (TZ speca 08): window-level key observer, lives one frame
+    // like on_mouse_event and does NOT depend on focus_path. Under
+    // FLEET_SEL_DIAG it proves whether Win32/GPUI delivered the keystroke
+    // at all (and whether it was Latin "c" or Cyrillic "с").
+    window.on_key_event(|event: &KeyDownEvent, phase, window, cx| {
+        if sel_diag_enabled() {
+            sel_diag(format!(
+                "[FLEET_SEL_DIAG] Window on_key_event phase={phase:?} keystroke={:?} focused={} active={}",
+                event.keystroke,
+                window.focused(cx).is_some(),
+                window.is_window_active(),
+            ));
+        }
+    });
 
     let mouse_down_state = state.downgrade();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -7029,5 +7069,67 @@ mod tests {
         let mut lines: Vec<&str> = clipboard.lines().collect();
         lines.sort();
         assert_eq!(lines, ["alpha beta", "one two three"]);
+    }
+
+    /// Wave 9 regression (TZ speca 08, H1+H3): the REAL keystroke path —
+    ///  dispatched through window bindings
+    /// and the focus_path, NOT a direct copy_selection call. Before the fix
+    /// Root had no FocusHandle, so with nothing focused the keystroke
+    /// reached nobody in live Win32 dispatch (headless direct calls masked
+    /// it). The window here is built through crate::Root exactly like
+    /// production (fleet-ui), and no Input is ever focused: the drag runs
+    /// over a bare SelectableText. The Cyrillic variant covers the RU
+    /// layout, where Ctrl+C arrives as ctrl-с (U+0441).
+    #[gpui::test]
+    fn ctrl_c_keystroke_after_drag_without_input_focus_copies(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let content = cx.new(|cx| SelectableTextsView {
+                texts: vec!["alpha beta gamma"],
+            });
+            crate::Root::new(content, window, cx)
+        });
+        cx.run_until_parked();
+        // Drag-select "alpha" over the bare SelectableText.
+        let start = cx.update(|window, cx_| {
+            painted_position("alpha beta gamma", 0, window, cx_)
+        });
+        cx.simulate_event(MouseDownEvent {
+            position: start,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        let end = cx.update(|window, cx_| {
+            painted_position("alpha beta gamma", 5, window, cx_)
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        release(1, cx);
+        cx.run_until_parked();
+        // Latin ctrl-c through the real keystroke dispatch.
+        cx.simulate_keystrokes("ctrl-c");
+        cx.run_until_parked();
+        let clipboard = cx.read_from_clipboard();
+        assert_eq!(
+            clipboard.and_then(|item| item.text()),
+            Some("alpha".to_string()),
+            "ctrl-c keystroke with no Input focused must copy the selection"
+        );
+        // Cyrillic ctrl-с (U+0441) — RU layout arriving at the same binding.
+        cx.simulate_keystrokes("ctrl-с");
+        cx.run_until_parked();
+        let clipboard = cx.read_from_clipboard();
+        assert_eq!(
+            clipboard.and_then(|item| item.text()),
+            Some("alpha".to_string()),
+            "ctrl-с (Cyrillic) keystroke must copy the selection too"
+        );
     }
 }
