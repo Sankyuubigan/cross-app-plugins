@@ -2041,6 +2041,13 @@ impl WindowSelectionState {
     /// before the participant's next paint. Callback participants own
     /// their projection and are skipped.
     fn fresh_projection_for(&self, cx: &App) -> Option<String> {
+        // Wave 7 (Ctrl+C со второго раза): a participant's own snapshot is
+        // published into it only in the layer's deferred end-of-frame pass,
+        // so a copy issued right after mouse-up — before the next paint —
+        // sees `snapshot: None` there. The window endpoints, however, are
+        // already final: fall back to the window snapshot, projected per
+        // participant, for everyone the frame pass has not reached yet.
+        let window_snapshot = self.snapshot();
         let participants: Vec<_> = self
             .participants
             .borrow()
@@ -2051,7 +2058,10 @@ impl WindowSelectionState {
         for participant in participants {
             let (snapshot, copy_none) = {
                 let state = participant.read(cx);
-                (state.snapshot, state.copy.is_none())
+                (
+                    state.snapshot.or(window_snapshot),
+                    state.copy.is_none(),
+                )
             };
             if !copy_none || snapshot.is_none() {
                 continue;
@@ -6746,5 +6756,42 @@ mod tests {
             Some("alpha".to_string())
         );
         release(1, cx);
+    }
+
+    /// Wave 7 regression (Ctrl+C со второго раза): the drag ends with
+    /// mouse-up and NO draw/park in between — the layer's deferred frame
+    /// pass has not published snapshots into participants yet. The very
+    /// first `copy_selection` must still copy, from the already-final
+    /// window endpoints.
+    #[gpui::test]
+    fn ctrl_c_immediately_after_mouse_up_copies_without_paint(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| SelectableTextsView {
+            texts: vec!["alpha beta gamma"],
+        });
+        cx.run_until_parked();
+        let start = cx.update(|window, cx_| painted_position("alpha beta gamma", 0, window, cx_));
+        cx.simulate_event(MouseDownEvent {
+            position: start,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        let end = cx.update(|window, cx_| painted_position("alpha beta gamma", 5, window, cx_));
+        cx.simulate_event(MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui::Modifiers::default(),
+        });
+        release(1, cx);
+        // No run_until_parked / draw here on purpose: this is the exact
+        // moment a user hits Ctrl+C right after letting go of the mouse.
+        let copied = cx.update(|window, cx_| TextSelection::copy_selection(window, cx_));
+        assert!(copied, "first Ctrl+C right after mouse-up must copy");
+        let clipboard = cx.read_from_clipboard();
+        assert_eq!(
+            clipboard.and_then(|item| item.text()),
+            Some("alpha".to_string())
+        );
     }
 }
