@@ -305,7 +305,10 @@ fn subscriptions_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Не удалось получить каталог данных приложения: {e}"))
 }
 
-fn save_subscriptions_cache(app: &AppHandle, channels: &[engine::subscriptions::SubscriptionChannel]) {
+fn save_subscriptions_cache(
+    app: &AppHandle,
+    channels: &[engine::subscriptions::SubscriptionChannel],
+) {
     let path = match subscriptions_cache_path(app) {
         Ok(p) => p,
         Err(e) => {

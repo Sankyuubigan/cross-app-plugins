@@ -321,7 +321,11 @@ fn grab_from_dir(
                             "Активный профиль: {active} — другие профили не используются."
                         ));
                     }
-                    return Ok((cookies, format!("{} / {active}", folder_label(&base)), notes));
+                    return Ok((
+                        cookies,
+                        format!("{} / {active}", folder_label(&base)),
+                        notes,
+                    ));
                 }
                 Err(e) => {
                     return Err(format!(
@@ -407,7 +411,8 @@ fn folder_label(base: &Path) -> String {
 }
 
 /// Имя профиля Chromium из пути `<profile>/Network/Cookies` (или `<profile>/Cookies`).
-fn profile_name_from_cookie_file(path: &Path) -> String {    let mut cur = path.parent();
+fn profile_name_from_cookie_file(path: &Path) -> String {
+    let mut cur = path.parent();
     while let Some(dir) = cur {
         if let Some(name) = dir.file_name() {
             let name = name.to_string_lossy();
