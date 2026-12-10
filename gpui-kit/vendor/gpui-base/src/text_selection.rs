@@ -703,11 +703,50 @@ pub enum TextSelectionEvent {
     TouchSelectionChanged,
 }
 
+/// Волна 8 (ТЗ спеца 07): owned-результат фазы сбора единой точки копирования.
+/// Раньше `copy_items` требовал уже опубликованный снапшот участника и
+/// отдавал целиком `fallback_copy_text`, а `fresh_projection_for` пропускал
+/// callback-участников (TextView) — первый Ctrl+C в живом окне упирался в
+/// отсутствие CopyItem до paint-кадра.
+enum CollectedKind {
+    /// Callback-участник (TextView): вызов синхронный, в фазе вычисления.
+    Callback(CopyCallback),
+    /// Participant-local выделение (Ctrl+A) без callback: проекция или fallback.
+    Local(String),
+    /// Window-участник без callback: диапазон считается из (snapshot, runs).
+    Window {
+        snapshot: TextSelectionSnapshot,
+        runs: Vec<TextSelectionRun>,
+    },
+}
+
+struct CollectedParticipant {
+    id: EntityId,
+    document_order: u64,
+    participates: bool,
+    own_snapshot: Option<TextSelectionSnapshot>,
+    effective_snapshot: Option<TextSelectionSnapshot>,
+    local_selection: bool,
+    kind: CollectedKind,
+}
+
 struct CopyItem {
     document_order: u64,
     callback: Option<CopyCallback>,
     fallback: String,
 }
+
+    /// Wave 8 (TZ speca 07, Shag 0): diag copy-puti tolko pod env FLEET_SEL_DIAG.
+    fn sel_diag_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ENABLED
+            .get_or_init(|| {
+                std::env::var_os("FLEET_SEL_DIAG")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+            })
+            .to_owned()
+    }
 
 fn resolve_copy_items(mut items: Vec<CopyItem>, cx: &mut App) -> String {
     items.sort_by_key(|item| item.document_order);
@@ -2032,64 +2071,172 @@ impl WindowSelectionState {
             .collect()
     }
 
-    /// Wave 6 (С1b): recomputes a participant's selected text from its last
-    /// painted runs and current snapshot — for copy paths that run before
-    /// the participant's next paint. Keyed by the registration the same
-    /// `copy_items` pass stamped onto the item.
-    /// Wave 6 (С1b): recomputes every participant's selected text from its
-    /// last painted runs and current snapshot, for copy paths that run
-    /// before the participant's next paint. Callback participants own
-    /// their projection and are skipped.
-    fn fresh_projection_for(&self, cx: &App) -> Option<String> {
-        // Wave 7 (Ctrl+C со второго раза): a participant's own snapshot is
-        // published into it only in the layer's deferred end-of-frame pass,
-        // so a copy issued right after mouse-up — before the next paint —
-        // sees `snapshot: None` there. The window endpoints, however, are
-        // already final: fall back to the window snapshot, projected per
-        // participant, for everyone the frame pass has not reached yet.
-        let window_snapshot = self.snapshot();
-        let participants: Vec<_> = self
-            .participants
-            .borrow()
-            .values()
-            .filter_map(|registration| registration.participant.upgrade())
-            .collect();
+    /// Единая точка вычисления копируемого текста (волна 8, ТЗ спеца 07).
+    ///
+    /// Двухфазно: сначала `collect_participants` собирает owned-входы под
+    /// read-borrow окна (callback не вызывается — он законно перечитывает
+    /// состояние окна, см. тест
+    /// `copy_callback_can_reenter_window_and_handle_selection`), затем
+    /// `compute_collected_text` без borrow зовёт callback'и и считает
+    /// проекции. Порядок — строгий `document_order`, только `active_scope`
+    /// и только `participates()`.
+    fn compute_selected_text(&self, cx: &mut App) -> String {
+        let collected = self.collect_participants(cx);
+        Self::compute_collected_text(collected, cx)
+    }
+
+    /// Фаза вычисления (без borrow окна): callback вызывается синхронно —
+    /// он сам читает свежий снапшот хэндла (selection_adapter.rs).
+    fn compute_collected_text(
+        collected: Vec<CollectedParticipant>,
+        cx: &mut App,
+    ) -> String {
+        let diag = sel_diag_enabled();
         let mut parts: Vec<String> = Vec::new();
-        for participant in participants {
-            let (snapshot, copy_none) = {
-                let state = participant.read(cx);
-                (
-                    state.snapshot.or(window_snapshot),
-                    state.copy.is_none(),
-                )
+        for participant in collected {
+            let text = match participant.kind {
+                CollectedKind::Callback(callback) => {
+                    if diag {
+                        eprintln!(
+                            "[FLEET_SEL_DIAG] compute participant id={:?} order={} callback=true participates={} own_snapshot={} effective={} local={}",
+                            participant.id,
+                            participant.document_order,
+                            participant.participates,
+                            participant.own_snapshot.is_some(),
+                            participant.effective_snapshot.is_some(),
+                            participant.local_selection,
+                        );
+                    }
+                    callback(cx)
+                }
+                CollectedKind::Local(text) => text,
+                CollectedKind::Window { snapshot, runs } => {
+                    let states = project_ranges(Some(snapshot), &runs);
+                    let mut selected: Vec<_> = runs
+                        .iter()
+                        .zip(states.ranges())
+                        .enumerate()
+                        .filter_map(|(index, (run, state))| {
+                            state.as_ref().map(|range| {
+                                (run.document_order(), index, run.text()[range.clone()].to_string())
+                            })
+                        })
+                        .collect();
+                    selected.sort_by_key(|(order, index, _)| (*order, *index));
+                    let text: String = selected.into_iter().map(|(_, _, text)| text).collect();
+                    if diag {
+                        eprintln!(
+                            "[FLEET_SEL_DIAG] compute participant id={:?} order={} callback=false runs={} picked={text:?}",
+                            participant.id,
+                            participant.document_order,
+                            runs.len(),
+                        );
+                    }
+                    text
+                }
             };
-            if !copy_none || snapshot.is_none() {
-                continue;
-            }
-            let runs = participant.read(cx).runs.borrow().clone();
-            let states = project_ranges(snapshot, &runs);
-            let mut selected: Vec<_> = runs
-                .iter()
-                .zip(states.ranges())
-                .enumerate()
-                .filter_map(|(index, (run, state))| {
-                    state.as_ref().map(|range| {
-                        (run.document_order(), index, run.text()[range.clone()].to_string())
-                    })
-                })
-                .collect();
-            selected.sort_by_key(|(order, index, _)| (*order, *index));
-            let text: String = selected.into_iter().map(|(_, _, text)| text).collect();
             if !text.trim().is_empty() {
                 parts.push(text);
             }
         }
-        (!parts.is_empty()).then(|| parts.join("\n"))
+        let joined = parts.join("\n");
+        if diag {
+            eprintln!(
+                "[FLEET_SEL_DIAG] compute_selected_text parts={} len={}",
+                parts.len(),
+                joined.len(),
+            );
+        }
+        joined
     }
+
+    /// Фаза сбора под read-borrow окна (callback не вызывается): cx нужен
+    /// только для чтения участников. Эффективный снапшот — собственный или
+    /// оконный (эндпоинты окна финальны после mouse_up, кадра не ждём).
+    fn collect_participants(&self, cx: &App) -> Vec<CollectedParticipant> {
+        let window_snapshot = self.snapshot();
+        let mut registrations: Vec<(EntityId, ParticipantRegistration)> = self
+            .participants
+            .borrow()
+            .iter()
+            .filter(|(_, registration)| registration.registration.scope == self.active_scope)
+            .map(|(id, registration)| (*id, registration.clone()))
+            .collect();
+        registrations.sort_by_key(|(_, registration)| registration.document_order);
+
+        let mut collected = Vec::new();
+        for (id, registration) in registrations {
+            let Some(participant) = registration.participant.upgrade() else {
+                continue;
+            };
+            let state = participant.read(cx);
+            let own_snapshot = state.snapshot;
+            let callback = state.copy.clone();
+            let local_selection = state.local_selection;
+            let effective_snapshot = own_snapshot.or(window_snapshot);
+            let participates = self.participates(id, &registration);
+            // Участник с собственным снапшотом (publish_snapshots поставил
+            // его до первого Ctrl+C, или тест установил напрямую) — в
+            // выборке сам по себе: как раньше в copy_item. Окновый фильтр
+            // participates нужен только тем, у кого снапшота ещё нет.
+            let in_selection = participates || own_snapshot.is_some();
+            let kind = if let Some(callback) = callback {
+                if effective_snapshot.is_none() && !local_selection {
+                    continue;
+                }
+                if !local_selection && !in_selection {
+                    continue;
+                }
+                CollectedKind::Callback(callback)
+            } else if local_selection {
+                // Как раньше в copy_item: локальное выделение без окна —
+                // кэшированная проекция; проекции нет — participant-local
+                // fallback (Ctrl+A по пустому projected — пустой текст,
+                // тест plain_projection_invalidates: после clear + local
+                // валиден именно "" при пустом fallback участника).
+                let text = state
+                    .projected_copy_text
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| state.fallback_copy_text.clone());
+                CollectedKind::Local(text)
+            } else {
+                let Some(snapshot) = effective_snapshot else {
+                    continue;
+                };
+                if !in_selection {
+                    continue;
+                }
+                let runs = state.runs.borrow().clone();
+                if runs.is_empty() {
+                    // Участник ещё не красил (нет runs): проекции не существует,
+                    // и fallback — весь его текст, как раньше в copy_item.
+                    // Целый fallback при НЕпустых runs ТЗ запрещает (волна 8).
+                    CollectedKind::Local(state.fallback_copy_text.clone())
+                } else {
+                    CollectedKind::Window { snapshot, runs }
+                }
+            };
+            collected.push(CollectedParticipant {
+                id,
+                document_order: registration.document_order,
+                participates,
+                own_snapshot,
+                effective_snapshot,
+                local_selection,
+                kind,
+            });
+        }
+        collected
+    }
+
 
     #[cfg(test)]
     fn selected_text(&self, cx: &mut App) -> String {
-        resolve_copy_items(self.copy_items(cx), cx)
+        // Wave 8: тестовая точка — та же единая compute, что и прод
+        // (TextSelection::selected_text), иначе тесты покрывают старый путь.
+        let collected = self.collect_participants(cx);
+        Self::compute_collected_text(collected, cx)
     }
 
     /// Whether the current endpoints take in at least one character of some
@@ -3211,28 +3358,18 @@ impl TextSelection {
 
     /// Returns the currently selected text in logical document order.
     ///
-    /// Wave 6 (С1b): a participant whose last paint predates the current
-    /// snapshot has no fresh `projected_copy_text` yet (it is computed in
-    /// paint); its item is recomputed here directly from `(snapshot, runs)`
-    /// so Ctrl+C right after a drag never reads stale or empty text.
+    /// Wave 8 (ТЗ спеца 07): единственная точка — `compute_selected_text`
+    /// на `WindowSelectionState` (document_order + scope + participates,
+    /// синхронная проекция без ожидания кадра paint, TextView не скипается).
     pub fn selected_text(window: &mut Window, cx: &mut App) -> String {
         let Some(state) = live_text_selection_state(window, cx) else {
             return String::new();
         };
-        let items = state.read(cx).copy_items(cx);
-        let text = resolve_copy_items(items, cx);
-        if !text.trim().is_empty() {
-            return text;
-        }
-        // Every cached projection was empty — but a participant may simply
-        // not have painted since its snapshot changed. Recompute directly
-        // from (snapshot, runs) before declaring the selection empty.
-        state
-            .read(cx)
-            .fresh_projection_for(cx)
-            .map(|fresh| fresh.trim().to_string())
-            .filter(|fresh| !fresh.is_empty())
-            .unwrap_or_default()
+        // Фаза сбора под read-borrow (callback не вызывается), затем borrow
+        // отпущен — фаза вычисления зовёт callback'и, которые могут
+        // перечитать состояние окна.
+        let collected = state.read(cx).collect_participants(cx);
+        WindowSelectionState::compute_collected_text(collected, cx)
     }
 
     /// Copies the window selection to the clipboard (SSOT for both the
@@ -4664,7 +4801,11 @@ mod tests {
             participant.selection.0.update(cx, |state, cx| {
                 state.set_snapshot(Some(changed_snapshot), cx);
             });
-            assert_eq!(selection_state.selected_text(cx), "");
+            // Wave 8 (ТЗ спеца 07): раньше после смены снапшота без repaint
+            // кэш проекции пустел и копировался fallback (""). Единая точка
+            // синхронно пересчитывает из (snapshot, runs) — "st" (3..5),
+            // не дожидаясь кадра paint.
+            assert_eq!(selection_state.selected_text(cx), "st");
 
             participant.selection.update_runs(&[run], cx);
             assert_eq!(selection_state.selected_text(cx), "st");
@@ -6437,9 +6578,14 @@ mod tests {
                 state.update(point(px(8.), px(1.)), cx);
                 state.end(cx);
             });
+            // Wave 8 (ТЗ спеца 07): раньше здесь ждали целый
+            // `fallback_copy_text` ("alpha beta") — ровно та дыра, из-за
+            // которой первый Ctrl+C в живом окне копировал весь текст
+            // элемента. Теперь единая точка считает подстроку из runs:
+            // drag x=1..8 по строке — первый символ.
             assert_eq!(
                 state_ent.update(cx, |state, cx| state.selected_text(cx)),
-                "alpha beta"
+                "a"
             );
 
             // Plain path: a non-prefix change of the same participant must
@@ -6793,5 +6939,95 @@ mod tests {
             clipboard.and_then(|item| item.text()),
             Some("alpha".to_string())
         );
+    }
+
+    /// Wave 8 regression (ТЗ спеца 07, Шаг 1): смешанная выборка —
+    /// rich-участник TextView (callback copy, как пузыри Лида через
+    /// `sel_markdown`) сверху и plain `SelectableText` ниже. Drag через
+    /// обоих + mouse-up + ПЕРВЫЙ copy в одном update, без draw/park между
+    /// mouse-up и copy: раньше `fresh_projection_for` скипал TextView, а
+    /// plain без projected отдавал целый fallback — в живом окне копировал
+    /// только 2-й Ctrl+C. Здесь первый же copy обязан дать подстроку.
+    struct Wave8MixedView {
+        text: Entity<crate::text::TextViewState>,
+    }
+
+    impl Render for Wave8MixedView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(TextSelectionLayer)
+                .child(div().w(px(400.)).child(crate::text::TextView::new(&self.text)))
+                .child(
+                    crate::SelectableText::new(("wave8-plain", 0u64), "one two three")
+                        .document_order(1),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn first_ctrl_c_after_mixed_drag_copies_substring_without_paint(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, cx| Wave8MixedView {
+            text: cx.new(|cx| crate::text::TextViewState::markdown("alpha beta", cx)),
+        });
+        draw_selection_frame(cx);
+        draw_selection_frame(cx);
+        let copied = cx.update(|window, cx| {
+            let state = WindowSelectionState::existing(window, cx).unwrap();
+            let mut bounds = state
+                .read(cx)
+                .participants
+                .borrow()
+                .values()
+                .map(|participant| participant.registration.text_bounds[0])
+                .collect::<Vec<_>>();
+            bounds.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+            assert_eq!(bounds.len(), 2, "TextView + plain participants");
+            let start = point(bounds[0].left() + px(0.1), bounds[0].center().y);
+            let end = point(bounds[1].right() - px(0.1), bounds[1].center().y);
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(MouseDownEvent {
+                    position: start,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: end,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(MouseUpEvent {
+                    position: end,
+                    button: MouseButton::Left,
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            // Первый copy сразу после mouse-up, без draw/park: это и есть
+            // момент первого Ctrl+C владельца.
+            TextSelection::copy_selection(window, cx)
+        });
+        assert!(copied, "first copy after mixed drag must copy");
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
+        // Суть регрессии: первый copy даёт подстроки ОБОИХ участников
+        // (TextView-callback не скипнут, plain не отдаёт целый fallback).
+        // Порядок блоков между разными kind'ами в этом харнессе зависит от
+        // paint-регистрации — сравниваем как множество строк.
+        let mut lines: Vec<&str> = clipboard.lines().collect();
+        lines.sort();
+        assert_eq!(lines, ["alpha beta", "one two three"]);
     }
 }
