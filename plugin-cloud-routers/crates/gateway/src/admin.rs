@@ -2402,8 +2402,16 @@ fn relay_slot_unreachable(
     slot: &cloud_routers_core::config::RelaySlot,
     e: &reqwest::Error,
 ) -> Response {
+    // Признак из цепочки (neterr SSOT) называем отдельно: DNS — проблема
+    // резолва/блока домена, TLS-reset — похоже на вмешательство провайдера;
+    // без признака — прежний общий список причин, без домыслов.
+    let hint = crate::neterr::reachability_hint(&crate::neterr::chain_text(e))
+        .unwrap_or(
+            "вероятные причины: деплой удалён, URL неверен или соединение \
+             перехватывается на пути",
+        );
     let msg = format!(
-        "Релей недоступен: {} (соединение не установилось — вероятные причины: домен заблокирован провайдером/РКН, деплой удалён, URL неверен)",
+        "Релей недоступен: {} (соединение не установилось — {hint})",
         crate::neterr::describe(e)
     );
     log::warn!("cloud-routers: проверка релея «{}»: {msg}", slot.id);

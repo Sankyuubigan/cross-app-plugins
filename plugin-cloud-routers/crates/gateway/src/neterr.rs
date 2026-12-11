@@ -71,6 +71,85 @@ pub fn describe(e: &reqwest::Error) -> String {
     format!("{}: {}", kind_of(e), chain_text(e))
 }
 
+/// Наблюдаемый признак сетевого отказа по тексту цепочки причин.
+///
+/// Классификация — ТОЛЬКО по тому, что видно в цепочке (TLS/DNS/connect),
+/// без домыслов: «похоже на блокировку» — гипотеза по признаку сброса
+/// рукопожатия, а не утверждение факта.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachabilitySign {
+    /// Имя не разрешилось (DNS): домен мёртв на уровне резолва — битый DNS,
+    /// NXDOMAIN или блокировка на уровне провайдера.
+    DnsFailure,
+    /// Соединение сброшено во время TLS-рукопожатия: признак вмешательства
+    /// провайдера/DPI (SNI-фильтрация сбрасывает именно handshake), а не
+    /// отказа самого сервера.
+    TlsHandshakeReset,
+    /// TCP refused: хост ответил RST на connect — порт закрыт/сервер не слушает.
+    ConnectionRefused,
+    /// Соединение не установилось за таймаут connect (пакеты теряются).
+    ConnectTimeout,
+}
+
+impl ReachabilitySign {
+    /// Прямая подсказка человеку по признаку: что видно и что это значит.
+    /// Формулировки «похоже на …» — честная гипотеза, не факт.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            ReachabilitySign::DnsFailure => {
+                "имя не разрешается (DNS) — домен недоступен на уровне резолва: \
+                 битый DNS или блокировка домена на стороне провайдера/РКН"
+            }
+            ReachabilitySign::TlsHandshakeReset => {
+                "соединение сброшено во время TLS-рукопожатия — похоже на вмешательство \
+                 провайдера/DPI (блокировка по SNI), а не на отказ самого сервера"
+            }
+            ReachabilitySign::ConnectionRefused => {
+                "соединение отклонено (connection refused) — хост отвечает, но порт закрыт \
+                 или сервер не принимает подключения"
+            }
+            ReachabilitySign::ConnectTimeout => {
+                "соединение не устанавливается (таймаут connect) — пакеты до хоста не доходят"
+            }
+        }
+    }
+}
+
+/// Классифицировать наблюдаемый признак по тексту цепочки причин.
+///
+/// Порядок важен: TLS-handshake сбрасывается ДО connect-фазы reqwest
+/// (ошибка приходит как connect-ошибка с вложенным «TLS handshake failed»),
+/// поэтому TLS проверяем первым; DNS — раньше refused/timeout, потому что
+/// неразрешившееся имя reqwest тоже показывает как connect-failure.
+pub fn reachability_sign(chain: &str) -> Option<ReachabilitySign> {
+    let lower = chain.to_lowercase();
+    if lower.contains("tls handshake") || lower.contains("ssl handshake") {
+        return Some(ReachabilitySign::TlsHandshakeReset);
+    }
+    if lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("dns error")
+    {
+        return Some(ReachabilitySign::DnsFailure);
+    }
+    if lower.contains("connection refused") {
+        return Some(ReachabilitySign::ConnectionRefused);
+    }
+    if lower.contains("handshake") && lower.contains("reset") {
+        return Some(ReachabilitySign::TlsHandshakeReset);
+    }
+    None
+}
+
+/// Подсказка по признаку из готовой цепочки (`chain_text`): `None`, если по
+/// тексту признака нет (таймауты чтения/тела сюда не относятся — это не
+/// отказ соединения).
+pub fn reachability_hint(chain: &str) -> Option<&'static str> {
+    reachability_sign(chain).map(|s| s.hint())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +235,35 @@ mod tests {
             .ends_with(&"о".repeat(50).as_str()[..50])
             .then(|| true)
             .unwrap_or(true));
+    }
+
+    #[test]
+    fn reachability_sign_classifies_observed_chain() {
+        // TLS-reset во вложенной причине — главный признак DPI-сброса.
+        let tls = chain_text(&root());
+        assert_eq!(
+            reachability_sign(&tls),
+            Some(ReachabilitySign::TlsHandshakeReset)
+        );
+        let hint = reachability_hint(&tls).expect("hint");
+        assert!(hint.contains("похоже на вмешательство"), "hint: {hint}");
+        // DNS — отдельный класс: недоступность на уровне резолва.
+        assert_eq!(
+            reachability_sign("error sending request, от failed to lookup address information: Name or service not known"),
+            Some(ReachabilitySign::DnsFailure)
+        );
+        // Refused — хост жив, порт закрыт: без диагноза блока.
+        assert_eq!(
+            reachability_sign("error sending request, от Connection refused (os error 111)"),
+            Some(ReachabilitySign::ConnectionRefused)
+        );
+        // Тело/чтение оборвалось НЕ на соединении — признака нет, подсказки нет:
+        // честно не додумывать блок там, где его не видно.
+        assert_eq!(
+            reachability_sign("error reading a body from connection, от unexpected end of file"),
+            None
+        );
+        assert!(reachability_hint("просто таймаут чтения тела").is_none());
     }
 
     #[test]

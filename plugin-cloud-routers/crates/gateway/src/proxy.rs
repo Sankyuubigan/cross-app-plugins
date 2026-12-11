@@ -1838,12 +1838,15 @@ async fn route_provider_inner(
                         ", повторяем тем же ключом"
                     }
                 ));
+                // Виновная сторона — по маршруту: при реле соединение падает
+                // с релеем, а не с провайдером (честность 11.12.2026).
                 last = Some(openai_error(
                     StatusCode::BAD_GATEWAY,
-                    format!(
-                        "Не удалось связаться с провайдером «{}»: {}",
-                        provider_id,
-                        crate::neterr::describe(&e)
+                    transport_unreachable_message(
+                        up.route.is_relay(),
+                        &route_note,
+                        &provider_id,
+                        &e,
                     ),
                     "upstream_connection_error",
                 ));
@@ -2444,7 +2447,24 @@ async fn route_provider_inner(
                 // же ретраибельный ответ). Остальные отказы — как пришли.
                 last_detail = Some(detail.clone());
                 last_retry_after = retry_after;
-                last = Some(if kind == FailureKind::ProviderTransient && is_busy_body {
+                // Воркер релея жив, но не достучался до провайдера: честно
+                // называем виноватой стороной провайдер с территории релея,
+                // а не сам релей (иначе клиент видит «релей мёртв»). Это
+                // 502 с типом `api_connection_error` воркера; живой HTTP-ответ
+                // upstream fetch failed встречается только через Route::Relay.
+                let relay_upstream_failed = up.route.is_relay()
+                    && detail.contains("upstream fetch failed");
+                last = Some(if relay_upstream_failed {
+                    with_retry_after(
+                        openai_error(
+                            StatusCode::BAD_GATEWAY,
+                            relay_upstream_failed_message(&provider_id, &route_note, &detail),
+                            "upstream_connection_error",
+                        ),
+                        status,
+                        retry_after,
+                    )
+                } else if kind == FailureKind::ProviderTransient && is_busy_body {
                     match crate::protocol::error_from_value(
                         &serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
                     ) {
@@ -2858,10 +2878,11 @@ async fn route_provider_inner(
                             ));
                             last = Some(openai_error(
                                 StatusCode::BAD_GATEWAY,
-                                format!(
-                                    "Провайдер «{}» оборвал поток до первого кадра: {}",
-                                    provider_id,
-                                    crate::neterr::describe(&e)
+                                stream_broken_message(
+                                    up.route.is_relay(),
+                                    &route_note,
+                                    &provider_id,
+                                    &e,
                                 ),
                                 "upstream_read_error",
                             ));
@@ -3720,6 +3741,84 @@ pub(crate) fn build_reqwest(
     Ok(PreparedRequest { client, request })
 }
 
+/// Суффикс-подсказка по наблюдаемым признакам цепочки ошибки (neterr SSOT):
+/// « — похоже на вмешательство провайдера/DPI…» и т.п., пусто если признака нет.
+fn reachability_suffix(e: &reqwest::Error) -> String {
+    crate::neterr::reachability_hint(&crate::neterr::chain_text(e))
+        .map(|h| format!(" — {h}"))
+        .unwrap_or_default()
+}
+
+/// Голова честного транспортного сообщения: виновная сторона названа по
+/// маршруту попытки. При реле соединение падает именно с релеем — писать там
+/// «провайдер недоступен» было ложью (запрос владельца 11.12.2026: провайдера
+/// и релей не смешивать).
+fn transport_head(is_relay: bool, route_note: &str, provider_id: &str) -> String {
+    if is_relay {
+        format!(
+            "Не удалось связаться с релеем провайдера «{provider_id}» ({route_note})"
+        )
+    } else {
+        format!("Не удалось связаться с провайдером «{provider_id}» ({route_note})")
+    }
+}
+
+/// Полное сообщение транспортной недоступности: голова по маршруту +
+/// честная цепочка причин (neterr) + подсказка по признакам, если видны.
+fn transport_unreachable_message(
+    is_relay: bool,
+    route_note: &str,
+    provider_id: &str,
+    e: &reqwest::Error,
+) -> String {
+    format!(
+        "{}: {}{}",
+        transport_head(is_relay, route_note, provider_id),
+        crate::neterr::describe(e),
+        reachability_suffix(e)
+    )
+}
+
+/// Честное сообщение обрыва потока до первого кадра — по тому же маршруту:
+/// при реле поток может оборваться на соединении с релеем, а не у провайдера.
+fn stream_broken_message(
+    is_relay: bool,
+    route_note: &str,
+    provider_id: &str,
+    e: &reqwest::Error,
+) -> String {
+    let who = if is_relay {
+        format!("Релей провайдера «{provider_id}» ({route_note})")
+    } else {
+        format!("Провайдер «{provider_id}» ({route_note})")
+    };
+    format!(
+        "{who} оборвал поток до первого кадра: {}{}",
+        crate::neterr::describe(e),
+        reachability_suffix(e)
+    )
+}
+
+/// Воркер релея жив и ответил 502 «upstream fetch failed»: соединение шлюз→релей
+/// состоялось, а вот релей не достучался до провайдера. Виновная сторона — не
+/// релей, и сообщение клиенту обязано это называть (иначе «провайдер недоступен»
+/// читается как поломка самого релея).
+fn relay_upstream_failed_message(provider_id: &str, route_note: &str, detail: &str) -> String {
+    let msg = serde_json::from_str::<serde_json::Value>(detail.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| detail.trim().to_string());
+    let msg: String = msg.chars().take(300).collect();
+    format!(
+        "Релей провайдера «{provider_id}» ({route_note}) жив, но с него недоступен сам провайдер: {msg} — виноват провайдер (недоступен с территории релея), не релей"
+    )
+}
+
 /// Ответ клиенту по последней неуспешной попытке.
 ///
 /// Тело апстрима возвращается как есть (там уже формат OpenAI), но с
@@ -3735,15 +3834,29 @@ fn upstream_error_response(
 ) -> Response {
     let trimmed = detail.trim();
     if trimmed.is_empty() {
+        // Пустое тело: апстрим HTTP-ответа не дал — «провайдер ответил» было
+        // бы ложью. Для RelayDown платформа релея мертва ДО воркера, для
+        // CdnBlocked канал закрыт до API — называем это честно (11.12.2026).
+        let message = match kind {
+            FailureKind::RelayDown => format!(
+                "Провайдер «{provider_id}» (ключ {key_id}): платформа релея мертва до запуска воркера (HTTP {}) — провайдер не вызывался, передеплойте релей или смените слот",
+                status.as_u16()
+            ),
+            FailureKind::CdnBlocked => format!(
+                "Провайдер «{provider_id}» (ключ {key_id}): канал заблокирован CDN-защитой до API (HTTP {}) — провайдер не вызывался",
+                status.as_u16()
+            ),
+            _ => format!(
+                "Провайдер «{}» ответил HTTP {} (ключ {})",
+                provider_id,
+                status.as_u16(),
+                key_id
+            ),
+        };
         return with_retry_after(
             openai_error(
                 status,
-                format!(
-                    "Провайдер «{}» ответил HTTP {} (ключ {})",
-                    provider_id,
-                    status.as_u16(),
-                    key_id
-                ),
+                message,
                 openai_error_type(kind),
             ),
             status,
@@ -4597,10 +4710,12 @@ pub async fn fetch_provider_models(
     let up = adapter.models_request(provider, config, &credential)?;
     let req = build_reqwest(state, &up)?;
     let response = req.execute().await.map_err(|e| {
+        let route_note = up.route.describe(provider.relay_id.as_deref());
         format!(
-            "Не удалось получить список моделей у «{}»: {}",
-            provider.name,
-            crate::neterr::describe(&e)
+            "{}: {}{}",
+            transport_head(up.route.is_relay(), &route_note, &provider.name),
+            crate::neterr::describe(&e),
+            reachability_suffix(&e)
         )
     })?;
     let status = response.status();
@@ -4700,10 +4815,11 @@ pub async fn ping_provider(
     let started = std::time::Instant::now();
     let req = build_reqwest(state, &up)?;
     let response = req.execute().await.map_err(|e| {
-        format!(
-            "Не удалось связаться с провайдером «{}»: {}",
-            provider.name,
-            crate::neterr::describe(&e)
+        transport_unreachable_message(
+            up.route.is_relay(),
+            &up.route.describe(provider.relay_id.as_deref()),
+            &provider.name,
+            &e,
         )
     })?;
     let status = response.status();
@@ -4867,6 +4983,69 @@ mod tests {
             .expect("msg")
             .contains("Bad Gateway"));
         assert_eq!(v["error"]["type"], "rate_limit_error");
+    }
+
+    #[test]
+    fn transport_head_names_relay_not_provider() {
+        // Главный фикс 11.12.2026: при реле соединение падает с релеем —
+        // «провайдер недоступен» было ложью.
+        assert_eq!(
+            transport_head(true, "через релей «vercel-a» (x.vercel.app)", "groq"),
+            "Не удалось связаться с релеем провайдера «groq» (через релей «vercel-a» (x.vercel.app))"
+        );
+        assert_eq!(
+            transport_head(false, "напрямую", "groq"),
+            "Не удалось связаться с провайдером «groq» (напрямую)"
+        );
+        assert_eq!(
+            transport_head(false, "через прокси 127.0.0.1:1080", "groq"),
+            "Не удалось связаться с провайдером «groq» (через прокси 127.0.0.1:1080)"
+        );
+    }
+
+    #[test]
+    fn relay_upstream_failed_message_blames_provider_not_relay() {
+        let detail = r#"{"error":{"message":"upstream fetch failed: connect ECONNREFUSED 1.2.3.4:443","type":"api_connection_error"}}"#;
+        let msg = relay_upstream_failed_message("groq", "через релей «vercel-a»", detail);
+        assert!(msg.contains("жив, но с него недоступен сам провайдер"), "{msg}");
+        assert!(msg.contains("ECONNREFUSED"), "{msg}");
+        assert!(msg.contains("не релей"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn upstream_error_empty_relaydown_body_is_honest() {
+        // Пустое тело RelayDown: платформа релея мертва ДО вызова провайдера —
+        // «провайдер ответил HTTP» было бы ложью.
+        let r = upstream_error_response(
+            StatusCode::BAD_GATEWAY,
+            "groq",
+            "k1",
+            "   ",
+            FailureKind::RelayDown,
+            None,
+        );
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let msg = v["error"]["message"].as_str().expect("msg");
+        assert!(msg.contains("платформа релея мертва"), "{msg}");
+        assert!(msg.contains("провайдер не вызывался"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn upstream_error_empty_cdn_body_is_honest() {
+        let r = upstream_error_response(
+            StatusCode::BAD_GATEWAY,
+            "groq",
+            "k1",
+            "",
+            FailureKind::CdnBlocked,
+            None,
+        );
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let msg = v["error"]["message"].as_str().expect("msg");
+        assert!(msg.contains("CDN-защитой"), "{msg}");
+        assert!(msg.contains("провайдер не вызывался"), "{msg}");
     }
 
     #[tokio::test]
