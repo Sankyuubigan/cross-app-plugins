@@ -14,6 +14,7 @@ Default permissions for the logs plugin.
 - `allow-set-reporting-enabled`
 - `allow-save-logs-file`
 - `allow-share-logs-file`
+- `allow-share-text-file`
 - `allow-logs-share-supported`
 
 ## Permission Table
@@ -262,6 +263,32 @@ Denies the share_logs_file command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-log-collector:allow-share-text-file`
+
+</td>
+<td>
+
+Enables the share_text_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:deny-share-text-file`
+
+</td>
+<td>
+
+Denies the share_text_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-log-collector:allow-track-error`
 
 </td>
@@ -437,6 +464,19 @@ Allow writing the log text to a user-selected file path (std::fs or SAF content:
 <td>
 
 Allow sharing the log text as a file via the Android system share sheet.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-log-collector:allow-share-text-file`
+
+</td>
+<td>
+
+Allow sharing arbitrary text content as a file (name+MIME from caller) via the Android system share sheet.
 
 </td>
 </tr>

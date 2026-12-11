@@ -51,6 +51,11 @@ description = "Allow sharing the log text as a file via the Android system share
 commands.allow = ["share_logs_file"]
 
 [[permission]]
+identifier = "allow-share-text-file"
+description = "Allow sharing arbitrary text content as a file (name+MIME from caller) via the Android system share sheet."
+commands.allow = ["share_text_file"]
+
+[[permission]]
 identifier = "allow-logs-share-supported"
 description = "Allow asking whether the platform supports system file sharing (Android only)."
 commands.allow = ["logs_share_supported"]
@@ -68,5 +73,6 @@ permissions = [
   "allow-set-reporting-enabled",
   "allow-save-logs-file",
   "allow-share-logs-file",
+  "allow-share-text-file",
   "allow-logs-share-supported",
 ]

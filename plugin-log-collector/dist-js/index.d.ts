@@ -49,6 +49,13 @@ export declare function isLogsShareSupported(): Promise<boolean>;
  * никуда не ушёл.
  */
 export declare function shareLogsFile(content: string): Promise<string>;
+/**
+ * Поделиться произвольным текстом файлом (имя и MIME задаёт вызывающий):
+ * тот же нативный примитив, что у логов. Web Share в Android WebView для
+ * файлов недоступен — фронт ходит сюда, а не в `navigator.share`.
+ * Возвращает имя переданного файла; бросает при отказе.
+ */
+export declare function shareTextFile(content: string, fileName: string, mime: string): Promise<string>;
 /** Один раз на старте приложения: window.onerror + unhandledrejection → лог + облако + дамп. */
 export declare function initFrontendErrorCapture(): void;
 import './web-components';

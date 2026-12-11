@@ -141,6 +141,15 @@ export async function isLogsShareSupported() {
 export async function shareLogsFile(content) {
     return invoke('plugin:logs|share_logs_file', { content });
 }
+/**
+ * Поделиться произвольным текстом файлом (имя и MIME задаёт вызывающий):
+ * тот же нативный примитив, что у логов. Web Share в Android WebView для
+ * файлов недоступен — фронт ходит сюда, а не в `navigator.share`.
+ * Возвращает имя переданного файла; бросает при отказе.
+ */
+export async function shareTextFile(content, fileName, mime) {
+    return invoke('plugin:logs|share_text_file', { content, fileName, mime });
+}
 let captureAttached = false;
 // ── Flight-recorder фронта: кольцевой буфер хроники (breadcrumbs) ──
 // Наполняется перехватом invoke (главное бутылочное горлышко IPC) и кликов.

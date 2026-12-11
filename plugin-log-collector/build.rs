@@ -9,6 +9,7 @@ const COMMANDS: &[&str] = &[
     "set_reporting_enabled",
     "save_logs_file",
     "share_logs_file",
+    "share_text_file",
     "logs_share_supported",
 ];
 
