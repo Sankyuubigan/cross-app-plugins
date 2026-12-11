@@ -28,6 +28,22 @@ pub const SUCCESS: u32 = 0x238636; // зелёные кнопки (сохран�
 pub const SUCCESS_HOVER: u32 = 0x2EA043;
 pub const ON_ACCENT: u32 = 0xFFFFFF; // текст на синих/зелёных кнопках
 
+// — ТЁМНАЯ: статус-токены (GitHub-dark палитра; ответ спеца 01, Q1) —
+// danger/warning/info как НАБОРЫ (bg/hover/active/fg) задаются все:
+// компоненты кита читают пары *_hover/*_active/*_foreground напрямую.
+pub const DANGER: u32 = 0xF85149;
+pub const DANGER_HOVER: u32 = 0xFF7B72;
+pub const DANGER_ACTIVE: u32 = 0xDA3633;
+pub const DANGER_FG: u32 = 0xFFFFFF;
+pub const WARNING: u32 = 0xD29922;
+pub const WARNING_HOVER: u32 = 0xE3B341;
+pub const WARNING_ACTIVE: u32 = 0x9E6A03;
+pub const WARNING_FG: u32 = 0x1F2328;
+pub const INFO: u32 = 0x58A6FF;
+pub const INFO_HOVER: u32 = 0x79B8FF;
+pub const INFO_ACTIVE: u32 = 0x1F6FEB;
+pub const INFO_FG: u32 = 0xFFFFFF;
+
 // — ТЁМНАЯ: вторичные кнопки / скроллбар (паритет egui) —
 pub const SEC_BG: u32 = 0x282C34;
 pub const SEC_HOVER: u32 = 0x32363F;
@@ -52,3 +68,16 @@ pub const L_SEC_HOVER: u32 = 0xDFE4E9;
 pub const L_SEC_ACTIVE: u32 = 0xD5DBE1;
 pub const L_SCROLL_THUMB: u32 = 0xC4CCD4;
 pub const L_SCROLL_THUMB_HOVER: u32 = 0xB0BAC4;
+// — СВЕТЛАЯ: статус-токены (GitHub-light; те же наборы, что тёмная) —
+pub const L_DANGER: u32 = 0xCF222E;
+pub const L_DANGER_HOVER: u32 = 0xA40E26;
+pub const L_DANGER_ACTIVE: u32 = 0x82071E;
+pub const L_DANGER_FG: u32 = 0xFFFFFF;
+pub const L_WARNING: u32 = 0x9A6700;
+pub const L_WARNING_HOVER: u32 = 0x7F5301;
+pub const L_WARNING_ACTIVE: u32 = 0x633C01;
+pub const L_WARNING_FG: u32 = 0xFFFFFF;
+pub const L_INFO: u32 = 0x0969DA;
+pub const L_INFO_HOVER: u32 = 0x0860CA;
+pub const L_INFO_ACTIVE: u32 = 0x0550AE;
+pub const L_INFO_FG: u32 = 0xFFFFFF;
