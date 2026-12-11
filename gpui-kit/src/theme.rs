@@ -52,7 +52,11 @@ fn apply_dark_palette(cx: &mut App) {
 
         // Текст и рамки.
         t.colors.foreground = palette::c(palette::TEXT);
-        t.colors.muted = palette::c(palette::FAINT);
+        // muted = слой карточек (CARD_BG), не FAINT (спец 02, Q2): FAINT = 0x16181E
+        // сливается с окном 0x181A20 на 2/255 — upstream BubbleVariant::Secondary/Muted
+        // и все «приглушённые плашки» ложились на фон незаметно (H2 регрессии).
+        // FAINT остаётся для тонких зебра-полос, НЕ как токен «вторичной поверхности».
+        t.colors.muted = palette::c(palette::CARD_BG);
         t.colors.muted_foreground = palette::c(palette::MUTED);
         t.colors.border = palette::c(palette::BORDER);
         t.colors.window_border = palette::c(palette::BORDER);
@@ -161,7 +165,8 @@ fn apply_light_palette(cx: &mut App) {
         t.colors.list_active_border = palette::c(palette::L_PRIMARY);
 
         t.colors.foreground = palette::c(palette::L_TEXT);
-        t.colors.muted = palette::c(palette::L_FAINT);
+        // muted = card-light (слой карточек), не L_FAINT (та же логика, что тёмная).
+        t.colors.muted = palette::c(palette::L_CARD_BG);
         t.colors.muted_foreground = palette::c(palette::L_MUTED);
         t.colors.border = palette::c(palette::L_BORDER);
         t.colors.window_border = palette::c(palette::L_BORDER);
@@ -258,10 +263,12 @@ mod tests {
     use gpui_kit::component::theme::ActiveTheme as _;
     use gpui_kit::Hsla;
 
-    /// Контраст двух Hsla: суммарная разница каналов (без гаммы — пороги
-    /// подобраны под палитру; задача теста — ловить «незаметные» слои).
+    /// ΔL двух Hsla: разница КАНАЛА Л СВЕТЛОТЫ (CIE L*, 0.0–1.0).
+    /// Никаких коэффициентов «* 2.0» и никаких слагаемых h/s (спец 02, п.2.5):
+    /// h — это угол тона, не яркость; прежняя формула пропускала 0x16181E
+    /// против 0x181A20 («невидимый слой»), потому что s доумножалась вдвое.
     fn delta(a: Hsla, b: Hsla) -> f32 {
-        (a.h - b.h).abs() + (a.s - b.s).abs() * 2.0 + (a.l - b.l).abs() * 2.0
+        (a.l - b.l).abs()
     }
 
     /// Полнота SSOT (ответ спеца 01, Q1/Q4): семейства sidebar*/danger*/

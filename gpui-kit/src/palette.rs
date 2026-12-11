@@ -52,9 +52,9 @@ pub const SCROLL_THUMB: u32 = 0x3B4252;
 pub const SCROLL_THUMB_HOVER: u32 = 0x4C566A;
 
 // — СВЕТЛАЯ (ЧЕРНОВИК — на утверждение владельца) —
-pub const L_WINDOW_BG: u32 = 0xF6F8FA; // фон окна
+pub const L_WINDOW_BG: u32 = 0xEEF2F6; // фон окна — утоплен относительно L_CARD_BG = белый (спец 02, Q2: иначе белые карточки на почти белом фоне сливаются)
 pub const L_CARD_BG: u32 = 0xFFFFFF; // карточки — светлее фона
-pub const L_FIELD_BG: u32 = 0xEEF1F4; // поля/списки — чуть темнее окна
+pub const L_FIELD_BG: u32 = 0xE1E7ED; // поля/списки/сайдбар — чётко темнее L_WINDOW_BG 0xEEF2F6 (спец 02: sidebar ≈ фон был ΔL ≈ 0.001)
 pub const L_BORDER: u32 = 0xD0D7DE;
 pub const L_TEXT: u32 = 0x1F2328;
 pub const L_MUTED: u32 = 0x656D76;
