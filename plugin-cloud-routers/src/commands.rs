@@ -1080,6 +1080,19 @@ pub async fn rollback_gateway(
     }
 }
 
+/// Реестр активных отменяемых запросов content-only чата: `request_id` → флаг.
+/// Хост ставит флаг через `cancel_chat_completion`, стрим-ядро поллит каждые
+/// ~250 мс и завершает запрос ошибкой `Cancelled` (маркер `[cloud_cancelled]`).
+static ACTIVE_CHAT_CANCELS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+> = std::sync::OnceLock::new();
+
+fn chat_cancel_registry() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+> {
+    ACTIVE_CHAT_CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Чат через роутер (OpenAI-совместимый, стриминг).
 /// Каждая порция текста шлётся событием `cloud-routers-chunk` (`{router, text, author, kind}`).
 #[tauri::command]
@@ -1117,6 +1130,7 @@ pub async fn chat_completion(
             temperature,
             tools: None,
             tool_choice: None,
+            reasoning_effort: None,
             stream: true,
         };
         let author = author.unwrap_or_default();
@@ -1158,6 +1172,7 @@ pub async fn chat_completion(
             temperature,
             tools: None,
             tool_choice: None,
+            reasoning_effort: None,
             stream: true,
         };
         let author = author.unwrap_or_default();
@@ -1173,6 +1188,114 @@ pub async fn chat_completion(
         .map_err(|e| format!("chat task join error: {}", e))??;
 
         Ok(full)
+    }
+}
+
+/// Content-only чат для машинных JSON-задач хостов (НЕ UI-стрим): возвращает
+/// строку без примеси reasoning, потоково не эмитит, поддерживает отмену по
+/// `request_id` (флаг в реестре → `cancel_chat_completion`). Пустой `length`
+/// приходит как Err с маркером `[cloud_length_no_content]`, отмена —
+/// `[cloud_cancelled]`; для всех остальных ошибок — классифицированный
+/// `CloudStreamError` в виде строки. Политика ретраев/бюджетов — у хоста.
+#[tauri::command]
+pub async fn chat_completion_content(
+    app: AppHandle,
+    router: String,
+    model: String,
+    messages: Vec<ChatMessage>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    reasoning_effort: Option<serde_json::Value>,
+    request_id: Option<String>,
+) -> Result<String, String> {
+    let router_id = router.parse::<RouterId>()?;
+    let request_id = request_id.unwrap_or_default();
+    let cancel_flag = {
+        let mut guard = chat_cancel_registry()
+            .lock()
+            .map_err(|_| "реестр отмены чата повреждён".to_string())?;
+        let flag = guard.entry(request_id.clone()).or_default();
+        flag.clone()
+    };
+    let req = ChatRequest {
+        model,
+        messages,
+        max_tokens,
+        temperature,
+        tools: None,
+        tool_choice: None,
+        reasoning_effort,
+        stream: true,
+    };
+    let result = async move {
+        #[cfg(mobile)]
+        {
+            if !router_id.is_native_gateway() {
+                return Err(crate::mobile::unavailable_router_message(router_id));
+            }
+            let data_dir = config::router_data_dir(&app, router_id);
+            let (base_url, _port) = tauri::async_runtime::spawn_blocking(move || {
+                crate::mobile::in_process::ensure_started(&data_dir)
+            })
+            .await
+            .map_err(|e| format!("start task join error: {}", e))??;
+            tauri::async_runtime::spawn_blocking(move || {
+                client::chat_completion_content_only(&base_url, None, &req, Some(cancel_flag))
+            })
+            .await
+            .map_err(|e| format!("chat task join error: {}", e))?
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(not(mobile))]
+        {
+            let cfg = config::load_config(&app, router_id);
+            if !build_status(&app, router_id).installed {
+                return Err(format!("{} не установлен.", router_id));
+            }
+            let api_key = cfg.api_key.clone();
+            let app_work = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _guard = installer::install_guard(router_id);
+                let cfg_inner = config::load_config(&app_work, router_id);
+                start_server_for(&app_work, router_id, &cfg_inner)
+            })
+            .await
+            .map_err(|e| format!("start task join error: {}", e))??;
+            let base = cfg.base_url(router_id);
+            tauri::async_runtime::spawn_blocking(move || {
+                client::chat_completion_content_only(
+                    &base,
+                    api_key.as_deref(),
+                    &req,
+                    Some(cancel_flag),
+                )
+            })
+            .await
+            .map_err(|e| format!("chat task join error: {}", e))?
+            .map_err(|e| e.to_string())
+        }
+    }
+    .await;
+    if let Ok(mut guard) = chat_cancel_registry().lock() {
+        guard.remove(&request_id);
+    }
+    result
+}
+
+/// Отменить активный content-only запрос (`chat_completion_content`) по id.
+#[tauri::command]
+pub fn cancel_chat_completion(request_id: String) -> Result<(), String> {
+    let guard = chat_cancel_registry()
+        .lock()
+        .map_err(|_| "реестр отмены чата повреждён".to_string())?;
+    match guard.get(&request_id) {
+        Some(flag) => {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        None => Err(format!(
+            "активного запроса с id «{request_id}» нет — возможно, он уже завершён"
+        )),
     }
 }
 

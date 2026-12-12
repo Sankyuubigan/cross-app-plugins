@@ -47,6 +47,14 @@ pub const CLOUD_TIMEOUT_MARKER: &str = "[cloud_timeout]";
 /// распознаётся оркестратором хостов (инвариант не менять каскадно).
 pub const CLOUD_CANCELLED_MARKER: &str = "[cloud_cancelled]";
 
+/// HTTP 200, ни одной полезной дельты (контент/reasoning/tool_calls пусты),
+/// но провайдер назвал честный `finish_reason="length"`: бюджет вывода
+/// выгорел целиком на скрытый reasoning ДО первого полезного токена
+/// (инцидент bookmarks 12.12.2026: reasoning-модель free-уровня, 41/41).
+/// Это НЕ успешный ответ — хосты обязаны классифицировать срабатывание
+/// отдельно и решать про ретрай/подъём бюджета. Единственный источник маркера.
+pub const CLOUD_LENGTH_NO_CONTENT_MARKER: &str = "[cloud_length_no_content]";
+
 #[derive(Debug, Clone)]
 pub enum CloudStreamError {
     /// Транспортный сбой: HTTP не 2xx, соединение оборвалось, тело не
@@ -85,6 +93,11 @@ pub enum CloudStreamError {
     /// провайдер не виноват — это штатный исход с собственным маркером,
     /// чтобы хост отличал его от сбоя и не делал ретраев.
     Cancelled { phase: &'static str },
+    /// HTTP 200, полезного содержимого нет вообще (контент, reasoning и
+    /// tool-вызовы пусты все), но `finish_reason="length"`: провайдер честно
+    /// сообщил, что бюджет вывода исчерпан. Пустой «успех» здесь запрещён —
+    /// вызывающий обязан получить Err с маркером, а не Ok("").
+    LengthNoContent { frames: usize },
 }
 
 impl fmt::Display for CloudStreamError {
@@ -128,6 +141,13 @@ impl fmt::Display for CloudStreamError {
             Self::Cancelled { phase } => write!(
                 f,
                 "Прервано пользователем (облачный запрос отменён, фаза: {phase}) {CLOUD_CANCELLED_MARKER}"
+            ),
+            Self::LengthNoContent { frames } => write!(
+                f,
+                "Провайдер исчерпал бюджет вывода до первого полезного токена: HTTP 200 без \
+контента, reasoning и tool-вызовов, finish_reason=\"length\" (кадров в стриме: {frames}). \
+Модель, скорее всего, сожгла весь max_tokens на скрытые рассуждения — поднимите \
+max_tokens или отключите reasoning для этой задачи {CLOUD_LENGTH_NO_CONTENT_MARKER}"
             ),
         }
     }

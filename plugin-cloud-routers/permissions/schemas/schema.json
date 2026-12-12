@@ -451,10 +451,10 @@
           "markdownDescription": "Denies the stop command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`",
+          "description": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-chat-completion-content`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`"
+          "markdownDescription": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-chat-completion-content`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`"
         },
         {
           "description": "Allow reading the cloud router gateway status (installed/running/version/port).",
@@ -509,6 +509,12 @@
           "type": "string",
           "const": "allow-chat-completion",
           "markdownDescription": "Allow running an OpenAI-compatible chat completion through cloud routers."
+        },
+        {
+          "description": "Allow content-only chat completion for machine JSON tasks (no reasoning glue, cancellable by request_id), plus cancelling it.",
+          "type": "string",
+          "const": "allow-chat-completion-content",
+          "markdownDescription": "Allow content-only chat completion for machine JSON tasks (no reasoning glue, cancellable by request_id), plus cancelling it."
         },
         {
           "description": "Allow setting the cloud router API key.",

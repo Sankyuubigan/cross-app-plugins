@@ -474,15 +474,32 @@ mod tests {
     /// G5: инвариант Ok — обязан быть непустой payload: либо контент/reasoning/
     /// tool_calls, либо finish_reason, названный провайдером. Ok со всем
     /// пустым и finish_reason пустым невозможен (конструкционно, через Err).
+    /// ИСКЛЮЧЕНИЕ (инцидент bookmarks 12.12.2026): `finish_reason="length"`
+    /// при пустом payload — бюджет выгорел до первого полезного токена,
+    /// это Err(LengthNoContent), а не Ok.
     #[test]
     fn ok_requires_payload_or_finish_reason() {
-        // finish_reason есть, контента нет → Ok разрешён (провайдер назвал причину).
+        // finish_reason="length" без payload → Err LengthNoContent (не Ok!).
         let body =
             "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}\n\n";
         let (result, scan) = accumulate(body);
+        match super::super::client::classify_sse_result(result, scan) {
+            Err(super::super::client_error::CloudStreamError::LengthNoContent {
+                frames,
+            }) => {
+                assert_eq!(frames, 1);
+            }
+            other => panic!("ожидался LengthNoContent, получено: {:?}", other.map(|_| "Ok")),
+        }
+
+        // Прочий названный finish_reason без payload → Ok разрешён
+        // (провайдер назвал причину, напр. content_filter).
+        let body =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"content_filter\"}]}\n\n";
+        let (result, scan) = accumulate(body);
         assert!(
             super::super::client::classify_sse_result(result, scan).is_ok(),
-            "finish_reason валидирует Ok"
+            "прочий finish_reason валидирует Ok"
         );
 
         // Ни payload, ни finish_reason → Err EmptySuccess.

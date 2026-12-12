@@ -22,8 +22,15 @@
 //!   Kiro не трогается — шлюз его и не оборачивает.
 //! - Если был контент, tool_calls или ошибка апстрима — поток не меняется
 //!   (байты кадров те же, меняются только границы чанков).
-//! - `finish_reason=length` / `content_filter` не наш случай: там пустота —
-//!   честное следствие обрезки/фильтра, и подменять её ошибкой нельзя.
+//! - `finish_reason=length` / `content_filter` с УЖЕ начатым контентом/tool_calls —
+//!   не наш случай: обрезка начатого ответа не подменяется ошибкой. Но
+//!   `length` при ПОЛНОСТЬЮ пустом payload (ни контента, ни reasoning, ни
+//!   tool_calls) — бюджет выгорел до первого полезного токена (инцидент
+//!   bookmarks 12.12.2026: 41/41 пустых ответов reasoning-модели): это тоже
+//!   inject, иначе клиент получает тихий пустой Ok. Фолбэк внутри комбо при
+//!   этом НЕ срабатывает (HTTP 200 уже ушёл) — ошибка уходит клиенту на
+//!   ретрай/классификацию; реальный fallback до отдачи 200 — отдельная задача
+//!   роутера (non-stream/буферизация первого токена).
 //! - После отдачи байт шлюз не ретраит: клиент получает ошибку и решает сам.
 
 use axum::body::Bytes;
@@ -61,14 +68,20 @@ impl<S> ReasoningOnlyGuard<S> {
         }
     }
 
-    /// Пора ли добавить error-кадр: был только reasoning и поток завершился
-    /// штатно (`stop`/без finish), без контента, tool_calls и ошибок.
+    /// Пора ли добавить error-кадр. Два пустых исхода:
+    /// 1. был только reasoning, штатный конец (`stop`/без finish), пусто по делу;
+    /// 2. `length` при полностью пустом payload (бюджет выгорел до первого
+    ///    полезного токена — ни контента, ни reasoning, ни tool_calls).
+    /// `length` с уже начатым контентом/tool_calls — обрезка, НЕ inject.
     fn should_inject(&self) -> bool {
-        self.saw_reasoning
-            && !self.saw_content
-            && !self.saw_tool_calls
-            && !self.saw_error
-            && matches!(self.finish_reason.as_deref(), None | Some("stop"))
+        if self.saw_content || self.saw_tool_calls || self.saw_error {
+            return false;
+        }
+        if self.saw_reasoning {
+            return matches!(self.finish_reason.as_deref(), None | Some("stop"));
+        }
+        // Ничего полезного вообще не пришло.
+        self.finish_reason.as_deref() == Some("length")
     }
 
     /// Разобрать кадр и обновить счётчики.
@@ -316,8 +329,34 @@ mod tests {
         let out = collect(stream_of(body)).await;
         assert_eq!(
             out, body,
-            "обрезка — не пустой ответ, ошибку не подставляем"
+            "reasoning был — это обрезка начатого ответа, ошибку не подставляем"
         );
+    }
+
+    /// Полностью пустой `length` (бюджет выгорел до первого полезного токена;
+    /// инцидент bookmarks 12.12.2026) — error-кадр инжектится: тихий пустой
+    /// успех запрещён.
+    #[tokio::test]
+    async fn empty_length_without_any_payload_gets_error_frame() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let out = collect(stream_of(body)).await;
+        assert!(out.contains("empty_completion"), "{out}");
+        assert!(out.contains("data: [DONE]"), "исходные кадры сохранены: {out}");
+    }
+
+    /// `length` с уже начатым контентом — обрезка, поток байт-в-байт.
+    #[tokio::test]
+    async fn length_after_content_is_not_touched() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"начало\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let out = collect(stream_of(body)).await;
+        assert_eq!(out, body);
     }
 
     #[tokio::test]

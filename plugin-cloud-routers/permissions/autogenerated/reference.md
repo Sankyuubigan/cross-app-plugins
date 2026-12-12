@@ -14,6 +14,7 @@ Default permissions for the cloud-routers plugin.
 - `allow-set-api-key`
 - `allow-open-dashboard`
 - `allow-chat-completion`
+- `allow-chat-completion-content`
 - `allow-check-router-update`
 - `allow-list-gateway-versions`
 - `allow-rollback-gateway`
@@ -478,6 +479,19 @@ Allow requesting the cloud router web dashboard (the host shows it as an in-app 
 <td>
 
 Allow running an OpenAI-compatible chat completion through cloud routers.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:allow-chat-completion-content`
+
+</td>
+<td>
+
+Allow content-only chat completion for machine JSON tasks (no reasoning glue, cancellable by request_id), plus cancelling it.
 
 </td>
 </tr>

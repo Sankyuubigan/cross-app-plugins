@@ -48,6 +48,11 @@ description = "Allow running an OpenAI-compatible chat completion through cloud 
 commands.allow = ["chat_completion"]
 
 [[permission]]
+identifier = "allow-chat-completion-content"
+description = "Allow content-only chat completion for machine JSON tasks (no reasoning glue, cancellable by request_id), plus cancelling it."
+commands.allow = ["chat_completion_content", "cancel_chat_completion"]
+
+[[permission]]
 identifier = "allow-set-api-key"
 description = "Allow setting the cloud router API key."
 commands.allow = ["set_api_key"]
@@ -80,6 +85,7 @@ permissions = [
   "allow-set-api-key",
   "allow-open-dashboard",
   "allow-chat-completion",
+  "allow-chat-completion-content",
   "allow-check-router-update",
   "allow-list-gateway-versions",
   "allow-rollback-gateway",

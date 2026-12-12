@@ -252,6 +252,8 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::set_api_key,
             commands::open_dashboard,
             commands::chat_completion,
+            commands::chat_completion_content,
+            commands::cancel_chat_completion,
             commands::check_router_update,
             commands::list_gateway_versions,
             commands::rollback_gateway,

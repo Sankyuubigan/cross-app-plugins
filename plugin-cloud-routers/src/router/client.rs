@@ -54,6 +54,11 @@ pub struct ChatRequest {
     pub tools: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
+    /// Усилие рассуждений reasoning-моделей ("low"/"medium"/"high"/число),
+    /// пробрасывается провайдеру как есть. `None` — поле не уходит в запрос:
+    /// провайдеры различаются поддержкой, молча навязывать политику нельзя.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<serde_json::Value>,
     pub stream: bool,
 }
 
@@ -87,6 +92,7 @@ impl Default for ChatRequest {
             temperature: None,
             tools: None,
             tool_choice: None,
+            reasoning_effort: None,
             stream: true,
         }
     }
@@ -337,6 +343,29 @@ pub fn chat_completion_stream_result(
     chat_completion_stream_result_cancellable(base_url, api_key, req, on_delta, None)
 }
 
+/// Content-only чат для машинных потребителей (JSON-задачи хостов): возвращает
+/// СТРОГО `result.content` стримингового ядра — reasoning в строку НЕ примешивается
+/// (инцидент bookmarks 12.12.2026: склейка content+reasoning ломалом парсинг
+/// JSON, а пустой `length` проходил как Ok("")). Существующий `chat_completion_stream`
+/// не трогаем: на него завязан UI-стрим (события `cloud-routers-chunk`).
+/// Ошибки — классифицированные `CloudStreamError` (в т.ч. LengthNoContent,
+/// Cancelled по `cancel`-флагу с поллингом в стриме).
+pub fn chat_completion_content_only(
+    base_url: &str,
+    api_key: Option<&str>,
+    req: &ChatRequest,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, CloudStreamError> {
+    let result = chat_completion_stream_result_cancellable(
+        base_url,
+        api_key,
+        req,
+        |_delta| {},
+        cancel,
+    )?;
+    Ok(result.content)
+}
+
 // ── Не-стриминговый чат (оставлен для совместимости) ──────────────────
 
 /// Полный (не-стриминговый) ответ чата: `choices[0].message.content`.
@@ -481,7 +510,23 @@ pub(crate) fn classify_sse_result(
                 frames: scan.frames,
             });
         }
-        // finish_reason назван (content_filter/length/…): провайдер формально
+        // `length` при пустом payload — бюджет выгорел ДО первого полезного
+        // токена (инцидент bookmarks 12.12.2026: reasoning-модель съела весь
+        // max_tokens на скрытые рассуждения, 41/41 пустых Ok("")). Такой ответ
+        // структурно не может быть Ok — вызывающий обязан получить Err с
+        // маркером и сам решить про ретрай/подъём бюджета. Прочие названные
+        // finish_reason (content_filter и т.п.) остаются Ok с warn-телеметрией:
+        // провайдер формально объяснил отсутствие контента.
+        if result.finish_reason.trim() == "length" {
+            log::warn!(
+                "SSE 200: бюджет вывода исчерпан до первого полезного токена ({} кадр(ов)), finish_reason=\"length\"",
+                scan.frames
+            );
+            return Err(CloudStreamError::LengthNoContent {
+                frames: scan.frames,
+            });
+        }
+        // finish_reason назван (content_filter/…): провайдер формально
         // объяснил отсутствие контента. Ok остаётся возможным, но телеметрия
         // обязана это показать.
         log::warn!(
