@@ -178,6 +178,41 @@ pub fn inspect_frame(
     }
 }
 
+/// Содержимое не-стримового тела одним взглядом (verdict спеца §5.2/§5.3,
+/// метрика, НЕ failover): `saw_content` по тем же правилам, что у стрима —
+/// пустой `choices[0].message.content` при `finish_reason="length"` или
+/// без него провайдеру в стабильность НЕ засчитывается. Тело уже в памяти,
+/// чтение ничего не стоит; failover на этом пути остаётся прежним
+/// (passthrough) — инспекцию с переключением комбо отложили осознанно.
+fn buffered_has_content(body: &[u8], adapter: &dyn crate::protocol::VendorProtocol) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(message) = value
+        .pointer("/choices/0/message")
+        .and_then(|m| m.as_object())
+    else {
+        // Не чат-ответ — не судим: метрика не вправе обвинять провайдера
+        // в том, что мы не измеряли (как inspectable=false у стрима).
+        return true;
+    };
+    let nonempty = |field: &str| match message.get(field) {
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    };
+    if nonempty("content")
+        || nonempty("reasoning_content")
+        || nonempty("reasoning")
+        || nonempty("tool_calls")
+    {
+        return true;
+    }
+    let _ = adapter; // сигнатура под будущий протокол-специфичный разбор
+    false
+}
+
 /// Нормализация `usage` от разных вендоров.
 ///
 /// Формы (проверено по дампам и документации провайдеров):
@@ -477,13 +512,14 @@ impl ObserveCtx {
                 merge_usage(usage, &mut state);
             }
         }
+        // Пустой content в целиком прочитанном теле — провайдер сжёг бюджет
+        // в пустоту при HTTP 200: в стабильность Fail, как у стрима (§5.2).
+        if !self.inspectable || buffered_has_content(body, self.adapter.as_ref()) {
+            state.saw_content = true;
+        }
         let record = AttemptRecord {
             at_ms: crate::metrics::now_ms(),
-            outcome: if state.error_frame {
-                AttemptOutcomeKind::Fail
-            } else {
-                AttemptOutcomeKind::Success
-            },
+            outcome: state.outcome(self.inspectable),
             ttft_ms: None,
             gen_ms: None,
             wall_ms: self.started.elapsed().as_millis() as u64,
@@ -725,6 +761,42 @@ mod tests {
         assert_eq!(totals.total_tokens(), 46);
         assert_eq!(totals.cached_tokens, 10);
         assert_eq!(totals.uncached_tokens(), 36);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Пустой non-stream length: провайдер сжёг бюджет в пустоту при 200 —
+    /// в метрику Fail (verdict §5.2/§5.3, только метрика: passthrough байт
+    /// клиенту не меняется, failover на этом пути по-прежнему нет).
+    #[test]
+    fn buffered_empty_length_is_failure() {
+        let m = Arc::new(Metrics::new());
+        let dir = std::env::temp_dir().join(format!(
+            "cr-observe-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let usage = UsageStore::load(&dir);
+        let ctx = ObserveCtx {
+            sink: Arc::new(ObserveSink::new(m.clone(), usage.clone())),
+            provider: "p".into(),
+            model: "m".into(),
+            key_uid: "uid-key".into(),
+            limit_hit_unix: Arc::new(AtomicU64::new(0)),
+            started: Instant::now(),
+            initial_ttft_ms: None,
+            wait_ms: 0,
+            inspectable: true,
+            adapter: Arc::new(OpenAiProtocol),
+        };
+        let body = br#"{"choices":[{"message":{"content":"","reasoning_content":""},"finish_reason":"length"}],"usage":{"completion_tokens":50,"prompt_tokens":10}}"#;
+        ctx.record_buffered(body);
+        let s = m.series("p", "m");
+        assert_eq!(s.attempts, 1);
+        assert_eq!(s.fails, 1, "пустой length обязан быть Fail в метрике");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

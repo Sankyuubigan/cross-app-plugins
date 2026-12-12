@@ -68,20 +68,22 @@ impl<S> ReasoningOnlyGuard<S> {
         }
     }
 
-    /// Пора ли добавить error-кадр. Два пустых исхода:
-    /// 1. был только reasoning, штатный конец (`stop`/без finish), пусто по делу;
-    /// 2. `length` при полностью пустом payload (бюджет выгорел до первого
-    ///    полезного токена — ни контента, ни reasoning, ни tool_calls).
+    /// Пора ли добавить error-кадр. Пустой исход = нет ни content, ни
+    /// tool_calls (reasoning результатом НЕ является: пользователь получил
+    /// ноль текста). Два случая:
+    /// 1. reasoning-only со штатным концом (`stop`/без finish) — пусто по делу;
+    /// 2. `length` без content/tool_calls — ВСЕГДА провал, был reasoning или
+    ///    нет (Баг №2 спеца: reasoning+length раньше пропускался как
+    ///    «обрезка начатого ответа», хотя ответа не было вовсе).
     /// `length` с уже начатым контентом/tool_calls — обрезка, НЕ inject.
     fn should_inject(&self) -> bool {
         if self.saw_content || self.saw_tool_calls || self.saw_error {
             return false;
         }
-        if self.saw_reasoning {
-            return matches!(self.finish_reason.as_deref(), None | Some("stop"));
+        if self.finish_reason.as_deref() == Some("length") {
+            return true;
         }
-        // Ничего полезного вообще не пришло.
-        self.finish_reason.as_deref() == Some("length")
+        self.saw_reasoning && matches!(self.finish_reason.as_deref(), None | Some("stop"))
     }
 
     /// Разобрать кадр и обновить счётчики.
@@ -319,18 +321,25 @@ mod tests {
         assert_eq!(out, body);
     }
 
+    /// Баг №2 спеца: reasoning + `length` без content/tool_calls — провал
+    /// (бюджет сожжён, текста нет). Error-кадр инжектится ДО [DONE];
+    /// `length` с уже начатым контентом — другой тест ниже, не трогается.
     #[tokio::test]
-    async fn length_finish_is_not_touched() {
+    async fn reasoning_plus_length_gets_error_frame_before_done() {
         let body = concat!(
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"думаю\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
             "data: [DONE]\n\n",
         );
         let out = collect(stream_of(body)).await;
-        assert_eq!(
-            out, body,
-            "reasoning был — это обрезка начатого ответа, ошибку не подставляем"
+        assert!(
+            out.contains("empty_completion"),
+            "error-кадр обязан появиться: {out}"
         );
+        let err_at = out.find("empty_completion").expect("error");
+        let done_at = out.find("data: [DONE]").expect("done");
+        assert!(err_at < done_at, "ошибка обязана идти ДО [DONE]: {out}");
+        assert!(out.contains("думаю"), "reasoning клиенту сохраняется: {out}");
     }
 
     /// Полностью пустой `length` (бюджет выгорел до первого полезного токена;

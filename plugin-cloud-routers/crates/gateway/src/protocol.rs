@@ -388,54 +388,81 @@ impl VendorProtocol for OpenAiProtocol {
     /// контентом → поток закрывается → `EndOfStream` → существующая ветка
     /// пустого 200 в proxy (повтор/следующий участник комбо).
     fn frame_has_content(&self, frame: &[u8]) -> bool {
-        let Some(payload) = sse_payload(frame) else {
-            return false;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
-            return false;
-        };
-        let Some(choice) = value
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|c| c.first())
-        else {
-            return false;
-        };
+        let signals = frame_signals(frame);
         // Непустой delta — контент при любом finish_reason (включая length
-        // после реальных токенов: это усечённый, но настоящий ответ). Кадр
-        // без delta тоже может нести терминальный finish_reason — он
-        // обрабатывается веткой ниже, как прежде.
-        let has_payload = choice
-            .get("delta")
-            .and_then(|d| d.as_object())
-            .map(|delta| {
-                [
-                    "content",
-                    "reasoning_content",
-                    "reasoning",
-                    "tool_calls",
-                    "function_call",
-                ]
-                .iter()
-                .any(|field| match delta.get(*field) {
-                    Some(serde_json::Value::String(s)) => !s.is_empty(),
-                    Some(serde_json::Value::Array(a)) => !a.is_empty(),
-                    Some(serde_json::Value::Object(o)) => !o.is_empty(),
-                    _ => false,
-                })
-            })
-            .unwrap_or(false);
-        if has_payload {
+        // после реальных токенов: это усечённый, но настоящий ответ).
+        // Разбор делегирован FrameSignals — единый источник (см. там же);
+        // поведение прежнее, включая кадры без delta с терминальным
+        // finish_reason.
+        if signals.has_content || signals.has_reasoning || signals.has_tool_calls {
             return true;
         }
         // Пустой delta: терминальный кадр считается контентом, КРОМЕ `length` —
         // он означает «бюджет исчерпан до первого токена», а не ответ.
-        choice
-            .get("finish_reason")
-            .and_then(|v| v.as_str())
+        signals
+            .finish_reason
+            .as_deref()
             .map(|reason| reason != "length")
             .unwrap_or(false)
     }
+}
+
+/// Сигналы одного SSE-кадра OpenAI-формы: что реально пришло в `delta`
+/// и чем кадр закончился. Единый источник предикатов пустоты внутри крейта
+/// (вердикт спеца §5.2): проба (`frame_has_content`), наблюдатель метрик
+/// (`observe::inspect_frame`) и любой будущий потребитель читают одни и те
+/// же флаги — копии правил расходятся незаметно и превращаются в баги
+/// класса «length считался контентом» (инцидент 12.12.2026).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct FrameSignals {
+    pub has_content: bool,
+    pub has_reasoning: bool,
+    pub has_tool_calls: bool,
+    pub has_error: bool,
+    pub finish_reason: Option<String>,
+}
+
+/// Непусто ли значение delta-поля: строка/массив/объект с содержимым.
+fn delta_field_nonempty(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    }
+}
+
+/// Разобрать payload кадра в FrameSignals. Кадр без choices (usage-кадр и
+/// т.п.) даёт только error/finish — сигнатура не врёт о содержимом.
+/// `[DONE]`/пинг/мусор — все флаги false, finish None.
+pub(crate) fn frame_signals(frame: &[u8]) -> FrameSignals {
+    let mut signals = FrameSignals::default();
+    let Some(payload) = sse_payload(frame) else {
+        return signals;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+        return signals;
+    };
+    signals.has_error = value.get("error").is_some();
+    let Some(choice) = value
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
+    else {
+        return signals;
+    };
+    if let Some(delta) = choice.get("delta").and_then(|d| d.as_object()) {
+        signals.has_content = delta_field_nonempty(delta.get("content"));
+        signals.has_reasoning = delta_field_nonempty(delta.get("reasoning_content"))
+            || delta_field_nonempty(delta.get("reasoning"));
+        signals.has_tool_calls = delta_field_nonempty(delta.get("tool_calls"))
+            || delta_field_nonempty(delta.get("function_call"));
+    }
+    signals.finish_reason = choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    signals
 }
 
 /// Достать JSON-payload из SSE-кадра (`data: ...`).
@@ -816,6 +843,25 @@ mod tests {
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{}}]}"#));
         assert!(!p.frame_has_content(b": ping"));
         assert!(!p.frame_has_content(b"data: [DONE]"));
+    }
+
+    /// FrameSignals — единый источник предикатов (вердикт §5.2): проба и
+    /// наблюдатель читают одни флаги; reasoning виден в ОБОИХ именах полей.
+    #[test]
+    fn frame_signals_cover_both_reasoning_fields_and_finish() {
+        let s = frame_signals(r#"data: {"choices":[{"delta":{"reasoning":"думаю"},"finish_reason":"length"}]}"#.as_bytes());
+        assert!(s.has_reasoning, "OpenRouter-имя reasoning обязано читаться");
+        assert!(!s.has_content && !s.has_tool_calls && !s.has_error);
+        assert_eq!(s.finish_reason.as_deref(), Some("length"));
+
+        let s = frame_signals(br#"data: {"choices":[{"delta":{"reasoning_content":"x"}}]}"#);
+        assert!(s.has_reasoning);
+
+        let s = frame_signals(br#"data: {"error":{"message":"boom"}}"#);
+        assert!(s.has_error);
+
+        let s = frame_signals(b"data: [DONE]");
+        assert_eq!(s, FrameSignals::default());
     }
 
     #[test]

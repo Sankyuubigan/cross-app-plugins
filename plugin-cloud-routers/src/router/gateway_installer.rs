@@ -1288,10 +1288,23 @@ jobs = 12
             "версия пуста — разбор вывода сломался (бинарь {})",
             source.display()
         );
+        // SSOT версии (crates/core/build.rs): "<host-base>+<hash8>", где
+        // host-base — YY.M.P от rust-build-toolkit либо "dev" при прямой
+        // сборке без toolkit. Тест обязан принимать оба честных префикса:
+        // раньше тут ждали цифру, и dev-сборка (`dev+hash`) вечно краснила
+        // гейт, хотя формат --version был намеренным (коммит c5db688).
+        let (base, hash) = version
+            .split_once('+')
+            .unwrap_or_else(|| panic!("версия без '+hash': {version:?}"));
+        let base_ok = base == "dev"
+            || base
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        assert!(base_ok, "неожиданный префикс версии {:?} в {:?}", base, version);
+        assert_eq!(hash.len(), 8, "hash8 в версии обязан быть длиной 8: {version:?}");
         assert!(
-            version.starts_with(|c: char| c.is_ascii_digit()),
-            "ожидалась версия цифрами, получено {:?}",
-            version
+            hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "hash8 обязан быть hex: {version:?}"
         );
     }
 

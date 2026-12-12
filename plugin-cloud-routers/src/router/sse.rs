@@ -161,13 +161,24 @@ impl SseReducer {
             .pointer("/choices/0/delta/content")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let reasoning = value
+        // Reasoning приходит в ДВУХ именах полей (вердикт спеца, Баг №2):
+        // `reasoning_content` (DeepSeek-стиль) и `reasoning` (OpenRouter —
+        // именно его шлёт muse-ember из инцидента 12.12.2026). Читать только
+        // первое = терять рассуждения OpenRouter целиком: has_payload в
+        // классификаторе врал, а content_only мог вернуть Ok("") поверх
+        // настоящего reasoning. Собираем ОБА поля конкатенацией.
+        let reasoning_content = value
             .pointer("/choices/0/delta/reasoning_content")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
+        let reasoning_plain = value
+            .pointer("/choices/0/delta/reasoning")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let reasoning = format!("{reasoning_content}{reasoning_plain}");
         if !content.is_empty() || !reasoning.is_empty() {
             self.result.content.push_str(content);
-            self.result.reasoning.push_str(reasoning);
+            self.result.reasoning.push_str(&reasoning);
             on_delta(StreamDelta {
                 content: content.to_string(),
                 reasoning: reasoning.to_string(),
@@ -517,5 +528,71 @@ mod tests {
         let (r, scan) = accumulate(body_ok);
         assert!(scan.done_seen);
         assert!(super::super::client::classify_sse_result(r, scan).is_ok());
+    }
+
+    /// Баг №2 спеца: OpenRouter шлёт рассуждения в `delta.reasoning`, а не
+    /// `reasoning_content`. Редуктор обязан собирать ОБА имени полей —
+    /// иначе has_payload классификатора врёт по OpenRouter-потоку.
+    #[test]
+    fn reasoning_plain_field_is_collected() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"думаю вслух\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"ответ\"},\"finish_reason\":\"stop\"}]}\n\n\
+                    data: [DONE]\n\n";
+        let (result, _scan) = accumulate(body);
+        assert_eq!(result.reasoning, "думаю вслух");
+        assert_eq!(result.content, "ответ");
+    }
+
+    /// Баг №2 спеца: ОБА имени полей в одном кадре не должны теряться
+    /// (конкатенация reasoning_content + reasoning).
+    #[test]
+    fn reasoning_both_fields_concatenated() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"а\",\"reasoning\":\"б\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"ок\"},\"finish_reason\":\"stop\"}]}\n\n\
+                    data: [DONE]\n\n";
+        let (result, _scan) = accumulate(body);
+        assert_eq!(result.reasoning, "аб");
+    }
+
+    /// Баг №2 спеца (§3.5): reasoning + `length` без content — для
+    /// content_only это Err(LengthNoContent), а не Ok("") с reasoning
+    /// внутри. Ядро стрима (classify) при этом Ok — content_only решает сам.
+    #[test]
+    fn reasoning_plus_length_is_not_content_ok() {
+        use super::super::client_error::CloudStreamError;
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"думаю\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+                    data: [DONE]\n\n";
+        let (result, scan) = accumulate(body);
+        assert!(result.content.is_empty());
+        assert_eq!(result.reasoning, "думаю");
+        // classify_sse_result (UI-ядро) по-прежнему Ok — payload есть.
+        assert!(super::super::client::classify_sse_result(
+            result.clone(),
+            scan
+        )
+        .is_ok());
+        // А content_only-обёртка пустой content превращает в Err.
+        let err = super::super::client::empty_content_error(&result);
+        assert!(
+            matches!(err, CloudStreamError::LengthNoContent { .. }),
+            "получено: {err:?}"
+        );
+    }
+
+    /// Баг №2 спеца: пустой content при ПРОЧЕМ finish_reason — тоже Err
+    /// (EmptySuccess): машинному потребителю Ok("") бесполезен при любом
+    /// finish_reason (§5.4 вердикта).
+    #[test]
+    fn empty_content_other_finish_is_empty_success() {
+        use super::super::client_error::CloudStreamError;
+        let mut result = ChatCompletionResult::default();
+        result.reasoning = "только думает".into();
+        result.finish_reason = "content_filter".into();
+        let err = super::super::client::empty_content_error(&result);
+        assert!(
+            matches!(err, CloudStreamError::EmptySuccess { .. }),
+            "получено: {err:?}"
+        );
     }
 }

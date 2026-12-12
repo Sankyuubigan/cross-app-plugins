@@ -363,7 +363,34 @@ pub fn chat_completion_content_only(
         |_delta| {},
         cancel,
     )?;
+    // Баг №2 спеца (дыра §3.5): reasoning в результате НЕ делает ответ
+    // непустым для машинного потребителя. Ядро стрима при
+    // reasoning + finish="length" возвращает Ok с пустым content
+    // (has_payload по reasoning) — раньше это уходило хосту как Ok("").
+    // Для content-only пустой (после trim) текст — всегда Err.
+    if result.content.trim().is_empty() {
+        return Err(empty_content_error(&result));
+    }
     Ok(result.content)
+}
+
+/// Ошибка пустого content для content-only пути (Баг №2 спеца): length →
+/// LengthNoContent (бюджет вывода сожжён), прочий finish → EmptySuccess.
+/// Вынесено отдельно, чтобы правило «content_only никогда не Ok("")»
+/// проверялось юнит-тестами без HTTP-стаба.
+pub(crate) fn empty_content_error(result: &ChatCompletionResult) -> CloudStreamError {
+    if result.finish_reason.trim() == "length" {
+        log::warn!(
+            "content_only: reasoning есть, content пуст, finish_reason=\"length\" — Err вместо Ok(\"\")"
+        );
+        CloudStreamError::LengthNoContent { frames: 0 }
+    } else {
+        log::warn!(
+            "content_only: content пуст при finish_reason=\"{}\" — Err вместо Ok(\"\")",
+            result.finish_reason
+        );
+        CloudStreamError::EmptySuccess { frames: 0 }
+    }
 }
 
 // ── Не-стриминговый чат (оставлен для совместимости) ──────────────────
