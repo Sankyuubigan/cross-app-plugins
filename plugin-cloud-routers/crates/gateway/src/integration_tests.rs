@@ -3923,6 +3923,75 @@ fn ok_sse_behavior() -> MockBehavior {
     }
 }
 
+/// Инцидентная форма пустого 200: терминальный кадр с пустой delta и
+/// `finish_reason="length"` — провайдер сжёг бюджет вывода на скрытых
+/// рассуждениях, не отдав ни одного полезного токена (12.12.2026,
+/// LocalBookmarksHub: 41 такой ответ подряд от первого участника комбо).
+fn empty_length_sse_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn user_combo_stream_fails_over_on_empty_length() {
+    // Регрессия 12.12.2026: первый участник комбо отвечает 200 с единственным
+    // пустым терминальным кадром `finish_reason="length"`. До фикса проба
+    // считала любой finish_reason контентом (PassReason::Content), поток
+    // уходил клиенту «успешно пустым», и failover не срабатывал — каждый
+    // запрос хоста заново упирался в того же участника.
+    // Теперь пустой length не контент: проба доходит до EndOfStream, ветка
+    // пустого 200 помечает участника ProviderTransient-exhausted, и связка
+    // переходит ко второму участнику ВНУТРИ одного запроса клиента.
+    let (base_a, mock_a) = start_mock(empty_length_sse_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "клиент видит успех второго участника"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\""),
+        "контент пришёл со второго участника: {text}"
+    );
+    assert!(
+        !text.contains("length"),
+        "пустой кадр первого участника не должен дойти до клиента: {text}"
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "первый участник опрошен ровно один раз"
+    );
+    assert_eq!(mock_b.chat_count(), 1, "второй участник принял запрос");
+    assert_eq!(mock_b.models(), vec!["m1".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn busy_inside_stream_retries_same_key_without_cooldown() {
     // ТЗ 08.12.2026: «занят» внутри 200 SSE — свойство провайдера, а не ключа.

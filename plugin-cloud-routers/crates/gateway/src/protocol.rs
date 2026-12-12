@@ -378,8 +378,15 @@ impl VendorProtocol for OpenAiProtocol {
     }
 
     /// Контентный кадр OpenAI: непустой `delta` (текст, reasoning, tool_calls)
-    /// либо `finish_reason`. Пустая `delta` и кадр с одной `role` — метаданные,
-    /// поток ещё не «ожил».
+    /// либо терминальный `finish_reason`. Пустая `delta` и кадр с одной `role` —
+    /// метаданные, поток ещё не «ожил». Единственное исключение — пустой
+    /// терминальный `length`: бюджет вывода сожжён на скрытых рассуждениях ДО
+    /// первого полезного токена, это не контент, а отказ провайдера (инцидент
+    /// 12.12.2026: 41 запрос в LocalBookmarksHub — каждый пустой `length` на
+    /// первом участнике комбо уходил клиенту как «успех с пустотой», failover
+    /// на следующего участника не доходил). Такой кадр проба не признаёт
+    /// контентом → поток закрывается → `EndOfStream` → существующая ветка
+    /// пустого 200 в proxy (повтор/следующий участник комбо).
     fn frame_has_content(&self, frame: &[u8]) -> bool {
         let Some(payload) = sse_payload(frame) else {
             return false;
@@ -394,30 +401,40 @@ impl VendorProtocol for OpenAiProtocol {
         else {
             return false;
         };
-        if choice
-            .get("finish_reason")
-            .map(|v| !v.is_null())
-            .unwrap_or(false)
-        {
+        // Непустой delta — контент при любом finish_reason (включая length
+        // после реальных токенов: это усечённый, но настоящий ответ). Кадр
+        // без delta тоже может нести терминальный finish_reason — он
+        // обрабатывается веткой ниже, как прежде.
+        let has_payload = choice
+            .get("delta")
+            .and_then(|d| d.as_object())
+            .map(|delta| {
+                [
+                    "content",
+                    "reasoning_content",
+                    "reasoning",
+                    "tool_calls",
+                    "function_call",
+                ]
+                .iter()
+                .any(|field| match delta.get(*field) {
+                    Some(serde_json::Value::String(s)) => !s.is_empty(),
+                    Some(serde_json::Value::Array(a)) => !a.is_empty(),
+                    Some(serde_json::Value::Object(o)) => !o.is_empty(),
+                    _ => false,
+                })
+            })
+            .unwrap_or(false);
+        if has_payload {
             return true;
         }
-        let Some(delta) = choice.get("delta").and_then(|d| d.as_object()) else {
-            return false;
-        };
-        [
-            "content",
-            "reasoning_content",
-            "reasoning",
-            "tool_calls",
-            "function_call",
-        ]
-        .iter()
-        .any(|field| match delta.get(*field) {
-            Some(serde_json::Value::String(s)) => !s.is_empty(),
-            Some(serde_json::Value::Array(a)) => !a.is_empty(),
-            Some(serde_json::Value::Object(o)) => !o.is_empty(),
-            _ => false,
-        })
+        // Пустой delta: терминальный кадр считается контентом, КРОМЕ `length` —
+        // он означает «бюджет исчерпан до первого токена», а не ответ.
+        choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .map(|reason| reason != "length")
+            .unwrap_or(false)
     }
 }
 
@@ -786,6 +803,13 @@ mod tests {
             p.frame_has_content(br#"data: {"choices":[{"delta":{"tool_calls":[{"id":"1"}]}}]}"#)
         );
         assert!(p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#));
+        // Пустой терминальный `length` — НЕ контент: бюджет сожжён до первого
+        // токена (инцидент 12.12.2026). Проба обязана дойти до EndOfStream,
+        // чтобы сработала ветка пустого 200 / failover комбо.
+        assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#));
+        // А вот `length` ПОСЛЕ реальных токенов в той же delta — контент
+        // (усечённый настоящий ответ, проба уже «ожила» раньше или сейчас).
+        assert!(p.frame_has_content(br#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}"#));
         // Пустая delta / только role — ещё не контент.
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#));
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{"content":""}}]}"#));
