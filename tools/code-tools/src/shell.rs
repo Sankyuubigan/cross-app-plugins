@@ -1,14 +1,15 @@
 //! Shell-тулы ядра: `bash` (выполнение команд с таймаутом и запретами) и
 //! `run_tests` (запуск тестов/сборки по БЕЛОМУ СПИСКУ команд — без плашки).
 
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::contract::{is_within_root, resolve_path, truncate, CodeTool, ToolCtx, ToolError};
+use crate::contract::{
+    is_within_root, resolve_path, truncate, truncate_head_tail, CodeTool, ToolCtx, ToolError,
+};
 use crate::pruner::{self, Family};
+use crate::shell_run::{has_unconditional_amp, run_command, run_command_raw};
 
 /// Разрушительные операции, которые нельзя надёжно распарсить как git:
 /// проверка подстрокой по всей команде (включая вложенные shell-строки).
@@ -28,7 +29,7 @@ const FORBIDDEN_DESTRUCTIVE: &[&str] = &[
 /// Git-подкоманды, меняющие историю/рабочее дерево без разрешения.
 const FORBIDDEN_GIT_SUBCOMMANDS: &[&str] = &[
     "commit", "push", "pull", "rebase", "merge", "checkout", "reset", "clean", "stash", "revert",
-    "rm", "fetch",
+    "rm", "fetch", "switch", "restore", "update-ref", "commit-tree",
 ];
 
 /// Zero-Hijack: системный ввод мыши/клавиатуры, перехват фокуса и захват
@@ -67,11 +68,17 @@ fn os_input_blocked(command: &str, allow: bool) -> Option<&'static str> {
         .find(|pattern| lower.contains(*pattern))
 }
 
-/// Проверка Zero-Hijack с учётом env-обхода.
+/// Проверка Zero-Hijack с учётом env-обхода. В проде обход отключён:
+/// `CODE_TOOLS_ALLOW_OS_INPUT=1` признаётся только под `cfg(test)` (R6 спеца 06):
+/// воркер не ставит env, но и случайная утечка env в процесс демона не должна
+/// открывать захват мыши владельца.
 fn os_input_forbidden(command: &str) -> Option<&'static str> {
+    #[cfg(test)]
     let allow = std::env::var("CODE_TOOLS_ALLOW_OS_INPUT")
         .map(|v| v == "1")
         .unwrap_or(false);
+    #[cfg(not(test))]
+    let allow = false;
     os_input_blocked(command, allow)
 }
 
@@ -84,7 +91,9 @@ fn command_forbidden(command: &str) -> Option<String> {
 
 fn check_forbidden(command: &str, depth: usize) -> Option<String> {
     if depth > 4 {
-        return None;
+        // Глубокая вложенность — fail-closed (R7 спеца 06): раньше молча
+        // возвращалось None и глубокий `cmd /c "cmd /c … git commit"` проходил.
+        return Some("слишком глубокая вложенность shell-команд".to_string());
     }
     let lower = command.to_lowercase();
     if let Some(pattern) = FORBIDDEN_DESTRUCTIVE.iter().find(|p| lower.contains(**p)) {
@@ -315,98 +324,8 @@ fn nested_shell_command(name: &str, args: &[String]) -> Option<String> {
     None
 }
 
-/// Найти исполняемый файл в PATH (на Windows npm/cargo — это npm.cmd и т.п.).
-fn resolve_executable(program: &str) -> String {
-    if !cfg!(windows) {
-        return program.to_string();
-    }
-    let mut candidates: Vec<String> = vec![program.to_string()];
-    let has_ext = Path::new(program).extension().is_some();
-    if !has_ext {
-        candidates.insert(0, format!("{}.cmd", program));
-        candidates.insert(1, format!("{}.exe", program));
-        candidates.insert(2, format!("{}.bat", program));
-    }
-    let paths = std::env::var("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&paths) {
-        for c in &candidates {
-            let p = dir.join(c);
-            if p.is_file() {
-                return p.to_string_lossy().to_string();
-            }
-        }
-    }
-    program.to_string()
-}
-
-/// Запуск команды с таймаутом. Возвращает (stdout+stderr, exit_code).
-/// Убивает процесс по истечении таймаута. На Windows npm/cargo — это .cmd/.exe
-/// обёртки: резолвим исполняемый файл по PATH.
-fn run_command(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    timeout: Duration,
-) -> Result<(String, i32), ToolError> {
-    let resolved = resolve_executable(program);
-    let mut cmd = Command::new(&resolved);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW — без пустых консольных окон
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolError::Io(format!("не удалось запустить {}: {}", resolved, e)))?;
-    // Job Object: таймаут/отмена гасят ВСЁ дерево (cmd → npm → node, godot),
-    // а не только прямого ребёнка. Best-effort: без job остаётся kill_process_tree.
-    let job = engine_proc_util::JobGuard::assign(&child);
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    if let Some(job) = &job {
-                        job.terminate();
-                    }
-                    engine_proc_util::kill_process_tree(&mut child);
-                    return Err(ToolError::Timeout(format!(
-                        "команда превысила таймаут {} сек",
-                        timeout.as_secs()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(ToolError::Io(format!("ошибка ожидания процесса: {}", e))),
-        }
-    };
-
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        output.push_str(&String::from_utf8_lossy(&buf));
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let stderr = String::from_utf8_lossy(&buf);
-        if !stderr.trim().is_empty() {
-            output.push_str(&format!("\n[stderr]\n{}", stderr));
-        }
-    }
-
-    let code = status.code().unwrap_or(-1);
-    Ok((output, code))
-}
+/// Резолв исполняемого файла и запуск с параллельным чтением труб — в
+/// `shell_run` (туда вынесен движок P0; здесь остаются запреты и сами тулы).
 
 /// `bash` — выполнение shell-команды в корне проекта.
 pub struct Bash;
@@ -416,7 +335,7 @@ impl CodeTool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Выполнить shell-команду в корне проекта (cwd — корень или указанная папка внутри корня). command — команда; timeout_sec — таймаут (по умолчанию 30, максимум 120); cwd — рабочая папка относительно корня. ЗАПРЕЩЕНЫ git-мутации (commit/push/pull/rebase/merge/checkout/reset и т.п.), разрушительные команды и Zero-Hijack: SendInput/SendKeys/mouse_event/keybd_event/SetCursorPos/SetForegroundWindow/pyautogui/CopyFromScreen (обход только CODE_TOOLS_ALLOW_OS_INPUT=1). GUI тестируй фоновым ui_test. Результат — stdout+stderr. Запуск в корне авто-разрешён (логируется); вне корня — запросит подтверждение."
+        "Выполнить shell-команду в корне проекта (cwd — корень или указанная папка внутри корня). command — команда; timeout_sec — таймаут (по умолчанию 30, максимум 120); cwd — рабочая папка относительно корня. ЗАПРЕЩЕНЫ git-мутации (commit/push/pull/rebase/merge/checkout/reset и т.п.), разрушительные команды и Zero-Hijack: SendInput/SendKeys/mouse_event/keybd_event/SetCursorPos/SetForegroundWindow/pyautogui/CopyFromScreen (обход в проде запрещён: env CODE_TOOLS_ALLOW_OS_INPUT=1 признаётся только в тестах). GUI тестируй фоновым ui_test. Результат — stdout+stderr. Запуск в корне авто-разрешён (логируется); вне корня — запросит подтверждение."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -475,26 +394,48 @@ impl CodeTool for Bash {
             )));
         }
 
-        let program = if cfg!(target_os = "windows") {
-            "cmd"
+        // Windows (C15): команду отдаём cmd /D /S /C одной сырой строкой через
+        // raw_arg — Command::args экранирует кавычки так, что cmd.exe их портит
+        // (`ls-files "*.gd.uid"` молча пуст). Многострочные команды отклоняем:
+        // cmd обрежет их по первой строке без следа.
+        if cfg!(target_os = "windows") && (command.contains('\n') || command.contains('\r')) {
+            return Err(ToolError::Usage(
+                "многострочные команды в cmd не поддерживаются — используй '&&' или отдельные вызовы"
+                    .to_string(),
+            ));
+        }
+        let (output, code) = if cfg!(target_os = "windows") {
+            let raw = [
+                "/D".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                format!("\"{command}\""),
+            ];
+            run_command_raw("cmd", &raw, &cwd, timeout)?
         } else {
-            "sh"
+            run_command("sh", &["-c".to_string(), command.to_string()], &cwd, timeout)?
         };
-        let args: Vec<String> = if cfg!(target_os = "windows") {
-            vec!["/C".to_string(), command.to_string()]
-        } else {
-            vec!["-c".to_string(), command.to_string()]
-        };
-        let (output, code) = run_command(program, &args, &cwd, timeout)?;
+        // C16: код последней команды цепочки с '&' может быть 0 при упавшей середине.
+        let mut output = output;
+        if code == 0 && has_unconditional_amp(command) {
+            output = format!(
+                "[ВНИМАНИЕ] В команде использован '&': код 0 отражает только последнюю команду, предыдущие могли упасть (см. текст ниже).\n{}",
+                output
+            );
+        }
         let status = if code == 0 { "✅" } else { "❌" };
         let out = if output.trim().is_empty() {
             format!("{} Команда завершилась с кодом {}", status, code)
         } else {
+            // P0 спеца 06: голова+хвост, а не только начало — листинги и
+            // стектрейсы не теряют конец вывода молча (C1: 65 КБ — не таймаут,
+            // а читаемый вывод с явной пометкой обрезки). Лимит 24 000 —
+            // ls-files 3d_game (516 .gd.uid ≈ 18 700 символов) целый.
             format!(
                 "{} Команда завершилась с кодом {}\n{}",
                 status,
                 code,
-                truncate(&output, 12000)
+                truncate_head_tail(&output, 24000)
             )
         };
         Ok(out)
@@ -909,5 +850,108 @@ mod tests {
             )
             .unwrap_or_else(|e| format!("ERR:{}", e));
         assert!(!r.starts_with("ERR:"), "run_tests не должен падать: {}", r);
+    }
+
+    // --- P0 спеца 06 (C1/C15/C16/C17, R6/R7) ---
+
+    #[test]
+    fn bash_long_output_head_tail_not_timeout() {
+        // P0 спеца 06: вывод > буфера трубы (64 КБ) — код 0, не таймаут, а
+        // обрезка голова+хвост с пометкой (конец вывода — стектрейсы/итоги).
+        let d = tmpdir("shell", "long_output");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let out = Bash
+            .execute(
+                &serde_json::json!({"command": "timeout /t 1 /nobreak >nul & python -c \"print('x'*70000)\""}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.contains("кодом 0"), "out head: {}", &out[..out.len().min(200)]);
+        assert!(
+            out.contains("[вывод обрезан"),
+            "нет пометки обрезки: {}",
+            &out[out.len().saturating_sub(200)..]
+        );
+    }
+
+    #[test]
+    fn bash_large_output_not_timeout() {
+        // C1: вывод больше буфера трубы не должен висеть до таймаута.
+        let d = tmpdir("shell", "bash_big");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let r = Bash
+            .execute(
+                &serde_json::json!({"command": "python -c print('x'*200000)", "timeout_sec": 60}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r.contains("кодом 0"), "ожидался код 0: {}", &r[..200.min(r.len())]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_quotes_reach_program() {
+        // C15: кавычки доходят до программы без бэкслешей.
+        let d = tmpdir("shell", "bash_quotes");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let r = Bash
+            .execute(
+                &serde_json::json!({"command": "python -c \"import sys; print(sys.argv)\" A"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r.contains("'A'"), "argv не дошёл: {}", &r[..300.min(r.len())]);
+        let r2 = Bash
+            .execute(&serde_json::json!({"command": "echo \"a b\""}), &ctx)
+            .unwrap();
+        assert!(r2.contains("\"a b\""), "echo с кавычками: {}", &r2[..300.min(r2.len())]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_multiline_is_usage_error() {
+        let d = tmpdir("shell", "bash_multi");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let err = Bash
+            .execute(&serde_json::json!({"command": "echo one\necho two"}), &ctx)
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Usage(_)), "ожидался Usage: {:?}", err);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_amp_chain_warns_on_zero_code() {
+        // C16: код последней команды 0 не должен прятать упавшую середину.
+        let d = tmpdir("shell", "bash_amp");
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let r = Bash
+            .execute(
+                &serde_json::json!({"command": "where неттакойпрограммы12345 & echo ok_end"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r.contains("ВНИМАНИЕ"), "нет предупреждения: {}", &r[..300.min(r.len())]);
+    }
+
+    #[test]
+    fn check_forbidden_deep_nesting_fails_closed() {
+        // R7: глубокая вложенность — запрет, а не pass.
+        assert!(check_forbidden("cmd /c \"cmd /c \\\"git commit\\\"\"", 6).is_some());
+    }
+
+    #[test]
+    fn git_subcommands_extended_are_forbidden() {
+        // R6: switch/restore/update-ref/commit-tree запрещены как мутирующие.
+        for sub in ["switch", "restore", "update-ref", "commit-tree"] {
+            assert!(
+                command_forbidden(&format!("git {sub} main")).is_some(),
+                "git {sub} должен быть запрещён"
+            );
+        }
     }
 }

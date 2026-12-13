@@ -261,6 +261,22 @@ pub fn truncate(text: &str, limit: usize) -> String {
     }
 }
 
+/// Голова+хвост с пометкой (P0 спеца 06): для выводов, где важен и конец
+/// (стектрейсы, итоги тестов). При длине ≤ лимита — как есть; иначе голова
+/// `limit/2` + хвост `limit/2` и пометка с реальной длиной.
+pub fn truncate_head_tail(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let total = text.chars().count();
+    let half = limit / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(total - half).collect();
+    format!(
+        "{head}…\n[вывод обрезан: показано начало и конец, всего {total} символов, лимит {limit}]\n…{tail}"
+    )
+}
+
 /// Взять первые `max_bytes` байт строки БЕЗ разрыва UTF-8 (граница по
 /// `char_indices`). Для безопасной обрезки URL/логов/артефактов.
 pub fn take_utf8_start(s: &str, max_bytes: usize) -> String {
@@ -320,6 +336,18 @@ mod tests {
             resolve_path(root, "D:/other/c.ts"),
             PathBuf::from("D:/other/c.ts")
         );
+    }
+
+    #[test]
+    fn truncate_head_tail_keeps_both_ends() {
+        // P0 спеца 06: длинный вывод — голова+хвост с пометкой, не потеря конца.
+        let long = format!("{}TAIL-END", "x".repeat(200));
+        let cut = truncate_head_tail(&long, 120);
+        assert!(cut.contains("вывод обрезан: показано начало и конец"));
+        assert!(cut.starts_with("xxxx"), "голова потеряна: {}", &cut[..cut.len().min(80)]);
+        assert!(cut.ends_with("TAIL-END"), "хвост потерян: {}", &cut[cut.len().saturating_sub(120)..]);
+        // Короткий текст не трогаем.
+        assert_eq!(truncate_head_tail("short", 120), "short");
     }
 
     #[test]

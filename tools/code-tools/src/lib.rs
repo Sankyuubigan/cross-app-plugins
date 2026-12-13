@@ -16,6 +16,7 @@ pub mod fuzzy;
 pub mod pruner;
 pub mod search;
 pub mod shell;
+pub mod shell_run;
 pub mod textio;
 
 pub use contract::{
