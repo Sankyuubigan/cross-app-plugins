@@ -21,8 +21,10 @@
 //! Сообщения на русском и конкретные: «Провайдер не найден» бесполезно,
 //! «У провайдера «groq» нет включённых ключей — добавьте ключ» помогает.
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use crate::tokenharbor_check::CheckEventSink as _;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,7 @@ use cloud_routers_core::config::{
     trim_base_url, AccountKey, ProviderConfig, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5,
     RELAY_KIND_CLOUDFLARE, RELAY_KIND_PROXY, RELAY_KIND_VERCEL,
 };
+use cloud_routers_core::dangling::{appeared, DanglingKind, DanglingMember};
 use cloud_routers_core::presets;
 use cloud_routers_core::store as core_store;
 
@@ -960,16 +963,9 @@ async fn delete_provider(
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_provider(&state, &id)?;
-    // Связки, ссылающиеся на удаляемого провайдера, остаются в конфиге — но
-    // молча оставить их значило бы ложь: пользователь узнал бы о сломанной
-    // связке только по ошибке в чате. Честный warn перечисляет пострадавших.
-    let affected: Vec<String> = state
-        .config()
-        .combos
-        .iter()
-        .filter(|c| c.members.iter().any(|m| m.provider_id == id))
-        .map(|c| c.name.clone())
-        .collect();
+    // Связки, ссылающиеся на удаляемого провайдера, остаются в конфиге: их
+    // участники помечаются как повисшие и пропускаются. Предупреждение о них
+    // даёт `update_config` — молчать нельзя, дублировать незачем.
     state
         .update_config(|c| {
             c.providers.retain(|p| p.id != id);
@@ -979,13 +975,6 @@ async fn delete_provider(
     state
         .events()
         .warn(format!("удалён провайдер «{}» вместе с его ключами", id));
-    if !affected.is_empty() {
-        state.events().host_warn(format!(
-            "комбо-связки [{}] ссылались на удалённого провайдера «{}» — их участники, указывающие на него, будут пропускаться",
-            affected.join(", "),
-            id
-        ));
-    }
     notify_host(&state, "provider-deleted");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1228,6 +1217,25 @@ struct ModelsRefreshDto {
     models: Vec<String>,
     latency_ms: u64,
     via_relay: bool,
+    /// Участники связок этого провайдера, чья модель исчезла из списка этим
+    /// обновлением: «связка «X» → модель». Пусто — ничего не исчезло.
+    vanished: Vec<String>,
+}
+
+/// Участники связок провайдера `provider_id`, чья модель пропала из списка
+/// этим обновлением (`before` — отчёт до замены `models`). Уже повисшие раньше
+/// не повторяются: в карточке связки они помечены постоянно, а ответ «Обновить
+/// модели» говорит только о том, что исчезло сейчас.
+fn vanished_by_refresh(
+    before: &[DanglingMember],
+    after: &[DanglingMember],
+    provider_id: &str,
+) -> Vec<String> {
+    appeared(before, after)
+        .iter()
+        .filter(|d| d.provider_id == provider_id && d.kind == DanglingKind::ModelMissing)
+        .map(|d| format!("связка «{}» → {}", d.combo, d.model_id))
+        .collect()
 }
 
 /// Реальный `GET /models` провайдера и запись результата в конфиг.
@@ -1257,8 +1265,12 @@ async fn refresh_models(
 
     let count = models.len();
     let names: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
-    state
+    let vanished = state
         .update_config(|c| {
+            // Отчёт до замены списка: разница с отчётом после — то, что исчезло
+            // этим обновлением. Связка с исчезнувшим участником сохраняется как
+            // есть — участник помечается, а не вырезается.
+            let gone_before = c.dangling_members();
             if let Some(p) = c.provider_mut(&id) {
                 // Всё решается ВНУТРИ замыкания, под локом конфига: снаружи оно
                 // гонялось бы с PATCH видимости, прилетевшим во время fetch.
@@ -1292,9 +1304,13 @@ async fn refresh_models(
                 }
                 p.models = models.clone();
             }
-            Ok(())
+            Ok(vanished_by_refresh(
+                &gone_before,
+                &c.dangling_members(),
+                &id,
+            ))
         })
-        .map_err(|e| internal(e))?;
+        .map_err(internal)?;
 
     state.events().host_info(format!(
         "провайдер «{}»: обнаружено {} моделей за {} мс{}",
@@ -1314,6 +1330,7 @@ async fn refresh_models(
         models: names,
         latency_ms,
         via_relay,
+        vanished,
     }))
 }
 
@@ -3072,11 +3089,29 @@ struct CheckKeysBody {
 /// дашборда как 400. Тело опционально и релевантно только Gemini:
 /// `{"models": [...]}` — проверка по выбранным моделям, пустое тело — по
 /// дефолтному кандидату провайдера.
+///
+/// ## Стрим результатов (?stream=1 / Accept: application/x-ndjson)
+///
+/// С `?stream=1` (или `Accept: application/x-ndjson`) в ответ идёт NDJSON:
+/// по одному подписанному событию серии на строку (см.
+/// [`crate::tokenharbor_check::CheckStreamEvent`]). Дашборд рисует результат
+/// по каждому ключу СРАЗУ в `key_done`, не дожидаясь конца серии. Задачу
+/// ведём внутри стрима (future в unfold-state): клиент оборвал чтение —
+/// future уронили, `TokenHarborSeries` снял замок серии, серверный
+/// `not_before` при этом СОХРАНИЛСЯ (см. TokenHarborPacer). Без стрима —
+/// прежний `KeyCheckSummary` JSON байт-в-байт (обратная совместимость).
+///
+/// Ошибки ПОДГОТОВКИ выше стрима (нет провайдера, тело не для этого рода
+/// проверки) остаются обычными HTTP-кодами — стрим стартует только когда
+/// запрос валиден; ошибки самой серии уходят последним событием
+/// `series_error`, если paced-цикл ещё не завершил серию событием.
 async fn check_provider_keys(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<CheckStreamQuery>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     // Bytes не отклоняет запрос без тела (в отличие от Json) — пусто значит
     // «без явного списка»; кривой JSON — 400 с читаемой причиной, а не
     // молчаливый откат к дефолту.
@@ -3109,12 +3144,172 @@ async fn check_provider_keys(
             )));
         }
     }
+    if want_stream(&query, &headers) {
+        return Ok(stream_key_check(state, provider, requested));
+    }
     let summary = key_check::check_provider_keys(&state, &provider, requested.as_deref())
         .await
         .map_err(bad_request)?;
     Ok(Json(
         serde_json::to_value(&summary).expect("сводка проверки сериализуется"),
-    ))
+    )
+    .into_response())
+}
+
+/// Query стрима проверки ключей: `?stream=1` включает NDJSON-ответ.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CheckStreamQuery {
+    stream: Option<String>,
+}
+
+/// Стрим нужен, если явно попросили `?stream=1` или прислали
+/// `Accept: application/x-ndjson` (токен заголовка сравниваем без регистра —
+/// значения заголовков регистронезависимы в этой части).
+fn want_stream(query: &CheckStreamQuery, headers: &HeaderMap) -> bool {
+    if query.stream.as_deref() == Some("1") {
+        return true;
+    }
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("application/x-ndjson"))
+        })
+}
+
+/// Sink NDJSON-серии: каждое событие — одна строка канала. Флаг
+/// `terminated` ставит paced-цикл (series_done/series_error эмитит сам
+/// `run_paced_plan_events`); админ добавляет terminal-событие ТОЛЬКО если
+/// серия завершилась ошибкой подготовки/прочих веток до terminal-события —
+/// иначе клиент получил бы два финала.
+struct NdjsonCheckSink {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    terminated: bool,
+}
+
+impl crate::tokenharbor_check::CheckEventSink for NdjsonCheckSink {
+    fn emit(&mut self, event: crate::tokenharbor_check::CheckStreamEvent) {
+        use crate::tokenharbor_check::CheckStreamEvent;
+        if matches!(
+            event,
+            CheckStreamEvent::SeriesDone { .. } | CheckStreamEvent::SeriesError { .. }
+        ) {
+            self.terminated = true;
+        }
+        // Событие по контракту сериализуемо; при сбое просто теряем строку,
+        // а серию не роняем — UI покажет то, что успело прийти.
+        if let Ok(line) = serde_json::to_string(&event) {
+            let _ = self.tx.send(format!("{line}\n"));
+        }
+    }
+}
+
+/// NDJSON-ответ проверки ключей. Задача серии живёт ВНУТРИ состояния
+/// unfold-стрима: пока клиент читает — серия идёт; клиент оборвал чтение —
+/// Hyper сносит стрим, future серии падает, TokenHarborSeries снимает замок,
+/// серверный not_before сохраняется. Отдельный spawn здесь НЕЛЬЗЯ: оборванный
+/// клиент оставлял бы «сиротскую» серию, удерживающую замок маршрута.
+fn stream_key_check(
+    state: AppState,
+    provider: ProviderConfig,
+    requested: Option<Vec<String>>,
+) -> Response {
+    type SeriesFuture = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::key_check::KeyCheckSummary, String>>
+                + Send,
+        >,
+    >;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut sink = NdjsonCheckSink {
+        tx,
+        terminated: false,
+    };
+    // Залог terminal-события без ОШИБКИ подготовки плана: build_check_plan
+    // внутри check_provider_keys_streamed вернёт Err ДО первого события —
+    // серия обязана завершиться series_error, иначе UI зависнет с крутилкой.
+    let future: SeriesFuture = Box::pin(async move {
+        let result = key_check::check_provider_keys_streamed(
+            &state,
+            &provider,
+            requested.as_deref(),
+            &mut sink,
+        )
+        .await;
+        if !sink.terminated {
+            use crate::tokenharbor_check::CheckStreamEvent;
+            let terminal = match &result {
+                Ok(summary) => CheckStreamEvent::SeriesDone {
+                    summary: summary.clone(),
+                },
+                Err(error) => CheckStreamEvent::SeriesError {
+                    error: error.clone(),
+                },
+            };
+            sink.emit(terminal);
+        }
+        result
+    });
+    struct SeriesState {
+        future: Option<SeriesFuture>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    }
+    let body = Body::from_stream(futures_util::stream::unfold(
+        SeriesState {
+            future: Some(future),
+            rx,
+        },
+        |mut st: SeriesState| async move {
+            use tokio::sync::mpsc::error::TryRecvError;
+            fn frame(line: String) -> Result<axum::body::Bytes, std::io::Error> {
+                Ok(axum::body::Bytes::from(line))
+            }
+            loop {
+                // Сначала уже готовые строки (и финальное дренирование после
+                // завершения серии): sink не блокируется на канале.
+                match st.rx.try_recv() {
+                    Ok(line) => return Some((frame(line), st)),
+                    Err(TryRecvError::Disconnected) => return None,
+                    Err(TryRecvError::Empty) => {}
+                }
+                let Some(fut) = st.future.as_mut() else {
+                    // Серия завершена, канал опустошён выше — стрим закрыт.
+                    return None;
+                };
+                tokio::select! {
+                    // Серия завершилась: роняем future (sink с tx), строки
+                    // из канала дренятся следующими итерациями цикла.
+                    _ = fut => {
+                        st.future = None;
+                    }
+                    line = st.rx.recv() => {
+                        match line {
+                            Some(line) => return Some((frame(line), st)),
+                            None => {
+                                st.future = None;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    ));
+    match Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-ndjson")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(body)
+    {
+        Ok(response) => response,
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Не удалось собрать поток проверки ключей",
+        ),
+    }
 }
 
 /// Тело проверки доступности моделей: id, отмеченные пользователем.

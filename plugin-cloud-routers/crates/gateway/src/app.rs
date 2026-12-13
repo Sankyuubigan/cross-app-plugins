@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use cloud_routers_core::config::GatewayConfig;
+use cloud_routers_core::dangling::{self, appeared};
 use cloud_routers_core::keys::KeyRotation;
 use cloud_routers_core::member_health::MemberHealth;
 use cloud_routers_core::store as core_store;
@@ -103,6 +104,12 @@ struct Inner {
     /// Кеш выделенных прокси-клиентов (слоты вида proxy). Ключ — полная спека
     /// «тип|хост|порт|логин|пароль»: пул соединений живёт между запросами.
     proxy_clients: Mutex<std::collections::BTreeMap<String, reqwest::Client>>,
+    /// Серийность и адресный пейсинг allowance-проверок TokenHarbor. RAM-only:
+    /// этот диагностический таймер не расширяет схему файла конфигурации.
+    tokenharbor_pacer: std::sync::Arc<crate::tokenharbor_check::TokenHarborPacer>,
+    /// Здоровье маршрутов (транспорт до апстрима): Degraded-паузы и half-open
+    /// пробы. RAM-only, как карантины участников.
+    route_health: std::sync::Arc<crate::route_health::RouteHealth>,
     events: EventLog,
     oauth: crate::kiro_oauth::OAuthState,
     /// Файловый дамп сырых тел запрос/ответ (`logs/dump_YYYY-MM-DD.jsonl`).
@@ -207,7 +214,7 @@ impl AppState {
             std::sync::Arc::clone(&metrics),
             std::sync::Arc::clone(&usage),
         ));
-        Ok(Self {
+        let state = Self {
             inner: Arc::new(Inner {
                 data_dir: data_dir.to_path_buf(),
                 mode,
@@ -219,6 +226,10 @@ impl AppState {
                 model_inflight: Mutex::new(std::collections::HashMap::new()),
                 http,
                 proxy_clients: Mutex::new(std::collections::BTreeMap::new()),
+                tokenharbor_pacer: std::sync::Arc::new(
+                    crate::tokenharbor_check::TokenHarborPacer::default(),
+                ),
+                route_health: crate::route_health::RouteHealth::new(),
                 events: EventLog::new(),
                 oauth: crate::kiro_oauth::OAuthState::new(),
                 dump: std::sync::Arc::new(crate::bodydump::Dumper::new(data_dir)),
@@ -229,7 +240,16 @@ impl AppState {
                 proxy_inflight: AtomicUsize::new(0),
                 started_at: Instant::now(),
             }),
-        })
+        };
+        // Участники связок, потерявшие цель (модель исчезла, провайдер или ключ
+        // удалён), — состояние, а не проблема конфига, поэтому в предупреждение
+        // о проблемах выше не попадают. Молчать о них при старте нельзя:
+        // пользователь узнал бы о пропускаемых участниках только из ошибки в чате.
+        let gone = state.config().dangling_members();
+        if !gone.is_empty() {
+            state.events().host_warn(dangling::summary(&gone));
+        }
+        Ok(state)
     }
 
     /// Режим работы шлюза.
@@ -436,6 +456,42 @@ impl AppState {
         Ok(client)
     }
 
+    /// Общий RAM-only пейсер TokenHarbor для всех обработчиков этого процесса.
+    pub fn tokenharbor_pacer(&self) -> std::sync::Arc<crate::tokenharbor_check::TokenHarborPacer> {
+        std::sync::Arc::clone(&self.inner.tokenharbor_pacer)
+    }
+
+    /// Здоровье маршрутов (транспорт): Degraded-паузы и half-open пробы.
+    pub fn route_health(&self) -> std::sync::Arc<crate::route_health::RouteHealth> {
+        std::sync::Arc::clone(&self.inner.route_health)
+    }
+
+    /// HTTP-ответ получен на маршруте: маршрут жив. Если маршрут только что
+    /// ожил из Degraded — host_info и снять ТОЛЬКО Transport-карантины
+    /// затронутых провайдеров (карантины других классов не трогаем). Единая
+    /// точка для proxy, key_check и проб: логика «ожил → полечиться» не
+    /// разъезжается по вызывающим.
+    pub fn note_route_success(&self, route: &str, recovered: Option<crate::route_health::RouteRecovered>) {
+        if let Some(rec) = recovered {
+            if rec.was_degraded {
+                let cleared = self.member_health().clear_transport_for(
+                    &rec.affected_providers.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                );
+                self.events().host_info(format!(
+                    "маршрут «{route}» ожил: HTTP-ответ получен, снято транспортных карантинов: {cleared}"
+                ));
+            }
+        }
+    }
+
+    /// Транспортный отказ до HTTP на маршруте: в RouteHealth (≥2 разных
+    /// провайдера за окно → Degraded). Возвращает `true`, если маршрут этим
+    /// отказом деградировал/уже деградирован — участнику тогда не ставят
+    /// эскалацию MemberHealth (пауза маршрута и так есть).
+    pub fn note_route_transport_error(&self, route: &str, provider_id: &str, reason: &str) -> bool {
+        self.route_health().note_transport_error(route, provider_id, reason)
+    }
+
     pub fn events(&self) -> &EventLog {
         &self.inner.events
     }
@@ -494,6 +550,11 @@ impl AppState {
     /// `mutate` получает копию. Ошибка валидации или записи оставляет и файл, и
     /// память в прежнем состоянии.
     ///
+    /// Если изменение оборвало ссылку участника связки (модель исчезла,
+    /// провайдер или ключ удалён), сохранение проходит, а в журнал хоста уходит
+    /// одно предупреждение — только о новых повисших ссылках. Неудачная запись
+    /// не предупреждает: конфиг не изменился.
+    ///
     /// Блокировки здесь стандартные (не асинхронные), хотя вызывается из
     /// async-кода: критическая секция — это чтение/запись файла в несколько
     /// килобайт. Держать `std::sync::Mutex` через `.await` нельзя, но мы и не
@@ -508,9 +569,18 @@ impl AppState {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut draft = self.config();
+        let gone_before = draft.dangling_members();
         let result = mutate(&mut draft)?;
         core_store::save(&self.inner.data_dir, &draft)?;
+        let gone_now = draft.dangling_members();
         *self.inner.config.write().unwrap_or_else(|p| p.into_inner()) = draft;
+        // Участники, потерявшие цель этим изменением, остаются в конфиге и
+        // пропускаются маршрутизацией. Молчать нельзя — повторять об уже
+        // известных не нужно: одно событие, только о новых.
+        let newly_gone = appeared(&gone_before, &gone_now);
+        if !newly_gone.is_empty() {
+            self.inner.events.host_warn(dangling::summary(&newly_gone));
+        }
         Ok(result)
     }
 

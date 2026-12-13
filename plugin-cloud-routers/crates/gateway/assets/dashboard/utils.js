@@ -118,10 +118,12 @@ export function reportUiError(where, e) {
 export function toast(message, kind = 'ok') {
   const el = $('#toast');
   el.textContent = message;
-  el.className = `gw-toast ${kind === 'err' ? 'gw-err' : 'gw-ok'}`;
+  el.className = `gw-toast ${kind === 'err' ? 'gw-err' : kind === 'warn' ? 'gw-warn' : 'gw-ok'}`;
   el.hidden = false;
   clearTimeout(el._t);
-  el._t = setTimeout(() => { el.hidden = true; }, 4200);
+  // Предупреждение живёт дольше: это не «готово», а перечень, который надо
+  // успеть прочитать (исчезнувшие из связок участники после «Обновить модели»).
+  el._t = setTimeout(() => { el.hidden = true; }, kind === 'warn' ? 8000 : 4200);
 }
 
 export function fail(where, e) {

@@ -57,6 +57,18 @@ const STABILITY_UI_PARAMS = { requests: 8, pause_ms: 1000, timeout_secs: 30, max
 // панель, и опоздавший ответ первого прогона не должен её затирать.
 const stabilitySeq = new Map();
 
+// Тост после «Обновить модели» перечисляет исчезнувших из связок участников
+// не бесконечно: дальше лимита — «и ещё N». Полный перечень — бейджи в
+// карточках связок (вкладка «Комбо») и журнал шлюза.
+const TOAST_LIST_LIMIT = 5;
+
+/** «a; b; c» — не больше TOAST_LIST_LIMIT строк, остаток одной сводкой. */
+function briefList(items) {
+  const shown = items.slice(0, TOAST_LIST_LIMIT).join('; ');
+  const rest = items.length - TOAST_LIST_LIMIT;
+  return rest > 0 ? `${shown} и ещё ${rest}` : shown;
+}
+
 // ──────────────────────────── модалка моделей ────────────────────────────
 
 /** Открыть модалку «Модели» для одного провайдера (кнопка в его карточке). */
@@ -102,7 +114,14 @@ async function refreshModels(btn) {
   busy(btn, true);
   try {
     const r = await api(`/api/providers/${encodeURIComponent(id)}/models/refresh`, { method: 'POST' });
-    toast(`Получено ${r.count} ${plural(r.count, 'модель', 'модели', 'моделей')} за ${r.latency_ms} мс`);
+    const head = `Получено ${r.count} ${plural(r.count, 'модель', 'модели', 'моделей')} за ${r.latency_ms} мс`;
+    // `vanished` — участники связок, потерявшие модель ИМЕННО этим обновлением
+    // (уже помеченные раньше не повторяются). Не ошибка: модели обновились и
+    // сохранены, но связка потеряла участника — владелец обязан это увидеть.
+    // Постоянная пометка остаётся в карточках связок.
+    const gone = r.vanished || [];
+    toast(gone.length ? `${head}. Исчезли из связок: ${briefList(gone)}` : head,
+      gone.length ? 'warn' : 'ok');
     await refreshAll();
     notifyHost('models-changed');
   } catch (e) { fail('Не удалось получить модели', e); }

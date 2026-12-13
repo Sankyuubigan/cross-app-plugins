@@ -2,9 +2,18 @@
 //!
 //! Вынесен в отдельный модуль по правилу размера файлов: `admin.rs` уже
 //! перевалил за 3000 строк, и добавлять туда ещё один домен было бы
-//! нельзя. Единая точка валидации связки — [`GatewayConfig::validate`] через
-//! [`ComboConfig::validate_against`]: CRUD проверяет тем же кодом, что и
-//! загрузка конфига, иначе появились бы две правды о «валидной связке».
+//! нельзя. Состав связки проверяет [`ComboConfig::validate`] — тем же кодом,
+//! что и загрузка конфига, иначе появились бы две правды о «валидной связке».
+//!
+//! ## Повисшие ссылки
+//!
+//! Участник может ссылаться на то, чего больше нет: модель исчезла у
+//! провайдера, провайдер или ключ удалён. Для сохранения конфига это
+//! состояние, а не ошибка ([`cloud_routers_core::dangling`]) — иначе
+//! «Обновить модели» отклонял бы собственный результат. Дверь пользователя
+//! строже: **новую** повисшую ссылку ввести нельзя (почти всегда опечатка),
+//! а уже повисшую в сохранённой версии той же связки — можно, иначе такую
+//! связку нельзя было бы ни поправить, ни изменить порядок участников.
 //!
 //! ## Секреты
 //!
@@ -17,10 +26,38 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
-use cloud_routers_core::config::{ComboConfig, ComboMember};
+use cloud_routers_core::config::{ComboConfig, ComboMember, GatewayConfig};
+use cloud_routers_core::dangling::appeared;
 
 use crate::admin::{bad_request, internal, not_found, notify_host};
 use crate::app::AppState;
+
+/// Почему связку `combo` нельзя сохранить в конфиг `config`: перечень проблем
+/// одной строкой. Пустая строка — можно.
+///
+/// Дверь пользователя запрещает:
+///
+/// - неправильный состав — всегда (то же, что и барьер сохранения,
+///   [`ComboConfig::validate`]);
+/// - **новую** повисшую ссылку: модель не обнаружена, провайдера или ключа
+///   нет. Повисшие ссылки сохранённой версии той же связки разрешены — иначе
+///   связку с исчезнувшей моделью нельзя было бы сохранить снова, а значит,
+///   поправить участников, их порядок или ключи.
+fn combo_problems(config: &GatewayConfig, combo: &ComboConfig) -> String {
+    let mut problems = combo.validate();
+    let already_gone = config
+        .combos
+        .iter()
+        .find(|c| c.name == combo.name)
+        .map(|stored| stored.dangling(&config.providers))
+        .unwrap_or_default();
+    problems.extend(
+        appeared(&already_gone, &combo.dangling(&config.providers))
+            .iter()
+            .map(|d| d.message()),
+    );
+    problems.join("; ")
+}
 
 /// Тело `PUT /api/combos/config/:name` — участники новой/заменяемой связки.
 #[derive(Debug, Default, Deserialize)]
@@ -40,9 +77,10 @@ async fn list_user_combos(State(state): State<AppState>) -> Response {
 ///
 /// Имя — из пути (не из тела): путь — адрес ресурса, тело — содержимое.
 /// Замена одноимённой связки разрешена осознанно — это PUT, а не «только
-/// создать»; предварительная валидация даёт 400 с конкретной причиной, запись
-/// на диск идёт через [`AppState::update_config`] (валидация внутри — барьер
-/// на случай гонки двух правок).
+/// создать». Что нельзя сохранить, решает [`combo_problems`]: ошибка
+/// содержимого даёт 400 с конкретной причиной. Запись на диск идёт через
+/// [`AppState::update_config`] (структурная проверка внутри — барьер на
+/// случай гонки двух правок).
 async fn put_combo(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -52,16 +90,25 @@ async fn put_combo(
         name: name.trim().to_string(),
         members: body.members,
     };
-    // Предварительная валидация по снимку: ошибка содержимого — 400 с
-    // перечнем проблем, а не 500 от записи на диск.
-    let problems = combo.validate_against(&state.config().providers);
+    // Быстрая проверка по снимку (ранний 400 без записи) — НО решающая проверка
+    // ниже, ВНУТРИ update_config, по уже актуальному конфигу: иначе гонка
+    // «снимок → запись» (TOCTOU) пропускала бы НОВУЮ висячую ссылку, появившуюся
+    // между снимком и записью, когда провайдер/модель/ключ успели исчезнуть.
+    let problems = combo_problems(&state.config(), &combo);
     if !problems.is_empty() {
-        return Err(bad_request(problems.join("; ")));
+        return Err(bad_request(problems));
     }
+    let saved_combo = combo.clone();
     state
         .update_config(|c| {
             c.combos.retain(|x| x.name != combo.name);
             c.combos.push(combo.clone());
+            let problems = combo_problems(c, &combo);
+            if !problems.is_empty() {
+                // Ошибка СОДЕРЖИМОГО связки, а не внутренний сбой конфига:
+                // черновик выброшен, это 400 (см. map_err ниже — маркер текста).
+                return Err(format!("combo:{problems}"));
+            }
             let problems = c.validate();
             if !problems.is_empty() {
                 // Черновик будет выброшен — файл и память не изменятся.
@@ -69,7 +116,15 @@ async fn put_combo(
             }
             Ok(())
         })
-        .map_err(internal)?;
+        .map_err(|e| {
+            // Текстовый префикс «combo:» из замыкания выше — это 400 с причиной;
+            // прочее (io валидации конфига и т.п.) — честный 500.
+            match e.strip_prefix("combo:") {
+                Some(reason) => bad_request(reason.to_string()),
+                None => internal(e),
+            }
+        })?;
+    let combo = saved_combo;
     state.events().host_info(format!(
         "сохранена комбо-связка «{}» (участников: {})",
         combo.name,

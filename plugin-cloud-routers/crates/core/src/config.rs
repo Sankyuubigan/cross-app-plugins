@@ -865,13 +865,24 @@ impl Default for ComboMember {
 }
 
 impl ComboConfig {
-    /// Проверить одну связку на согласованность с провайдерами конфига.
-    /// Возвращает список проблем; пустой список — связка корректна.
+    /// Проверить, что связка **составлена** правильно. Возвращает список
+    /// проблем; пустой список — сохранять можно.
+    ///
+    /// Это барьер сохранения, поэтому здесь ровно то, что не может починиться
+    /// само: пустое имя, «/» в имени (занят форматом «провайдер/модель»),
+    /// связка без участников, пустой список `key_ids` или с повторами.
+    ///
+    /// Ссылка участника на исчезнувшую модель, удалённого провайдера или
+    /// ключ барьером **не** является: список моделей провайдера меняется без
+    /// ведома связки, и запрещать из-за этого сохранение значит запретить
+    /// «Обновить модели». Такой участник попадает в отчёт
+    /// [`ComboConfig::dangling`], а вводить новые повисшие ссылки запрещает
+    /// дверь пользователя (`PUT /api/combos/config/:name`).
     ///
     /// Правило живёт рядом с данными (как [`ProviderConfig::validate`]): и
-    /// загрузка конфига, и CRUD-эндпоинт дашборда обязаны проверять связку
-    /// одним и тем же кодом, иначе две правды о «валидной связке» разъезжаются.
-    pub fn validate_against(&self, providers: &[ProviderConfig]) -> Vec<String> {
+    /// загрузка конфига, и CRUD-эндпоинт дашборда проверяют связку одним и
+    /// тем же кодом, иначе две правды о «валидной связке» разъезжаются.
+    pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if self.name.trim().is_empty() {
             problems.push("комбо-связка с пустым именем".to_string());
@@ -889,19 +900,6 @@ impl ComboConfig {
             ));
         }
         for member in &self.members {
-            let Some(p) = providers.iter().find(|p| p.id == member.provider_id) else {
-                problems.push(format!(
-                    "комбо «{}»: участник ссылается на провайдера «{}», которого нет в конфиге",
-                    self.name, member.provider_id
-                ));
-                continue;
-            };
-            if !p.models.iter().any(|m| m.id == member.model_id) {
-                problems.push(format!(
-                    "комбо «{}»: модель «{}» не обнаружена у провайдера «{}» — список моделей провайдера единственный источник правды",
-                    self.name, member.model_id, member.provider_id
-                ));
-            }
             if let Some(ids) = &member.key_ids {
                 if ids.is_empty() {
                     problems.push(format!(
@@ -918,12 +916,6 @@ impl ComboConfig {
                         ));
                     }
                     seen.push(id);
-                    if !p.keys.iter().any(|k| &k.id == id) {
-                        problems.push(format!(
-                            "комбо «{}»: у участника «{}/{}» ключ «{}» не существует у провайдера «{}»",
-                            self.name, member.provider_id, member.model_id, id, member.provider_id
-                        ));
-                    }
                 }
             }
         }
@@ -1112,7 +1104,11 @@ impl GatewayConfig {
     /// внутри id (ломает разбор комбо), пустые `base_url` без схемы,
     /// привязка провайдера к несуществующему слоту релея.
     /// Наличие ключей и моделей **не** проверяется — это нормальное состояние
-    /// только что созданного провайдера, а не ошибка конфигурации.
+    /// только что созданного провайдера, а не ошибка конфигурации. То же для
+    /// участников комбо-связок: ссылка на исчезнувшую модель, удалённого
+    /// провайдера или ключ — состояние ([`GatewayConfig::dangling_members`]),
+    /// а не поломка; сохранение блокирует только неправильный состав связки
+    /// ([`ComboConfig::validate`]).
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if self.host.trim().is_empty() {
@@ -1213,7 +1209,7 @@ impl GatewayConfig {
                 problems.push(format!("дубликат имени комбо-связки «{}»", c.name));
             }
             seen_combos.push(&c.name);
-            problems.extend(c.validate_against(&self.providers));
+            problems.extend(c.validate());
         }
         problems
     }
@@ -1794,28 +1790,39 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_member_with_unknown_provider_or_model() {
+    fn vanished_member_is_reported_but_does_not_block_saving() {
+        // Раньше обе ссылки были барьером сохранения — и «Обновить модели»
+        // отклонял собственный результат, как только модель исчезала у провайдера.
         let mut c = config_with_provider();
         c.combos.push(ComboConfig {
             name: "fast".into(),
             members: vec![member("ghost", "m"), member("groq", "m2")],
         });
-        let p = c.validate();
         assert!(
-            p.iter()
+            c.validate().is_empty(),
+            "повисшая ссылка — не проблема конфига: {:?}",
+            c.validate()
+        );
+        let texts: Vec<String> = c.dangling_members().iter().map(|d| d.message()).collect();
+        assert!(
+            texts
+                .iter()
                 .any(|m| m.contains("ghost") && m.contains("нет в конфиге")),
-            "{:?}",
-            p
+            "{texts:?}"
         );
         assert!(
-            p.iter()
+            texts
+                .iter()
                 .any(|m| m.contains("m2") && m.contains("не обнаружена")),
-            "{:?}",
-            p
+            "{texts:?}"
         );
-        // Оба участника корректны — проблем от комбо нет.
-        c.combos[0].members = vec![member("groq", "m")];
-        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        // Модель вернулась — участник оживает сам, правка конфига не нужна.
+        c.providers[0].models.push(DiscoveredModel {
+            id: "m2".into(),
+            ..Default::default()
+        });
+        let texts: Vec<String> = c.dangling_members().iter().map(|d| d.message()).collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
     }
 
     #[test]
@@ -1841,15 +1848,19 @@ mod tests {
         assert!(p.iter().any(|m| m.contains("дубликат ключа")), "{:?}", p);
         assert!(
             p.iter()
-                .any(|m| m.contains("ghost") && m.contains("не существует")),
-            "{:?}",
-            p
-        );
-        assert!(
-            p.iter()
                 .any(|m| m.contains("empty_keys") && m.contains("пустой список key_ids")),
             "{:?}",
             p
+        );
+        // Ключа «ghost» у провайдера нет — это повисшая ссылка, а не поломка
+        // состава: отчёт сообщает, барьер пропускает.
+        assert!(!p.iter().any(|m| m.contains("не существует")), "{:?}", p);
+        assert!(
+            c.dangling_members()
+                .iter()
+                .any(|d| d.kind == crate::dangling::DanglingKind::KeyMissing("ghost".into())),
+            "{:?}",
+            c.dangling_members()
         );
     }
 

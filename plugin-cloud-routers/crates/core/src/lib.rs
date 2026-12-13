@@ -35,6 +35,9 @@
 //!   [`models::list_all_combos`], разбор запроса — [`models::resolve_user_combo`].
 
 pub mod config;
+// Повисшие ссылки участников связок (модель исчезла, провайдер или ключ
+// удалены): отчёт о состоянии, отдельный от структурной валидации.
+pub mod dangling;
 pub mod keys;
 // Карантин участника комбо-связки: память отказов, не привязанных к ключу.
 pub mod member_health;
@@ -50,6 +53,7 @@ pub mod usage;
 pub use config::{
     AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,
 };
+pub use dangling::{DanglingKind, DanglingMember};
 pub use keys::{FailureKind, KeyRotation};
 pub use member_health::MemberFailure;
 pub use models::{combo_id, list_all_combos, resolve_combo, resolve_user_combo};

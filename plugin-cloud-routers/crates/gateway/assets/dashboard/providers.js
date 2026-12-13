@@ -965,8 +965,8 @@ function applyTokenHarborResult(id, r, at) {
     const orphans = r.results.filter(x => !placed || !card
       || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
     out.innerHTML =
-      `<div class="gw-row"><span class="gw-hint">Квота аккаунта: у ключей одного аккаунта ` +
-      `показания одинаковы — проценты и сброс справа от ключа. ` +
+      `<div class="gw-row"><span class="gw-hint">Квота привязана к аккаунту ключа: ` +
+      `у ключей одного аккаунта показания совпадают, у разных аккаунтов — разные. ` +
       `Проверено в ${esc(checkTime(at))}.</span><span class="gw-spacer"></span>` +
       `<button class="gw-ghost gw-btn-th-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
       (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
@@ -978,40 +978,172 @@ function applyTokenHarborResult(id, r, at) {
 }
 
 /**
- * Проверить квоту ключей TokenHarbor: `POST …/keys/check` без тела (эндпоинт
- * ключевой, список моделей не принимается). Плашки ложатся в сами строки
- * ключей (по `uid`), блок результатов остаётся для шапки, кнопки «Обновить»
- * и сирот — результатов, которым строка не нашлась.
+ * Проверить квоту ключей TokenHarbor СТРИМОМ: `POST …/keys/check?stream=1`,
+ * тело — NDJSON (одно событие на строку, см. CheckStreamEvent на бэкенде).
+ * Плашка по ключу появляется СРАЗУ в его `key_done` — серию не ждём; у
+ * проверяемого ключа в строке крутится спиннер, при ретрае — тикающий
+ * обратный отсчёт серверной паузы. Снимок кэша мержится ПО КЛЮЧАМ
+ * (каждый key_done перезаписывает только свою строку с at=now): оборванная
+ * серия не затирает уже проверенные ключи заглушкой, а успешные результаты
+ * не теряются при обрыве позже.
  */
 async function runTokenHarborCheck(id) {
   const out = $(`#check-results-${CSS.escape(id)}`);
-  const btn = document.querySelector(`.gw-btn-keys-check[data-provider="${CSS.escape(id)}"]`);
-  busy(btn, true);
+  const buttons = document.querySelectorAll(
+    `.gw-btn-keys-check[data-provider="${CSS.escape(id)}"], .gw-btn-th-refresh[data-provider="${CSS.escape(id)}"]`,
+  );
+  buttons.forEach((button) => busy(button, true));
   if (out) {
     out.hidden = false;
-    out.innerHTML = '<div class="gw-hint">запрашиваем остаток бесплатной квоты…</div>';
+    out.innerHTML = '<div class="gw-hint">Проверка идёт построчно: результат по каждому ключу появится сразу, ' +
+      'как только платформа ответит. При ограничении частоты этот же ключ повторится после серверной паузы.</div>';
   }
+  // Строка ключа и карточка — по uid (result.uid с бэкенда: «uid-<id>»).
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const rowFor = (uid) => card
+    ? card.querySelector(`.gw-key[data-uid="${CSS.escape(uid)}"]`)
+    : null;
+  const clearSpin = (row) => {
+    if (!row) return;
+    row.querySelectorAll('.gw-th-spinbox').forEach((n) => n.remove());
+  };
+  // Спиннер справа в строке проверяемого ключа (до распорки — кнопки паузы/
+  // удаления остаются у правого края, как плашки результата).
+  const showSpin = (uid, label) => {
+    const row = rowFor(uid);
+    if (!row) return;
+    clearSpin(row);
+    const stale = row.querySelector('.gw-th-inline');
+    if (stale) stale.remove();
+    const holder = document.createElement('span');
+    holder.innerHTML = `<span class="gw-th-spinbox"><span class="gw-th-spin" aria-hidden="true"></span>` +
+      `<span class="gw-th-note">${esc(label)}</span></span>`;
+    const node = holder.firstElementChild;
+    if (node) row.insertBefore(node, row.querySelector('.gw-spacer') || null);
+  };
+  // Локальный тикающий отсчёт паузы ретрая: отдельный интервал на ключ,
+  // снимается при следующем событии по этому ключу или в конце серии.
+  const retryTimers = new Map();
+  const stopRetryTimer = (uid) => {
+    const t = retryTimers.get(uid);
+    if (t) { clearInterval(t); retryTimers.delete(uid); }
+  };
+  const showRetryWait = (uid, waitSecs) => {
+    stopRetryTimer(uid);
+    showSpin(uid, `лимит частоты: повтор через ${waitSecs} с`);
+    const t0 = Date.now();
+    const tick = () => {
+      const left = Math.max(0, waitSecs - Math.floor((Date.now() - t0) / 1000));
+      const row = rowFor(uid);
+      const note = row ? row.querySelector('.gw-th-spinbox .gw-th-note') : null;
+      if (note) note.textContent = `лимит частоты: повтор через ${left} с…`;
+      if (left <= 0) stopRetryTimer(uid);
+    };
+    tick();
+    retryTimers.set(uid, setInterval(tick, 500));
+  };
+  // Результаты по ключам — для merge кэша и финальной сводки.
+  const byUid = new Map();
+  const mergeCache = () => {
+    const prev = loadCheckCache(id);
+    const results = byUid.size
+      ? [...byUid.values()]
+      : (prev && prev.kind === 'tokenharbor' ? prev.data.results : []);
+    if (results.length) {
+      saveCheckCache(id, 'tokenharbor', { results, via_relay: false });
+    }
+  };
   try {
-    const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
+    const resp = await fetch(
+      `/api/providers/${encodeURIComponent(id)}/keys/check?stream=1`,
+      { method: 'POST' },
+    );
+    if (!resp.ok || !resp.body) {
+      // Ошибка ПОДГОТОВКИ (404/400 до старта стрима) — прежний текстовый тост.
+      let msg = `HTTP ${resp.status}`;
+      try { msg = (await resp.json())?.error || msg; } catch { /* тело не JSON */ }
+      throw new Error(msg);
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let sawDone = false;
+    let seriesError = null;
+    const handleEvent = (ev) => {
+      switch (ev.event) {
+        case 'key_started':
+          stopRetryTimer(ev.uid);
+          showSpin(ev.uid, `проверяется… (${ev.index + 1}/${ev.total})`);
+          break;
+        case 'key_retry_wait':
+          showRetryWait(ev.uid, ev.wait_secs);
+          break;
+        case 'key_done': {
+          stopRetryTimer(ev.result.uid);
+          const row = rowFor(ev.result.uid);
+          clearSpin(row);
+          byUid.set(ev.result.uid, ev.result);
+          mergeCache();
+          if (row) {
+            const holder = document.createElement('span');
+            holder.innerHTML = tokenharborInlineHtml(ev.result);
+            const node = holder.firstElementChild;
+            if (node) row.insertBefore(node, row.querySelector('.gw-spacer') || null);
+          }
+          startThTicker();
+          break;
+        }
+        case 'series_done':
+          sawDone = true;
+          break;
+        case 'series_error':
+          seriesError = ev.error;
+          break;
+        default:
+          break; // series_started — служебное, UI не трогаем
+      }
+    };
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try { handleEvent(JSON.parse(line)); } catch { /* битая строка — пропуск */ }
+      }
+    }
+    buf += decoder.decode();
+    if (buf.trim()) {
+      try { handleEvent(JSON.parse(buf.trim())); } catch { /* пропуск */ }
+    }
+    retryTimers.forEach((t) => clearInterval(t));
+    if (seriesError) throw new Error(seriesError);
+    if (!sawDone && !byUid.size) throw new Error('стрим завершился без результата');
+    // Финал — штатная сводка по собранным key_done (кэш уже смержен по ключам).
+    const r = { results: [...byUid.values()] };
     applyTokenHarborResult(id, r, Date.now());
-    // Снимок — только после успешного ответа: при ошибке старые данные
-    // показывать нельзя, иначе они выглядели бы как текущая квота.
-    saveCheckCache(id, 'tokenharbor', r);
     const nValid = r.results.filter(x => x.verdict === 'valid').length;
     const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
     const nBad = r.results.filter(x => x.verdict === 'invalid').length;
     const nUnknown = r.results.filter(x => x.verdict === 'unknown').length;
     toast(
       `Квота TokenHarbor (${r.results.length} ${plural(r.results.length, 'ключ', 'ключа', 'ключей')}): ` +
-      `валидных ${nValid}, невалидных ${nBad}, в лимите ${nLimited}, неизвестно ${nUnknown}` +
-      `${r.via_relay ? ' (через релей)' : ''}`,
+      `валидных ${nValid}, невалидных ${nBad}, в лимите ${nLimited}, неизвестно ${nUnknown}`,
       (nValid + nLimited) === r.results.length ? 'ok' : 'err',
     );
   } catch (e) {
+    retryTimers.forEach((t) => clearInterval(t));
+    card?.querySelectorAll('.gw-th-spinbox').forEach((n) => n.remove());
     fail('Проверка квоты не удалась', e);
-    dropCheckCache(id);
+    // Снимок НЕ дропаем целиком: проверенные до обрыва ключи уже в кэше
+    // (merge по ключам в key_done); дропать осмысленно только если серия
+    // оборвалась до первого результата и кэш пуст.
+    if (!byUid.size && !loadCheckCache(id)) dropCheckCache(id);
     if (out) { out.innerHTML = ''; out.hidden = true; }
-  } finally { busy(btn, false); }
+  } finally { buttons.forEach((button) => busy(button, false)); }
 }
 
 // ─────────────── остаток free-запросов ключей SandBase ───────────────
@@ -1019,7 +1151,7 @@ async function runTokenHarborCheck(id) {
 // Бэкенд (sandbase_check.rs) читает `GET /v1/account/history` за текущие
 // UTC-сутки: `total` = сколько free-запросов уже сделано. Лимит — 200/сутки
 // на ОРГАНИЗАЦИЮ, а каждый ключ SandBase — отдельная org, поэтому показания у
-// ключей разные (в отличие от TokenHarbor, где блок одинаков). Сброс 00:00 UTC.
+// ключей разные, как и у TokenHarbor с разными аккаунтами. Сброс 00:00 UTC.
 // Плашка ставится ПРЯМО В СТРОКУ КЛЮЧА, как у TokenHarbor; отсчёт тикает от
 // серверного среза (`reset_at − server_now`).
 

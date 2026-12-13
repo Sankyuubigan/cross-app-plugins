@@ -58,6 +58,14 @@ pub enum MemberFailure {
     ChannelBusy,
     /// Ключи участника исчерпаны или мертвы — идти сюда бессмысленно.
     KeysExhausted,
+    /// Транспортный отказ ДО HTTP (connect/TLS/DNS/SOCKS-handshake): маршрут
+    /// к апстриму не установился вовсе. Это не деградация участника — тот же
+    /// прокси/релей может умереть для всех участников сразу, и эскалация до
+    /// минутных карантинов по одному транспорту душила бы живую связку после
+    /// восстановления канала. Поэтому потолок короткий (45 с), а живёт класс
+    /// только пока маршрут не выздоровел: любой HTTP-ответ снимает его
+    /// ([`MemberHealth::clear_transport_for`]).
+    Transport,
 }
 
 impl MemberFailure {
@@ -75,6 +83,10 @@ impl MemberFailure {
             // Ключевой карантин живёт часами (см. `keys::EXHAUSTED_COOLDOWN`),
             // поэтому участок «ключи исчерпаны» проверяем реже базового.
             MemberFailure::KeysExhausted => Duration::from_secs(300),
+            // Транспорт: короткая пауза участника, не приговор. Маршрутный
+            // контур (RouteHealth) решает, болен ли канал целиком; участник
+            // ждёт лишь, пока канал не оживёт или не истечёт этот срок.
+            MemberFailure::Transport => Duration::from_secs(15),
         }
     }
 
@@ -92,6 +104,11 @@ impl MemberFailure {
             // 1 — без эскалации: занятость канала не деградация участника.
             MemberFailure::ChannelBusy => 1,
             MemberFailure::KeysExhausted => 2,
+            // 15 → 30 → 45 с: транспорт либо оживает за секунды, либо мёртв
+            // целиком (тогда маршрут уходит в Degraded). До 300 с, как раньше
+            // через ProviderTransient, доводить нельзя — связка не должна
+            // ждать минут после того, как канал уже жив.
+            MemberFailure::Transport => 2,
         }
     }
 
@@ -108,6 +125,9 @@ impl MemberFailure {
             MemberFailure::ProviderTransient => Duration::from_secs(5 * 60),
             MemberFailure::ChannelBusy => Duration::from_secs(15),
             MemberFailure::KeysExhausted => Duration::from_secs(30 * 60),
+            // Потолок — жёсткий: транспорт никогда не должен превращаться в
+            // минутный карантин участника (инцидент SOCKS-eof, 14.12.2026).
+            MemberFailure::Transport => Duration::from_secs(45),
         }
     }
 
@@ -119,6 +139,7 @@ impl MemberFailure {
             MemberFailure::ProviderTransient => "провайдер временно недоступен",
             MemberFailure::ChannelBusy => "канал занят",
             MemberFailure::KeysExhausted => "ключи исчерпаны",
+            MemberFailure::Transport => "ошибка соединения с апстримом",
         }
     }
 
@@ -133,6 +154,7 @@ impl MemberFailure {
             MemberFailure::ProviderTransient => "provider_transient",
             MemberFailure::ChannelBusy => "channel_busy",
             MemberFailure::KeysExhausted => "keys_exhausted",
+            MemberFailure::Transport => "transport",
         }
     }
 }
@@ -416,6 +438,22 @@ impl MemberHealth {
         before - records.len()
     }
 
+    /// Снять ТОЛЬКО транспортные карантины перечисленных провайдеров —
+    /// вернуть число снятых.
+    ///
+    /// Вызывается маршрутным контуром при любом HTTP-ответе на маршруте:
+    /// канал жив, значит транспортные записи участников на нём — ложный след
+    /// уже пережитого сбоя. Прочие классы (модель недоступна, ключи
+    /// исчерпаны и т.д.) не трогаем: они про участника, а не про маршрут.
+    pub fn clear_transport_for(&self, provider_ids: &[&str]) -> usize {
+        let mut records = self.lock();
+        let before = records.len();
+        records.retain(|k, r| {
+            !(r.class == MemberFailure::Transport && provider_ids.contains(&k.provider_id.as_str()))
+        });
+        before - records.len()
+    }
+
     /// Снять все карантины — вернуть число снятых.
     pub fn clear_all(&self) -> usize {
         self.rejected
@@ -674,6 +712,35 @@ mod tests {
             MemberFailure::ChannelBusy.key(),
             "channel_busy",
             "машинный ключ стабилен для дашборда"
+        );
+    }
+
+    #[test]
+    fn transport_quarantine_is_short_and_cleared_selectively() {
+        // Транспорт: потолок 45 с, никогда до минут (инцидент SOCKS-eof).
+        assert_eq!(MemberFailure::Transport.base(), Duration::from_secs(15));
+        assert_eq!(MemberFailure::Transport.cap(), Duration::from_secs(45));
+        assert_eq!(MemberFailure::Transport.factor(), 2);
+        let h = MemberHealth::new();
+        let mut len = Duration::ZERO;
+        for _ in 0..6 {
+            len = h.mark_failure("p", "m", MemberFailure::Transport);
+        }
+        assert_eq!(len, Duration::from_secs(45), "потолок транспорта — 45 с");
+        assert_eq!(MemberFailure::Transport.key(), "transport");
+        assert!(!MemberFailure::Transport.label().is_empty());
+
+        // clear_transport_for снимает только Transport у перечисленных.
+        let h2 = fast();
+        h2.mark_failure("p1", "m1", MemberFailure::Transport);
+        h2.mark_failure("p1", "m2", MemberFailure::ModelUnavailable);
+        h2.mark_failure("p2", "m1", MemberFailure::Transport);
+        assert_eq!(h2.clear_transport_for(&["p1"]), 1);
+        assert!(h2.cooling("p1", "m1").is_none(), "транспорт p1/m1 снят");
+        assert!(h2.cooling("p1", "m2").is_some(), "модель p1/m2 не тронута");
+        assert!(
+            h2.cooling("p2", "m1").is_some(),
+            "чужой провайдер не тронут"
         );
     }
 

@@ -342,6 +342,28 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
 .gw-th-countdown.gw-th-exhausted { color: var(--gw-danger); }
 .gw-th-countdown.gw-th-idle { font-weight: 400; color: var(--muted); }
 .gw-th-note { color: var(--muted); }
+/* Спиннер проверяемого ключа (стрим NDJSON): стоит СПРАВА в строке ключа,
+ * заменяется плашкой при key_done. Вращение крутится только пока ключ в
+ * работе; подпись рядом — «проверяется…» или тикающий отсчёт ретрая. */
+.gw-th-spinbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.gw-th-spin {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--text);
+  border-radius: 50%;
+  animation: gw-th-spin-rotate .8s linear infinite;
+  flex: none;
+}
+@keyframes gw-th-spin-rotate {
+  to { transform: rotate(360deg); }
+}
 
 /* ── Баланс Infron (в строке ключа) ────────────────────────────────────
  * Баланс — истина платформы; красная плашка баланса (< $5) означает, что
@@ -578,6 +600,12 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   cursor: help;
 }
 .gw-combo-arrow { color: var(--muted); }
+/* Повисшая цель участника (combos.js memberStatus): модель исчезла из списка
+ * своего провайдера или провайдер удалён. Цель зачёркнута, рядом бейдж тона
+ * «предупреждение», не «ошибка»: участник просто пропускается, пока цель не
+ * вернётся, остальная связка работает. Состояние вычисляется из списков
+ * моделей и в конфиге не хранится — поэтому и стиля «снятой пометки» нет. */
+.gw-combo-gone { text-decoration: line-through; color: var(--muted); }
 .gw-combo-num {
   color: var(--muted);
   font-family: var(--mono);
@@ -639,6 +667,10 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
 }
 .gw-combo-keys input { width: auto; margin: 0; }
 .gw-combo-keys-note { margin-top: 4px; }
+/* Строка-объяснение повисшего участника в редакторе: тот же тон
+ * предупреждения, что бейдж в карточке, чтобы связка «карточка → редактор»
+ * читалась без слов. */
+.gw-combo-gone-note { margin-top: 4px; color: var(--gw-warning); }
 
 /* ── Журнал ──────────────────────────────────────────────────────────── */
 
@@ -673,6 +705,9 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
 }
 .gw-toast.gw-ok { background: var(--gw-primary); }
 .gw-toast.gw-err { background: var(--gw-danger); }
+/* Предупреждение — фон токена `--warning` (обычно янтарный): белый текст на
+ * нём не читается, поэтому текст тёмный, как у фона страницы. */
+.gw-toast.gw-warn { background: var(--gw-warning); color: #14161a; }
 
 /* ── Офлайн-режим (gw-offline) ────────────────────────────────────────── */
 

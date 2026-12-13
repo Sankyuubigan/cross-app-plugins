@@ -300,7 +300,7 @@ pub fn clear_server_record(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AccountKey, DiscoveredModel, ProviderConfig};
+    use crate::config::{AccountKey, ComboConfig, ComboMember, DiscoveredModel, ProviderConfig};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cr_core_store_{tag}"));
@@ -392,6 +392,31 @@ mod tests {
         assert!(
             !config_path(&d).exists(),
             "невалидный конфиг не должен попасть на диск"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_keeps_combo_whose_member_model_vanished() {
+        // Регрессия 13.12.2026: «Обновить модели» получал 500 из-за связки,
+        // ссылающейся на исчезнувшую модель, — свежий список не доходил до диска.
+        let d = tmp_dir("vanished");
+        let mut cfg = sample();
+        cfg.combos.push(ComboConfig {
+            name: "chain".into(),
+            members: vec![ComboMember {
+                provider_id: "groq".into(),
+                model_id: "gone-model".into(),
+                key_ids: None,
+            }],
+        });
+        save(&d, &cfg).expect("повисший участник не мешает сохранить");
+        let back = load(&d);
+        assert_eq!(back.combos.len(), 1, "{:?}", back.combos);
+        assert_eq!(back.combos[0].name, "chain");
+        assert_eq!(
+            back.combos[0].members[0].model_id, "gone-model",
+            "участника не удаляем: связка сохранена как была"
         );
         let _ = std::fs::remove_dir_all(&d);
     }

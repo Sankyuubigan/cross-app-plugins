@@ -84,8 +84,8 @@ pub struct KeyCheckResult {
     /// [`KeyCheckKind::TokenHarborAllowance`], иначе `None`.
     ///
     /// Лежит в результате ключа (а не в сводке), потому что дашборд рисует
-    /// полосу рядом со строкой ключа. Значение аккаунтное: у нескольких ключей
-    /// одного аккаунта блоки совпадут — суммировать нельзя.
+    /// полосу рядом со строкой ключа. Значение аккаунтное: у разных аккаунтов
+    /// блоки разные; только ключи одного аккаунта имеют общий пул.
     pub allowance: Option<crate::tokenharbor_check::TokenHarborAllowanceDto>,
     /// Остаток бесплатных запросов SandBase за сегодня (UTC) — только для
     /// [`KeyCheckKind::SandBaseFreeQuota`], иначе `None`.
@@ -116,7 +116,7 @@ pub enum CheckVerdict {
 }
 
 /// Свод проверки по провайдеру.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct KeyCheckSummary {
     /// Модели, по которым шёл запрос (в порядке прогона).
     pub models: Vec<String>,
@@ -411,6 +411,77 @@ pub async fn run_plan(
     provider: &ProviderConfig,
     plan: CheckPlan,
 ) -> Result<KeyCheckSummary, String> {
+    run_plan_with_interval(
+        state,
+        provider,
+        plan,
+        crate::tokenharbor_check::MIN_ALLOWANCE_INTERVAL,
+    )
+    .await
+}
+
+/// Тестовый вход меняет только локальный минимальный интервал пейсинга.
+/// Серверный `Retry-After` по-прежнему читается и применяется без подмены.
+#[cfg(test)]
+pub(crate) async fn run_plan_with_interval(
+    state: &AppState,
+    provider: &ProviderConfig,
+    plan: CheckPlan,
+    tokenharbor_minimum_interval: std::time::Duration,
+) -> Result<KeyCheckSummary, String> {
+    run_plan_inner(state, provider, plan, tokenharbor_minimum_interval).await
+}
+
+#[cfg(not(test))]
+async fn run_plan_with_interval(
+    state: &AppState,
+    provider: &ProviderConfig,
+    plan: CheckPlan,
+    tokenharbor_minimum_interval: std::time::Duration,
+) -> Result<KeyCheckSummary, String> {
+    run_plan_inner(state, provider, plan, tokenharbor_minimum_interval).await
+}
+
+async fn run_plan_inner(
+    state: &AppState,
+    provider: &ProviderConfig,
+    plan: CheckPlan,
+    tokenharbor_minimum_interval: std::time::Duration,
+) -> Result<KeyCheckSummary, String> {
+    run_plan_inner_sink(state, provider, plan, tokenharbor_minimum_interval, &mut crate::tokenharbor_check::NoopSink).await
+}
+
+/// Полная проверка провайдера со стримом NDJSON-событий (только TokenHarbor):
+/// план строится как обычно, события серии уходят в `sink` по мере готовности
+/// ключей. Не-TokenHarbor планы sink не используют (стрим для них не обещан).
+pub async fn check_provider_keys_streamed(
+    state: &AppState,
+    provider: &ProviderConfig,
+    requested: Option<&[String]>,
+    sink: &mut dyn crate::tokenharbor_check::CheckEventSink,
+) -> Result<KeyCheckSummary, String> {
+    let plan = build_check_plan(provider, &state.config(), requested)?;
+    let minimum = crate::tokenharbor_check::MIN_ALLOWANCE_INTERVAL;
+    run_plan_inner_sink(state, provider, plan, minimum, sink).await
+}
+
+async fn run_plan_inner_sink(
+    state: &AppState,
+    provider: &ProviderConfig,
+    plan: CheckPlan,
+    tokenharbor_minimum_interval: std::time::Duration,
+    sink: &mut dyn crate::tokenharbor_check::CheckEventSink,
+) -> Result<KeyCheckSummary, String> {
+    if plan.kind == KeyCheckKind::TokenHarborAllowance {
+        return crate::tokenharbor_check::run_paced_plan_events(
+            state,
+            provider,
+            plan,
+            tokenharbor_minimum_interval,
+            sink,
+        )
+        .await;
+    }
     let keys: Vec<AccountKey> = provider
         .keys
         .iter()
@@ -485,7 +556,12 @@ pub async fn run_plan(
             // Последовательно по одному запросу: спешки нет, а «выстрелы
             // пачкой» для релея и лимитов лишние.
             let request_url = relay_url.clone().unwrap_or_else(|| target.clone());
-            let (status, body) = send_one(
+            let CheckResponse {
+                status,
+                body,
+                transport,
+                ..
+            } = send_one(
                 &client,
                 &request_url,
                 use_worker,
@@ -498,6 +574,17 @@ pub async fn run_plan(
                 &item.key,
             )
             .await;
+            // RouteHealth: HTTP-ответ (любой) лечит маршрут; до-HTTP отказ —
+            // в память маршрута. Маршрут — единый ключ провайдера.
+            {
+                let route_key = crate::route_health::route_key_for_provider(provider, &config);
+                if status.is_some() {
+                    let recovered = state.route_health().note_success(&route_key);
+                    state.note_route_success(&route_key, recovered);
+                } else if transport {
+                    state.note_route_transport_error(&route_key, &provider.id, &body);
+                }
+            }
             let openrouter_info = match plan.kind {
                 KeyCheckKind::OpenRouterKeyInfo => crate::openrouter_check::parse_key_info(&body),
                 KeyCheckKind::GeminiCountTokens
@@ -832,7 +919,7 @@ const GEMINI_CHECK_BODY: &str = r#"{"contents":[{"parts":[{"text":"check"}]}]}"#
 
 /// Способ передачи секрета в запросе проверки (каждый апстрим ждёт свой).
 #[derive(Debug, Clone, Copy)]
-enum CheckAuth {
+pub(crate) enum CheckAuth {
     /// Gemini: `x-goog-api-key` (рецепт, который юзер проверял вручную).
     GoogApiKey,
     /// OpenRouter: `Authorization: Bearer <секрет>`.
@@ -846,7 +933,17 @@ enum CheckAuth {
 /// и `x-goog-api-key`, OpenRouter — GET без тела с Bearer. Единый хелпер, а не
 /// копия на каждый протокол (SSOT: релей-заголовки и обработка сети живут
 /// здесь один раз).
-async fn send_one(
+pub(crate) struct CheckResponse {
+    pub status: Option<u16>,
+    pub body: String,
+    pub retry_after: Option<String>,
+    /// До-HTTP транспортный отказ (is_connect / TLS-eof / DNS / refused /
+    /// connect-timeout): RouteHealth обязан знать его отдельно от «HTTP нет»,
+    /// иначе мёртвый SOCKS в проверке ключей невидим для маршрута.
+    pub transport: bool,
+}
+
+pub(crate) async fn send_one(
     client: &reqwest::Client,
     request_url: &str,
     via_relay: bool,
@@ -856,7 +953,7 @@ async fn send_one(
     auth: CheckAuth,
     json_body: Option<&str>,
     secret: &str,
-) -> (Option<u16>, String) {
+) -> CheckResponse {
     let mut req = match method {
         reqwest::Method::GET => client.get(request_url),
         _ => client.post(request_url),
@@ -881,10 +978,25 @@ async fn send_one(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let body = resp.text().await.unwrap_or_default();
-            (Some(status), body)
+            CheckResponse {
+                status: Some(status),
+                body,
+                retry_after,
+                transport: false,
+            }
         }
-        Err(e) => (None, format!("сеть: {}", crate::neterr::describe(&e))),
+        Err(e) => CheckResponse {
+            status: None,
+            body: format!("сеть: {}", crate::neterr::describe(&e)),
+            retry_after: None,
+            transport: crate::neterr::is_route_transport_error(&e),
+        },
     }
 }
 

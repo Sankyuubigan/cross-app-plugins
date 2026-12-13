@@ -71,7 +71,7 @@ fn ok_chat_behavior() -> MockBehavior {
 
 /// Поведение мока.
 #[derive(Clone, Default)]
-struct MockBehavior {
+pub(crate) struct MockBehavior {
     models_status: u16,
     models_body: String,
     chat_status: u16,
@@ -91,6 +91,19 @@ struct MockBehavior {
 }
 
 impl MockBehavior {
+    /// Поведение с заданным каталогом `/models` (формат OpenAI `{"data":[…]}`)
+    /// и успешными ответами — для тестов, где меняется только список моделей.
+    pub(crate) fn with_models(ids: &[&str]) -> Self {
+        let data: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"id":"{id}","object":"model"}}"#))
+            .collect();
+        Self {
+            models_body: format!(r#"{{"object":"list","data":[{}]}}"#, data.join(",")),
+            ..Default::default()
+        }
+    }
+
     /// Поведение, которым мок отвечает на «неудачные» первые вызовы.
     fn error(status: u16, body: &str) -> MockBehavior {
         MockBehavior {
@@ -105,7 +118,7 @@ impl MockBehavior {
 
 /// Состояние мока: поведение, счётчики обращений, журнал запросов.
 #[derive(Default)]
-struct MockState {
+pub(crate) struct MockState {
     behavior: Mutex<MockBehavior>,
     /// Поведение для «неудачных» первых вызовов.
     failure: Mutex<MockBehavior>,
@@ -125,7 +138,7 @@ struct MockState {
 }
 
 impl MockState {
-    fn set(&self, b: MockBehavior) {
+    pub(crate) fn set(&self, b: MockBehavior) {
         *self.behavior.lock().unwrap_or_else(|p| p.into_inner()) = b;
     }
     fn behavior(&self) -> MockBehavior {
@@ -313,7 +326,7 @@ fn mock_router(state: Arc<MockState>) -> Router {
 }
 
 /// Поднять мок на свободном порту. Возвращает базовый URL и состояние.
-async fn start_mock(behavior: MockBehavior) -> (String, Arc<MockState>) {
+pub(crate) async fn start_mock(behavior: MockBehavior) -> (String, Arc<MockState>) {
     let state = Arc::new(MockState::default());
     state.set(behavior);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -419,7 +432,7 @@ async fn start_mock_with(
 /// «os error 2». Имя теперь уникально на каждый вызов.
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-fn tmp_dir(tag: &str) -> std::path::PathBuf {
+pub(crate) fn tmp_dir(tag: &str) -> std::path::PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("cr_gw_it_{tag}_{seq}"));
     let _ = std::fs::remove_dir_all(&d);
@@ -2944,6 +2957,98 @@ async fn user_combo_skips_member_whose_model_is_unavailable() {
         state.rotation().is_available("a", "ka1"),
         "ключ жив — «модель недоступна» не про ключ"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn user_combo_skips_member_whose_model_vanished_from_provider_list() {
+    // Дефект 13.12.2026: «Обновить модели» принёс список без `a/m1`. Связку не
+    // правим и не удаляем — участник помечается как повисший и пропускается,
+    // запрос обслуживает следующий. Исчезновение модели у провайдера не
+    // превращается в ошибку чата.
+    let (base_a, mock_a) = start_mock(ok_chat_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (_state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    let mut cfg = cloud_routers_core::load_config(&dir);
+    cfg.providers[0].models.clear();
+    cfg.providers[0].visible_models.clear();
+    cloud_routers_core::save_config(&dir, &cfg).expect("повисший участник не мешает сохранить");
+
+    let state = AppState::new(&dir).expect("state");
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[]}),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "повисший участник — повод перейти к следующему, а не ошибка"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\":true"),
+        "ответ пришёл со второго участника: {text}"
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        0,
+        "повисший участник не получает трафика"
+    );
+    assert_eq!(mock_b.chat_count(), 1, "второй участник обслужил запрос");
+    assert!(
+        state.events().since(0).iter().any(|e| e
+            .message
+            .contains("модель «m1» больше не обнаружена у провайдера «a», пропущен")),
+        "журнал объясняет, почему первый участник не отвечал"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn user_combo_skips_member_whose_allowed_keys_were_deleted() {
+    // Разрешённый участнику ключ удалили из провайдера. Ссылка на него в
+    // `key_ids` остаётся (участник помечается как повисший), а запрос идёт
+    // дальше по цепочке — без попытки с ключом, которого участнику не давали.
+    let (base_a, mock_a) = start_mock(ok_chat_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (_state, dir) = state_combo(
+        &base_a,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        Some(vec!["k2".into()]),
+        None,
+    );
+    let mut cfg = cloud_routers_core::load_config(&dir);
+    cfg.providers[0].keys.retain(|k| k.id != "k2");
+    cloud_routers_core::save_config(&dir, &cfg).expect("повисший ключ не мешает сохранить");
+
+    let state = AppState::new(&dir).expect("state");
+    let r = post_chat(state, serde_json::json!({"model":"fast","messages":[]})).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "участник без разрешённого ключа — повод перейти к следующему, а не ошибка"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\":true"),
+        "ответ пришёл со второго участника: {text}"
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        0,
+        "оставшийся k1 участнику не разрешён — к апстриму не идём"
+    );
+    assert_eq!(mock_b.chat_count(), 1, "второй участник обслужил запрос");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6072,20 +6177,38 @@ async fn openrouter_key_check_rejects_relay_without_secret() {
 /// проверяются доставка запроса на origin-эндпоинт и разбор ответа.
 struct AllowanceEcho {
     hits: Mutex<Vec<(String, String, String)>>,
+    hit_times: Mutex<Vec<tokio::time::Instant>>,
     reply: Mutex<(u16, String)>,
+    scripted: Mutex<std::collections::VecDeque<(u16, Option<String>, String)>>,
 }
 
 impl AllowanceEcho {
     fn new(status: u16, body: &str) -> Self {
         AllowanceEcho {
             hits: Mutex::new(Vec::new()),
+            hit_times: Mutex::new(Vec::new()),
             reply: Mutex::new((status, body.to_string())),
+            scripted: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    fn scripted(replies: Vec<(u16, Option<&str>, String)>) -> Self {
+        let echo = Self::new(200, "");
+        *echo.scripted.lock().unwrap_or_else(|p| p.into_inner()) = replies
+            .into_iter()
+            .map(|(status, retry_after, body)| (status, retry_after.map(str::to_string), body))
+            .collect();
+        echo
     }
 
     /// (метод, путь, Authorization) каждого запроса.
     fn hits(&self) -> Vec<(String, String, String)> {
         self.hits.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn interval_between_requests(&self, first: usize, second: usize) -> std::time::Duration {
+        let times = self.hit_times.lock().unwrap_or_else(|p| p.into_inner());
+        times[second].duration_since(times[first])
     }
 }
 
@@ -6100,18 +6223,38 @@ async fn allowance_echo(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let (status, body) = s.reply.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let (status, retry_after, body) = {
+        let mut scripted = s.scripted.lock().unwrap_or_else(|p| p.into_inner());
+        match scripted.pop_front() {
+            Some(reply) => reply,
+            None => {
+                let (status, body) = s.reply.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                (status, None, body)
+            }
+        }
+    };
+    s.hit_times
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(tokio::time::Instant::now());
     s.hits.lock().unwrap_or_else(|p| p.into_inner()).push((
         method.as_str().to_ascii_uppercase(),
         uri.path().to_string(),
         auth,
     ));
-    (
+    let mut response = (
         StatusCode::from_u16(status).expect("статус"),
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
     )
-        .into_response()
+        .into_response();
+    if let Some(retry_after) = retry_after {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            retry_after.parse().expect("валидный тестовый Retry-After"),
+        );
+    }
+    response
 }
 
 /// Поднять эхо-апстрим квоты на свободном порту, вернуть базовый URL.
@@ -6238,6 +6381,380 @@ async fn tokenharbor_key_check_401_is_invalid_without_allowance() {
         r0.detail.contains("unauthorized"),
         "причина отказа видна текстом: {}",
         r0.detail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Регрессия (ТЗ спеца 14.12.2026): превентивного интервала НЕТ — успешные
+/// запросы идут подряд без паузы; пауза ставится только ПОСЛЕ 429 по
+/// серверному сроку. Здесь оба ключа успешны — hits почти одновременно.
+#[tokio::test]
+async fn tokenharbor_key_check_zero_interval_burst_without_preventive_wait() {
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "th-pace-1", true), key("k2", "th-pace-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+    let started = std::time::Instant::now();
+    let summary = crate::key_check::run_plan_with_interval(
+        &state,
+        &provider,
+        plan,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .expect("run plan");
+    assert_eq!(summary.results.len(), 2);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "без превентивной паузы серия заметно быстрее секунды: {:?}",
+        started.elapsed()
+    );
+    assert!(echo.interval_between_requests(0, 1) < std::time::Duration::from_millis(900));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Одновременные запуски не делают два независимых адресных залпа. После
+/// завершения первой серии вторая серия стартует ТОЛЬКО по серверному сроку
+/// 429; успешная серия срок не ставит — вторая серия идёт сразу.
+#[tokio::test]
+async fn tokenharbor_key_check_rejects_parallel_series_and_preserves_pace() {
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![
+            key("k1", "th-concurrent-1", true),
+            key("k2", "th-concurrent-2", true),
+        ],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+    let interval = std::time::Duration::from_millis(50);
+    let (first, second) = tokio::join!(
+        crate::key_check::run_plan_with_interval(&state, &provider, plan.clone(), interval),
+        crate::key_check::run_plan_with_interval(&state, &provider, plan.clone(), interval),
+    );
+    let successes = [&first, &second]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    let errors = [&first, &second]
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .collect::<Vec<_>>();
+    assert_eq!(successes, 1, "одновременно один исполнитель: {errors:?}");
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("уже идёт"), "{}", errors[0]);
+    assert_eq!(
+        echo.hits().len(),
+        2,
+        "второй залп не создан: {:?}",
+        echo.hits()
+    );
+
+    crate::key_check::run_plan_with_interval(&state, &provider, plan, interval)
+        .await
+        .expect("следующая серия после drop guard");
+    // Успешная серия серверного срока не поставила: третья серия не спит.
+    assert!(echo.interval_between_requests(1, 2) < std::time::Duration::from_millis(900));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Регрессия живого сбоя: второй ключ получил 429 о частоте САМИХ проверок.
+/// Тот же ключ повторяется один раз, а его квота не подменяется valid_limited.
+#[tokio::test]
+async fn tokenharbor_key_check_retries_rate_limited_key() {
+    let rate_limited = r#"{"error":"rate_limited","message":"Too many allowance checks from this address. Once a minute is plenty; try again in 10 s."}"#.to_string();
+    let echo = Arc::new(AllowanceEcho::scripted(vec![
+        (200, None, tokenharbor_allowance_body()),
+        (429, Some("0"), rate_limited),
+        (200, None, tokenharbor_allowance_body()),
+    ]));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "th-retry-1", true), key("k2", "th-retry-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+    let summary = crate::key_check::run_plan_with_interval(
+        &state,
+        &provider,
+        plan,
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .expect("run plan");
+
+    let authorizations: Vec<String> = echo.hits().into_iter().map(|hit| hit.2).collect();
+    assert_eq!(
+        authorizations,
+        vec![
+            "Bearer th-retry-1",
+            "Bearer th-retry-2",
+            "Bearer th-retry-2"
+        ],
+        "повторяется только ограниченный второй ключ"
+    );
+    assert_eq!(summary.results.len(), 2);
+    assert_eq!(
+        summary.results[1].verdict,
+        crate::key_check::CheckVerdict::Valid
+    );
+    assert!(summary.results[1].allowance.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Постоянный 429 не запускает бесконечный обстрел: ограниченный ключ unknown,
+/// необработанный тоже помечен, но мок его уже не получает.
+#[tokio::test]
+async fn tokenharbor_key_check_bounds_rate_limit_retries_and_stops_series() {
+    let echo = Arc::new(AllowanceEcho::new(
+        429,
+        r#"{"error":"rate_limited","message":"try again in 0 s"}"#,
+    ));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "th-stop-1", true), key("k2", "th-stop-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+    let summary = crate::key_check::run_plan_with_interval(
+        &state,
+        &provider,
+        plan,
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .expect("run plan");
+
+    assert!(
+        echo.hits().len() <= 3,
+        "повторы ограничены: {:?}",
+        echo.hits()
+    );
+    assert_eq!(summary.results.len(), 2);
+    for result in summary.results {
+        assert_eq!(result.verdict, crate::key_check::CheckVerdict::Unknown);
+        assert!(result.allowance.is_none());
+        assert!(
+            !result.detail.contains('{'),
+            "сырой JSON не показываем: {}",
+            result.detail
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ──────────────── NDJSON-стрим проверки TokenHarbor (B2) ────────────────
+
+/// Sink-рекордер событий серии: порядок и payload — как в NDJSON-потоке.
+struct RecordingSink {
+    events: Vec<crate::tokenharbor_check::CheckStreamEvent>,
+}
+
+impl crate::tokenharbor_check::CheckEventSink for RecordingSink {
+    fn emit(&mut self, event: crate::tokenharbor_check::CheckStreamEvent) {
+        self.events.push(event);
+    }
+}
+
+/// Порядок событий на живом моке: series_started → key_started →
+/// key_retry_wait (429 ⇒ «try again in 0 s» из тела) → key_done → series_done;
+/// результат второго ключа приходит key_done'ом ДО конца серии.
+#[tokio::test]
+async fn tokenharbor_streamed_check_emits_events_in_order() {
+    use crate::tokenharbor_check::CheckStreamEvent as Ev;
+    let rate_limited =
+        r#"{"error":"rate_limited","message":"Too many allowance checks from this address. Once a minute is plenty; try again in 0 s."}"#
+            .to_string();
+    let echo = Arc::new(AllowanceEcho::scripted(vec![
+        (200, None, tokenharbor_allowance_body()),
+        (429, Some("0"), rate_limited),
+        (200, None, tokenharbor_allowance_body()),
+    ]));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "th-ev-1", true), key("k2", "th-ev-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+    let mut sink = RecordingSink { events: Vec::new() };
+    // Тот же шов, что вызывает админка для NDJSON (`run_paced_plan_events`):
+    // мок-URL без `tokenharbor.ai` план через check_provider_keys_streamed
+    // не строит — kind определяется по base_url, как в бою.
+    let summary = crate::tokenharbor_check::run_paced_plan_events(
+        &state,
+        &provider,
+        plan,
+        std::time::Duration::ZERO,
+        &mut sink,
+    )
+    .await
+    .expect("streamed run");
+
+    let names: Vec<&'static str> = sink
+        .events
+        .iter()
+        .map(|event| match event {
+            Ev::SeriesStarted { .. } => "series_started",
+            Ev::KeyStarted { .. } => "key_started",
+            Ev::KeyRetryWait { .. } => "key_retry_wait",
+            Ev::KeyDone { .. } => "key_done",
+            Ev::SeriesDone { .. } => "series_done",
+            Ev::SeriesError { .. } => "series_error",
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "series_started",
+            "key_started",
+            "key_done",
+            "key_started",
+            "key_retry_wait",
+            "key_done",
+            "series_done"
+        ],
+        "события идут в контрактовом порядке: {names:?}"
+    );
+    // key_retry_wait: серверный срок из тела («try again in 0 s») ⇒ 0 с,
+    // попытка 1 из 2, ключ — второй.
+    match &sink.events[4] {
+        Ev::KeyRetryWait {
+            uid,
+            wait_secs,
+            attempt,
+            max_retries,
+        } => {
+            assert_eq!(uid, "uid-k2");
+            assert_eq!(*wait_secs, 0);
+            assert_eq!(*attempt, 1);
+            assert_eq!(*max_retries, crate::tokenharbor_check::MAX_ALLOWANCE_RETRIES);
+        }
+        _ => unreachable!(),
+    }
+    // series_done несёт ту же сводку, что вернул обычный путь.
+    match &sink.events[6] {
+        Ev::SeriesDone { summary: done } => {
+            assert_eq!(done.results.len(), summary.results.len());
+        }
+        _ => unreachable!(),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Отмена чтения = падение future серии (как в unfold админки): Drop
+/// TokenHarborSeries снимает ЗАМОК серии (следующая серия стартует сразу,
+/// а не «уже идёт»), но серверный not_before СОХРАНЯЕТСЯ — следующая серия
+/// спит до него, а не залпом.
+#[tokio::test]
+async fn tokenharbor_stream_cancel_releases_lock_and_keeps_server_wait() {
+    use crate::tokenharbor_check::CheckStreamEvent as Ev;
+    let rate_limited =
+        r#"{"error":"rate_limited","message":"Too many allowance checks from this address. Once a minute is plenty; try again in 3 s."}"#
+            .to_string();
+    let echo = Arc::new(AllowanceEcho::scripted(vec![
+        (200, None, tokenharbor_allowance_body()),
+        (429, Some("0"), rate_limited),
+        // Дальше — любой живой ответ: следующая серия его получит после сна.
+        (200, None, tokenharbor_allowance_body()),
+        (200, None, tokenharbor_allowance_body()),
+        (200, None, tokenharbor_allowance_body()),
+    ]));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = state_for(
+        &base,
+        vec![key("k1", "th-cancel-1", true), key("k2", "th-cancel-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+
+    // Общий sink первой серии: события видны и после abort таска.
+    struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<Ev>>>);
+    impl crate::tokenharbor_check::CheckEventSink for SharedSink {
+        fn emit(&mut self, event: Ev) {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event);
+        }
+    }
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Ev>::new()));
+    let task = tokio::spawn({
+        let state = state.clone();
+        let provider = provider.clone();
+        let plan = plan.clone();
+        let events = events.clone();
+        async move {
+            let mut s = SharedSink(events);
+            let _ = crate::tokenharbor_check::run_paced_plan_events(
+                &state,
+                &provider,
+                plan,
+                std::time::Duration::ZERO,
+                &mut s,
+            )
+            .await;
+        }
+    });
+    // Ждём, пока серия упрётся в 429 (key_retry_wait): серверный срок поставлен,
+    // серия спит в паузе ретрая — именно здесь её «оборвёт» клиент.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let seen = events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|e| matches!(e, Ev::KeyRetryWait { .. }));
+        if seen {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "key_retry_wait не пришёл вовремя: {:?}",
+            events.lock().unwrap_or_else(|p| p.into_inner()).len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // «Клиент закрыл чтение»: future серии падает — Drop снимает замок.
+    task.abort();
+    let _ = task.await;
+
+    // Следующая серия: замок снят (не «уже идёт»), но серверный срок 429
+    // (3 с из тела) сохранён — первый запрос уйдёт НЕ раньше, чем через ~2 с
+    // от старта второй серии (3 с минус уже истёкшая пауза ретрая).
+    let mut sink2 = RecordingSink { events: Vec::new() };
+    let started = tokio::time::Instant::now();
+    crate::tokenharbor_check::run_paced_plan_events(
+        &state,
+        &provider,
+        plan,
+        std::time::Duration::ZERO,
+        &mut sink2,
+    )
+    .await
+    .expect("вторая серия после отмены стартует (замок снят)");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "серверный срок после отмены СОХРАНИЛСЯ (серия подождала {elapsed:?})"
+    );
+    assert!(
+        matches!(sink2.events.last(), Some(Ev::SeriesDone { .. })),
+        "вторая серия завершилась штатно"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

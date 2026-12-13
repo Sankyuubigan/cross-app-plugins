@@ -45,6 +45,7 @@ pub mod relay;
 pub mod relay_cf;
 pub mod reqtag;
 pub mod respawn;
+pub mod route_health;
 pub mod runner;
 pub mod sandbase_check;
 pub mod server;
@@ -55,5 +56,7 @@ pub mod tokenharbor_check;
 pub mod upstream;
 pub mod usage_store;
 
+#[cfg(test)]
+mod combo_dangling_tests;
 #[cfg(test)]
 mod integration_tests;

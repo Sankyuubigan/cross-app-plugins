@@ -94,6 +94,20 @@ const ALL_QUARANTINED_WAIT_MAX: Duration = Duration::from_secs(60);
 /// превратили бы запрос в бесконечное ожидание «пока кто-нибудь не вернётся».
 const ALL_QUARANTINED_WAITS: u32 = 1;
 
+/// Максимальная пауза маршрута, которую связка готова переждать сама.
+///
+/// Degraded маршрута — это не карантин участника: все пригодные участники
+/// пропущены, потому что их **общий** маршрут мёртв 15–30 с. Если пауза
+/// короткая (≤15 с), дешевле подождать один раз и пустить half-open пробу,
+/// чем отдавать клиенту 503 сразу. Дольше — честный быстрый 503 «транспорт
+/// временно недоступен»: клиент повторит сам, когда пауза истечёт.
+const ROUTE_DEGRADED_WAIT_MAX: Duration = Duration::from_secs(15);
+
+/// Сколько раз один запрос может переждать Degraded маршрута. Один: после
+/// ожидания проба либо жива (маршрут ожил), либо пауза продлена — и второй
+/// сон подряд превратил бы запрос в ожидание без предела.
+const ROUTE_DEGRADED_WAITS: u32 = 1;
+
 /// Тело ошибки в формате OpenAI API.
 ///
 /// Формат обязателен: IDE (Cursor, Cline, Roo) парсят тело ошибки и показывают
@@ -253,6 +267,9 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         // `sole_max_total_secs` режет ТОЛЬКО фазу до первого содержательного
         // байта (F1); начатая генерация не ограничивается.
         RouteBudget::sole_with_deadline(sole_deadline(&config.retry)),
+        // Одиночный путь пробу не берёт: Degraded его не блокирует жёстче
+        // обычного, но HTTP-успех/транспортный отказ внутри лечат маршрут.
+        None,
     );
     // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
     // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
@@ -603,9 +620,13 @@ fn sole_timeout(model: &str, secs: u64) -> Response {
 /// законна только тогда, когда идти действительно есть куда.
 fn has_suitable_member_after(config: &GatewayConfig, combo: &ComboConfig, idx: usize) -> bool {
     combo.members.iter().skip(idx + 1).any(|m| {
-        config
-            .provider(&m.provider_id)
-            .is_some_and(|p| p.is_enabled && p.models.iter().any(|mm| mm.id == m.model_id))
+        // «Модель обнаружена у провайдера» — общий предикат с отчётом о
+        // повисших ссылках (`ComboMember::model_discovered`): прокси и журнал
+        // не разъезжаются.
+        m.model_discovered(&config.providers)
+            && config
+                .provider(&m.provider_id)
+                .is_some_and(|p| p.is_enabled)
     })
 }
 
@@ -638,8 +659,18 @@ async fn route_user_combo(
     // Первый проход цикла всегда выполняется и инициализирует значение.
     let mut last: Option<Response>;
     let mut aligned_waits = 0u32;
+    // Degraded-маршруты, встреченные в ЭТОМ проходе: (остаток паузы, ключ
+    // маршрута, последняя причина). Если пригодные участники пропущены ВСЕ по
+    // маршруту — короткий остаток ждём один раз и пускаем half-open пробу;
+    // длинный отдаёт быстрый 503 «транспорт недоступен» (см. финал цикла).
+    let mut route_waits = 0u32;
+    // Значение ставит сброс в начале КАЖДОГО прохода loop (ниже) — объявление
+    // без начального значения: иначе первый сброс считался бы мёртвым присваиванием.
+    let mut route_block: Option<(Duration, String, String)>;
     loop {
         last = None;
+        // Сброс на каждый проход: ожидание маршрута относится к этому проходу.
+        route_block = None;
         // Ближайший к возврату участник среди пропущенных по карантину.
         // Нужен только если ни один участник не был даже попробован: тогда
         // есть смысл подождать его, а не отдавать 429 сразу.
@@ -673,7 +704,7 @@ async fn route_user_combo(
                 ));
                 continue;
             }
-            if !provider.models.iter().any(|m| m.id == member.model_id) {
+            if !member.model_discovered(&config.providers) {
                 state.events().warn(format!(
                     "связка «{}»: участник {}/{} — модель «{}» больше не обнаружена у провайдера «{}», пропущен",
                     combo.name, member.provider_id, member.model_id, member.model_id, member.provider_id
@@ -712,6 +743,66 @@ async fn route_user_combo(
                     ));
                 }
                 continue;
+            }
+            // ── Здоровье маршрута (RouteHealth, ТЗ спеца 14.12.2026) ───────
+            // Degraded маршрута — это НЕ карантин участника: общий транспорт
+            // (SOCKS/релей) мёртв для всех, и штрафовать каждого участника
+            // по отдельности минутными карантинами — каскад инцидента A.
+            // Маршрут здоров → штатно. Пауза ещё идёт или идёт чужая проба →
+            // пропуск БЕЗ MemberHealth, запоминаем остаток для финала.
+            // Пауза истекла → ровно одна half-open проба на маршрут; guard
+            // держим до конца попытки route_provider.
+            let route_key = crate::route_health::route_key_for_provider(&provider, config);
+            match state.route_health().probe_permit(&route_key) {
+                crate::route_health::ProbePermit::Allowed => {
+                    // Healthy — пробы нет; истёкшая пауза — пробу захватим
+                    // непосредственно перед попыткой (ниже), чтобы ранние
+                    // пропуски по размеру/бюджету её не держали.
+                }
+                crate::route_health::ProbePermit::WaitUntil(until) => {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    let (_, reason) = state
+                        .route_health()
+                        .degraded_info(&route_key)
+                        .unwrap_or((remaining, String::new()));
+                    state.events().warn(format!(
+                        "связка «{}»: участник {}/{} («{}») пропущен по маршруту «{}»: транспорт временно недоступен ({reason}), пауза ещё {} — без карантина участника",
+                        combo.name,
+                        idx + 1,
+                        total,
+                        member.provider_id,
+                        route_key,
+                        human_duration(remaining),
+                    ));
+                    if route_block
+                        .as_ref()
+                        .map_or(true, |(r, ..)| remaining < *r)
+                    {
+                        route_block = Some((remaining, route_key.clone(), reason));
+                    }
+                    continue;
+                }
+                crate::route_health::ProbePermit::Probing => {
+                    let (remaining, reason) = state
+                        .route_health()
+                        .degraded_info(&route_key)
+                        .unwrap_or((Duration::ZERO, String::new()));
+                    state.events().warn(format!(
+                        "связка «{}»: участник {}/{} («{}») пропущен по маршруту «{}»: идёт half-open проба другим запросом ({reason}) — без карантина участника",
+                        combo.name,
+                        idx + 1,
+                        total,
+                        member.provider_id,
+                        route_key,
+                    ));
+                    // Остаток неизвестен (проба может оживить раньше конца
+                    // паузы) — для ожидания берём 0: повторный проход после
+                    // сна всё равно проверит permit заново.
+                    if route_block.is_none() {
+                        route_block = Some((remaining, route_key.clone(), reason));
+                    }
+                    continue;
+                }
             }
             // ── Размерный лимит участника (E3; перенос в связку 09.12.2026) ──
             // `413` говорит «этот РАЗМЕР мне велик», а не «я сломан»: порог
@@ -794,6 +885,11 @@ async fn route_user_combo(
                     .map(|ids| ids.join(", "))
                     .unwrap_or_else(|| "все активные".to_string())
             ));
+            // Единственная half-open проба маршрута: захватываем НЕПОСРЕДСТВЕННО
+            // перед попыткой, чтобы ранние пропуски (размерный лимит, исчерпанный
+            // бюджет) не держали пробу вхолостую. Guard живёт в route_provider
+            // до конца попытки; RAII-Drop без settle освободит пробу следующему.
+            let probe_guard: ProbeGuardArg = state.route_health().try_acquire_probe(&route_key);
             let outcome = route_provider(
                 state,
                 headers,
@@ -814,6 +910,7 @@ async fn route_user_combo(
                     // поэтому бюджет несёт только «это связка» + дедлайн.
                     RouteBudget::combo_member(deadline)
                 },
+                probe_guard,
             )
             .await;
             // «Испробован» — только если участник реально сходил в апстрим:
@@ -906,6 +1003,54 @@ async fn route_user_combo(
         if attempted {
             break;
         }
+        // Все пригодные пропущены по Degraded маршруту (ни одного «попробован»):
+        // короткий остаток паузы пережидаем один раз в пределах failover-дедлайна
+        // и пускаем half-open пробу следующим проходом; длинный — быстрый 503
+        // «транспорт недоступен» с последней причиной, а не карантинная ошибка
+        // ни в чём не виноватого участника.
+        if let Some((route_remaining, route_key, route_reason)) = &route_block {
+            if *route_remaining <= ROUTE_DEGRADED_WAIT_MAX && route_waits < ROUTE_DEGRADED_WAITS {
+                let budget_wait = match deadline {
+                    Some(d) => {
+                        let left = d.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            None
+                        } else {
+                            Some((*route_remaining + Duration::from_secs(1)).min(left))
+                        }
+                    }
+                    None => Some(*route_remaining + Duration::from_secs(1)),
+                };
+                if let Some(wait) = budget_wait {
+                    route_waits += 1;
+                    state.events().warn(format!(
+                        "связка «{}»: все пригодные участники пропущены по маршруту «{}» ({route_reason}); пауза ещё {} — ждём и пускаем half-open пробу один раз",
+                        combo.name,
+                        route_key,
+                        human_duration(wait),
+                    ));
+                    if state.is_draining() {
+                        break;
+                    }
+                    tokio::time::sleep(wait).await;
+                    if state.is_draining() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            state.events().error(format!(
+                "связка «{}»: все пригодные участники пропущены по маршруту «{}»: транспорт временно недоступен ({route_reason}) — отдаём 503",
+                combo.name, route_key,
+            ));
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Транспорт «{route_key}» временно недоступен: {route_reason}"
+                ),
+                "upstream_connection_error",
+            );
+        }
         let Some((remaining, provider_id, model_id, class)) = nearest else {
             // Ни одного пригодного участника (все ссылаются на отсутствующих
             // или выключенных провайдеров) — ниже отдадим configuration_error.
@@ -967,27 +1112,36 @@ async fn route_user_combo(
     })
 }
 
+/// Half-open проба Degraded-маршрута, захваченная связкой для этой попытки.
+///
+/// Живёт в [`route_provider_inner`] до конца запроса (RAII): HTTP-успех
+/// снимает пробу как оживление маршрута, транспортный отказ — как продление
+/// паузы, любой другой выход — Drop без settle освободит пробу следующему
+/// запросу. Одиночный путь пробу не берёт вовсе (`None`): он не блокируется
+/// Degraded жёстче обычного, но его HTTP-успех всегда лечит маршрут.
+type ProbeGuardArg = Option<crate::route_health::ProbeGuard>;
+
 /// Прогнать запрос через одного провайдера: сборка кандидатов, цикл попыток,
 /// честная ошибка в конце.
-///
-/// Единая точка логики попыток для обоих форматов запросов: per-provider комбо
-/// (`resolve_combo`) и участники пользовательской связки (`route_user_combo`).
-/// Двух копий цикла быть не должно — правила ретраев разъехались бы при
-/// первой же правке.
-///
-/// `allowed_keys` — подмножество ключей участника связки: `Some(ids)` — только
-/// эти ключи (в порядке массива), `None` — все активные ключи провайдера.
-/// `attempts_used` — сколько обращений к апстриму уже сделано (вложенный
-/// keep-alive-цикл продолжает бюджет, а не начинает 20 заново).
-/// `wait_notify` — канал SSE keep-alive: пока шлюз спит, в него уходят
-/// комментарии `: gateway retry N/M waiting Xs`.
-/// `pre_wait` — пауза, уже назначенная внешним контуром (SSE keep-alive
-/// вернул клиенту 200 и передал ожидание сюда): спим ДО первой попытки,
-/// иначе клиент получил бы поток и тишину вместо работающего backoff.
-/// `budget` — бюджет фазы failover запроса клиента (дедлайн перехода между
-/// участниками связки + наличие неиспробованных участников). Дедлайн общий для
-/// всех участников связки, включая последнего; без дедлайна только
-/// единственный путь — см. [`RouteBudget`].
+ ///
+ /// Единая точка логики попыток для обоих форматов запросов: per-provider комбо
+ /// (`resolve_combo`) и участники пользовательской связки (`route_user_combo`).
+ /// Двух копий цикла быть не должно — правила ретраев разъехались бы при
+ /// первой же правке.
+ ///
+ /// `allowed_keys` — подмножество ключей участника связки: `Some(ids)` — только
+ /// эти ключи (в порядке массива), `None` — все активные ключи провайдера.
+ /// `attempts_used` — сколько обращений к апстриму уже сделано (вложенный
+ /// keep-alive-цикл продолжает бюджет, а не начинает 20 заново).
+ /// `wait_notify` — канал SSE keep-alive: пока шлюз спит, в него уходят
+ /// комментарии `: gateway retry N/M waiting Xs`.
+ /// `pre_wait` — пауза, уже назначенная внешним контуром (SSE keep-alive
+ /// вернул клиенту 200 и передал ожидание сюда): спим ДО первой попытки,
+ /// иначе клиент получил бы поток и тишину вместо работающего backoff.
+ /// `budget` — бюджет фазы failover запроса клиента (дедлайн перехода между
+ /// участниками связки + наличие неиспробованных участников). Дедлайн общий для
+ /// всех участников связки, включая последнего; без дедлайна только
+ /// единственный путь — см. [`RouteBudget`].
 #[allow(clippy::too_many_arguments)]
 fn route_provider<'a>(
     state: &'a AppState,
@@ -1002,25 +1156,35 @@ fn route_provider<'a>(
     wait_notify: Option<tokio::sync::mpsc::Sender<Bytes>>,
     pre_wait: Option<Duration>,
     budget: RouteBudget,
+    probe_guard: ProbeGuardArg,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AttemptOutcome> + Send + 'a>> {
     // Тип future стёрт намеренно: цикл попыток может вернуть SSE keep-alive,
     // который внутри себя снова запускает цикл. Конкретные типы future в такой
     // рекурсии зацикливаются, а `BoxFuture` их разрывает — и при этом честно
     // требует `Send`, потому что внутренний цикл живёт в tokio::spawn.
-    Box::pin(route_provider_inner(
-        state,
-        headers,
-        payload,
-        config,
-        provider,
-        upstream_model,
-        allowed_keys,
-        requested_model,
-        attempts_used,
-        wait_notify,
-        pre_wait,
-        budget,
-    ))
+    //
+    // Проба (если есть) живёт ВНУТРИ inner одной переменной и settled'ится
+    // там же по ФАКТУ HTTP-ответа/транспортного отказа. Wrapper в outer
+    // только страхует: если inner вышел без обращения к апстриму, проба
+    // освобождается без settle (Drop/release).
+    Box::pin(async move {
+        route_provider_inner(
+            state,
+            headers,
+            payload,
+            config,
+            provider,
+            upstream_model,
+            allowed_keys,
+            requested_model,
+            attempts_used,
+            wait_notify,
+            pre_wait,
+            budget,
+            probe_guard,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1037,6 +1201,7 @@ async fn route_provider_inner(
     wait_notify: Option<tokio::sync::mpsc::Sender<Bytes>>,
     pre_wait: Option<Duration>,
     budget: RouteBudget,
+    probe_guard: ProbeGuardArg,
 ) -> AttemptOutcome {
     let adapter = match crate::protocol::adapter_for(provider.protocol) {
         Ok(a) => a,
@@ -1064,6 +1229,17 @@ async fn route_provider_inner(
     // один фиксированный credential, ротации нет. У keyless он пустой, и
     // адаптер не ставит заголовок Authorization вовсе.
     let provider_id = provider.id.clone();
+    // Маршрут этого провайдера одним ключом — единый с TokenHarborPacer и
+    // связкой (прокси-спека → `proxy:<describe>`, релей → `relay:<id>`).
+    // Транспортный отказ до HTTP идёт сюда, а не в карантин участника:
+    // общий SOCKS мёртв для всех, и штрафовать каждого участника по отдельности
+    // до 300 с — каскад инцидента A (ТЗ спеца, RouteHealth).
+    let route_key = crate::route_health::route_key_for_provider(&provider, config);
+    // Half-open проба Degraded-маршрута (только связка): живёт одной переменной
+    // `probe_guard` до конца попытки. HTTP-ответ settled'ит её как оживление,
+    // транспортный отказ — как продление паузы; любой иной выход (ранний
+    // return, keep-alive проксирует её дальше) — RAII-Drop освободит пробу.
+    let mut probe_guard = probe_guard;
     let fixed_credential: Option<(String, String)> = match &provider.auth {
         cloud_routers_core::protocol::ProviderAuth::ApiKeys => None,
         cloud_routers_core::protocol::ProviderAuth::None => {
@@ -1367,6 +1543,7 @@ async fn route_provider_inner(
                             wait,
                             max_attempts,
                             budget,
+                            probe_guard,
                         )
                         .await;
                     }
@@ -1643,6 +1820,7 @@ async fn route_provider_inner(
                             wait,
                             max_attempts,
                             budget,
+                            probe_guard,
                         )
                         .await;
                     }
@@ -1807,8 +1985,41 @@ async fn route_provider_inner(
             ),
         };
         let response = match req.execute().await {
-            Ok(r) => r,
+            Ok(r) => {
+                // ЛЮБОЙ HTTP-ответ (200/4xx/5xx): маршрут жив. Сразу снимаем
+                // паузу Degraded и окно недавних отказов; если маршрут только
+                // что ожил — снимаются только Transport-карантины затронутых.
+                // Проба (если эта попытка — она) settled'ится здесь же.
+                let recovered = match probe_guard.take() {
+                    Some(guard) => guard.settle_success(),
+                    None => state.route_health().note_success(&route_key),
+                };
+                state.note_route_success(&route_key, recovered);
+                r
+            }
             Err(e) => {
+                // До-HTTP сбой (is_connect / TLS-eof / DNS / refused /
+                // connect-timeout / SOCKS handshake) — это НЕ «провайдер
+                // занят». На маршруте живёт своя память (`RouteHealth`), и
+                // участнику связки за такое ставится только короткий
+                // Transport-карантин (см. ниже); чтение тела проходило —
+                // обычный `ProviderTransient`.
+                let route_transport = crate::neterr::is_route_transport_error(&e);
+                let failure_reason = crate::neterr::describe(&e);
+                if route_transport {
+                    match probe_guard.take() {
+                        Some(guard) => {
+                            guard.settle_transport_error(&provider_id, &failure_reason)
+                        }
+                        None => {
+                            state.note_route_transport_error(
+                                &route_key,
+                                &provider_id,
+                                &failure_reason,
+                            );
+                        }
+                    }
+                }
                 observed_attempt.record_failure(
                     AttemptOutcomeKind::Fail,
                     attempt_started.elapsed().as_millis() as u64,
@@ -1817,7 +2028,7 @@ async fn route_provider_inner(
                     requested_model,
                     &provider_id,
                     &key_id,
-                    &crate::neterr::describe(&e),
+                    &failure_reason,
                     attempt_started.elapsed().as_millis() as u64,
                 );
                 // Транспорт — отказ канала/провайдера, а не ключа: ключ не
@@ -1831,7 +2042,7 @@ async fn route_provider_inner(
                     key_id,
                     provider_id,
                     route_note,
-                    crate::neterr::describe(&e),
+                    failure_reason,
                     if budget.in_combo() {
                         " — в связке не повторяем, отдаём класс отказа участника"
                     } else {
@@ -1850,13 +2061,23 @@ async fn route_provider_inner(
                     ),
                     "upstream_connection_error",
                 ));
-                // Баг 1 (ТЗ спеца 09.12.2026): транспортная ошибка — тот же
-                // `ProviderTransient`. В связке второго удара в ту же пару
-                // `(provider, key, model)` нет: участник сообщает класс отказа,
-                // решение «дальше» принимает `route_user_combo`.
+                // Баг 1 (ТЗ спеца 09.12.2026) уточнён RouteHealth (14.12.2026):
+                // до-HTTP сбой маршрута — отдельный короткий класс
+                // `Transport` (потолок 45 с): общий мёртвый SOCKS не должен
+                // превращаться в минутные карантины каждого участника
+                // (инцидент A). Чтение тела/обрыв после заголовков остаётся
+                // `ProviderTransient` — это уже про провайдера, а не маршрут.
+                // В связке второго удара в ту же пару `(provider, key, model)`
+                // нет: участник сообщает класс отказа, решение «дальше»
+                // принимает `route_user_combo`.
                 if budget.in_combo() {
+                    let class = if route_transport {
+                        MemberFailure::Transport
+                    } else {
+                        MemberFailure::ProviderTransient
+                    };
                     return AttemptOutcome::exhausted_by(
-                        MemberFailure::ProviderTransient,
+                        class,
                         last.take().unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::BAD_GATEWAY,
@@ -4594,6 +4815,7 @@ async fn keepalive_retry_response(
     initial_wait: Duration,
     max_attempts: usize,
     budget: RouteBudget,
+    probe_guard: ProbeGuardArg,
 ) -> AttemptOutcome {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     // Первый комментарий — до спawn'а: заголовки 200 должны уйти клиенту
@@ -4617,8 +4839,9 @@ async fn keepalive_retry_response(
     let upstream_owned = upstream_model.clone();
 
     tokio::spawn(async move {
-        // Тип future уже стёрт обёрткой route_provider — рекурсия типов
-        // здесь не возникает.
+        // «Пробы» keep-alive Sole-путь не берёт (guard=None), но аргумент
+        // проксируем честно: если keep-alive когда-нибудь позовут из связки,
+        // Drop-семантика обязана пережить spawn.
         let outcome = route_provider(
             &state_cloned,
             &headers_cloned,
@@ -4632,6 +4855,7 @@ async fn keepalive_retry_response(
             Some(tx.clone()),
             Some(initial_wait),
             budget,
+            probe_guard,
         )
         .await;
         let response = outcome.into_response();
@@ -4709,15 +4933,28 @@ pub async fn fetch_provider_models(
     let credential = credential_for(state, provider).await?;
     let up = adapter.models_request(provider, config, &credential)?;
     let req = build_reqwest(state, &up)?;
-    let response = req.execute().await.map_err(|e| {
-        let route_note = up.route.describe(provider.relay_id.as_deref());
-        format!(
-            "{}: {}{}",
-            transport_head(up.route.is_relay(), &route_note, &provider.name),
-            crate::neterr::describe(&e),
-            reachability_suffix(&e)
-        )
-    })?;
+    // RouteHealth: любой HTTP-ответ лечит маршрут, до-HTTP отказ — в память
+    // маршрута (обновление моделей не должно оставаться слепым к мёртвому SOCKS).
+    let route_key = crate::route_health::route_key_for_provider(provider, config);
+    let response = match req.execute().await {
+        Ok(r) => {
+            let recovered = state.route_health().note_success(&route_key);
+            state.note_route_success(&route_key, recovered);
+            r
+        }
+        Err(e) => {
+            if crate::neterr::is_route_transport_error(&e) {
+                state.note_route_transport_error(&route_key, &provider.id, &crate::neterr::describe(&e));
+            }
+            let route_note = up.route.describe(provider.relay_id.as_deref());
+            return Err(format!(
+                "{}: {}{}",
+                transport_head(up.route.is_relay(), &route_note, &provider.name),
+                crate::neterr::describe(&e),
+                reachability_suffix(&e)
+            ));
+        }
+    };
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -4814,14 +5051,26 @@ pub async fn ping_provider(
     let up = adapter.models_request(provider, config, &credential)?;
     let started = std::time::Instant::now();
     let req = build_reqwest(state, &up)?;
-    let response = req.execute().await.map_err(|e| {
-        transport_unreachable_message(
-            up.route.is_relay(),
-            &up.route.describe(provider.relay_id.as_deref()),
-            &provider.name,
-            &e,
-        )
-    })?;
+    // RouteHealth: HTTP-ответ лечит маршрут; до-HTTP отказ идёт в его память.
+    let route_key = crate::route_health::route_key_for_provider(provider, config);
+    let response = match req.execute().await {
+        Ok(r) => {
+            let recovered = state.route_health().note_success(&route_key);
+            state.note_route_success(&route_key, recovered);
+            r
+        }
+        Err(e) => {
+            if crate::neterr::is_route_transport_error(&e) {
+                state.note_route_transport_error(&route_key, &provider.id, &crate::neterr::describe(&e));
+            }
+            return Err(transport_unreachable_message(
+                up.route.is_relay(),
+                &up.route.describe(provider.relay_id.as_deref()),
+                &provider.name,
+                &e,
+            ));
+        }
+    };
     let status = response.status();
     let latency_ms = started.elapsed().as_millis() as u64;
     let text = response.text().await.unwrap_or_default();

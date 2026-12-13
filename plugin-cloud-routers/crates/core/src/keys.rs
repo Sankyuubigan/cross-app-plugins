@@ -1140,8 +1140,22 @@ pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
     prefer_second_level_bucket(values.into_iter())
 }
 
+/// Подсказка TokenHarbor «try again in 10 s» / «10 seconds».
+/// Число без единицы секунд не принимаем: это мог быть другой текст ошибки.
+fn try_again_in_seconds(body: &str) -> Option<u64> {
+    let lower = body.to_ascii_lowercase();
+    let tail = lower.split("try again in ").nth(1)?;
+    let mut words = tail.split_whitespace();
+    let seconds = words.next()?.parse::<u64>().ok()?;
+    let unit = words
+        .next()?
+        .trim_matches(|c: char| !c.is_ascii_alphabetic());
+    (unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds")
+        .then_some(seconds)
+}
+
 /// Срок ожидания из тела ответа: `retryAfterSeconds` (JSON) либо текст
-/// «resets at HH:MM UTC» / «reset at …» / «resets on …».
+/// «try again in N s», «resets at HH:MM UTC» / «reset at …» / «resets on …».
 ///
 /// Живые случаи: sandbase — только текст «it resets at 00:00 UTC»; LLMTR —
 /// `error.details.retryAfterSeconds`; Google/Gemini — «try again after …».
@@ -1149,6 +1163,9 @@ pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
 /// авторитетнее тела.
 fn retry_after_from_body(body: &str) -> Option<Duration> {
     if let Some(secs) = json_retry_after_seconds(body) {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Some(secs) = try_again_in_seconds(body) {
         return Some(Duration::from_secs(secs));
     }
     // Те же заголовки, но внутри тела (`error.metadata.headers`) — точнее
@@ -3014,6 +3031,27 @@ mod tests {
         );
         let future = parse_retry_after(Some("Wed, 21 Oct 2099 07:28:00 GMT")).expect("date");
         assert!(future > Duration::from_secs(60), "{:?}", future);
+    }
+
+    #[test]
+    fn retry_after_from_tokenharbor_message() {
+        let body = r#"{"error":"rate_limited","message":"Too many allowance checks from this address. Once a minute is plenty; try again in 10 s."}"#;
+        assert_eq!(
+            FailureKind::KeyRateLimit.retry_after_with_body(None, body),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.retry_after_with_body(Some(Duration::from_secs(3)), body),
+            Some(Duration::from_secs(3)),
+            "заголовок авторитетнее тела"
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.retry_after_with_body(
+                None,
+                r#"{"error":"rate_limited","message":"try again in 4 seconds"}"#,
+            ),
+            Some(Duration::from_secs(4))
+        );
     }
 
     #[test]

@@ -5,6 +5,12 @@
 // (/api/combos/config*); страница ничего не запоминает между перезагрузками.
 // После сохранения хост уведомляется postMessage (notifyHost) — выпадающий
 // список моделей чата перечитает комбо без переоткрытия настроек.
+//
+// Участник, чья модель исчезла у провайдера (или чей провайдер удалён), — не
+// ошибка, а состояние: карточка и редактор его ПОМЕЧАЮТ, шлюз его пропускает,
+// а вернувшаяся модель оживает сама после «Обновить модели». Статус каждый раз
+// вычисляется из списков моделей провайдеров (memberStatus) — в конфиге и на
+// странице ничего не хранится.
 
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, confirmAction,
@@ -213,11 +219,84 @@ export function applyComboStats() {
   });
 }
 
-/** Карточка связки: имя + цепочка участников с пометкой ключей. */
+// ────────────── исчезнувшая цель участника (повисшая ссылка) ──────────────
+
+/** Статус участника связки — ВЫЧИСЛЯЕТСЯ из списков моделей провайдеров
+ *  (`state.config`), ничего не хранится. Зеркало предиката шлюза
+ *  `ComboMember::model_discovered` (core/src/dangling.rs): список моделей
+ *  провайдера — единственный источник правды.
+ *
+ *  `kind`: `alive` — модель есть в списке своего провайдера; `model` —
+ *  провайдер на месте, модели в его списке больше нет; `provider` — провайдера
+ *  нет в конфиге. Повисший участник — не ошибка: шлюз его пропускает, а
+ *  вернувшаяся модель оживает сама после следующего «Обновить модели».
+ *
+ *  `keyMissing` (независимая причина повисания): участник ссылается на ключи
+ *  (`key_ids` непустой), но НИ ОДНОГО из них у провайдера больше нет —
+ *  зеркало dangling `KeyMissing`. В шапке («исчезли все») такой участник
+ *  считается исчезнувшим вместе с модельными/провайдерными, иначе связка
+ *  без единого живого ключа выглядела бы здоровой. */
+function memberStatus(m) {
+  const provider = state.config.providers.find(x => x.id === m.provider_id) || null;
+  if (!provider) return { kind: 'provider', provider, gone: true, keyMissing: false };
+  const discovered = provider.models.includes(m.model_id);
+  const keyMissing = Array.isArray(m.key_ids) && m.key_ids.length
+    ? !m.key_ids.some(id => provider.keys.some(k => k.id === id))
+    : false;
+  return {
+    kind: discovered ? 'alive' : 'model', provider,
+    gone: !discovered || keyMissing, keyMissing,
+  };
+}
+
+/** Объяснение повисшего участника (null — участник жив): подсказка бейджа
+ *  в карточке и строка в редакторе — один текст. */
+function goneNote(m, st) {
+  if (!st.gone) return null;
+  if (st.keyMissing) {
+    return `У провайдера «${st.provider.name}» нет ни одного из ключей участника ` +
+      `(${(m.key_ids || []).join(', ')}) — ключи удалены. Участник не примет запрос, ` +
+      'пока ему не вернут ключ или не выберут другие ключи.';
+  }
+  if (st.kind === 'model') {
+    return `Модели «${m.model_id}» нет в списке моделей провайдера «${st.provider.name}» — ` +
+      'участник пропускается, пока она не вернётся. Остальная связка работает.';
+  }
+  return `Провайдера «${m.provider_id}» нет в шлюзе — участник пропускается. ` +
+    'Верните провайдер с тем же id и моделью или уберите участника.';
+}
+
+/** «провайдер / модель» в строке участника; исчезнувшая цель зачёркнута:
+ *  только модель, если пропала она, — вся пара, если удалён провайдер. */
+function memberTargetHtml(m, st) {
+  const pName = st.provider ? st.provider.name : m.provider_id;
+  if (st.kind === 'provider') {
+    return `<span class="gw-combo-gone">${esc(pName)} / ${esc(m.model_id)}</span>`;
+  }
+  const model = st.kind === 'model'
+    ? `<span class="gw-combo-gone">${esc(m.model_id)}</span>`
+    : esc(m.model_id);
+  return `${esc(pName)} / ${model}`;
+}
+
+/** Бейдж повисшего участника в карточке («исчезла у провайдера» /
+ *  «провайдер удалён»); для живого — пустая строка. Тон — общий для
+ *  предупреждений дашборда `gw-badge gw-warn`: участник не сломан, а ждёт
+ *  свою цель. */
+function goneBadgeHtml(m, st) {
+  if (!st.gone) return '';
+  const label = st.kind === 'model' ? 'исчезла у провайдера'
+    : st.kind === 'provider' ? 'провайдер удалён'
+    : 'ключи удалены';
+  return `<span class="gw-badge gw-warn" title="${esc(goneNote(m, st))}">${label}</span>`;
+}
+
+/** Карточка связки: имя + цепочка участников с пометкой ключей и
+ *  повисших целей; в шапке — сколько участников исчезло. */
 function comboCard(c) {
   const chain = c.members.map((m, i) => {
-    const p = state.config.providers.find(x => x.id === m.provider_id);
-    const pName = p ? p.name : m.provider_id;
+    const st = memberStatus(m);
+    const p = st.provider;
     // Пометка ключей: «все активные» либо перечисление имён/масок по id.
     const keysNote = !m.key_ids
       ? 'все активные'
@@ -230,7 +309,8 @@ function comboCard(c) {
     const step = `${i + 1}. `;
     const arrow = i === 0 ? '' : '<span class="gw-combo-arrow">→ </span>';
     return `<div class="gw-combo-step">${arrow}<span class="gw-combo-num">${step}</span>` +
-      `<span class="gw-mono">${esc(pName)} / ${esc(m.model_id)}</span>` +
+      `<span class="gw-mono">${memberTargetHtml(m, st)}</span>` +
+      goneBadgeHtml(m, st) +
       `<span class="gw-hint"> · ключи: ${esc(keysNote)}</span>` +
       `<span class="gw-combo-stat gw-muted" data-combo-stat` +
       ` data-provider="${esc(m.provider_id)}" data-model="${esc(m.model_id)}">—</span>` +
@@ -243,12 +323,22 @@ function comboCard(c) {
       `<span class="gw-combo-now" data-combo-now hidden></span>` +
       `<span class="gw-combo-last" data-combo-last hidden></span></div>`;
   }).join('');
+  // Шапка: сколько участников повисло — тоном предупреждения; исчезли все —
+  // тоном ошибки, такая связка ни на что не ответит.
+  const gone = c.members.filter(m => memberStatus(m).gone).length;
+  const goneTone = !gone ? '' : gone === c.members.length ? ' gw-err' : ' gw-warn';
+  const goneBadge = gone
+    ? `<span class="gw-badge${goneTone}" title="У участников исчезла цель: модель пропала из ` +
+      'списка своего провайдера или провайдер удалён. Шлюз пропускает их, пока цель не вернётся">' +
+      `${gone} ${plural(gone, 'участник исчез', 'участника исчезли', 'участников исчезли')}</span>`
+    : '';
   return (
     `<div class="gw-card">` +
     `<div class="gw-card-head">` +
     `<span class="gw-name">${esc(c.name)}</span>` +
     `<span class="gw-id">в чате: ${esc(c.name)}</span>` +
     `<span class="gw-badge">${c.members.length} ${plural(c.members.length, 'участник', 'участника', 'участников')}</span>` +
+    goneBadge +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost" data-combo-edit="${esc(c.name)}">Изменить</button>` +
     `<button class="gw-danger" data-combo-del="${esc(c.name)}">Удалить</button>` +
@@ -302,15 +392,42 @@ function modelFilterTokens(filter) {
 }
 
 /**
+ * `<option>` провайдеров для участника.
+ *
+ * Провайдер участника, которого уже нет в конфиге, остаётся помеченной
+ * записью: без неё селект показывал бы «— выберите —» при выбранном в черновике
+ * значении, и участник выглядел бы незаполненным.
+ */
+function providerOptionsHtml(m) {
+  const known = state.config.providers.some(p => p.id === m.provider_id);
+  const ghost = m.provider_id && !known
+    ? `<option value="${esc(m.provider_id)}" selected>${esc(m.provider_id)} (удалён)</option>`
+    : '';
+  return ghost + state.config.providers
+    .map(p => `<option value="${esc(p.id)}"${p.id === m.provider_id ? ' selected' : ''}>` +
+      `${esc(p.name)} (${esc(p.id)})</option>`)
+    .join('');
+}
+
+/**
  * `<option>` для модели участника с учётом поиска.
  *
  * Текущая выбранная модель остаётся в списке ВСЕГДА, даже если не совпала с
  * фильтром: иначе `<select>` потерял бы выбор, а черновик разошёлся бы с UI.
+ *
+ * Исчезнувшая у провайдера модель держится так же — помеченной записью в
+ * начале списка (`sel` пуст — удалён сам провайдер). Такой участник
+ * сохраняется свободно: шлюз отказывает только НОВЫМ повисшим ссылкам.
  */
 function modelOptionsHtml(sel, m) {
-  if (!sel) return '';
+  const known = !!sel && sel.models.includes(m.model_id);
+  const ghost = m.model_id && !known
+    ? `<option value="${esc(m.model_id)}" selected>${esc(m.model_id)}` +
+      `${sel ? ' (исчезла у провайдера)' : ' (провайдер удалён)'}</option>`
+    : '';
+  if (!sel) return ghost;
   const tokens = modelFilterTokens(m.filter);
-  return sel.models
+  return ghost + sel.models
     .filter(mid => {
       if (mid === m.model_id) return true;
       if (!tokens.length) return true;
@@ -325,12 +442,12 @@ function modelOptionsHtml(sel, m) {
 function renderDraft() {
   const box = $('#combo-members');
   box.innerHTML = draftMembers.map((m, i) => {
-    const provs = state.config.providers
-      .map(p => `<option value="${esc(p.id)}"${p.id === m.provider_id ? ' selected' : ''}>` +
-        `${esc(p.name)} (${esc(p.id)})</option>`)
-      .join('');
+    const provs = providerOptionsHtml(m);
     const sel = state.config.providers.find(p => p.id === m.provider_id);
     const models = modelOptionsHtml(sel, m);
+    // Повисший участник виден с объяснением: он сохранится как есть. Строка
+    // черновика, где провайдер или модель ещё не выбраны, — не повисшая.
+    const note = m.provider_id && m.model_id ? goneNote(m, memberStatus(m)) : null;
     const keys = sel
       ? sel.keys.map(k => {
           const checked = m.key_ids ? m.key_ids.includes(k.id) : false;
@@ -355,7 +472,7 @@ function renderDraft() {
       ` title="Тащите, чтобы изменить порядок участника">⠿</span>` +
       `<label class="gw-inline">провайдер ` +
       `<select class="gw-combo-prov" data-idx="${i}">` +
-      `<option value=""${sel ? '' : ' selected'}>— выберите —</option>${provs}</select></label>` +
+      `<option value=""${m.provider_id ? '' : ' selected'}>— выберите —</option>${provs}</select></label>` +
       `<label class="gw-inline">модель ` +
       `<select class="gw-combo-model" data-idx="${i}"${sel ? '' : ' disabled'}>` +
       `<option value=""${m.model_id ? '' : ' selected'}>— выберите —</option>${models}</select></label>` +
@@ -368,6 +485,7 @@ function renderDraft() {
       `</div>` +
       `<div class="gw-combo-keys">${keys || '<div class="gw-hint">У провайдера нет ключей.</div>'}</div>` +
       keysState +
+      (note ? `<div class="gw-hint gw-combo-gone-note">${esc(note)}</div>` : '') +
       `</div>`
     );
   }).join('');
@@ -387,7 +505,8 @@ function rebuildModelOptions(idx) {
   const sel = state.config.providers.find(p => p.id === m.provider_id);
   el.innerHTML = `<option value=""${m.model_id ? '' : ' selected'}>— выберите —</option>` +
     modelOptionsHtml(sel, m);
-  // Выбор сохраняем: modelOptionsHtml всегда держит текущую модель в списке.
+  // Выбор сохраняем: modelOptionsHtml всегда держит текущую модель в списке —
+  // живую и исчезнувшую.
   el.value = m.model_id || '';
 }
 

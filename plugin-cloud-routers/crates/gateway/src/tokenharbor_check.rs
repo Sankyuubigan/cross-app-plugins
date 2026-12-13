@@ -15,18 +15,128 @@
 //! dollars of allowance are used» платформа не сообщает (дословно в доках
 //! «Percentages, not amounts»), поэтому остаток считаем как `100 - used_pct`.
 //!
-//! Квота **аккаунтная**, а не per-key: все ключи одного аккаунта вернут один
-//! и тот же блок. Суммировать нельзя — это не ошибка, а свойство платформы
-//! (та же оговорка стоит у `free_model_daily_requests` OpenRouter).
+//! Квота **аккаунтная**, а не per-key: ключи одного аккаунта возвращают один
+//! блок, а ключи разных аккаунтов — разные проценты и сроки сброса. Шлюз читает
+//! каждый ключ отдельно: копировать показания одного ключа всем было бы ложью.
+//!
+//! Allowance-запросы ограничены платформой **по исходящему адресу**, а не по
+//! ключу. [`TokenHarborPacer`] сериализует серию на маршрут, выдерживает срок
+//! `Retry-After`/подсказку тела и сохраняет темп для следующей серии (RAM-only).
+//! HTTP 429 `rate_limited` означает именно частоту проверок, не исчерпание
+//! бесплатной квоты: до чтения allowance вердикт может быть только `unknown`.
 //!
 //! Окно — 7 дней. `activated = false` означает, что окно ещё не стартовало
 //! (первого запроса не было): `*_at` приходят `null`, проценты — 0.
 
 use chrono::{DateTime, Utc};
-use cloud_routers_core::config::{GatewayConfig, ProviderConfig};
+use cloud_routers_core::config::{AccountKey, GatewayConfig, ProviderConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
 
-use crate::key_check::{CheckPlan, CheckVerdict, KeyCheckKind};
+use crate::key_check::{
+    CheckAuth, CheckPlan, CheckVerdict, KeyCheckKind, KeyCheckResult, KeyCheckSummary,
+};
+
+/// Превентивного интервала НЕТ (ТЗ спеца 14.12.2026): успешные запросы не
+/// обязаны ждать (владелец: «60 с между успешными — слишком долго»). Пейсер
+/// держит только СЕРВЕРНЫЙ срок после 429 (`apply_server_wait`): пока он не
+/// истёк, следующий запрос того же маршрута спит. Успех срок не ставит.
+pub(crate) const MIN_ALLOWANCE_INTERVAL: Duration = Duration::ZERO;
+/// Фолбэк ожидания после 429 без срока ни в заголовке, ни в теле (спец: 25 с —
+/// верхняя граница «20–30 с» владельца; платформа сама пишет «try again in 10 s»).
+pub(crate) const FALLBACK_ALLOWANCE_WAIT: Duration = Duration::from_secs(25);
+/// Конечный бюджет повторных запросов ТОГО ЖЕ ключа (плюс его первая попытка).
+pub(crate) const MAX_ALLOWANCE_RETRIES: usize = 2;
+
+#[derive(Default)]
+struct AllowanceRouteState {
+    running: bool,
+    not_before: Option<Instant>,
+}
+
+/// RAM-only пейсер адресного allowance-эндпоинта. Одна активная серия и время
+/// следующего разрешённого запроса принадлежат маршруту, а не отдельному ключу.
+#[derive(Default)]
+pub struct TokenHarborPacer {
+    routes: Mutex<HashMap<String, AllowanceRouteState>>,
+}
+
+/// RAII: даже отменённый HTTP-запрос админки снимает флаг «серия идёт».
+pub(crate) struct TokenHarborSeries {
+    pacer: Arc<TokenHarborPacer>,
+    route: String,
+}
+
+impl TokenHarborPacer {
+    pub(crate) fn begin(self: &Arc<Self>, route: &str) -> Result<TokenHarborSeries, String> {
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        let state = routes.entry(route.to_string()).or_default();
+        if state.running {
+            return Err("проверка квоты TokenHarbor через этот маршрут уже идёт".to_string());
+        }
+        state.running = true;
+        Ok(TokenHarborSeries {
+            pacer: Arc::clone(self),
+            route: route.to_string(),
+        })
+    }
+}
+
+impl TokenHarborSeries {
+    /// Подождать серверного срока, если 429 его поставил. Превентивного
+    /// интервала нет: при `minimum == ZERO` успешный запрос следующий не
+    /// задерживает (см. [`MIN_ALLOWANCE_INTERVAL`]).
+    async fn before_attempt(&self, minimum: Duration) {
+        let target = {
+            let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
+            let state = routes.entry(self.route.clone()).or_default();
+            let now = Instant::now();
+            let target = state.not_before.unwrap_or(now).max(now);
+            if target > now {
+                Some(target)
+            } else if !minimum.is_zero() {
+                // Тестовый шов сменил масштаб: минимальный интервал — только
+                // если вызывающий явно его задал (в бою ZERO).
+                state.not_before = Some(now + minimum);
+                None
+            } else {
+                None
+            }
+        };
+        let Some(target) = target else {
+            return;
+        };
+        tokio::time::sleep_until(target).await;
+        let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = routes.get_mut(&self.route) {
+            if !minimum.is_zero() {
+                state.not_before = Some(Instant::now() + minimum);
+            }
+        }
+    }
+
+    /// Срок ответа 429 может быть длиннее обычного интервала. Сохраняем его
+    /// и для ограниченного повтора, и для следующего нажатия «Обновить».
+    fn apply_server_wait(&self, wait: Duration) {
+        let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = routes.get_mut(&self.route) {
+            let target = Instant::now() + wait;
+            state.not_before = Some(state.not_before.map_or(target, |next| next.max(target)));
+        }
+    }
+}
+
+impl Drop for TokenHarborSeries {
+    fn drop(&mut self) {
+        let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = routes.get_mut(&self.route) {
+            state.running = false;
+        }
+    }
+}
 
 /// Провайдер — TokenHarbor? (base_url содержит `tokenharbor.ai`).
 ///
@@ -106,13 +216,33 @@ pub fn parse_allowance(body: &str) -> Option<TokenHarborAllowance> {
     parsed.looks_like_allowance().then_some(parsed)
 }
 
+/// Ответ именно о частоте allowance-проверок, а не о квоте аккаунта.
+pub(crate) fn is_check_rate_limited(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_string))
+        .is_some_and(|error| error == "rate_limited")
+}
+
+/// Авторитет серверного срока: `Retry-After`, затем подсказка тела через общий
+/// core-парсер, и только затем фолбэк 25 с.
+///
+/// `Retry-After: 0` — не срок: истёкшая дата/секунды не глушат подсказку тела
+/// («try again in 10 s»), поэтому нулевой заголовок отбрасывается.
+pub(crate) fn allowance_wait(retry_after: Option<&str>, body: &str) -> Duration {
+    let header = cloud_routers_core::keys::parse_retry_after(retry_after).filter(|d| !d.is_zero());
+    cloud_routers_core::keys::FailureKind::KeyRateLimit
+        .retry_after_with_body(header, body)
+        .unwrap_or(FALLBACK_ALLOWANCE_WAIT)
+}
+
 /// Классификация ответа TokenHarbor: 200 «валиден» только с распарсиваемым
-/// блоком квоты — мусорный 200 ключ не осуждает.
+/// блоком квоты — мусорный 200 ключ не осуждает. Rate limit самого диагностического
+/// эндпоинта не доказывает лимит квоты: до разбора allowance вердикт `Unknown`.
 pub fn classify_tokenharbor(status: Option<u16>, body: &str) -> CheckVerdict {
     match status {
         Some(200) if parse_allowance(body).is_some() => CheckVerdict::Valid,
         Some(401 | 403) => CheckVerdict::Invalid,
-        Some(429) => CheckVerdict::ValidLimited,
         _ => CheckVerdict::Unknown,
     }
 }
@@ -228,6 +358,306 @@ pub fn build_tokenharbor_plan(
         proxy,
         target_urls: vec![target],
     })
+}
+
+/// NDJSON-событие серии проверки TokenHarbor (ТЗ спеца, вариант б).
+///
+/// Транспорт — `POST /api/providers/:id/keys/check?stream=1`, тело — NDJSON
+/// по одному JSON-объекту на строку. С `/api/events` не смешиваем: журнал —
+/// свободный текст, а здесь типизированный DTO по ключам.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CheckStreamEvent {
+    /// Серия началась: сколько ключей предстоит проверить.
+    SeriesStarted { total: usize, via_relay: bool },
+    /// Началась работа по ключу (0-based index в серии).
+    KeyStarted {
+        uid: String,
+        index: usize,
+        total: usize,
+    },
+    /// Платформа ограничила частоту: этот же ключ повторится через wait_secs.
+    KeyRetryWait {
+        uid: String,
+        wait_secs: u64,
+        attempt: usize,
+        max_retries: usize,
+    },
+    /// Результат по ключу готов — UI рисует плашку СРАЗУ, не дожидаясь конца.
+    KeyDone { result: KeyCheckResult },
+    /// Серия завершена: полная сводка (для обратной совместимости с UI).
+    SeriesDone { summary: KeyCheckSummary },
+    /// Серию прервала ошибка подготовки (нет ключей, клиент собран и т.п.).
+    SeriesError { error: String },
+}
+
+/// Куда серия публикует события. Обычный (нестриминговый) путь — `NoopSink`:
+/// поведение `run_paced_plan` байт-в-байт как раньше. `pub` (не pub(crate)),
+/// потому что [`crate::key_check::check_provider_keys_streamed`] публичен.
+pub trait CheckEventSink: Send {
+    fn emit(&mut self, event: CheckStreamEvent);
+}
+
+/// Sink, который ничего не делает.
+pub(crate) struct NoopSink;
+
+impl CheckEventSink for NoopSink {
+    fn emit(&mut self, _event: CheckStreamEvent) {}
+}
+
+/// Последовательная серия allowance для одного маршрута. Отдельный контур не
+/// смешивает retry семантику диагностики с проверками моделей других провайдеров:
+/// полученные ответы не переспрашиваются, а 429 повторяет только текущий ключ.
+///
+/// Обычный (нестриминговый) путь. Стриминговый путь вызывает
+/// [`run_paced_plan_events`] с реальным sink напрямую; эта обёртка нужна
+/// обычным вызовам и тестам.
+#[allow(dead_code)] // обычный путь идёт через _events+NoopSink; обёртка — для тестов
+pub(crate) async fn run_paced_plan(
+    state: &crate::app::AppState,
+    provider: &ProviderConfig,
+    plan: CheckPlan,
+    minimum_interval: Duration,
+) -> Result<KeyCheckSummary, String> {
+    run_paced_plan_events(state, provider, plan, minimum_interval, &mut NoopSink).await
+}
+
+/// Та же серия, но с публикацией NDJSON-событий в `sink` (стриминговый путь).
+/// Отмена вызывающей future (клиент закрыл чтение) просто роняет её: Drop
+/// [`TokenHarborSeries`] снимает замок серии, а серверный `not_before` при
+/// этом СОХРАНЯЕТСЯ (пауза после 429 не сбрасывается обрывом чтения).
+pub(crate) async fn run_paced_plan_events(
+    state: &crate::app::AppState,
+    provider: &ProviderConfig,
+    plan: CheckPlan,
+    minimum_interval: Duration,
+    sink: &mut dyn CheckEventSink,
+) -> Result<KeyCheckSummary, String> {
+    let target = plan
+        .target_urls
+        .first()
+        .cloned()
+        .ok_or_else(|| "TokenHarbor: в плане нет allowance-эндпоинта".to_string())?;
+    // Ключ не содержит секретов: URL + прокси/релей отличают исходящие маршруты.
+    let route = format!(
+        "{target}|{}|{:?}|{}",
+        plan.via_relay,
+        plan.proxy.as_ref().map(|p| p.describe()),
+        provider.relay_id.as_deref().unwrap_or("")
+    );
+    let series = state.tokenharbor_pacer().begin(&route)?;
+    let client = match plan.proxy.as_ref() {
+        Some(spec) => crate::app::build_proxy_client(spec)?,
+        None => reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| {
+                format!(
+                    "не удалось собрать HTTP-клиент: {}",
+                    crate::neterr::chain_text(&e)
+                )
+            })?,
+    };
+    let config = state.config();
+    let (relay_url, relay_token) = if plan.proxy.is_some() {
+        (None, None)
+    } else if plan.via_relay {
+        let relay = crate::upstream::relay_route_base(provider, &config)?;
+        let token = crate::upstream::relay_route_token(provider, &config)?;
+        (
+            Some(format!("{relay}{}", crate::upstream::RELAY_PATH_PREFIX)),
+            token,
+        )
+    } else {
+        (None, None)
+    };
+    let use_worker = plan.via_relay && plan.proxy.is_none();
+    let keys: Vec<AccountKey> = provider
+        .keys
+        .iter()
+        .filter(|k| k.is_active && !k.key.trim().is_empty())
+        .cloned()
+        .collect();
+    if keys.is_empty() {
+        let error = format!(
+            "у провайдера «{}» нет активных ключей для проверки",
+            provider.name
+        );
+        sink.emit(CheckStreamEvent::SeriesError {
+            error: error.clone(),
+        });
+        return Err(error);
+    }
+    let total = keys.len();
+    sink.emit(CheckStreamEvent::SeriesStarted {
+        total,
+        via_relay: plan.via_relay,
+    });
+
+    let mut results = Vec::with_capacity(keys.len());
+    let mut halted = false;
+    for (index, item) in keys.iter().enumerate() {
+        sink.emit(CheckStreamEvent::KeyStarted {
+            uid: item.uid.clone(),
+            index,
+            total,
+        });
+        let masked = crate::logbuf::mask_secret(&item.key);
+        if halted {
+            let skipped = KeyCheckResult {
+                uid: item.uid.clone(),
+                key_id: item.id.clone(),
+                name: item.name.clone(),
+                masked,
+                model: "allowance".to_string(),
+                status: None,
+                verdict: CheckVerdict::Unknown,
+                detail: "не проверялся: серия остановлена после повторных ограничений частоты allowance-проверок".to_string(),
+                openrouter: None,
+                allowance: None,
+                sandbase_quota: None,
+                infron_quota: None,
+            };
+            sink.emit(CheckStreamEvent::KeyDone {
+                result: skipped.clone(),
+            });
+            results.push(skipped);
+            continue;
+        }
+        let mut retries = 0;
+        let response = loop {
+            series.before_attempt(minimum_interval).await;
+            let response = crate::key_check::send_one(
+                &client,
+                relay_url.as_deref().unwrap_or(&target),
+                use_worker,
+                &target,
+                relay_token.as_deref(),
+                reqwest::Method::GET,
+                CheckAuth::Bearer,
+                None,
+                &item.key,
+            )
+            .await;
+            // RouteHealth: HTTP-ответ лечит маршрут; до-HTTP отказ — в память.
+            {
+                let route_key = crate::route_health::route_key_for_provider(provider, &config);
+                if response.status.is_some() {
+                    let recovered = state.route_health().note_success(&route_key);
+                    state.note_route_success(&route_key, recovered);
+                } else if response.transport {
+                    state.note_route_transport_error(&route_key, &provider.id, &response.body);
+                }
+            }
+            if response.status == Some(429) && is_check_rate_limited(&response.body) {
+                let wait = allowance_wait(response.retry_after.as_deref(), &response.body);
+                series.apply_server_wait(wait);
+                if retries < MAX_ALLOWANCE_RETRIES {
+                    retries += 1;
+                    state.events().host_info(format!(
+                        "ключ {} {}: платформа ограничила частоту allowance-проверок; повторю этот же ключ через {} с",
+                        provider.id,
+                        item.id,
+                        wait.as_secs()
+                    ));
+                    sink.emit(CheckStreamEvent::KeyRetryWait {
+                        uid: item.uid.clone(),
+                        wait_secs: wait.as_secs(),
+                        attempt: retries,
+                        max_retries: MAX_ALLOWANCE_RETRIES,
+                    });
+                    continue;
+                }
+                break response;
+            }
+            break response;
+        };
+
+        let allowance =
+            parse_allowance(&response.body).map(|raw| allowance_dto(&raw, chrono::Utc::now()));
+        let verdict = classify_tokenharbor(response.status, &response.body);
+        let exhausted_rate_limit =
+            response.status == Some(429) && is_check_rate_limited(&response.body);
+        let detail = if exhausted_rate_limit {
+            "платформа ограничила частоту allowance-проверок; подождите и попробуйте ещё раз"
+                .to_string()
+        } else if verdict == CheckVerdict::Valid {
+            String::new()
+        } else {
+            response.body.chars().take(300).collect()
+        };
+        let status = response.status;
+        let result = KeyCheckResult {
+            uid: item.uid.clone(),
+            key_id: item.id.clone(),
+            name: item.name.clone(),
+            masked: masked.clone(),
+            model: "allowance".to_string(),
+            status,
+            verdict: verdict.clone(),
+            detail: detail.clone(),
+            openrouter: None,
+            allowance,
+            sandbase_quota: None,
+            infron_quota: None,
+        };
+        // Результат по ключу публикуем СРАЗУ: UI показывает плашку, не
+        // дожидаясь конца серии (требование владельца).
+        sink.emit(CheckStreamEvent::KeyDone {
+            result: result.clone(),
+        });
+        results.push(result);
+        if exhausted_rate_limit {
+            halted = true;
+            state.events().host_error(format!(
+                "ключ {} {}: квота не прочитана — {}",
+                provider.id, item.id, detail
+            ));
+        } else {
+            state.events().host_info(format!(
+                "ключ {} {} ({}): {}",
+                provider.id,
+                item.id,
+                masked,
+                match verdict {
+                    CheckVerdict::Valid => "квота прочитана".to_string(),
+                    CheckVerdict::Invalid =>
+                        format!("ключ отвергнут (HTTP {})", status.unwrap_or(0)),
+                    _ => format!("квота не прочитана (HTTP {})", status.unwrap_or(0)),
+                }
+            ));
+        }
+    }
+    let valid = results
+        .iter()
+        .filter(|r| r.verdict == CheckVerdict::Valid)
+        .count();
+    let limited = results
+        .iter()
+        .filter(|r| r.verdict == CheckVerdict::ValidLimited)
+        .count();
+    let invalid = results
+        .iter()
+        .filter(|r| r.verdict == CheckVerdict::Invalid)
+        .count();
+    let unknown = results
+        .iter()
+        .filter(|r| r.verdict == CheckVerdict::Unknown)
+        .count();
+    state.events().host_info(format!(
+        "проверка ключей «{}» (allowance): валидных {valid}, в лимите {limited}, невалидных {invalid}, неизвестно {unknown}",
+        provider.name
+    ));
+    let summary = KeyCheckSummary {
+        models: plan.models,
+        via_relay: plan.via_relay,
+        free_usage: None,
+        results,
+    };
+    sink.emit(CheckStreamEvent::SeriesDone {
+        summary: summary.clone(),
+    });
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -400,8 +830,9 @@ mod tests {
             CheckVerdict::Invalid
         );
         assert_eq!(
-            classify_tokenharbor(Some(429), r#"{"error":"rate_limit"}"#),
-            CheckVerdict::ValidLimited
+            classify_tokenharbor(Some(429), r#"{"error":"rate_limited"}"#),
+            CheckVerdict::Unknown,
+            "частота самой проверки не есть квота аккаунта"
         );
         assert_eq!(
             classify_tokenharbor(Some(500), r#"{"error":"lookup_failed"}"#),
@@ -414,5 +845,42 @@ mod tests {
         );
         // Сеть упала.
         assert_eq!(classify_tokenharbor(None, "timeout"), CheckVerdict::Unknown);
+    }
+
+    #[test]
+    fn allowance_wait_uses_header_then_body_then_fallback_25s() {
+        let hint = r#"{"error":"rate_limited","message":"try again in 10 s"}"#;
+        assert_eq!(allowance_wait(Some("3"), hint), Duration::from_secs(3));
+        assert_eq!(allowance_wait(None, hint), Duration::from_secs(10));
+        assert_eq!(
+            allowance_wait(None, r#"{"error":"rate_limited","retryAfterSeconds":7}"#),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            allowance_wait(None, r#"{"error":"rate_limited"}"#),
+            FALLBACK_ALLOWANCE_WAIT
+        );
+        assert_eq!(FALLBACK_ALLOWANCE_WAIT, Duration::from_secs(25));
+        // Ложный Retry-After: 0 не глушит подсказку тела.
+        assert_eq!(allowance_wait(Some("0"), hint), Duration::from_secs(10));
+        assert!(
+            allowance_wait(Some("Wed, 21 Oct 2099 07:28:00 GMT"), hint) > Duration::from_secs(60),
+            "HTTP-дата проходит через общий core-парсер"
+        );
+        assert!(!is_check_rate_limited(r#"{"error":"quota_exhausted"}"#));
+    }
+
+    #[test]
+    fn pacer_rejects_parallel_series_but_releases_route_on_drop() {
+        let pacer = Arc::new(TokenHarborPacer::default());
+        let first = pacer.begin("origin|proxy").expect("первая серия");
+        assert!(pacer.begin("origin|proxy").is_err());
+        let other = pacer.begin("origin|other").expect("другой маршрут");
+        drop(other);
+        drop(first);
+        let again = pacer
+            .begin("origin|proxy")
+            .expect("после drop маршрут свободен");
+        drop(again);
     }
 }
