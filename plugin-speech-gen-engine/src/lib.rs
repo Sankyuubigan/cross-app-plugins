@@ -78,6 +78,25 @@ pub(crate) fn dialog_models_dir_override() -> Option<String> {
         .cloned()
 }
 
+/// Настройки диалога с единым резолвом папки моделей.
+///
+/// Публично для хостов, которые вызывают `DialogEngine::ensure` напрямую,
+/// минуя Tauri-команду `dialog_start` (например, SpeechLab). Иначе загрузчик
+/// применяет конфиг хоста, а прямой запуск при пустом поле уходит в
+/// exe-относительный fallback и ищет скачанный GGUF в другой папке.
+pub fn load_dialog_settings() -> DialogSettings {
+    let mut settings = DialogSettings::load();
+    if settings.models_dir.trim().is_empty() {
+        if let Some(dir) = dialog_models_dir_override() {
+            speech_core::log::app_log(&format!(
+                "[dialog] models_dir пуст; используется папка из конфига хоста: {dir}"
+            ));
+            settings.models_dir = dir;
+        }
+    }
+    settings
+}
+
 /// Папка конфига хоста (в ядре — параметр `config_dir`): app_config_dir,
 /// при недоступности — exe-относительный фолбэк.
 pub fn config_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {

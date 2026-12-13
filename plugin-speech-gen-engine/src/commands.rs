@@ -741,18 +741,29 @@ pub async fn dialog_download_engine<R: Runtime>(
 /// передаётся путь к этому файлу (`speech serve <path.gguf>`).
 #[tauri::command]
 pub async fn dialog_download_model(model: String, dest_dir: String) -> Result<String, String> {
+    let mut settings = crate::load_dialog_settings();
     let dir = if dest_dir.trim().is_empty() {
-        crate::dialog_models_dir_override()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(download::default_dialog_models_dir)
+        if settings.models_dir.trim().is_empty() {
+            download::default_dialog_models_dir()
+        } else {
+            std::path::PathBuf::from(settings.models_dir.trim())
+        }
     } else {
         std::path::PathBuf::from(dest_dir.trim())
     };
+    // Фактический каталог сохраняем ДО скачивания: хост читает те же настройки
+    // при прямом вызове DialogEngine::ensure и не уходит в exe-fallback.
+    settings.models_dir = dir.to_string_lossy().to_string();
+    settings.save()?;
+    log::app_log(&format!(
+        "[dialog] папка модели сохранена: {}",
+        settings.models_dir
+    ));
     log::app_log(&format!(
         "[dialog] загрузка модели {model} с HF в {}",
         dir.display()
     ));
-    let path = download::download_haru_model(&model, &dir.to_string_lossy())
+    let path = download::download_haru_model(&model, &settings.models_dir)
         .await
         .map_err(|e| {
             log::app_log(&format!("[dialog] ОШИБКА загрузки модели: {e}"));
@@ -766,10 +777,13 @@ pub async fn dialog_download_model(model: String, dest_dir: String) -> Result<St
 /// Только диск, без сети (как `tts_get_engine_status`).
 #[tauri::command]
 pub fn dialog_model_status(model: String, dest_dir: String) -> Value {
+    let settings = crate::load_dialog_settings();
     let dir = if dest_dir.trim().is_empty() {
-        crate::dialog_models_dir_override()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(download::default_dialog_models_dir)
+        if settings.models_dir.trim().is_empty() {
+            download::default_dialog_models_dir()
+        } else {
+            std::path::PathBuf::from(settings.models_dir.trim())
+        }
     } else {
         std::path::PathBuf::from(dest_dir.trim())
     };
@@ -787,16 +801,7 @@ pub fn dialog_model_status(model: String, dest_dir: String) -> Value {
 #[tauri::command]
 pub async fn dialog_start<R: Runtime>(app: AppHandle<R>) -> Result<u16, String> {
     let state = app.state::<PluginState>();
-    let mut settings = DialogSettings::load();
-    // Пустой models_dir → папка из конфига хоста. Иначе загрузка (которая
-    // резолвит пустое значение через override) и запуск искали бы файл в
-    // РАЗНЫХ папках: скачали в D:\nn\models\haru, а serve искал бы
-    // <exe_dir>/dialog_models. Ядро конфиг хоста не знает — резолвим здесь.
-    if settings.models_dir.trim().is_empty() {
-        if let Some(dir) = crate::dialog_models_dir_override() {
-            settings.models_dir = dir;
-        }
-    }
+    let settings = crate::load_dialog_settings();
     state
         .dialog
         .ensure(&crate::config_dir(&app), &settings)
