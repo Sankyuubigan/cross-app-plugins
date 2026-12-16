@@ -2209,6 +2209,13 @@ impl LlamaEngine {
             tool_choice: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             tools: Option<&'a [ToolDefinition]>,
+            /// Запрос финального usage-фрейма в стриме (OpenAI-совместимо).
+            /// Ставится ТОЛЬКО когда активен reasoning-бюджет: тогда детект
+            /// обрыва идёт по серверному `reasoning_tokens`. Без бюджета поле
+            /// не шлётся вовсе — старые бинарники llama-server его не знают,
+            /// а детект там не нужен; неизвестное поле части серверов = 400.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stream_options: Option<serde_json::Value>,
         }
 
         // messages[] — строки; вложения — image-части последнего user-сообщения
@@ -2322,6 +2329,11 @@ impl LlamaEngine {
             },
             tool_choice,
             tools,
+            stream_options: if self.reasoning_budget() > 0 {
+                Some(serde_json::json!({"include_usage": true}))
+            } else {
+                None
+            },
         };
 
         // ── Диагностика: превью точного тела запроса ──
@@ -2432,6 +2444,10 @@ impl LlamaEngine {
         let mut generated_bytes: Vec<u8> = Vec::new();
         let mut generated_tokens: u32 = 0;
         let mut reasoning_tokens: u32 = 0;
+        // Серверный счётчик reasoning-токенов из финального usage-фрейма
+        // (stream_options include_usage). None = сервер usage не отдал —
+        // детект обрыва уйдёт в фолбэк по числу непустых reasoning-чанков.
+        let mut server_reasoning_tokens: Option<u32> = None;
         let mut tool_calls_acc: Vec<ToolCall> = Vec::new();
         let mut stop_reason = "MAX_TOKENS".to_string();
         let mut last_loop_check_chars = 0usize;
@@ -2440,6 +2456,9 @@ impl LlamaEngine {
         let mut prompt_per_second: Option<f64> = None;
         let mut prompt_tokens: u32 = 0;
         let mut final_timings: Option<Timings> = None;
+        // finish_reason уже виден, но usage-фрейм ещё ждём (include_usage):
+        // при EOF/таймауте в этом состоянии выходим штатно, а не ошибкой.
+        let mut finish_seen = false;
         let mut first_event_at: Option<Instant> = None;
         let mut first_token_at: Option<Instant> = None;
         let mut last_data_at: Option<Instant> = None;
@@ -2458,6 +2477,12 @@ impl LlamaEngine {
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) => {
                     let received_tokens = generated_tokens + reasoning_tokens;
+                    if finish_seen {
+                        // Стрим закрыт сервером после finish_reason, usage так
+                        // и не прислан (сервер поле игнорирует) — штатный выход,
+                        // детект уйдёт в фолбэк по чанкам.
+                        break;
+                    }
                     if received_tokens == 0 {
                         let diagnostics = self.capture_stream_diagnostics(
                             format!(
@@ -2527,6 +2552,12 @@ impl LlamaEngine {
                     return Err(message);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if finish_seen {
+                        // Генерация завершена (finish_reason виден), usage-фрейм
+                        // сервер не прислал и молчит — не ждём вечно, выходим
+                        // штатно; детект уйдёт в фолбэк по чанкам.
+                        break;
+                    }
                     // ── Liveness-сторож: SSE-тишина ≠ мёртвый движок ──
                     // Дифф-парсер llama.cpp не эмитит delta, пока не закрыт
                     // `<think>`/tool-call (ggml-org/llama.cpp#15000), а движок
@@ -2749,6 +2780,13 @@ impl LlamaEngine {
                 &format!("Генерация: {} токенов...", total_tokens),
             );
 
+            // Финальный usage-фрейм стрима (при include_usage сервер шлёт его
+            // после finish_reason-чанка): серверный счёт reasoning-токенов —
+            // основной путь детекта обрыва по бюджету.
+            if let Some(n) = usage_reasoning_tokens(&event.usage) {
+                server_reasoning_tokens = Some(n);
+            }
+
             if let Some(t) = event.timings {
                 if is_sane_rate(t.predicted_per_second) {
                     predicted_per_second = Some(t.predicted_per_second);
@@ -2784,6 +2822,21 @@ impl LlamaEngine {
                     "length" => stop_reason = "MAX_TOKENS".to_string(),
                     "tool_calls" => stop_reason = "TOOL_CALLS".to_string(),
                     _ => stop_reason = fr.to_string(),
+                }
+                // При stream_options.include_usage сервер шлёт usage-фрейм
+                // ПОСЛЕ finish_reason-чанка (usage уже считан выше в этом же
+                // проходе для текущего события). Если usage ещё не пришёл и
+                // мы его запрашивали — НЕ выходим сейчас: следующий кадр
+                // стрима его принесёт (пустой `choices:[]`), иначе основной
+                // путь детекта обрыва мёртв. Старый сервер, usage-фрейм так
+                // и не приславший, закроет стрим (EOF) — цикл выйдет там же,
+                // как прежде; сторожевой таймаут цикла страхует зависший стрим.
+                if server_reasoning_tokens.is_none()
+                    && self.reasoning_budget() > 0
+                    && !disable_reasoning
+                {
+                    finish_seen = true;
+                    continue;
                 }
                 break;
             }
@@ -2908,6 +2961,43 @@ impl LlamaEngine {
             }
         }
 
+        // ── Детект принудительного обрыва reasoning по бюджету (SSOT) ──
+        // Бюджет берём активный (реально применённый к серверу), не конфиг.
+        let reasoning_budget_active = self.reasoning_budget();
+        let reasoning_truncated = detect_reasoning_truncated(
+            reasoning_budget_active,
+            disable_reasoning,
+            server_reasoning_tokens,
+            reasoning_tokens,
+        );
+        if reasoning_truncated {
+            let measured = server_reasoning_tokens.unwrap_or(reasoning_tokens);
+            log::warn!(
+                "[{}] reasoning-канал принудительно оборван по бюджету: бюджет={} токенов, reasoning_tokens={} ({}), reasoning={} симв., content={} симв. — сервер закрыл канал посреди черновика, хвост мог уйти в content",
+                ctx_label,
+                reasoning_budget_active,
+                measured,
+                if server_reasoning_tokens.is_some() {
+                    "usage"
+                } else {
+                    "чанки"
+                },
+                reasoning_text.chars().count(),
+                result_text.chars().count(),
+            );
+            log_cb(format!(
+                "⚠️ [{}] Reasoning оборван по бюджету {} токенов (reasoning {}[{}]) — помечен reasoning_truncated",
+                ctx_label,
+                reasoning_budget_active,
+                measured,
+                if server_reasoning_tokens.is_some() {
+                    "из usage"
+                } else {
+                    "чанков"
+                },
+            ));
+        }
+
         // ── Телеметрия: итоги генерации ──
         crate::engine::analytics::track_event(
             "llm_finished",
@@ -2941,6 +3031,7 @@ impl LlamaEngine {
                 ttft_sec,
                 elapsed_sec: gen_elapsed,
             },
+            reasoning_truncated,
         })
     }
 
@@ -3795,6 +3886,53 @@ struct ChatCompletionEvent {
     tokens_evaluated: u32,
     #[serde(default)]
     timings: Option<Timings>,
+    /// Финальный usage-фрейм стрима (только при `stream_options.include_usage`).
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+}
+
+/// Usage финального SSE-фрейма OpenAI-совместимого стрима.
+#[derive(Deserialize, Default)]
+struct ChatUsage {
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Deserialize, Default)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u32>,
+}
+
+/// Серверный счёт reasoning-токенов из final-usage фрейма. None — сервер
+/// usage не отдал (старый бинарник / include_usage проигнорирован): детект
+/// обрыва обязан уйти в фолбэк по чанкам, а не считать «0».
+fn usage_reasoning_tokens(usage: &Option<ChatUsage>) -> Option<u32> {
+    usage
+        .as_ref()
+        .and_then(|u| u.completion_tokens_details.as_ref())
+        .and_then(|d| d.reasoning_tokens)
+}
+
+/// Детект принудительного обрыва reasoning-канала по бюджету (SSOT).
+/// Бюджет 0 (не задан / флаги отключены фолбэком спавна) и
+/// `disable_reasoning` (thinking выключен запросом) — обрыва быть не может:
+/// всегда `false`. Основной путь — серверный `usage.reasoning_tokens`;
+/// фолбэк — уже посчитанные счётчиком стрима непустые `delta.reasoning_content`
+/// чанки (в llama-server 1 чанк = 1 сгенерированный токен).
+fn detect_reasoning_truncated(
+    budget: u32,
+    disable_reasoning: bool,
+    server_reasoning_tokens: Option<u32>,
+    reasoning_chunks: u32,
+) -> bool {
+    if budget == 0 || disable_reasoning {
+        return false;
+    }
+    match server_reasoning_tokens {
+        Some(n) => n >= budget,
+        None => reasoning_chunks >= budget,
+    }
 }
 
 /// Объединение стоп-слов: статический список + стоп-слова формата промпта.
@@ -4283,6 +4421,71 @@ pub fn merge_consecutive_assistant(messages: Vec<serde_json::Value>) -> Vec<serd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── Детект принудительного обрыва reasoning по бюджету (ТЗ спеца 16.12.2026) ───
+
+    /// Бюджет 0 (не задан / флаги спавна отключены фолбэком) — обрыва нет
+    /// никогда, независимо от счётчиков.
+    #[test]
+    fn reasoning_truncated_is_false_when_budget_zero() {
+        assert!(!detect_reasoning_truncated(0, false, Some(1500), 1500));
+        assert!(!detect_reasoning_truncated(0, false, None, 1500));
+    }
+
+    /// `disable_reasoning=true` (thinking выключен запросом) — сервер канал
+    /// не ведёт, обрыв невозможен даже при гигантских счётчиках.
+    #[test]
+    fn reasoning_truncated_is_false_when_reasoning_disabled() {
+        assert!(!detect_reasoning_truncated(1500, true, Some(1500), 1500));
+        assert!(!detect_reasoning_truncated(1500, true, None, 9999));
+    }
+
+    /// Основной путь (usage): ниже бюджета — false, на границе и выше — true.
+    #[test]
+    fn reasoning_truncated_by_usage_tokens() {
+        assert!(!detect_reasoning_truncated(1500, false, Some(1499), 0));
+        assert!(detect_reasoning_truncated(1500, false, Some(1500), 0));
+        assert!(detect_reasoning_truncated(1500, false, Some(2048), 0));
+    }
+
+    /// Usage присутствует — он решает; чанки его не перекрывают в обе стороны.
+    #[test]
+    fn reasoning_truncated_usage_takes_priority_over_chunks() {
+        // Сервер честно говорит «ниже бюджета», хотя чанков насчиталось много
+        // (мультитокеновые дельты) — не обрыв.
+        assert!(!detect_reasoning_truncated(1500, false, Some(10), 5000));
+        // И наоборот: usage на бюджете при малых чанках — обрыв.
+        assert!(detect_reasoning_truncated(1500, false, Some(1500), 3));
+    }
+
+    /// Фолбэк без usage: счёт непустых reasoning-чанков против бюджета.
+    #[test]
+    fn reasoning_truncated_fallback_by_chunks() {
+        assert!(!detect_reasoning_truncated(1500, false, None, 1499));
+        assert!(detect_reasoning_truncated(1500, false, None, 1500));
+        assert!(detect_reasoning_truncated(1500, false, None, 1501));
+    }
+
+    /// Парсер серверного счётчика: reasoning_tokens читается только из
+    /// completion_tokens_details финального usage-фрейма.
+    #[test]
+    fn usage_reasoning_tokens_parsed_from_final_frame_shape() {
+        let with_usage: ChatCompletionEvent = serde_json::from_str(
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"completion_tokens_details":{"reasoning_tokens":1500}}}"#,
+        )
+        .expect("usage-фрейм должен парситься");
+        assert_eq!(usage_reasoning_tokens(&with_usage.usage), Some(1500));
+
+        let empty_choices_no_usage: ChatCompletionEvent =
+            serde_json::from_str(r#"{"choices":[],"usage":null}"#)
+                .expect("пустой фрейм должен парситься");
+        assert_eq!(usage_reasoning_tokens(&empty_choices_no_usage.usage), None);
+
+        let no_details: ChatCompletionEvent =
+            serde_json::from_str(r#"{"choices":[],"usage":{"completion_tokens":5}}"#)
+                .expect("usage без details должен парситься");
+        assert_eq!(usage_reasoning_tokens(&no_details.usage), None);
+    }
 
     // ─── PRP B4: reasoning-фолбэк только при flag-error ───
 
