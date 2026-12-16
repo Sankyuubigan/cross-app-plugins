@@ -15,9 +15,11 @@
 //! 2. Старый экземпляр, убедившись, что порт освобождён (или что новый уже
 //!    отвечает на новом порту), завершается.
 //!
-//! Итог: возможен короткий период, когда оба процесса живы и оба пишут в
-//! `server.json`. Это безопасно — запись атомарная, и новый экземпляр
-//! перезаписывает её последним.
+//! Владение `server.json` передаётся преемнику: новый экземпляр записывает
+//! его после успешного bind, а старый больше не удаляет. Иначе выход старого
+//! гасил запись уже слушающего нового процесса (инцидент 14.12.2026: шлюз
+//! отвечает, а панель хоста показывает «не запущен»). Если преемник всё же
+//! упал до записи, старый pid очистят штатные reconcile/supervisor хоста.
 //!
 //! ## Почему не «перезапуск через плагин»
 //!
@@ -154,7 +156,10 @@ pub fn bind_with_retry_timeout(
 /// Условия выхода (первое выполненное):
 /// - порт перестал слушаться → старый процесс освободил его;
 /// - на новом порту кто-то отвечает → значит это уже новый экземпляр.
-pub fn wait_and_exit(data_dir: &Path, old_port: u16, new_port: u16) -> ! {
+/// Вызывается только после успешного `spawn_replacement`: процесс уже передал
+/// владение server.json и НЕ должен снимать запись преемника. Если преемник
+/// умрёт до записи, stale pid обработает существующий цикл supervisor хоста.
+pub fn wait_and_exit(_data_dir: &Path, old_port: u16, new_port: u16) -> ! {
     let deadline = Instant::now() + SHUTDOWN_WAIT;
     log::info!(
         "перезапуск шлюза: ждём завершения (порт {} → {})",
@@ -167,12 +172,10 @@ pub fn wait_and_exit(data_dir: &Path, old_port: u16, new_port: u16) -> ! {
                 "новый экземпляр отвечает на порту {} — завершаемся",
                 new_port
             );
-            cloud_routers_core::store::clear_server_record(data_dir);
             std::process::exit(0);
         }
         if !port_listening(old_port) {
             log::info!("порт {} освобождён — завершаемся", old_port);
-            cloud_routers_core::store::clear_server_record(data_dir);
             std::process::exit(0);
         }
         if Instant::now() >= deadline {
@@ -183,7 +186,6 @@ pub fn wait_and_exit(data_dir: &Path, old_port: u16, new_port: u16) -> ! {
                 "не дождались перезапуска за {} с — завершаемся принудительно",
                 SHUTDOWN_WAIT.as_secs()
             );
-            cloud_routers_core::store::clear_server_record(data_dir);
             std::process::exit(0);
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -306,5 +308,67 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.port, 20999);
+    }
+
+    /// В отдельном процессе исполняем реальный `!`-выход: вызвать его
+    /// в родительском тесте нельзя — он завершил бы весь test binary.
+    #[test]
+    #[ignore]
+    fn respawn_exit_process_child() {
+        let Some((data_dir, port)) = std::env::var_os("CR_RESPAWN_TEST_DIR")
+            .and_then(|d| Some((d, std::env::var("CR_RESPAWN_TEST_PORT").ok()?)))
+        else {
+            return;
+        };
+        wait_and_exit(
+            Path::new(&data_dir),
+            port.parse().expect("port env"),
+            port.parse().expect("port env"),
+        );
+    }
+
+    /// Регресс 14.12.2026: при переходе запущен новый `server.json`; выход
+    /// старого через ветку «старый порт освобождён» не должен его удалять.
+    /// Listener удерживает этап ожидания до готовности дочернего процесса;
+    /// фактический bind преемника здесь не моделируется — испытывается именно
+    /// недопустимое удаление чужой записи при `process::exit` старого шлюза.
+    #[test]
+    fn outgoing_replacement_preserves_successors_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "cr_respawn_record_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        cloud_routers_core::store::write_server_record(&dir, 424242, 1, Some("new".into()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("addr").port().to_string();
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "respawn::tests::respawn_exit_process_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CR_RESPAWN_TEST_DIR", &dir)
+            .env("CR_RESPAWN_TEST_PORT", &port)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("process с реальным respawn-exit");
+        // Сначала ребёнок видит занятый порт, затем родитель моделирует
+        // освобождение старого слушателя. Это ровно одна из трёх ветвей выхода.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(listener);
+        assert!(child.wait().expect("exit status").success());
+        let record = cloud_routers_core::store::read_server_record(&dir)
+            .expect("запись преемника обязана пережить выход старого процесса");
+        assert_eq!(record.pid, 424242);
+        assert_eq!(record.version.as_deref(), Some("new"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

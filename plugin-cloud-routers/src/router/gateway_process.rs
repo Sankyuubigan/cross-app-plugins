@@ -581,6 +581,24 @@ pub fn gateway_state(port: u16, install_dir: &Path, data_dir: &Path) -> GatewayS
             // поверх чужого процесса.
             return GatewayState::ForeignOccupant(rec.pid);
         }
+    } else if let Some(pid) = crate::router::process::listener_pid(port) {
+        // При self-restart старый шлюз мог стереть запись уже слушающего
+        // преемника (инцидент 14.12.2026). Восстанавливаем её по ФАКТИЧЕСКОМУ
+        // владельцу порта, а не подменяем статус «порт открыт = наш шлюз»:
+        // exe обязан совпадать с нашей установленной копией. Тот же паттерн
+        // recovery уже применяется к node-роутерам в process::start_server.
+        if gateway_exe(install_dir).exists()
+            && pid_alive(pid)
+            && crate::router::process::process_exe_matches(pid, &gateway_exe(install_dir))
+        {
+            config::write_server_record(data_dir, pid, port, None);
+            log::info!(
+                "cloud-routers: server.json восстановлен по владельцу порта {} (pid {})",
+                port,
+                pid
+            );
+            return GatewayState::OursRunning;
+        }
     }
     GatewayState::ForeignOccupant(0)
 }
@@ -866,5 +884,105 @@ mod tests {
         // Порт 1 на loopback свободен у обычного пользователя.
         assert_eq!(gateway_state(1, &dir, &dir), GatewayState::NotListening);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Регресс 14.12.2026: record, удалённый старым экземпляром после
+    /// self-restart, восстанавливается по реальному владельцу порта.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn recovery_listener_child() {
+        let Some(port_file) = std::env::var_os("CR_GW_RECOVERY_PORT_FILE") else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        std::fs::write(&port_file, port.to_string()).expect("сообщить порт родителю");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// Opt-in smoke на УЖЕ работающем шлюзе. Ничего не запускает и не убивает:
+    /// единственный допустимый side effect — восстановить его server.json.
+    /// Переменные — явный контракт именно живого процесса, а не установки теста.
+    #[test]
+    #[ignore]
+    fn live_gateway_recovery_smoke() {
+        let install = std::env::var_os("CR_LIVE_GATEWAY_INSTALL")
+            .expect("CR_LIVE_GATEWAY_INSTALL — существующая папка установки");
+        let data = std::env::var_os("CR_LIVE_GATEWAY_DATA")
+            .expect("CR_LIVE_GATEWAY_DATA — существующий data-dir шлюза");
+        let port = std::env::var("CR_LIVE_GATEWAY_PORT")
+            .expect("CR_LIVE_GATEWAY_PORT")
+            .parse::<u16>()
+            .expect("port");
+        let expected_pid = crate::router::process::listener_pid(port)
+            .expect("тест разрешён только на работающем слушателе");
+        let before = config::read_server_record(Path::new(&data));
+        assert_eq!(
+            gateway_state(port, Path::new(&install), Path::new(&data)),
+            GatewayState::OursRunning
+        );
+        let after = config::read_server_record(Path::new(&data))
+            .expect("боевой путь статуса обязан оставить PID живого шлюза");
+        assert_eq!(after.pid, expected_pid);
+        assert_eq!(after.port, port);
+        assert!(
+            before.is_none() || before.as_ref().map(|r| r.pid) == Some(expected_pid),
+            "smoke не должен переназначать запись другому процессу"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_record_is_restored_from_port_owner() {
+        let data_dir = crate::router::test_scratch::scratch_dir("cr_gwproc_recovery");
+        let install_dir = crate::router::test_scratch::scratch_dir("cr_gwproc_recovery_inst");
+        let installed_exe = gateway_exe(&install_dir);
+        std::fs::copy(
+            std::env::current_exe().expect("current exe"),
+            &installed_exe,
+        )
+        .expect("тестовый exe копируется под именем gateway");
+        let port_file = data_dir.join("listener-port");
+        // Исполняемый путь — не хеш binary. Поэтому listener именно СПАВНИТСЯ
+        // из install_dir, как настоящий шлюз: сверка «наш процесс» честна.
+        let mut child = std::process::Command::new(&installed_exe)
+            .args([
+                "--exact",
+                "router::gateway_process::tests::recovery_listener_child",
+                "--ignored",
+            ])
+            .env("CR_GW_RECOVERY_PORT_FILE", &port_file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("listener из установленного gateway exe");
+        let mut port = None;
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&port_file) {
+                port = text.trim().parse::<u16>().ok();
+                if port.is_some() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let port = port.expect("дочерний listener обязан сообщить порт");
+
+        assert_eq!(
+            gateway_state(port, &install_dir, &data_dir),
+            GatewayState::OursRunning
+        );
+        assert_eq!(
+            config::read_server_record(&data_dir).map(|r| (r.pid, r.port)),
+            Some((child.id(), port)),
+            "идентичность процесса восстановлена на диске, а не только в ответе UI"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&install_dir);
     }
 }

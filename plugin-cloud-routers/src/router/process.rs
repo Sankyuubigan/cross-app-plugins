@@ -258,12 +258,12 @@ pub fn gateway_state(
 }
 
 #[cfg(windows)]
-fn listener_pid(port: u16) -> Option<u32> {
+pub(crate) fn listener_pid(port: u16) -> Option<u32> {
     port_owner::listening_pid(port)
 }
 
 #[cfg(not(windows))]
-fn listener_pid(_port: u16) -> Option<u32> {
+pub(crate) fn listener_pid(_port: u16) -> Option<u32> {
     None
 }
 
