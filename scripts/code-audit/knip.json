@@ -1,0 +1,26 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+
+  "entry": [
+    "index.html",
+    "scripts/**/*.cjs",
+    "test/**/*.test.ts"
+  ],
+
+  "project": [
+    "src/**/*.{ts,tsx}",
+    "scripts/**/*.cjs"
+  ],
+
+  "ignore": [
+    "dist/**",
+    "src-tauri/**",
+    ".opencode/**"
+  ],
+
+  "ignoreDependencies": [
+    "@my-tauri-plugins/*"
+  ],
+
+  "ignoreExportsUsedInFile": true
+}

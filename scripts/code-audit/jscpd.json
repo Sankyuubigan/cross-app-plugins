@@ -1,0 +1,16 @@
+{
+  "minLines": 15,
+  "minTokens": 70,
+  "format": ["typescript", "javascript"],
+  "ignore": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/dist-js/**",
+    "**/api-iife.js",
+    "**/*.d.ts",
+    "**/target/**",
+    "**/*.min.js"
+  ],
+  "reporters": ["console"],
+  "absolute": true
+}

@@ -1,0 +1,70 @@
+# cargo-deny — политика зависимостей. SSOT для всех репозиториев пользователя:
+# конфиг лежит здесь, а не в каждом проекте, и передаётся явно:
+#
+#   cd <repo>/src-tauri
+#   cargo deny --config D:/Projects/cross-app-plugins/scripts/code-audit/deny.toml check
+#
+# Проверено на cargo-deny 0.22.3 (17.12.2026).
+#
+# Почему allow-список лицензий именно такой: он снят с ФАКТИЧЕСКОГО дерева
+# зависимостей king_orch_3 командой `cargo deny list` (17.12.2026), а не
+# написан «по памяти». Без явного allow-списка секция лицензий отклоняет всё
+# подряд, включая MIT («license is not explicitly allowed») — такой прогон
+# ничего не значит (см. tasks/…/171217-Прогон внешних тулов (отчёт).md §2.2).
+
+[advisories]
+# Известные RUSTSEC. Пусто = любые новые advisories валят гейт.
+# Формат v2: объект с обязательной причиной. Не добавлять сюда advisory без
+# решения владельца — это не «шум линта», а известная уязвимость.
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+# Разрешённые лицензии — пермиссивные + weak-copyleft уровня файла (MPL-2.0).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# LGPL-2.1-or-later (r-efi, UEFI-таргеты) и LGPL-3.0-or-later (libesedb в
+# diag-тулах) СОЗНАТЕЛЬНО НЕ разрешены: статическая линковка LGPL — решение
+# владельца, а не дефолт инструмента. Появится — гейт назовёт крейт и версию.
+#
+# Собственные крейты без поля `license` (king_orch и др.) — отдельный класс:
+# это не чужая лицензия, а пропущенное поле в своём Cargo.toml. Гейт обязан
+# показывать их отдельно, чтобы не путать с проблемой лицензии зависимости.
+confidence-threshold = 0.9
+
+[bans]
+# Дубли версий видны, но гейт не режут: `zip` трёх версий — следствие дерева
+# tauri, а не нашего выбора; резать — значит требовать правку чужого кода.
+multiple-versions = "warn"
+# `*` в зависимости — плохо (версия перестаёт быть зафиксированной), но `deny`
+# здесь неприменим: наши локальные крейты НЕ помечены `publish = false`, поэтому
+# cargo-deny считает их публикуемыми, а crates.io запрещает path-зависимости —
+# `allow-wildcard-paths` на них не действует (проверено 17.12.2026: 24 записи,
+# все — `{ path = "..." }`). Итог: `warn` + счётчик предупреждений в baseline
+# гейта. Настоящий wildcard из реестра отличим по отсутствию `path` в Cargo.toml.
+wildcards = "warn"
+# Оставлено на будущее: если крейты получат `publish = false`, вернуть `deny`.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# Зависимости только с crates.io: git- и «неизвестные» источники ловятся.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
