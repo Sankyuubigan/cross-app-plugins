@@ -211,6 +211,52 @@ pub fn estimate_vram_mb_with_spec(
     crate::engine::vram_estimate::estimate_vram_with_spec(model_path, ctx_size, spec).total_mb
 }
 
+#[derive(Serialize)]
+struct ChatCompletionsRequest<'a> {
+    messages: Vec<serde_json::Value>,
+    n_predict: usize,
+    stream: bool,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+    repeat_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    dry_multiplier: f32,
+    dry_base: f32,
+    dry_allowed_length: i32,
+    dry_penalty_last_n: i32,
+    xtc_probability: f32,
+    xtc_threshold: f32,
+    stop: &'a [String],
+    cache_prompt: bool,
+    seed: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grammar: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json_schema: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDefinition]>,
+    /// Запрос финального usage-фрейма в стриме (OpenAI-совместимо).
+    /// Ставится ТОЛЬКО когда активен reasoning-бюджет: тогда детект
+    /// обрыва идёт по серверному `reasoning_tokens`. Без бюджета поле
+    /// не шлётся вовсе — старые бинарники llama-server его не знают,
+    /// а детект там не нужен; неизвестное поле части серверов = 400.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
+    /// Маркер принудительного обрыва reasoning по бюджету (ТЗ спеца
+    /// 17.12.2026): llama-server вставляет его в reasoning-канал ТОЛЬКО
+    /// когда бюджет исчерпан и канал закрывается принудительно. Шлётся
+    /// лишь при активном бюджете; старые сборки поле игнорируют.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget_message: Option<&'a str>,
+}
+
 pub struct LlamaEngine {
     /// Hardware-потолок слота (PRP C1): см. `compute_hardware_ctx_ceiling` в
     /// vram_estimate.rs. Хост привязывает бюджет компакции и step-up кэша
@@ -2178,46 +2224,6 @@ impl LlamaEngine {
             params.xtc_probability, params.xtc_threshold
         ));
 
-        #[derive(Serialize)]
-        struct ChatCompletionsRequest<'a> {
-            messages: Vec<serde_json::Value>,
-            n_predict: usize,
-            stream: bool,
-            temperature: f32,
-            top_k: u32,
-            top_p: f32,
-            min_p: f32,
-            repeat_penalty: f32,
-            presence_penalty: f32,
-            frequency_penalty: f32,
-            dry_multiplier: f32,
-            dry_base: f32,
-            dry_allowed_length: i32,
-            dry_penalty_last_n: i32,
-            xtc_probability: f32,
-            xtc_threshold: f32,
-            stop: &'a [String],
-            cache_prompt: bool,
-            seed: i32,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            grammar: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            json_schema: Option<&'a serde_json::Value>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            chat_template_kwargs: Option<serde_json::Value>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tool_choice: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tools: Option<&'a [ToolDefinition]>,
-            /// Запрос финального usage-фрейма в стриме (OpenAI-совместимо).
-            /// Ставится ТОЛЬКО когда активен reasoning-бюджет: тогда детект
-            /// обрыва идёт по серверному `reasoning_tokens`. Без бюджета поле
-            /// не шлётся вовсе — старые бинарники llama-server его не знают,
-            /// а детект там не нужен; неизвестное поле части серверов = 400.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            stream_options: Option<serde_json::Value>,
-        }
-
         // messages[] — строки; вложения — image-части последнего user-сообщения
         // (OAI-совместимый формат content parts; рендер на стороне движка).
         let mut messages_val: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
@@ -2300,6 +2306,9 @@ impl LlamaEngine {
             attachments.as_ref().map(|a| a.len()).unwrap_or(0),
         ));
 
+        // Активный бюджет: usage-фрейм и sentinel шлём только когда
+        // reasoning-канал реально ведётся (бюджет > 0 и thinking не отключён).
+        let active_budget = self.reasoning_budget() > 0 && !disable_reasoning;
         let request = ChatCompletionsRequest {
             messages: messages_val,
             n_predict: max_tokens,
@@ -2329,8 +2338,13 @@ impl LlamaEngine {
             },
             tool_choice,
             tools,
-            stream_options: if self.reasoning_budget() > 0 {
+            stream_options: if active_budget {
                 Some(serde_json::json!({"include_usage": true}))
+            } else {
+                None
+            },
+            reasoning_budget_message: if active_budget {
+                Some(REASONING_BUDGET_SENTINEL)
             } else {
                 None
             },
@@ -2465,6 +2479,9 @@ impl LlamaEngine {
         let mut stream_events: u64 = 0;
         let mut raw_lines: u64 = 0;
         let mut stream_bytes: u64 = 0;
+
+        // Holdback sentinel-маркера: единственный фильтр reasoning-канала.
+        let mut reasoning_holdback = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
 
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -2633,6 +2650,12 @@ impl LlamaEngine {
             if data.is_empty() {
                 continue;
             }
+            // Явный конец SSE-потока: без break строка "[DONE]" падает в
+            // serde_json::from_str → continue до закрытия сокета (ТЗ спеца
+            // 17.12.2026). Usage-фрейм при include_usage приходит ДО [DONE].
+            if data == "[DONE]" {
+                break;
+            }
             if first_event_at.is_none() {
                 first_event_at = Some(Instant::now());
             }
@@ -2738,9 +2761,12 @@ impl LlamaEngine {
                     if first_token_at.is_none() {
                         first_token_at = Some(Instant::now());
                     }
-                    reasoning_text.push_str(r);
                     reasoning_tokens += 1;
-                    (self.reasoning_cb.borrow())(r.to_string());
+                    let emit = reasoning_holdback.push(r);
+                    if !emit.is_empty() {
+                        reasoning_text.push_str(&emit);
+                        (self.reasoning_cb.borrow())(emit);
+                    }
                 }
             }
             // Нативные tool_calls (OpenAI tools[]): чанки доклеиваются к
@@ -2831,7 +2857,8 @@ impl LlamaEngine {
                 // путь детекта обрыва мёртв. Старый сервер, usage-фрейм так
                 // и не приславший, закроет стрим (EOF) — цикл выйдет там же,
                 // как прежде; сторожевой таймаут цикла страхует зависший стрим.
-                if server_reasoning_tokens.is_none()
+                if !reasoning_holdback.forced
+                    && server_reasoning_tokens.is_none()
                     && self.reasoning_budget() > 0
                     && !disable_reasoning
                 {
@@ -2840,6 +2867,14 @@ impl LlamaEngine {
                 }
                 break;
             }
+        }
+        // Flush holdback: остаток reasoning-канала (и флаг обрыва) — в те же
+        // два потребителя, что и живой стрим (SSOT текста: UI и thought
+        // получают строго идентичный очищенный текст без маркера).
+        let (reasoning_tail, forced_by_server) = reasoning_holdback.finish();
+        if !reasoning_tail.is_empty() {
+            reasoning_text.push_str(&reasoning_tail);
+            (self.reasoning_cb.borrow())(reasoning_tail);
         }
         progress_cb(
             100.0,
@@ -2967,21 +3002,25 @@ impl LlamaEngine {
         let reasoning_truncated = detect_reasoning_truncated(
             reasoning_budget_active,
             disable_reasoning,
+            forced_by_server,
             server_reasoning_tokens,
             reasoning_tokens,
         );
         if reasoning_truncated {
             let measured = server_reasoning_tokens.unwrap_or(reasoning_tokens);
+            let source = if forced_by_server {
+                "маркер сервера"
+            } else if server_reasoning_tokens.is_some() {
+                "usage"
+            } else {
+                "чанки"
+            };
             log::warn!(
                 "[{}] reasoning-канал принудительно оборван по бюджету: бюджет={} токенов, reasoning_tokens={} ({}), reasoning={} симв., content={} симв. — сервер закрыл канал посреди черновика, хвост мог уйти в content",
                 ctx_label,
                 reasoning_budget_active,
                 measured,
-                if server_reasoning_tokens.is_some() {
-                    "usage"
-                } else {
-                    "чанки"
-                },
+                source,
                 reasoning_text.chars().count(),
                 result_text.chars().count(),
             );
@@ -2990,11 +3029,7 @@ impl LlamaEngine {
                 ctx_label,
                 reasoning_budget_active,
                 measured,
-                if server_reasoning_tokens.is_some() {
-                    "из usage"
-                } else {
-                    "чанков"
-                },
+                source,
             ));
         }
 
@@ -3914,20 +3949,109 @@ fn usage_reasoning_tokens(usage: &Option<ChatUsage>) -> Option<u32> {
         .and_then(|d| d.reasoning_tokens)
 }
 
+/// Уникальный ASCII-маркер принудительного обрыва reasoning по бюджету.
+///
+/// Уходит в llama-server штатным per-request полем `reasoning_budget_message`;
+/// сервер вставляет его в reasoning-канал ТОЛЬКО когда бюджет исчерпан и
+/// канал закрывается принудительной последовательностью (перед end-тегом).
+/// Требования к строке: чистый ASCII без `{`, `}`, `<`, `>`, `"`, `\` —
+/// иначе маркер не пройдёт через `plain-char ::= [^{}]` не-lazy грамматик
+/// и `THINK_BODY_RULE` (`[^<]`).
+const REASONING_BUDGET_SENTINEL: &str = "[[KO_RB_EXHAUSTED]]";
+
+/// UTF-8-безопасный holdback-фильтр sentinel-маркера в reasoning-канале.
+///
+/// Маркер приходит только при принудительном обрыве reasoning по бюджету.
+/// Фильтр вырезает его из потока `delta.reasoning_content` до того, как текст
+/// уйдёт в живой `reasoning_cb` и в `GenerationResult.reasoning` (SSOT: оба
+/// потребителя получают один и тот же очищенный текст).
+///
+/// Holdback держит только хвост, который может оказаться началом маркера
+/// (наибольший суффикс буфера, совпадающий с префиксом sentinel). Sentinel —
+/// чистый ASCII, поэтому точка разреза всегда лежит на границе UTF-8; на
+/// обычном тексте (не заканчивающемся на `[`, `[[`, `[[K`…) holdback равен
+/// нулю и живой стрим не задерживается.
+struct ReasoningSentinelHoldback {
+    sentinel: &'static str,
+    buf: String,
+    forced: bool,
+}
+
+impl ReasoningSentinelHoldback {
+    fn new(sentinel: &'static str) -> Self {
+        Self {
+            sentinel,
+            buf: String::new(),
+            forced: false,
+        }
+    }
+
+    /// Принять очередной чанк reasoning-канала; вернуть текст, который можно
+    /// безопасно отдать потребителям (без маркера и без удержанного хвоста).
+    fn push(&mut self, chunk: &str) -> String {
+        self.buf.push_str(chunk);
+        // Несколько think-блоков → бюджет перевзводится, маркер может прийти
+        // не раз: вырезаем все полные вхождения.
+        while let Some(pos) = self.buf.find(self.sentinel) {
+            self.forced = true;
+            self.buf.replace_range(pos..pos + self.sentinel.len(), "");
+        }
+        let s = self.sentinel.as_bytes();
+        let b = self.buf.as_bytes();
+        let max_k = b.len().min(s.len().saturating_sub(1));
+        let mut hold = 0usize;
+        for k in (1..=max_k).rev() {
+            if b.ends_with(&s[..k]) {
+                hold = k;
+                break;
+            }
+        }
+        let emit_len = self.buf.len() - hold;
+        if emit_len == 0 {
+            return String::new();
+        }
+        self.buf.drain(..emit_len).collect()
+    }
+
+    /// Завершить поток: отдать остаток буфера и флаг принудительного обрыва.
+    fn finish(mut self) -> (String, bool) {
+        while let Some(pos) = self.buf.find(self.sentinel) {
+            self.forced = true;
+            self.buf.replace_range(pos..pos + self.sentinel.len(), "");
+        }
+        (self.buf, self.forced)
+    }
+}
+
 /// Детект принудительного обрыва reasoning-канала по бюджету (SSOT).
+///
+/// Приоритет источников:
+/// 1. `forced_by_server` — точный маркер `REASONING_BUDGET_SENTINEL`, который
+///    llama-server вставляет в reasoning-канал ТОЛЬКО при принудительном
+///    закрытии по бюджету (per-request `reasoning_budget_message`). Точный
+///    сигнал, не зависит от версии сервера.
+/// 2. `usage.completion_tokens_details.reasoning_tokens` — если сервер его
+///    отдаёт (в b13372 поля нет; оставлено для будущих сборок).
+/// 3. Фолбэк по числу непустых `delta.reasoning_content` чанков — только для
+///    старых сборок без поддержки маркера. ВНИМАНИЕ: чанк ≠ токен — парсер
+///    llama.cpp склеивает токены в один дельта-дифф (`common/chat.cpp`,
+///    `string_diff`), поэтому счётчик может недосчитать и обрыв останется
+///    незамеченным (инцидент 1797490576946: 1489 чанков при бюджете 1500).
 /// Бюджет 0 (не задан / флаги отключены фолбэком спавна) и
 /// `disable_reasoning` (thinking выключен запросом) — обрыва быть не может:
-/// всегда `false`. Основной путь — серверный `usage.reasoning_tokens`;
-/// фолбэк — уже посчитанные счётчиком стрима непустые `delta.reasoning_content`
-/// чанки (в llama-server 1 чанк = 1 сгенерированный токен).
+/// всегда `false`.
 fn detect_reasoning_truncated(
     budget: u32,
     disable_reasoning: bool,
+    forced_by_server: bool,
     server_reasoning_tokens: Option<u32>,
     reasoning_chunks: u32,
 ) -> bool {
     if budget == 0 || disable_reasoning {
         return false;
+    }
+    if forced_by_server {
+        return true;
     }
     match server_reasoning_tokens {
         Some(n) => n >= budget,
@@ -4428,24 +4552,24 @@ mod tests {
     /// никогда, независимо от счётчиков.
     #[test]
     fn reasoning_truncated_is_false_when_budget_zero() {
-        assert!(!detect_reasoning_truncated(0, false, Some(1500), 1500));
-        assert!(!detect_reasoning_truncated(0, false, None, 1500));
+        assert!(!detect_reasoning_truncated(0, false, false, Some(1500), 1500));
+        assert!(!detect_reasoning_truncated(0, false, false, None, 1500));
     }
 
     /// `disable_reasoning=true` (thinking выключен запросом) — сервер канал
     /// не ведёт, обрыв невозможен даже при гигантских счётчиках.
     #[test]
     fn reasoning_truncated_is_false_when_reasoning_disabled() {
-        assert!(!detect_reasoning_truncated(1500, true, Some(1500), 1500));
-        assert!(!detect_reasoning_truncated(1500, true, None, 9999));
+        assert!(!detect_reasoning_truncated(1500, true, false, Some(1500), 1500));
+        assert!(!detect_reasoning_truncated(1500, true, false, None, 9999));
     }
 
     /// Основной путь (usage): ниже бюджета — false, на границе и выше — true.
     #[test]
     fn reasoning_truncated_by_usage_tokens() {
-        assert!(!detect_reasoning_truncated(1500, false, Some(1499), 0));
-        assert!(detect_reasoning_truncated(1500, false, Some(1500), 0));
-        assert!(detect_reasoning_truncated(1500, false, Some(2048), 0));
+        assert!(!detect_reasoning_truncated(1500, false, false, Some(1499), 0));
+        assert!(detect_reasoning_truncated(1500, false, false, Some(1500), 0));
+        assert!(detect_reasoning_truncated(1500, false, false, Some(2048), 0));
     }
 
     /// Usage присутствует — он решает; чанки его не перекрывают в обе стороны.
@@ -4453,17 +4577,17 @@ mod tests {
     fn reasoning_truncated_usage_takes_priority_over_chunks() {
         // Сервер честно говорит «ниже бюджета», хотя чанков насчиталось много
         // (мультитокеновые дельты) — не обрыв.
-        assert!(!detect_reasoning_truncated(1500, false, Some(10), 5000));
+        assert!(!detect_reasoning_truncated(1500, false, false, Some(10), 5000));
         // И наоборот: usage на бюджете при малых чанках — обрыв.
-        assert!(detect_reasoning_truncated(1500, false, Some(1500), 3));
+        assert!(detect_reasoning_truncated(1500, false, false, Some(1500), 3));
     }
 
     /// Фолбэк без usage: счёт непустых reasoning-чанков против бюджета.
     #[test]
     fn reasoning_truncated_fallback_by_chunks() {
-        assert!(!detect_reasoning_truncated(1500, false, None, 1499));
-        assert!(detect_reasoning_truncated(1500, false, None, 1500));
-        assert!(detect_reasoning_truncated(1500, false, None, 1501));
+        assert!(!detect_reasoning_truncated(1500, false, false, None, 1499));
+        assert!(detect_reasoning_truncated(1500, false, false, None, 1500));
+        assert!(detect_reasoning_truncated(1500, false, false, None, 1501));
     }
 
     /// Парсер серверного счётчика: reasoning_tokens читается только из
@@ -5298,4 +5422,143 @@ mod tests {
             "частичный ответ (prefill)"
         );
     }
+
+    // ─── Sentinel принудительного обрыва reasoning (ТЗ спеца 17.12.2026) ───
+
+    /// Точный кейс сессии 1797490576946: маркер сервера пришёл, хотя
+    /// чанков 1489 (< бюджета 1500) и usage.reasoning_tokens нет.
+    #[test]
+    fn reasoning_truncated_by_server_marker_wins_over_chunks() {
+        assert!(detect_reasoning_truncated(1500, false, true, None, 1489));
+        assert!(detect_reasoning_truncated(1500, false, true, Some(10), 0));
+    }
+
+    /// Маркер не отменяет отключённый канал: budget 0 / disable_reasoning.
+    #[test]
+    fn reasoning_truncated_marker_respects_disabled_channel() {
+        assert!(!detect_reasoning_truncated(0, false, true, None, 0));
+        assert!(!detect_reasoning_truncated(1500, true, true, None, 0));
+    }
+
+    /// Holdback: маркер разрезан между чанками — вырезан, forced=true,
+    /// ни один push не отдал ни одного символа маркера.
+    #[test]
+    fn holdback_strips_marker_split_across_chunks() {
+        let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
+        let mut out = String::new();
+        out.push_str(&h.push("мысль [[KO_RB_"));
+        out.push_str(&h.push("EXHAUSTED]]"));
+        let (tail, forced) = h.finish();
+        out.push_str(&tail);
+        assert!(forced);
+        assert_eq!(out, "мысль ");
+    }
+
+    /// Holdback: маркер вплотную к кириллице — без паник на UTF-8 границах.
+    #[test]
+    fn holdback_handles_cyrillic_adjacent_to_marker() {
+        let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
+        let mut out = String::new();
+        out.push_str(&h.push("чтобы не ри[[KO_RB_"));
+        out.push_str(&h.push("EXHAUSTED]]"));
+        let (tail, forced) = h.finish();
+        out.push_str(&tail);
+        assert!(forced);
+        assert_eq!(out, "чтобы не ри");
+    }
+
+    /// Holdback: одиночный `[` на конце чанка удерживается до следующего
+    /// чанка и отдаётся, если маркер не сложился.
+    #[test]
+    fn holdback_delays_lone_bracket_then_releases_it() {
+        let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
+        assert_eq!(h.push("текст["), "текст");
+        assert_eq!(h.push("продолжение"), "[продолжение");
+        let (tail, forced) = h.finish();
+        assert_eq!(tail, "");
+        assert!(!forced);
+    }
+
+    /// Holdback: обычный текст отдаётся сразу, без буферного лага.
+    #[test]
+    fn holdback_passes_plain_text_without_delay() {
+        let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
+        assert_eq!(h.push("обычная мысль без скобок"), "обычная мысль без скобок");
+        let (tail, forced) = h.finish();
+        assert_eq!(tail, "");
+        assert!(!forced);
+    }
+
+    /// Holdback: два think-блока → два маркера → оба вырезаны.
+    #[test]
+    fn holdback_strips_multiple_markers() {
+        let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
+        let mut out = String::new();
+        out.push_str(&h.push("A[[KO_RB_EXHAUSTED]]B"));
+        out.push_str(&h.push("[[KO_RB_EXHAUSTED]]C"));
+        let (tail, forced) = h.finish();
+        out.push_str(&tail);
+        assert!(forced);
+        assert_eq!(out, "ABC");
+    }
+
+    /// Holdback: маркера нет — текст сохраняется целиком, forced=false.
+    #[test]
+    fn holdback_keeps_text_without_marker() {
+        let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
+        let mut out = String::new();
+        out.push_str(&h.push("первая часть "));
+        out.push_str(&h.push("вторая часть"));
+        let (tail, forced) = h.finish();
+        out.push_str(&tail);
+        assert!(!forced);
+        assert_eq!(out, "первая часть вторая часть");
+    }
+
+    /// Wire-JSON: поле reasoning_budget_message уходит только при активном
+    /// бюджете; при None serde его не сериализует вовсе.
+    #[test]
+    fn request_serializes_reasoning_budget_message_only_when_active() {
+        fn make<'a>(stop: &'a [String], msg: Option<&'a str>) -> ChatCompletionsRequest<'a> {
+            ChatCompletionsRequest {
+                messages: Vec::new(),
+                n_predict: 16,
+                stream: true,
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                repeat_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                dry_multiplier: 0.0,
+                dry_base: 1.75,
+                dry_allowed_length: 2,
+                dry_penalty_last_n: 64,
+                xtc_probability: 0.0,
+                xtc_threshold: 0.1,
+                stop,
+                cache_prompt: true,
+                seed: -1,
+                grammar: None,
+                json_schema: None,
+                chat_template_kwargs: None,
+                tool_choice: None,
+                tools: None,
+                stream_options: None,
+                reasoning_budget_message: msg,
+            }
+        }
+        let stop: Vec<String> = Vec::new();
+        let inactive = serde_json::to_value(make(&stop, None)).expect("сериализация");
+        assert!(inactive.get("reasoning_budget_message").is_none());
+
+        let active = serde_json::to_value(make(&stop, Some(REASONING_BUDGET_SENTINEL)))
+            .expect("сериализация");
+        assert_eq!(
+            active.get("reasoning_budget_message").and_then(|v| v.as_str()),
+            Some(REASONING_BUDGET_SENTINEL)
+        );
+    }
+
 }
