@@ -3215,6 +3215,80 @@ async fn metrics_endpoint_shows_member_quarantine_beside_success_rate() {
 }
 
 #[tokio::test]
+async fn metrics_reports_degraded_route_for_combo_header() {
+    // Бейдж релея в шапке связки (дашборд, вкладка «Комбо»): `/api/metrics`
+    // отдаёт ТОЛЬКО деградированные маршруты (RouteHealth) — здоровые не
+    // отдаются, иначе дашборд не отличит «нет записи» от «всё ок».
+    // Деградация наступает, когда транспорт падает у двух РАЗНЫХ провайдеров
+    // одного маршрута (один провайдер маршрут не роняет).
+    let (base_a, _mock_a) = start_mock(ok_chat_behavior()).await;
+    let (base_b, _mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    // У state_combo у провайдеров нет relay_id → маршрут `direct`.
+    assert!(
+        !state
+            .route_health()
+            .note_transport_error("direct", "a", "tls handshake eof"),
+        "один провайдер маршрут не деградирует"
+    );
+    assert!(
+        state
+            .route_health()
+            .note_transport_error("direct", "b", "tls handshake eof"),
+        "второй провайдер на том же маршруте — деградация"
+    );
+
+    let app = crate::server::build(state.clone());
+    let r = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+
+    let routes = v["routes"].as_array().expect("routes — массив");
+    assert_eq!(routes.len(), 1, "ровно один деградированный маршрут: {routes:?}");
+    assert_eq!(routes[0]["key"], "direct");
+    assert_eq!(routes[0]["degraded"], true);
+    assert_eq!(routes[0]["reason"], "tls handshake eof");
+    assert!(
+        routes[0]["remaining_sec"].as_u64().expect("remaining_sec") >= 1,
+        "остаток паузы нужен для обратного отсчёта в бейдже"
+    );
+    let mut providers: Vec<&str> = routes[0]["providers"]
+        .as_array()
+        .expect("providers — массив")
+        .iter()
+        .map(|p| p.as_str().expect("provider id"))
+        .collect();
+    providers.sort_unstable();
+    assert_eq!(
+        providers,
+        vec!["a", "b"],
+        "бейдж называет всех провайдеров на деградированном маршруте"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn combo_member_quarantine_expires_and_member_is_probed_again() {
     // Карантин — временный, а не приговор: по истечении TTL участник снова
     // получает запрос, и только новый отказ продлевает карантин.

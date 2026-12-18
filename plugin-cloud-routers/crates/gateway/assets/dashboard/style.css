@@ -210,6 +210,9 @@ textarea { font-family: var(--mono); resize: vertical; }
 .gw-badge.gw-warn { color: var(--gw-warning); border-color: var(--gw-warning); }
 .gw-badge.gw-err { color: var(--gw-danger); border-color: var(--gw-danger); }
 .gw-badge.gw-info { color: var(--gw-primary); border-color: var(--gw-primary); }
+/* Бейдж релея в шапке связки: одна строка — иначе «⚠ релей недоступен · 4 мин»
+   ломается на две строки в узкой шапке карточки. */
+.gw-badge[data-combo-route] { white-space: nowrap; }
 /* Капсула включения провайдера: чекбокс слева от слова состояния, клик по
    капсулеlabel'ом тоглит его же. Базовый `label` блочный с margin — здесь
    капсуле нужна строчная раскладка шапки карточки. */

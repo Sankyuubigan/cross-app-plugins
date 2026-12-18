@@ -2593,6 +2593,36 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
             })
         })
         .collect();
+    // Здоровье маршрутов (RouteHealth): дашборд показывает бейдж релея в шапке
+    // связки. Ключ маршрута — тот же, что у шлюза (`route_key_for_provider`):
+    // `proxy:<spec>` / `relay:<id>` / `direct`. Дедуп по ключу: несколько
+    // провайдеров на одном SOCKS — один маршрут и один бейдж. Здоровые
+    // маршруты не отдаём: дашборду нужен только факт деградации.
+    let config = state.config();
+    let mut degraded_routes: std::collections::BTreeMap<String, (u64, String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for provider in &config.providers {
+        let key = crate::route_health::route_key_for_provider(provider, &config);
+        let Some((remaining, reason)) = state.route_health().degraded_info(&key) else {
+            continue;
+        };
+        let entry = degraded_routes
+            .entry(key)
+            .or_insert_with(|| (remaining.as_secs().max(1), reason, Vec::new()));
+        entry.2.push(provider.id.clone());
+    }
+    let routes: Vec<serde_json::Value> = degraded_routes
+        .into_iter()
+        .map(|(key, (remaining_sec, reason, providers))| {
+            serde_json::json!({
+                "key": key,
+                "degraded": true,
+                "remaining_sec": remaining_sec,
+                "reason": reason,
+                "providers": providers,
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "started_unix": state.started_unix(),
         "uptime_sec": state.uptime().as_secs(),
@@ -2602,6 +2632,7 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
         "providers": providers,
         "members": members,
         "combos": combos,
+        "routes": routes,
     }))
     .into_response()
 }

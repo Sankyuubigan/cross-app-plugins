@@ -111,6 +111,30 @@ function activityFor(comboName) {
   return list.find(x => x.combo === comboName) || null;
 }
 
+/** Деградированный маршрут провайдера из `/api/metrics`.`routes` (или null).
+ *
+ *  Бэкенд — SSOT: ключ маршрута (`proxy:<spec>` / `relay:<id>` / `direct`)
+ *  резолвит шлюз (`route_key_for_provider`), дашборд только ищет провайдера
+ *  в списке затронутых. Здоровые маршруты в ответ не попадают. */
+function routeFor(providerId) {
+  const list = (state.metrics && state.metrics.routes) || [];
+  return list.find(r => Array.isArray(r.providers) && r.providers.includes(providerId)) || null;
+}
+
+/** Уникальные деградированные маршруты связки (по ключу маршрута). */
+function comboRoutes(combo) {
+  const seen = new Set();
+  const out = [];
+  for (const m of combo.members || []) {
+    const r = routeFor(m.provider_id);
+    if (r && !seen.has(r.key)) {
+      seen.add(r.key);
+      out.push(r);
+    }
+  }
+  return out;
+}
+
 /** Совпадение участника: провайдер + модель. Активность пишется по
  *  разрешённой паре шлюза — ровно как карантин, без префиксов. */
 function sameMember(x, providerId, modelId) {
@@ -216,6 +240,31 @@ export function applyComboStats() {
         lastEl.title = '';
       }
     }
+  });
+  // Бейдж релея в шапке связки: отдельный проход, потому что он не привязан
+  // к строке участника (связка может быть пустой, а маршрут — общий для
+  // нескольких провайдеров). Источник — `routes[]` из `/api/metrics`:
+  // здоровые маршруты бэкенд не отдаёт, поэтому «нет записи» = «всё ок».
+  $$('#combos-list [data-combo-route]').forEach((el) => {
+    const combo = (state.userCombos || []).find(c => c.name === el.dataset.comboRoute);
+    const bad = combo ? comboRoutes(combo) : [];
+    if (!bad.length) {
+      el.hidden = true;
+      el.textContent = '';
+      el.removeAttribute('title');
+      return;
+    }
+    const r = bad[0];
+    el.hidden = false;
+    el.textContent = `⚠ релей недоступен · ${fmtLeft(r.remaining_sec)}`;
+    const parts = [
+      `Маршрут ${r.key} деградирован: ${r.reason}`,
+      `осталось ${fmtLeft(r.remaining_sec)}`,
+      `затронуты провайдеры: ${(r.providers || []).join(', ')}`,
+      'участники на этом маршруте пропускаются без обращения к апстриму',
+    ];
+    if (bad.length > 1) parts.push(`деградировано маршрутов: ${bad.length}`);
+    el.title = parts.join(' · ');
   });
 }
 
@@ -339,6 +388,9 @@ function comboCard(c) {
     `<span class="gw-id">в чате: ${esc(c.name)}</span>` +
     `<span class="gw-badge">${c.members.length} ${plural(c.members.length, 'участник', 'участника', 'участников')}</span>` +
     goneBadge +
+    // Бейдж релея/прокси: живёт в шапке, наполняет applyComboStats из
+    // `/api/metrics`.`routes` (RouteHealth). Пока маршрут здоров — скрыт.
+    `<span class="gw-badge gw-err" data-combo-route="${esc(c.name)}" hidden></span>` +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost" data-combo-edit="${esc(c.name)}">Изменить</button>` +
     `<button class="gw-danger" data-combo-del="${esc(c.name)}">Удалить</button>` +
