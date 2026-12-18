@@ -20,6 +20,15 @@
 //! Тело больше [`BODY_CAP_BYTES`] обрезается с честной пометкой. Файл дня
 //! больше [`ROTATE_BYTES`] сдвигается в части `.1..`[`MAX_PARTS`] (старшая
 //! удаляется). Ошибка записи не роняет запрос: один warn в журнал на процесс.
+//!
+//! ## Удержание
+//!
+//! Дампы — диагностика «после факта», а не архив: файлы старше
+//! [`RETENTION_DAYS`] удаляются, суммарный размер каталога держится под
+//! [`MAX_TOTAL_BYTES`] (при превышении вытесняются самые старые файлы, текущий
+//! день не трогается). Уборка идёт при старте процесса и при смене суток —
+//! не на каждой записи. Оба предела переопределяются переменными окружения
+//! `CLOUD_ROUTERS_DUMP_RETENTION_DAYS` и `CLOUD_ROUTERS_DUMP_MAX_MB`.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -36,6 +45,10 @@ pub const BODY_CAP_BYTES: usize = 1024 * 1024;
 const ROTATE_BYTES: u64 = 20 * 1024 * 1024;
 /// Максимальное число ротационных частей (`.1`..`.5`).
 const MAX_PARTS: u32 = 5;
+/// Сколько дней хранить дампы (старше — удаляются при уборке).
+const RETENTION_DAYS: u64 = 7;
+/// Потолок суммарного размера каталога дампов.
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Пишущий дамп. Один на процесс, живёт в `AppState`.
 pub struct Dumper {
@@ -45,15 +58,27 @@ pub struct Dumper {
     io: Mutex<()>,
     /// Warn об ошибке записи — один раз на процесс (без спама).
     warned: AtomicBool,
+    /// День последней уборки (UTC, `YYYY-MM-DD`): уборка раз в сутки.
+    cleaned_day: Mutex<Option<String>>,
 }
 
 impl Dumper {
     pub fn new(data_dir: &Path) -> Self {
-        Self {
+        let dumper = Self {
             root: data_dir.join("logs"),
             io: Mutex::new(()),
             warned: AtomicBool::new(false),
+            cleaned_day: Mutex::new(None),
+        };
+        // Уборка на старте: процесс мог не дожить до смены суток.
+        {
+            let _io = dumper.io.lock().unwrap_or_else(|p| p.into_inner());
+            let today = iso_utc(now_ms());
+            let today = &today[..10];
+            dumper.cleanup_locked(today);
+            *dumper.cleaned_day.lock().unwrap_or_else(|p| p.into_inner()) = Some(today.to_string());
         }
+        dumper
     }
 
     /// Запись запроса клиента→провайдер. Один раз на запрос, до ретраев.
@@ -144,7 +169,16 @@ impl Dumper {
             return;
         }
         let ts = now_ms();
-        let day = &iso_utc(ts)[..10];
+        let iso = iso_utc(ts);
+        let day = &iso[..10];
+        // Уборка раз в сутки: на первой записи нового дня.
+        {
+            let mut cleaned = self.cleaned_day.lock().unwrap_or_else(|p| p.into_inner());
+            if cleaned.as_deref() != Some(day) {
+                self.cleanup_locked(day);
+                *cleaned = Some(day.to_string());
+            }
+        }
         let day_file = self.root.join(format!("dump_{day}.jsonl"));
         self.rotate_parts_if_needed(&day_file);
         let line = record.to_string();
@@ -155,6 +189,54 @@ impl Dumper {
             .and_then(|mut f| writeln!(f, "{line}"));
         if result.is_err() {
             self.warn_once();
+        }
+    }
+
+    /// Уборка с пределами по умолчанию (вызывается под замком `io`).
+    fn cleanup_locked(&self, today: &str) {
+        self.cleanup_with(today, retention_days(), max_total_bytes());
+    }
+
+    /// Удаляет дампы старше `retention_days` и вытесняет самые старые файлы,
+    /// пока суммарный размер не влезет в `max_bytes`. Файл текущего дня не
+    /// удаляется никогда — в него идёт запись. Ошибки — молча: уборка не
+    /// должна ронять запрос.
+    fn cleanup_with(&self, today: &str, retention_days: u64, max_bytes: u64) {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(e) => e,
+            Err(_) => return, // каталога нет — убирать нечего
+        };
+        let cutoff = cutoff_date(today, retention_days);
+        let today_prefix = format!("dump_{today}.jsonl");
+        let mut kept: Vec<(String, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(date) = dump_date(&name) else {
+                continue; // не наш файл (gateway.log и прочее)
+            };
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if date < cutoff.as_str() {
+                let _ = std::fs::remove_file(entry.path());
+                continue;
+            }
+            kept.push((name, size));
+        }
+        let mut total: u64 = kept.iter().map(|(_, s)| *s).sum();
+        if total <= max_bytes {
+            return;
+        }
+        // Имя = дата + часть, поэтому лексикографический порядок хронологичен.
+        kept.sort();
+        for (name, size) in kept {
+            if total <= max_bytes {
+                break;
+            }
+            if name.starts_with(&today_prefix) {
+                continue; // текущий день не трогаем
+            }
+            if std::fs::remove_file(self.root.join(&name)).is_ok() {
+                total = total.saturating_sub(size);
+            }
         }
     }
 
@@ -193,6 +275,71 @@ fn part_path(day_file: &Path, part: u32) -> PathBuf {
     let mut name = day_file.file_name().expect("имя файла есть").to_os_string();
     name.push(format!(".{part}"));
     day_file.with_file_name(name)
+}
+
+/// Срок хранения дампов: переменная окружения важнее константы.
+fn retention_days() -> u64 {
+    std::env::var("CLOUD_ROUTERS_DUMP_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(RETENTION_DAYS)
+}
+
+/// Потолок каталога дампов в байтах (env задаётся в мегабайтах).
+fn max_total_bytes() -> u64 {
+    std::env::var("CLOUD_ROUTERS_DUMP_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(MAX_TOTAL_BYTES)
+}
+
+/// Дата из имени файла дампа (`dump_YYYY-MM-DD.jsonl[.N]`), иначе `None`.
+fn dump_date(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("dump_")?;
+    let date = rest.get(..10)?;
+    let bytes = date.as_bytes();
+    let shaped = bytes[4] == b'-' && bytes[7] == b'-';
+    let tail = rest.get(10..)?;
+    (shaped && tail.starts_with(".jsonl")).then_some(date)
+}
+
+/// Дата `YYYY-MM-DD`, отстоящая от `today` на `days` дней назад.
+fn cutoff_date(today: &str, days: u64) -> String {
+    let mut parts = today.split('-');
+    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return today.to_string();
+    };
+    let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i64>(), m.parse::<i64>(), d.parse::<i64>()) else {
+        return today.to_string();
+    };
+    date_from_days(days_from_civil(y, m, d) - days as i64)
+}
+
+/// Дни с 1970-01-01 по гражданской дате (Howard Hinnant, обратный к [`date_from_days`]).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Гражданская дата `YYYY-MM-DD` из дней с 1970-01-01.
+fn date_from_days(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mth:02}-{d:02}")
 }
 
 /// Контекст дампа одного запроса: кто, куда, с какого момента считаем время.
@@ -506,5 +653,88 @@ mod tests {
             "part4"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_drops_files_older_than_retention() {
+        let (dir, _d) = tmp_root("cleanup_age");
+        let dumper = Dumper::new(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        for name in [
+            "dump_2026-12-09.jsonl",
+            "dump_2026-12-10.jsonl",
+            "dump_2026-12-17.jsonl",
+        ] {
+            std::fs::write(logs.join(name), "x").expect("write");
+        }
+        std::fs::write(logs.join("gateway.log"), "keep").expect("write");
+        dumper.cleanup_with("2026-12-17", 7, u64::MAX);
+        assert!(
+            !logs.join("dump_2026-12-09.jsonl").exists(),
+            "старше 7 дней удалён"
+        );
+        assert!(
+            logs.join("dump_2026-12-10.jsonl").exists(),
+            "ровно на границе — жив"
+        );
+        assert!(
+            logs.join("dump_2026-12-17.jsonl").exists(),
+            "сегодняшний жив"
+        );
+        assert!(logs.join("gateway.log").exists(), "чужие файлы не трогаем");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_enforces_total_cap_keeping_newest() {
+        let (dir, _d) = tmp_root("cleanup_cap");
+        let dumper = Dumper::new(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        let chunk = vec![b'x'; 1000];
+        for name in [
+            "dump_2026-12-15.jsonl",
+            "dump_2026-12-16.jsonl",
+            "dump_2026-12-17.jsonl",
+        ] {
+            std::fs::write(logs.join(name), &chunk).expect("write");
+        }
+        // Потолок 2500 байт: вытесняется самый старый, остаётся 2000.
+        dumper.cleanup_with("2026-12-17", 7, 2500);
+        assert!(
+            !logs.join("dump_2026-12-15.jsonl").exists(),
+            "самый старый вытеснен"
+        );
+        assert!(logs.join("dump_2026-12-16.jsonl").exists());
+        assert!(logs.join("dump_2026-12-17.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_never_deletes_current_day_even_over_cap() {
+        let (dir, _d) = tmp_root("cleanup_today");
+        let dumper = Dumper::new(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        std::fs::write(logs.join("dump_2026-12-17.jsonl"), vec![b'x'; 5000]).expect("write");
+        // Потолок меньше единственного файла: удалять нечего, файл дня цел.
+        dumper.cleanup_with("2026-12-17", 7, 100);
+        assert!(logs.join("dump_2026-12-17.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dump_date_parses_only_our_files() {
+        assert_eq!(dump_date("dump_2026-12-17.jsonl"), Some("2026-12-17"));
+        assert_eq!(dump_date("dump_2026-12-17.jsonl.3"), Some("2026-12-17"));
+        assert_eq!(dump_date("gateway.log"), None);
+        assert_eq!(dump_date("dump_bad.jsonl"), None);
+    }
+
+    #[test]
+    fn cutoff_date_crosses_month_boundary() {
+        assert_eq!(cutoff_date("2026-12-03", 7), "2026-11-26");
+        assert_eq!(cutoff_date("2026-01-02", 3), "2025-12-30");
     }
 }
