@@ -166,11 +166,20 @@ export declare function setApiKey(router: RouterId, key: string): Promise<Router
 /**
  * Ответ проверки обновления: две версии и причина. Старый контракт с одной
  * строкой показывал «доступно v0.1.9» при уже установленной v0.1.9.
- */ export interface RouterUpdateInfo {
+ *
+ * `kind` — решение установщика: `update` (источник новее), `downgrade`
+ * (старше — «Обновить» запрещено), `none` (тот же код), `unknown` (порядок
+ * доказать нельзя). UI рисует кнопку обновления только при `update`.
+ */
+export type UpdateKind = 'update' | 'downgrade' | 'none' | 'unknown';
+export interface RouterUpdateInfo {
     hasUpdate: boolean;
     installed: string | null;
     available: string | null;
     reason: string;
+    kind: UpdateKind;
+    installedBuiltAt?: number | null;
+    availableBuiltAt?: number | null;
 }
 /** Проверить наличие обновления роутера. Возвращает обе версии и причину. */
 export declare function checkRouterUpdate(router: RouterId): Promise<RouterUpdateInfo>;

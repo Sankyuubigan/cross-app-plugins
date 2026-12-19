@@ -15,6 +15,9 @@ export function getUpdateState(router) {
         installed: null,
         available: null,
         reason: '',
+        kind: 'none',
+        installedBuiltAt: null,
+        availableBuiltAt: null,
     };
     if (router)
         return states.get(router) ?? empty;

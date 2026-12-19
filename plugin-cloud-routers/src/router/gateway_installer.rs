@@ -29,11 +29,14 @@
 //! ошибка со **всеми** проверенными путями: молчаливый отказ выглядел бы в UI
 //! как «установлено».
 
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::commands::RouterId;
@@ -139,13 +142,52 @@ fn cargo_target_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// Вид кандидата на источник бинаря.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// Рядом с exe хоста — комплект приложения.
+    Bundled,
+    /// `target/release` workspace или глобального target-dir.
+    Release,
+}
+
+/// Кандидат-источник: путь и его происхождение (для лога и приоритета).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCandidate {
+    pub path: PathBuf,
+    pub kind: SourceKind,
+}
+
+/// Добавить кандидата, если такого пути ещё нет.
+///
+/// Дедуп по каноническому пути: при запуске хоста из `cargo-target/release`
+/// «рядом с exe» и «глобальный target-dir» — один и тот же файл, и опрашивать
+/// его дважды (два спавна процесса) незачем.
+fn push_unique(
+    out: &mut Vec<SourceCandidate>,
+    seen: &mut HashSet<PathBuf>,
+    path: PathBuf,
+    kind: SourceKind,
+) {
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(key) {
+        out.push(SourceCandidate { path, kind });
+    }
+}
+
 /// Кандидаты на путь к готовому бинарю, в порядке приоритета.
 ///
 /// Возвращаются все, а не только существующие: сообщение об ошибке обязано
 /// показывать, что именно проверялось.
-pub fn source_candidates(exe_file: &str) -> Vec<PathBuf> {
+///
+/// **Только release и комплект.** Debug-сборки в обновления не попадают
+/// (решение владельца, 19.12.2026): отладочный бинарь медленнее и не является
+/// «более новой» версией. Раньше `target/debug` был кандидатом, и свежая
+/// debug-сборка могла перебить нормальную release.
+pub fn source_candidates(exe_file: &str) -> Vec<SourceCandidate> {
     let name = gateway_binary_name(exe_file);
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
 
     // Рядом с exe хоста — сюда бинарь попадает, если сборка хоста включила его
     // в `tauri.conf.json → bundle.resources`.
@@ -153,7 +195,12 @@ pub fn source_candidates(exe_file: &str) -> Vec<PathBuf> {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
     {
-        out.push(exe_dir.join(&name));
+        push_unique(
+            &mut out,
+            &mut seen,
+            exe_dir.join(&name),
+            SourceKind::Bundled,
+        );
     }
 
     // Каталог сборки этого workspace. Адрес берётся из `CARGO_MANIFEST_DIR` —
@@ -161,9 +208,12 @@ pub fn source_candidates(exe_file: &str) -> Vec<PathBuf> {
     // где плагин собирали. На машине пользователя такой папки нет, кандидат
     // просто не найдётся — это не тишина, а отсутствие файла.
     if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        let target = workspace.join("target");
-        out.push(target.join("release").join(&name));
-        out.push(target.join("debug").join(&name));
+        push_unique(
+            &mut out,
+            &mut seen,
+            workspace.join("target").join("release").join(&name),
+            SourceKind::Release,
+        );
     }
 
     // Глобальный target-dir cargo: 16.11.2026 на этой машине `build.target-dir`
@@ -171,32 +221,377 @@ pub fn source_candidates(exe_file: &str) -> Vec<PathBuf> {
     // `target/` остаётся пустым. Без этих кандидатов «Проверить обновления»
     // перечисляла пути, мимо которых бинарь собран (кейс Задачи 1, 19.11.2026).
     for dir in cargo_target_dirs() {
-        out.push(dir.join("release").join(&name));
-        out.push(dir.join("debug").join(&name));
+        push_unique(
+            &mut out,
+            &mut seen,
+            dir.join("release").join(&name),
+            SourceKind::Release,
+        );
     }
 
     out
 }
 
-/// Первый существующий кандидат или ошибка с перечислением проверенных путей.
-pub fn find_source(exe_file: &str) -> Result<PathBuf, String> {
-    let candidates = source_candidates(exe_file);
-    for c in &candidates {
-        if c.is_file() {
-            return Ok(c.clone());
+/// Метаданные сборки бинаря — единый тип для check/install/reconcile.
+///
+/// `content_id` — идентификатор кода (хэш), `built_at_unix` — порядок сборки.
+/// Старые бинари (`0.1.9`, `dev+hash` без `--build-info`) дают `None` в
+/// `built_at_unix`: их порядок определяется эпохой (см. [`compare_build_order`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildInfo {
+    pub version: String,
+    pub host_base: Option<String>,
+    pub content_id: String,
+    pub built_at_unix: Option<u64>,
+    /// `"release"` | `"debug"`; `None` — старый бинарь без `--build-info`.
+    pub profile: Option<String>,
+}
+
+impl BuildInfo {
+    /// Метаданные из строки `--version` (старый бинарь без `--build-info`).
+    pub fn from_legacy_version(version: &str) -> Self {
+        let version = version.trim().to_string();
+        Self {
+            content_id: cloud_routers_core::content_id(&version).to_string(),
+            host_base: version
+                .split_once('+')
+                .map(|(base, _)| base.to_string())
+                .filter(|b| !b.is_empty()),
+            built_at_unix: None,
+            profile: None,
+            version,
         }
     }
-    Err(format!(
-        "Не найден собранный бинарь {}. Проверены пути: {}. \
-         Соберите его командой `cargo build -p cloud-routers-gateway` \
-         или положите файл рядом с приложением.",
-        gateway_binary_name(exe_file),
-        candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+
+    /// Отладочная сборка — в обновления не предлагается.
+    pub fn is_debug(&self) -> bool {
+        self.profile.as_deref() == Some("debug")
+    }
+}
+
+/// Сколько ждём ответа `--build-info` / `--version`.
+///
+/// Без таймаута зависший бинарь (битый PE, ожидание ввода) вешал проверку
+/// обновления навсегда: `Command::output()` ждёт выхода процесса.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_POLL: Duration = Duration::from_millis(25);
+
+/// Почему проба не дала результата.
+#[derive(Debug)]
+enum ProbeFailure {
+    /// Процесс не запустился или не уложился в таймаут — повторять бессмысленно.
+    Fatal(String),
+    /// Процесс ответил, но не тем, что ждём (старый бинарь без флага).
+    Unsupported(String),
+}
+
+/// Запустить бинарь с одним аргументом и вернуть stdout, не дольше `timeout`.
+///
+/// stderr — в `null`: иначе переполнение пайпа заблокировало бы процесс, а
+/// диагностика старого бинаря нам не нужна. На Windows — `CREATE_NO_WINDOW`,
+/// иначе из GUI-приложения мигает консоль
+/// (global_ai_docs/desktop_rust_tauri_rules.md §6.8).
+fn run_with_timeout(exe: &Path, args: &[&str], timeout: Duration) -> Result<String, ProbeFailure> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let shown = args.join(" ");
+    let mut child = cmd.spawn().map_err(|e| {
+        ProbeFailure::Fatal(format!(
+            "Не удалось запустить {} {}: {}",
+            exe.display(),
+            shown,
+            e
+        ))
+    })?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output().map_err(|e| {
+                    ProbeFailure::Fatal(format!(
+                        "{} {}: чтение вывода: {}",
+                        exe.display(),
+                        shown,
+                        e
+                    ))
+                })?;
+                if !status.success() {
+                    return Err(ProbeFailure::Unsupported(format!(
+                        "{} {} завершился с кодом {:?}",
+                        exe.display(),
+                        shown,
+                        status.code()
+                    )));
+                }
+                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProbeFailure::Fatal(format!(
+                        "{} {} не ответил за {} мс — процесс убит",
+                        exe.display(),
+                        shown,
+                        timeout.as_millis()
+                    )));
+                }
+                std::thread::sleep(PROBE_POLL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProbeFailure::Fatal(format!(
+                    "{} {}: ожидание процесса: {}",
+                    exe.display(),
+                    shown,
+                    e
+                )));
+            }
+        }
+    }
+}
+
+/// Разобрать JSON `--build-info`. `None` — не наш формат (старый бинарь).
+fn parse_build_info(text: &str) -> Option<BuildInfo> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let version = value.get("version")?.as_str()?.trim().to_string();
+    let content_id = value.get("content_id")?.as_str()?.trim().to_string();
+    if version.is_empty() || content_id.is_empty() {
+        return None;
+    }
+    Some(BuildInfo {
+        host_base: value
+            .get("host_base")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        built_at_unix: value.get("built_at_unix").and_then(|v| v.as_u64()),
+        profile: value
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        version,
+        content_id,
+    })
+}
+
+/// Метаданные бинаря с дедлайном: `--build-info`, иначе `--version`.
+///
+/// Таймаут и ошибка запуска — сразу `Err`: второй процесс на заведомо
+/// зависшем/битом файле только удвоил бы ожидание.
+pub fn probe_info_with_timeout(exe: &Path, timeout: Duration) -> Result<BuildInfo, String> {
+    match run_with_timeout(exe, &["--build-info"], timeout) {
+        Ok(text) => match parse_build_info(&text) {
+            Some(info) => return Ok(info),
+            None => log::warn!(
+                "{}: --build-info вернул не JSON, пробуем --version",
+                exe.display()
+            ),
+        },
+        Err(ProbeFailure::Fatal(e)) => return Err(e),
+        Err(ProbeFailure::Unsupported(e)) => log::debug!(
+            "{}: --build-info не поддержан ({}), пробуем --version",
+            exe.display(),
+            e
+        ),
+    }
+    let version = probe_version_with_timeout(exe, timeout)?;
+    Ok(BuildInfo::from_legacy_version(&version))
+}
+
+/// Метаданные бинаря с дефолтным таймаутом [`PROBE_TIMEOUT`].
+pub fn probe_info(exe: &Path) -> Result<BuildInfo, String> {
+    probe_info_with_timeout(exe, PROBE_TIMEOUT)
+}
+
+/// Кэш проб для частого опроса (`build_status_desktop` раз в 15 с).
+///
+/// Ключ — канонический путь; значение — `(mtime, размер, метаданные)`. Файл
+/// изменился → перепроверяем. Ошибки не кэшируются: «не ответил» — не факт
+/// о файле, а состояние момента.
+fn probe_cache() -> &'static Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, BuildInfo)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, BuildInfo)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Метаданные бинаря с кэшем по `(mtime, размер)`.
+pub fn probe_info_cached(exe: &Path) -> Result<BuildInfo, String> {
+    let meta =
+        fs::metadata(exe).map_err(|e| format!("Не удалось прочитать {}: {}", exe.display(), e))?;
+    let mtime = meta.modified().ok();
+    let size = meta.len();
+    let key = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+
+    if let Ok(cache) = probe_cache().lock() {
+        if let Some((cached_mtime, cached_size, info)) = cache.get(&key) {
+            if *cached_mtime == mtime && *cached_size == size {
+                return Ok(info.clone());
+            }
+        }
+    }
+
+    let info = probe_info(exe)?;
+    if let Ok(mut cache) = probe_cache().lock() {
+        cache.insert(key, (mtime, size, info.clone()));
+    }
+    Ok(info)
+}
+
+/// Эпоха версии — грубая ось порядка, когда точного времени сборки нет.
+///
+/// 0 — legacy без `+` (`0.1.9`): заведомо старее любой `+`-версии;
+/// 1 — `+hash` без `built_at` (`dev+9a40efc7`): между legacy и эпохой 2;
+/// 2 — `+hash` с `built_at`: сравнивается по времени.
+fn build_epoch(info: &BuildInfo) -> u8 {
+    if !info.version.contains('+') {
+        0
+    } else if info.built_at_unix.is_none() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Порядок двух сборок: `None` — доказать «новее/старее» нельзя.
+///
+/// Равный `content_id` — всегда `Equal` (тот же код, даже если база хоста или
+/// время сборки отличаются). Внутри эпохи 2 при равном времени и разном коде —
+/// `None`: по хэшу порядок не угадывается.
+pub fn compare_build_order(a: &BuildInfo, b: &BuildInfo) -> Option<Ordering> {
+    if a.content_id == b.content_id {
+        return Some(Ordering::Equal);
+    }
+    let (ea, eb) = (build_epoch(a), build_epoch(b));
+    if ea != eb {
+        return Some(ea.cmp(&eb));
+    }
+    match ea {
+        2 => {
+            let (ta, tb) = (a.built_at_unix?, b.built_at_unix?);
+            if ta == tb {
+                None
+            } else {
+                Some(ta.cmp(&tb))
+            }
+        }
+        // Эпоха 1 (хэш без времени) и эпоха 0 (legacy): порядка нет.
+        _ => None,
+    }
+}
+
+/// Решение об обновлении — единственная формула для бейджа и установки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateKind {
+    /// Источник новее установленного (или шлюз не установлен).
+    Update,
+    /// Источник старше установленного — «Обновить» запрещено.
+    Downgrade,
+    /// Тот же код (content_id совпадает).
+    None,
+    /// Порядок доказать нельзя (нет метки времени сборки).
+    Unknown,
+}
+
+/// Что делать с найденным источником относительно установленного бинаря.
+pub fn decide_update(source: &BuildInfo, installed: Option<&BuildInfo>) -> UpdateKind {
+    let Some(installed) = installed else {
+        return UpdateKind::Update;
+    };
+    if source.content_id == installed.content_id {
+        return UpdateKind::None;
+    }
+    match compare_build_order(source, installed) {
+        Some(Ordering::Greater) => UpdateKind::Update,
+        Some(Ordering::Less) => UpdateKind::Downgrade,
+        Some(Ordering::Equal) | None => UpdateKind::Unknown,
+    }
+}
+
+/// Лучший из проверенных кандидатов.
+///
+/// Строго более новый вытесняет текущего; при `None` (порядок не определён)
+/// и равенстве остаётся более ранний по приоритету списка — приоритет
+/// `source_candidates` и есть разрешение ничьей.
+fn pick_best(probed: Vec<(PathBuf, BuildInfo)>) -> Option<(PathBuf, BuildInfo)> {
+    let mut iter = probed.into_iter();
+    let mut best = iter.next()?;
+    for candidate in iter {
+        if compare_build_order(&candidate.1, &best.1) == Some(Ordering::Greater) {
+            best = candidate;
+        }
+    }
+    Some(best)
+}
+
+/// Самый свежий release-источник: путь + метаданные.
+///
+/// Ошибки проб собираются в сообщение: «не найдено» обязано отличать
+/// «файла нет» от «файл есть, но не запускается».
+pub fn find_best_source(exe_file: &str) -> Result<(PathBuf, BuildInfo), String> {
+    let candidates = source_candidates(exe_file);
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf);
+    let mut probed: Vec<(PathBuf, BuildInfo)> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+
+    for candidate in &candidates {
+        let note = if workspace
+            .as_deref()
+            .map(|w| candidate.path.starts_with(w))
+            .unwrap_or(false)
+        {
+            " (путь машины сборки)"
+        } else {
+            ""
+        };
+        if !candidate.path.is_file() {
+            rejected.push(format!("{} — файла нет{}", candidate.path.display(), note));
+            continue;
+        }
+        match probe_info(&candidate.path) {
+            Ok(info) if info.is_debug() => rejected.push(format!(
+                "{} — debug-сборка, не предлагается{}",
+                candidate.path.display(),
+                note
+            )),
+            Ok(info) => probed.push((candidate.path.clone(), info)),
+            Err(e) => rejected.push(format!("{} — {}{}", candidate.path.display(), e, note)),
+        }
+    }
+
+    let Some((path, info)) = pick_best(probed) else {
+        return Err(format!(
+            "Не найден собранный release-бинарь {}. Проверены пути: {}. \
+             Соберите его командой `cargo build -p cloud-routers-gateway --release` \
+             или положите файл рядом с приложением.",
+            gateway_binary_name(exe_file),
+            rejected.join("; ")
+        ));
+    };
+    log::info!(
+        "источник обновления: {} (v{}, built_at {:?}, profile {:?})",
+        path.display(),
+        info.version,
+        info.built_at_unix,
+        info.profile
+    );
+    Ok((path, info))
+}
+
+/// Первый существующий кандидат — совместимость для мест, которым нужен путь.
+pub fn find_source(exe_file: &str) -> Result<PathBuf, String> {
+    find_best_source(exe_file).map(|(path, _)| path)
 }
 
 /// Вывести версию бинаря: запустить `--version` и забрать второе слово.
@@ -204,26 +599,14 @@ pub fn find_source(exe_file: &str) -> Result<PathBuf, String> {
 /// Формат печати задаёт сам шлюз (`main.rs`: `cloud-routers-gateway <версия>`),
 /// поэтому версия читается из его вывода, а не выдумывается плагином.
 pub fn probe_version(exe: &Path) -> Result<String, String> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--version");
-    // CREATE_NO_WINDOW: иначе из GUI-приложения на секунду мигнёт чёрное окно
-    // консоли (global_ai_docs/desktop_rust_tauri_rules.md §6.8).
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Не удалось запустить {}: {}", exe.display(), e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{} --version завершился с кодом {:?}",
-            exe.display(),
-            out.status.code()
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    probe_version_with_timeout(exe, PROBE_TIMEOUT)
+}
+
+/// `--version` с дедлайном (для тестов и [`probe_info_with_timeout`]).
+pub fn probe_version_with_timeout(exe: &Path, timeout: Duration) -> Result<String, String> {
+    let text = run_with_timeout(exe, &["--version"], timeout).map_err(|e| match e {
+        ProbeFailure::Fatal(message) | ProbeFailure::Unsupported(message) => message,
+    })?;
     text.split_whitespace()
         .nth(1)
         .map(|s| s.to_string())
@@ -241,27 +624,7 @@ pub fn probe_version(exe: &Path) -> Result<String, String> {
 /// бамп версии хоста не должен зажигать бейдж, если код шлюза не менялся.
 /// Версия без `+` (legacy 0.1.9) целиком считается идентификатором.
 pub fn content_id(version: &str) -> &str {
-    version
-        .rsplit_once('+')
-        .map(|(_, hash)| hash)
-        .unwrap_or(version)
-}
-
-/// Единственный признак обновления — РАЗЛИЧИЕ СОДЕРЖИМОГО (хэша исходников),
-/// а не строки версии целиком. Одна формула для двух точек:
-/// `commands::check_router_update` (бейдж) и `install` (перезапись при
-/// force=false), чтобы они не расходились во мнении об «актуальности».
-///
-/// Дата хоста в версии меняется при каждом релизе приложения; сравнение
-/// полной строки давало бы вечный бейдж при неизменном коде шлюза. mtime и
-/// размер не признак (30.11.2026): содержимое уже отражено хэшем.
-/// «Dest отсутствует» — отдельное условие вызывающего (у check это
-/// плюс-критерий, у install файл уже существует).
-pub fn binary_differs(source_version: &str, installed_version: Option<&str>) -> bool {
-    match installed_version {
-        None => true,
-        Some(installed) => content_id(installed) != content_id(source_version),
-    }
+    cloud_routers_core::content_id(version)
 }
 
 /// Версия, доступная для отката (ответ `list_gateway_versions`).
@@ -605,46 +968,65 @@ pub fn install(
     let dir = config::router_dir(app, router_id);
     let dest = dir.join(gateway_binary_name(exe_file));
 
-    // Повтор без force: файл на месте И сам отвечает `--version` → перезаписи
-    // не требуется. Проверка ответом процесса, а не существованием файла:
-    // прерванная прошлая копия дала бы «установлено» и падение при старте.
-    if !force && dest.exists() {
-        match probe_version(&dest) {
-            Ok(version) => {
-                // Нужна ли перезапись: та же формула, что в check_router_update —
-                // строгое сравнение версий. mtime/size больше не признак.
-                let mut need_update = false;
-                if let Ok(source) = find_source(exe_file) {
-                    if let Ok(source_ver) = probe_version(&source) {
-                        if binary_differs(&source_ver, Some(&version)) {
-                            need_update = true;
-                        }
-                    }
-                }
+    // Источник ищем ОДИН раз — до остановки шлюза. Раньше `find_source` звался
+    // дважды (до и после stop): между вызовами файл мог измениться, и решение
+    // принималось по одному бинарю, а копировался другой (TOCTOU).
+    progress(
+        "binary",
+        0,
+        0,
+        &format!("Ищем собранный бинарь {}...", exe_file),
+    );
+    let (source, source_info) = find_best_source(exe_file)?;
 
-                if !need_update {
+    // Повтор без force: файл на месте и сам отвечает → перезаписи не требуется,
+    // если он не старше источника. Проверка ответом процесса, а не
+    // существованием файла: прерванная прошлая копия дала бы «установлено» и
+    // падение при старте.
+    if !force && dest.exists() {
+        match probe_info(&dest) {
+            Ok(installed_info) => match decide_update(&source_info, Some(&installed_info)) {
+                UpdateKind::Update => log::info!(
+                    "{}: найден более новый бинарь v{} (установлен v{}), обновляем...",
+                    router_id,
+                    source_info.version,
+                    installed_info.version
+                ),
+                UpdateKind::None => {
                     progress(
                         "installed",
                         0,
                         0,
-                        &format!("{} v{} уже установлен", router_id, version),
+                        &format!("{} v{} уже установлен", router_id, installed_info.version),
                     );
                     log::info!(
                         "{} v{} уже установлен ({})",
                         router_id,
-                        version,
+                        installed_info.version,
                         dest.display()
                     );
                     let mut cfg = config::load_config(app, router_id);
-                    if cfg.installed_version.as_deref() != Some(version.as_str()) {
-                        cfg.installed_version = Some(version.clone());
+                    if cfg.installed_version.as_deref() != Some(installed_info.version.as_str()) {
+                        cfg.installed_version = Some(installed_info.version.clone());
                         config::save_config(app, router_id, &cfg)?;
                     }
-                    return Ok(InstalledInfo::of(version, &dir));
-                } else {
-                    log::info!("{}: найден более свежий бинарь, обновляем...", router_id);
+                    return Ok(InstalledInfo::of(installed_info.version, &dir));
                 }
-            }
+                UpdateKind::Downgrade => {
+                    return Err(format!(
+                        "Найденный бинарь v{} старше установленного v{}. Понижение через \
+                         «Обновить» запрещено — используйте «Откатить…».",
+                        source_info.version, installed_info.version
+                    ))
+                }
+                UpdateKind::Unknown => {
+                    return Err(format!(
+                        "Невозможно определить порядок версий v{} и v{} (нет метки времени \
+                         сборки). Обновление отменено.",
+                        source_info.version, installed_info.version
+                    ))
+                }
+            },
             Err(e) => log::warn!(
                 "{}: установленный бинарь не отвечает ({}), переустанавливаем",
                 router_id,
@@ -666,7 +1048,7 @@ pub fn install(
     let port = cfg_now.port_or_default(router_id);
     // Версию уходящего снимаем ДО остановки: файл ещё на месте и отвечает.
     let outgoing_version = if dest.exists() {
-        probe_version(&dest).ok()
+        probe_info(&dest).ok().map(|info| info.version)
     } else {
         None
     };
@@ -678,13 +1060,6 @@ pub fn install(
     let was_running = drain_and_stop(&dir, &data_dir, port, &progress)?;
 
     let installed = (|| -> Result<InstalledInfo, String> {
-        progress(
-            "binary",
-            0,
-            0,
-            &format!("Ищем собранный бинарь {}...", exe_file),
-        );
-        let source = find_source(exe_file)?;
         log::info!(
             "{}: копируем {} -> {}",
             router_id,
@@ -717,7 +1092,7 @@ pub fn install(
             );
         }
 
-        let version = probe_version(&dest)?;
+        let version = probe_info(&dest)?.version;
         progress(
             "done",
             0,
@@ -1146,31 +1521,54 @@ mod tests {
             .parent()
             .expect("у exe есть родитель")
             .to_path_buf();
+        let first = cands.first().expect("кандидаты не пусты");
         assert_eq!(
-            cands.first().expect("кандидаты не пусты"),
-            &host_exe_dir.join("cloud-routers-gateway.exe"),
+            first.path,
+            host_exe_dir.join("cloud-routers-gateway.exe"),
             "первым идёт путь рядом с exe хоста — куда его кладёт сборка"
         );
+        assert_eq!(first.kind, SourceKind::Bundled);
     }
 
     #[test]
-    fn source_candidates_include_workspace_target_dirs() {
+    fn source_candidates_are_release_only_and_deduplicated() {
         let cands = source_candidates("cloud-routers-gateway");
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace");
-        assert!(cands.contains(
-            &workspace
+        assert!(cands.iter().any(|c| c.path
+            == workspace
                 .join("target")
                 .join("release")
-                .join("cloud-routers-gateway.exe")
-        ));
-        assert!(cands.contains(
-            &workspace
-                .join("target")
-                .join("debug")
-                .join("cloud-routers-gateway.exe")
-        ));
+                .join("cloud-routers-gateway.exe")));
+        // Debug-сборки не предлагаются вообще (решение владельца, 19.12.2026):
+        // ни workspace `target/debug`, ни глобальный `<target>/debug`.
+        // (Каталог `debug/deps` рядом с тестовым exe — не кандидат: его
+        // отбрасывает `find_best_source` по `profile == "debug"`.)
+        assert!(
+            !cands.iter().any(|c| c
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n == "debug")
+                .unwrap_or(false)),
+            "debug-кандидатов быть не должно: {:?}",
+            cands
+        );
+        // Дубликаты путей (exe_dir == глобальный target-dir) не опрашиваются дважды.
+        let mut keys: Vec<PathBuf> = cands
+            .iter()
+            .map(|c| fs::canonicalize(&c.path).unwrap_or_else(|_| c.path.clone()))
+            .collect();
+        let before = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(
+            before,
+            keys.len(),
+            "дубликаты путей в кандидатах: {:?}",
+            cands
+        );
     }
 
     #[test]
@@ -1221,9 +1619,14 @@ jobs = 12
         // Имя, которого нет нигде: ошибка обязана перечислять, что проверялось,
         // иначе «не найдено» не отличить от «сломалось копирование».
         let err = find_source("no-such-binary-xyz").expect_err("источника нет");
-        for tail in ["release", "debug"] {
-            assert!(err.contains(tail), "ошибка не упоминает {}: {err}", tail);
-        }
+        assert!(
+            err.contains("release"),
+            "ошибка не упоминает release: {err}"
+        );
+        assert!(
+            err.contains("машины сборки"),
+            "путь workspace должен быть помечен как путь машины сборки: {err}"
+        );
         assert!(err.contains("no-such-binary-xyz.exe"), "{err}");
     }
 
@@ -1237,33 +1640,223 @@ jobs = 12
         assert!(!err.is_empty());
     }
 
-    /// Формула сравнения: признак только различие СОДЕРЖИМОГО (хэша), дата
-    /// хоста слева от `+` не участвует. Равный хэш = актуально при любых
-    /// mtime/размерах и при любом бампе версии хоста (30.11.2026).
+    /// Сборка для тестов: `built_at` — `None` у эпох 0/1.
+    fn build(version: &str, built_at: Option<u64>) -> BuildInfo {
+        BuildInfo {
+            version: version.to_string(),
+            host_base: version
+                .split_once('+')
+                .map(|(base, _)| base.to_string())
+                .filter(|b| !b.is_empty()),
+            content_id: content_id(version).to_string(),
+            built_at_unix: built_at,
+            profile: Some("release".to_string()),
+        }
+    }
+
+    /// Таблица решений — SSOT «только новее». 11 кейсов из ТЗ спеца.
     #[test]
-    fn binary_differs_compares_content_hash_only() {
-        // Нет записи об установленной версии — обновление предлагаем.
-        assert!(binary_differs("26.11.20+d3d13a12", None));
-        // Legacy-версия без хэша отличается от любой версии с хэшем.
-        assert!(binary_differs("26.11.20+d3d13a12", Some("0.1.9")));
-        // Другой хэш — код шлюза изменился, обновление нужно.
-        assert!(binary_differs(
-            "26.11.21+aaaaaaaa",
-            Some("26.11.20+bbbbbbbb")
-        ));
-        // Тот же хэш, другая дата хоста — код не менялся, шума нет.
-        assert!(!binary_differs(
-            "26.11.21+d3d13a12",
-            Some("26.11.20+d3d13a12")
-        ));
-        // Полное совпадение — актуально.
-        assert!(!binary_differs(
-            "26.11.20+d3d13a12",
-            Some("26.11.20+d3d13a12")
-        ));
-        // Legacy-сравнение без `+` остаётся строгим.
-        assert!(!binary_differs("0.1.9", Some("0.1.9")));
-        assert!(binary_differs("0.1.9", Some("0.1.8")));
+    fn decide_update_table() {
+        // 1. Шлюз не установлен — ставим что есть (первичная установка).
+        assert_eq!(
+            decide_update(&build("26.12.7+aaaaaaaa", Some(100)), None),
+            UpdateKind::Update
+        );
+        // 2. Тот же код, другая база хоста и время — обновления нет.
+        assert_eq!(
+            decide_update(
+                &build("26.12.7+aaaaaaaa", Some(200)),
+                Some(&build("26.12.6+aaaaaaaa", Some(100)))
+            ),
+            UpdateKind::None
+        );
+        // 3. Эпоха 2 новее по времени сборки.
+        assert_eq!(
+            decide_update(
+                &build("26.12.7+bbbbbbbb", Some(200)),
+                Some(&build("26.12.7+aaaaaaaa", Some(100)))
+            ),
+            UpdateKind::Update
+        );
+        // 4. Эпоха 2 старее по времени — даунгрейд запрещён.
+        assert_eq!(
+            decide_update(
+                &build("26.12.7+aaaaaaaa", Some(100)),
+                Some(&build("26.12.7+bbbbbbbb", Some(200)))
+            ),
+            UpdateKind::Downgrade
+        );
+        // 5. Равное время, разный код — порядок не доказан.
+        assert_eq!(
+            decide_update(
+                &build("26.12.7+bbbbbbbb", Some(100)),
+                Some(&build("26.12.7+aaaaaaaa", Some(100)))
+            ),
+            UpdateKind::Unknown
+        );
+        // 6. Legacy 0.1.9 никогда не «новее» +-версии.
+        assert_eq!(
+            decide_update(&build("0.1.9", None), Some(&build("dev+9a40efc7", None))),
+            UpdateKind::Downgrade
+        );
+        // 7. Legacy против эпохи 2 — тоже даунгрейд.
+        assert_eq!(
+            decide_update(
+                &build("0.1.9", None),
+                Some(&build("26.12.7+aaaaaaaa", Some(100)))
+            ),
+            UpdateKind::Downgrade
+        );
+        // 8. Эпоха 1 против эпохи 2 — обновление.
+        assert_eq!(
+            decide_update(
+                &build("26.12.7+bbbbbbbb", Some(100)),
+                Some(&build("dev+9a40efc7", None))
+            ),
+            UpdateKind::Update
+        );
+        // 9. Эпоха 2 против эпохи 1 — даунгрейд.
+        assert_eq!(
+            decide_update(
+                &build("dev+9a40efc7", None),
+                Some(&build("26.12.7+bbbbbbbb", Some(100)))
+            ),
+            UpdateKind::Downgrade
+        );
+        // 10. Эпоха 1 против эпохи 1 — порядок не доказан.
+        assert_eq!(
+            decide_update(
+                &build("dev+bbbbbbbb", None),
+                Some(&build("dev+aaaaaaaa", None))
+            ),
+            UpdateKind::Unknown
+        );
+        // 11. Legacy против legacy с разным кодом — порядок не доказан.
+        assert_eq!(
+            decide_update(&build("0.1.9", None), Some(&build("0.1.8", None))),
+            UpdateKind::Unknown
+        );
+    }
+
+    #[test]
+    fn compare_build_order_is_symmetric_and_honest() {
+        let a = build("26.12.7+aaaaaaaa", Some(100));
+        let b = build("26.12.7+bbbbbbbb", Some(200));
+        assert_eq!(compare_build_order(&a, &b), Some(Ordering::Less));
+        assert_eq!(compare_build_order(&b, &a), Some(Ordering::Greater));
+        assert_eq!(compare_build_order(&a, &a), Some(Ordering::Equal));
+        // Равное время при разном коде — не угадываем.
+        let c = build("26.12.7+cccccccc", Some(100));
+        assert_eq!(compare_build_order(&a, &c), None);
+    }
+
+    #[test]
+    fn pick_best_prefers_newer_and_keeps_priority_on_tie() {
+        let picked = pick_best(vec![
+            (PathBuf::from("old"), build("26.12.7+aaaaaaaa", Some(100))),
+            (PathBuf::from("new"), build("26.12.7+bbbbbbbb", Some(200))),
+        ])
+        .expect("кандидат есть");
+        assert_eq!(
+            picked.0,
+            PathBuf::from("new"),
+            "новее по времени — побеждает"
+        );
+
+        // Порядок не определён — остаётся первый по приоритету списка.
+        let tie = pick_best(vec![
+            (PathBuf::from("first"), build("dev+aaaaaaaa", None)),
+            (PathBuf::from("second"), build("dev+bbbbbbbb", None)),
+        ])
+        .expect("кандидат есть");
+        assert_eq!(tie.0, PathBuf::from("first"));
+    }
+
+    #[test]
+    fn build_info_from_legacy_version_has_no_timestamp() {
+        let legacy = BuildInfo::from_legacy_version("0.1.9");
+        assert_eq!(legacy.content_id, "0.1.9");
+        assert_eq!(legacy.built_at_unix, None);
+        assert_eq!(legacy.host_base, None);
+        let hashed = BuildInfo::from_legacy_version("dev+9a40efc7");
+        assert_eq!(hashed.content_id, "9a40efc7");
+        assert_eq!(hashed.host_base.as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn probe_info_rejects_non_executable_file() {
+        let tmp = TempDir::new("probe_notexec");
+        let fake = tmp.path().join("cloud-routers-gateway.exe");
+        fs::write(&fake, b"not a pe file").unwrap();
+        let err = probe_info(&fake).expect_err("запуск обязан провалиться");
+        assert!(err.contains("cloud-routers-gateway.exe"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_with_timeout_kills_hung_process() {
+        // cmd.exe с долгим ping: процесс живёт дольше таймаута и обязан быть убит.
+        let started = Instant::now();
+        let err = run_with_timeout(
+            Path::new("cmd.exe"),
+            &["/c", "ping -n 6 127.0.0.1 >nul"],
+            Duration::from_millis(200),
+        )
+        .expect_err("долгий процесс обязан упасть по таймауту");
+        assert!(matches!(err, ProbeFailure::Fatal(_)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "таймаут не сработал: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn probe_info_cached_invalidates_on_file_change() {
+        let Ok(source) = find_source("cloud-routers-gateway") else {
+            eprintln!("skip: cloud-routers-gateway не собран");
+            return;
+        };
+        let tmp = TempDir::new("probe_cache");
+        let copy = tmp.path().join("cloud-routers-gateway.exe");
+        fs::copy(&source, &copy).expect("копия бинаря");
+        let first = probe_info_cached(&copy).expect("первая проба");
+        assert_eq!(
+            probe_info_cached(&copy).expect("проба из кэша"),
+            first,
+            "неизменённый файл отдаётся из кэша"
+        );
+        // Размер изменился → кэш обязан сброситься и перепроверить файл.
+        fs::write(&copy, b"broken").unwrap();
+        assert!(
+            probe_info_cached(&copy).is_err(),
+            "изменённый файл перепроверяется, а не отдаётся из кэша"
+        );
+    }
+
+    /// Smoke на НАСТОЯЩЕМ бинаре: `--build-info` обязан отдавать валидные
+    /// метаданные release-сборки. Бинарь не собран — честный skip.
+    #[test]
+    fn probe_info_reads_real_gateway_build_info() {
+        let Ok(source) = find_source("cloud-routers-gateway") else {
+            eprintln!("skip: cloud-routers-gateway не собран");
+            return;
+        };
+        let info = probe_info(&source).expect("--build-info настоящего бинаря");
+        assert!(
+            info.built_at_unix.unwrap_or(0) > 0,
+            "built_at_unix обязан быть > 0 (бинарь {}): {:?}",
+            source.display(),
+            info
+        );
+        assert_eq!(
+            info.profile.as_deref(),
+            Some("release"),
+            "release-сборка: {:?}",
+            info
+        );
+        assert_eq!(info.content_id.len(), 8, "{:?}", info);
+        assert_eq!(info.content_id, content_id(&info.version));
     }
 
     /// Настоящий разбор вывода настоящего бинаря.
@@ -1300,8 +1893,16 @@ jobs = 12
             || base
                 .split('.')
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-        assert!(base_ok, "неожиданный префикс версии {:?} в {:?}", base, version);
-        assert_eq!(hash.len(), 8, "hash8 в версии обязан быть длиной 8: {version:?}");
+        assert!(
+            base_ok,
+            "неожиданный префикс версии {:?} в {:?}",
+            base, version
+        );
+        assert_eq!(
+            hash.len(),
+            8,
+            "hash8 в версии обязан быть длиной 8: {version:?}"
+        );
         assert!(
             hash.bytes().all(|b| b.is_ascii_hexdigit()),
             "hash8 обязан быть hex: {version:?}"

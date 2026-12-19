@@ -19,6 +19,9 @@ export function getUpdateState(router?: RouterId): PluginUpdateState {
     installed: null,
     available: null,
     reason: '',
+    kind: 'none',
+    installedBuiltAt: null,
+    availableBuiltAt: null,
   }
   if (router) return states.get(router) ?? empty
   const any = Array.from(states.values()).find((s) => s.hasUpdate)

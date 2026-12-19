@@ -69,6 +69,13 @@ fn parse_args() -> Result<Args, String> {
                 println!("cloud-routers-gateway {}", cloud_routers_core::VERSION);
                 std::process::exit(0);
             }
+            // Машиночитаемые метаданные сборки: установщик по ним отличает
+            // «новее» от «другое» (BuildRank). Старый `--version` не трогаем —
+            // его разбирают уже выпущенные хосты.
+            "--build-info" => {
+                println!("{}", cloud_routers_core::build_info_json());
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -97,6 +104,7 @@ fn print_help() {
          \x20   --data-dir <каталог>   Каталог конфига, данных и журнала\n\
          \x20   --port <порт>          Перекрыть порт из конфига (не сохраняется)\n\
          \x20   --version              Показать версию и выйти\n\
+         \x20   --build-info           Показать метаданные сборки (JSON) и выйти\n\
          \x20   --help                 Показать эту справку\n",
         cloud_routers_core::VERSION
     );

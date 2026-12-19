@@ -32,6 +32,7 @@ use tauri::AppHandle;
 
 use crate::commands::RouterId;
 use crate::router::config::{self, RouterConfig};
+use crate::router::gateway_installer::BuildInfo;
 use crate::router::process::{kill_pid_tree, pid_alive, port_open, wait_port, GatewayState};
 
 /// Сколько ждём готовности порта после запуска бинаря.
@@ -649,21 +650,46 @@ pub fn reconcile(app: &AppHandle, router_id: RouterId) {
         config::clear_server_record(&data_dir);
         return;
     }
-    let current = env!("CARGO_PKG_VERSION");
     log::info!(
         "cloud-routers: шлюз уже работает (pid {}) на порту {}",
         rec.pid,
         rec.port
     );
-    if let Some(v) = rec.version.as_deref() {
-        if v != current {
-            log::warn!(
-                "⚠️ Работает шлюз версии {} (в плагине {}). Нажмите «Остановить», затем «Установить».",
-                v,
-                current
-            );
-        }
+    let Some(running) = rec.version.as_deref() else {
+        return;
+    };
+    // Сверяем работающий процесс с бинарём НА ДИСКЕ, а не с версией плагина:
+    // `CARGO_PKG_VERSION` (0.1.9) не имеет отношения к содержимому шлюза и
+    // давал ложное «версии не совпадают» на каждом старте хоста.
+    let dir = config::router_dir(app, router_id);
+    let dest = gateway_exe(&dir);
+    if !dest.is_file() {
+        return;
     }
+    let Ok(disk) = crate::router::gateway_installer::probe_info(&dest) else {
+        log::warn!(
+            "cloud-routers: бинарь на диске ({}) не отвечает — сверка версии пропущена",
+            dest.display()
+        );
+        return;
+    };
+    if let Some(warning) = reconcile_version_warning(running, &disk) {
+        log::warn!("{}", warning);
+    }
+}
+
+/// Предупреждение о расхождении работающего процесса и файла на диске.
+///
+/// Чистая функция: одинаковый `content_id` — молчим (база хоста и время
+/// сборки не важны), разный — говорим обе версии и что делать.
+pub fn reconcile_version_warning(running: &str, disk: &BuildInfo) -> Option<String> {
+    if cloud_routers_core::content_id(running) == disk.content_id {
+        return None;
+    }
+    Some(format!(
+        "⚠️ Работает шлюз версии {}, на диске установлена {} — перезапустите шлюз.",
+        running, disk.version
+    ))
 }
 
 #[cfg(test)]
@@ -676,6 +702,24 @@ mod tests {
         let exe = gateway_exe(&dir);
         assert_eq!(exe.parent(), Some(dir.as_path()));
         assert_eq!(exe.file_name().expect("name"), "cloud-routers-gateway.exe");
+    }
+
+    #[test]
+    fn reconcile_warning_compares_content_not_plugin_version() {
+        let disk = BuildInfo {
+            version: "26.12.7+c40d7df3".to_string(),
+            host_base: Some("26.12.7".to_string()),
+            content_id: "c40d7df3".to_string(),
+            built_at_unix: Some(100),
+            profile: Some("release".to_string()),
+        };
+        // Тот же код, другая база хоста — молчим (раньше сравнивали с 0.1.9
+        // и пугали ложным «версии не совпадают» на каждом старте).
+        assert_eq!(reconcile_version_warning("dev+c40d7df3", &disk), None);
+        let warning = reconcile_version_warning("dev+9a40efc7", &disk).expect("расхождение");
+        assert!(warning.contains("dev+9a40efc7"), "{warning}");
+        assert!(warning.contains("26.12.7+c40d7df3"), "{warning}");
+        assert!(!warning.contains("0.1.9"), "{warning}");
     }
 
     #[test]

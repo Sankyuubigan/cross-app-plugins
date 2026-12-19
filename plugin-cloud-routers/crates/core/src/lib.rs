@@ -68,3 +68,42 @@ pub use store::{load as load_config, save as save_config, ServerRecord};
 /// `dev+<hash8>` — это не релиз, а честная метка ручной сборки.
 /// См. crates/core/build.rs.
 pub const VERSION: &str = env!("GATEWAY_VERSION");
+
+/// База версии хоста — левая часть до `+` (`26.12.7` от toolkit, `dev` при
+/// прямой сборке). Вычисляется тем же build.rs, что и [`VERSION`].
+pub const HOST_BASE: &str = env!("GATEWAY_HOST_BASE");
+
+/// Unix-время сборки (секунды) — вторая ось порядка версий. `0`, если
+/// build.rs не смог его вычислить (не должно случаться на живой сборке).
+pub const BUILT_AT_UNIX: &str = env!("GATEWAY_BUILT_AT");
+
+/// Идентификатор содержимого версии: часть после `+` (хэш исходников
+/// gateway+core). Версия без `+` (legacy `0.1.9`) целиком считается
+/// идентификатором. Единственная формула — её же использует установщик.
+pub fn content_id(version: &str) -> &str {
+    version
+        .rsplit_once('+')
+        .map(|(_, hash)| hash)
+        .unwrap_or(version)
+}
+
+/// Метаданные сборки одной строкой JSON — ответ `--build-info`.
+///
+/// `profile` — SSOT типа сборки: `debug_assertions` знает только сам бинарь,
+/// снаружи (по имени папки `target/debug`) это угадывание.
+pub fn build_info_json() -> String {
+    let built_at: u64 = BUILT_AT_UNIX.trim().parse().unwrap_or(0);
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    serde_json::json!({
+        "version": VERSION,
+        "host_base": HOST_BASE,
+        "content_id": content_id(VERSION),
+        "built_at_unix": built_at,
+        "profile": profile,
+    })
+    .to_string()
+}

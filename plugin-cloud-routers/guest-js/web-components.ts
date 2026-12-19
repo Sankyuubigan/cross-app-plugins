@@ -27,11 +27,19 @@ import { invoke } from '@tauri-apps/api/core'
 /** Человеко-читаемая строка состояния: обе версии + причина, без догадок. */
 export function updateStateLabel(s: PluginUpdateState): string {
   const fmt = (v: string | null | undefined) => (v ? `v${v}` : 'неизвестна')
-  if (s.hasUpdate) {
-    return `🔥 Доступно обновление: ${fmt(s.installed)} → ${fmt(s.available)}. ${s.reason}`
+  switch (s.kind) {
+    case 'update':
+      return `🔥 Доступно обновление: ${fmt(s.installed)} → ${fmt(s.available)}. ${s.reason}`
+    case 'downgrade':
+      // Не «обновление»: найденный бинарь старше установленного.
+      return s.reason || `Установлена более новая версия ${fmt(s.installed)} (найдена ${fmt(s.available)})`
+    case 'unknown':
+      return s.reason || `Порядок версий ${fmt(s.installed)} и ${fmt(s.available)} не определён`
+    default:
+      return s.reason
+        ? `Установлена актуальная версия ${fmt(s.installed)}. ${s.reason}`
+        : `Установлена актуальная версия ${fmt(s.installed)}`
   }
-  if (s.reason) return `Установлена актуальная версия ${fmt(s.installed)}. ${s.reason}`
-  return `Установлена актуальная версия ${fmt(s.installed)}`
 }
 
 const STYLE = `
@@ -991,7 +999,15 @@ export class CloudRoutersPanel extends HTMLElement {
     const label = this.root.querySelector<HTMLElement>('.progress-status')
     const box = this.root.querySelector<HTMLElement>('.progress-container')
     if (btn) btn.disabled = true
-    this.renderUpdateState({ hasUpdate: false, installed: null, available: null, reason: '' })
+    this.renderUpdateState({
+      hasUpdate: false,
+      installed: null,
+      available: null,
+      reason: '',
+      kind: 'none',
+      installedBuiltAt: null,
+      availableBuiltAt: null,
+    })
     try {
       const next = await checkUpdate(router)
       if (box) box.classList.add('on')
@@ -1038,12 +1054,23 @@ export class CloudRoutersPanel extends HTMLElement {
       // было прямой ложью — «обновлений нет» после неудачного обновления.
       return
     }
-    setUpdateState(router, {
-      hasUpdate: false,
-      installed: this.status?.version ?? null,
-      available: null,
-      reason: 'Обновление установлено',
-    })
+    // Не пишем «Обновление установлено» на веру: спрашиваем установщик заново.
+    // Если после установки всё ещё есть более новый источник — бейдж остаётся,
+    // а если установка ничего не изменила (kind=none) — так и говорим.
+    try {
+      const fresh = await checkUpdate(router)
+      setUpdateState(router, fresh)
+    } catch {
+      setUpdateState(router, {
+        hasUpdate: false,
+        installed: this.status?.version ?? null,
+        available: null,
+        reason: 'Установка завершена; повторная проверка не удалась',
+        kind: 'none',
+        installedBuiltAt: null,
+        availableBuiltAt: null,
+      })
+    }
   }
 
   /**
@@ -1486,10 +1513,13 @@ export class CloudRoutersPanel extends HTMLElement {
   private renderUpdateState(s: PluginUpdateState) {
     const badge = this.root.querySelector<HTMLElement>('#updateBadge')
     const updateBtn = this.root.querySelector<HTMLElement>('.install-update')
-    const display = s.hasUpdate ? 'inline-flex' : 'none'
+    // Зелёный бейдж и кнопка «Обновить» — только когда источник реально новее.
+    // Даунгрейд/Unknown/None не рисуются как обновление.
+    const show = s.hasUpdate && s.kind === 'update'
+    const display = show ? 'inline-flex' : 'none'
     if (badge) {
       badge.style.display = display
-      badge.textContent = s.hasUpdate ? 'Обновление' : ''
+      badge.textContent = show ? 'Обновление' : ''
       badge.title = updateStateLabel(s)
     }
     if (updateBtn) updateBtn.style.display = display

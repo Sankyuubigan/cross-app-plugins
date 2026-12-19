@@ -1,8 +1,10 @@
 // SSOT версии gateway: <host-base>+<hash8 исходников gateway+core>.
 //
-// host-base — YY.M.P версия хота, приходит от rust-build-toolkit через env
-// GATEWAY_HOST_VERSION; прямая сборка без toolkit получает `dev` (не релиз:
-// CARGO_PKG_VERSION давал `0.1.9+hash`, и ручная сборка выглядела как дата).
+// host-base — YY.M.P версия хоста, приходит от rust-build-toolkit через env
+// GATEWAY_HOST_VERSION. Без env остаётся `dev` — но это допустимо только для
+// debug-сборки и для потребителей core, которые не являются бинарём шлюза
+// (хост компилирует core через plugin-cloud-routers). Release-бинарь шлюза без
+// версии хоста собрать нельзя: это проверяет crates/gateway/build.rs.
 // hash8 — FNV-1a 64-bit по отсортированным путям и содержимому:
 //   crates/gateway/src/**, crates/core/src/**, crates/gateway/assets/** (дашборд
 //   и relay-воркеры вкомпилированы include_str! — их правка меняет бинарь),
@@ -99,15 +101,31 @@ fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.contains('+'))
-        // Без env — ручная сборка, не релиз. `CARGO_PKG_VERSION` здесь давал
-        // `0.1.9+hash`, и такая сборка выглядела как релизная дата (баг
-        // 07.12.2026: дашборд/установщик показывали v0.1.9). Явная метка
-        // `dev` физически не даёт прямой `cargo build` назваться релизом;
-        // toolkit-сборка (rust-build-toolkit) ставит `GATEWAY_HOST_VERSION`.
+        // Без env — debug-сборка или не-шлюзовой потребитель core. `dev`
+        // физически не даёт такой сборке назваться релизом; release-бинарь
+        // шлюза без env не соберётся (crates/gateway/build.rs).
         .unwrap_or_else(|| "dev".to_string());
     let version = format!("{}+{}", host_base, hash);
 
+    // Время сборки — вторая ось порядка версий (BuildRank, эпоха 2). Без него
+    // две сборки с разным кодом неразличимы по «новее/старее»: хэш — это
+    // идентификатор, а не порядок. env — только override для воспроизводимых
+    // сборок; по умолчанию берём текущее время, поэтому toolkit не обязан
+    // ничего прокидывать.
+    let built_at: u64 = std::env::var("GATEWAY_BUILT_AT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+
     println!("cargo:rustc-env=GATEWAY_VERSION={}", version);
+    println!("cargo:rustc-env=GATEWAY_HOST_BASE={}", host_base);
+    println!("cargo:rustc-env=GATEWAY_BUILT_AT={}", built_at);
     for d in HASHED_DIRS {
         println!("cargo:rerun-if-changed={}", root.join(d).display());
     }
@@ -115,4 +133,5 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(f).display());
     }
     println!("cargo:rerun-if-env-changed=GATEWAY_HOST_VERSION");
+    println!("cargo:rerun-if-env-changed=GATEWAY_BUILT_AT");
 }

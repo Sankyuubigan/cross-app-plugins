@@ -195,12 +195,12 @@ fn build_status_desktop(app: &AppHandle, router_id: RouterId) -> RouterStatus {
                 // один раз спрашиваем сам бинарь и кэшируем ответ в конфиге —
                 // build_status опрашивается панелью постоянно, повторять спавн
                 // `--version` на каждом запросе нельзя.
-                if let Ok(v) = crate::router::gateway_installer::probe_version(
+                if let Ok(v) = crate::router::gateway_installer::probe_info_cached(
                     &gateway_process::gateway_exe(&dir),
                 ) {
-                    cfg.installed_version = Some(v.clone());
+                    cfg.installed_version = Some(v.version.clone());
                     config::save_config(app, router_id, &cfg).ok();
-                    version = Some(v);
+                    version = Some(v.version);
                 }
             }
             let message = if !exe_present {
@@ -873,12 +873,21 @@ fn wait_health(base_url: &str, timeout: std::time::Duration) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct RouterUpdateInfo {
     pub has_update: bool,
-    /// Установленная версия (из конфига/живого процесса) — `null`, если неизвестна.
+    /// Установленная версия (с диска/живого процесса) — `null`, если неизвестна.
     pub installed: Option<String>,
     /// Версия, которую предлагаем поставить — `null`, если обновления нет.
     pub available: Option<String>,
     /// Причина решения, читаемая человеком.
     pub reason: String,
+    /// Решение установщика: `update` / `downgrade` / `none` / `unknown`.
+    /// UI рисует «Обновить» только при `update`; даунгрейд — не обновление.
+    pub kind: crate::router::gateway_installer::UpdateKind,
+    /// Время сборки установленного бинаря (эпоха 2), если известно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_built_at: Option<u64>,
+    /// Время сборки найденного источника, если известно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_built_at: Option<u64>,
 }
 
 /// Проверить наличие обновления роутера.
@@ -912,49 +921,94 @@ pub async fn check_router_update(
             installed,
             available: None,
             reason: "Обновления встроенного шлюза приходят вместе с приложением".to_string(),
+            kind: crate::router::gateway_installer::UpdateKind::None,
+            installed_built_at: None,
+            available_built_at: None,
         });
     }
     #[cfg(not(mobile))]
     {
         if router_id.is_native_gateway() {
             return tauri::async_runtime::spawn_blocking(move || {
-            let exe_file = router_id.gateway_exe_file().ok_or_else(|| "not native".to_string())?;
-            let source = crate::router::gateway_installer::find_source(exe_file)?;
-            let source_ver = crate::router::gateway_installer::probe_version(&source)?;
-            let cfg = config::load_config(&app, router_id);
+                use crate::router::gateway_installer::{
+                    decide_update, find_best_source, gateway_binary_name, probe_info, UpdateKind,
+                };
+                let exe_file = router_id
+                    .gateway_exe_file()
+                    .ok_or_else(|| "not native".to_string())?;
+                // Источник — самый свежий release (debug не предлагается).
+                let (_source_path, source_info) = find_best_source(exe_file)?;
+                let cfg = config::load_config(&app, router_id);
 
-            let dir = config::router_dir(&app, router_id);
-            let dest = dir.join(crate::router::gateway_installer::gateway_binary_name(exe_file));
-            let dest_exists = dest.exists();
-            let installed = cfg.installed_version.clone();
-            let update_available = !dest_exists
-                || crate::router::gateway_installer::binary_differs(&source_ver, installed.as_deref());
+                let dir = config::router_dir(&app, router_id);
+                let dest = dir.join(gateway_binary_name(exe_file));
+                // SSOT установленной версии — бинарь на диске, а не запись в конфиге.
+                let installed_info = if dest.exists() {
+                    match probe_info(&dest) {
+                        Ok(info) => Some(info),
+                        Err(e) => {
+                            log::warn!(
+                                "check_router_update: установленный бинарь не отвечает: {}",
+                                e
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let kind = decide_update(&source_info, installed_info.as_ref());
+                let has_update = kind == UpdateKind::Update;
+                let installed = installed_info
+                    .as_ref()
+                    .map(|i| i.version.clone())
+                    .or_else(|| cfg.installed_version.clone());
 
-            let reason = if !dest_exists {
-                format!("Шлюз не установлен: доступна версия {}", source_ver)
-            } else if update_available {
-                match &installed {
-                    Some(v) => format!("Код шлюза изменился: установлено {}, доступно {}", v, source_ver),
-                    None => format!("Установленная версия неизвестна: доступна {}", source_ver),
-                }
-            } else if installed.as_deref() == Some(source_ver.as_str()) {
-                format!("Установленная версия {} совпадает с исходником", source_ver)
-            } else {
-                format!(
-                    "Код шлюза не менялся (содержимое совпадает); версия исходника {} отличается только датой хоста",
-                    source_ver
-                )
-            };
+                let reason = match kind {
+                    UpdateKind::Update if installed_info.is_none() => {
+                        format!(
+                            "Шлюз не установлен: доступна версия {}",
+                            source_info.version
+                        )
+                    }
+                    UpdateKind::Update => format!(
+                        "Код шлюза изменился: установлено {}, доступно {}",
+                        installed.as_deref().unwrap_or("?"),
+                        source_info.version
+                    ),
+                    UpdateKind::Downgrade => format!(
+                        "Установлена более новая версия {} (найдена {}). Понижение через \
+                     «Обновить» запрещено — используйте «Откатить…».",
+                        installed.as_deref().unwrap_or("?"),
+                        source_info.version
+                    ),
+                    UpdateKind::Unknown => format!(
+                        "Порядок версий {} и {} не определён (нет метки времени сборки). \
+                     Обновление не предлагается.",
+                        installed.as_deref().unwrap_or("?"),
+                        source_info.version
+                    ),
+                    UpdateKind::None => format!(
+                        "Установленная версия {} совпадает с исходником",
+                        installed.as_deref().unwrap_or("?")
+                    ),
+                };
 
-            Ok(RouterUpdateInfo {
-                has_update: update_available,
-                installed,
-                available: update_available.then_some(source_ver),
-                reason,
+                Ok(RouterUpdateInfo {
+                    has_update,
+                    installed,
+                    available: match kind {
+                        UpdateKind::None => None,
+                        _ => Some(source_info.version.clone()),
+                    },
+                    reason,
+                    kind,
+                    installed_built_at: installed_info.as_ref().and_then(|i| i.built_at_unix),
+                    available_built_at: source_info.built_at_unix,
+                })
             })
-        })
-        .await
-        .map_err(|e| format!("check update task error: {}", e))?;
+            .await
+            .map_err(|e| format!("check update task error: {}", e))?;
         }
 
         let Some(_npm_package) = router_id.npm_package() else {
@@ -967,6 +1021,9 @@ pub async fn check_router_update(
                 installed: config::load_config(&app, router_id).installed_version,
                 available: None,
                 reason: "Для этого роутера нет источника обновлений".to_string(),
+                kind: crate::router::gateway_installer::UpdateKind::None,
+                installed_built_at: None,
+                available_built_at: None,
             });
         };
         tauri::async_runtime::spawn_blocking(move || {
@@ -1000,6 +1057,13 @@ pub async fn check_router_update(
                 installed,
                 available: has_update.then_some(latest),
                 reason,
+                kind: if has_update {
+                    crate::router::gateway_installer::UpdateKind::Update
+                } else {
+                    crate::router::gateway_installer::UpdateKind::None
+                },
+                installed_built_at: None,
+                available_built_at: None,
             })
         })
         .await
@@ -1084,7 +1148,9 @@ pub async fn rollback_gateway(
 /// Хост ставит флаг через `cancel_chat_completion`, стрим-ядро поллит каждые
 /// ~250 мс и завершает запрос ошибкой `Cancelled` (маркер `[cloud_cancelled]`).
 static ACTIVE_CHAT_CANCELS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    >,
 > = std::sync::OnceLock::new();
 
 fn chat_cancel_registry() -> &'static std::sync::Mutex<
