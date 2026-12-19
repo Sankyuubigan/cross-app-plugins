@@ -471,11 +471,18 @@ impl AppState {
     /// затронутых провайдеров (карантины других классов не трогаем). Единая
     /// точка для proxy, key_check и проб: логика «ожил → полечиться» не
     /// разъезжается по вызывающим.
-    pub fn note_route_success(&self, route: &str, recovered: Option<crate::route_health::RouteRecovered>) {
+    pub fn note_route_success(
+        &self,
+        route: &str,
+        recovered: Option<crate::route_health::RouteRecovered>,
+    ) {
         if let Some(rec) = recovered {
             if rec.was_degraded {
                 let cleared = self.member_health().clear_transport_for(
-                    &rec.affected_providers.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                    &rec.affected_providers
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>(),
                 );
                 self.events().host_info(format!(
                     "маршрут «{route}» ожил: HTTP-ответ получен, снято транспортных карантинов: {cleared}"
@@ -489,7 +496,8 @@ impl AppState {
     /// отказом деградировал/уже деградирован — участнику тогда не ставят
     /// эскалацию MemberHealth (пауза маршрута и так есть).
     pub fn note_route_transport_error(&self, route: &str, provider_id: &str, reason: &str) -> bool {
-        self.route_health().note_transport_error(route, provider_id, reason)
+        self.route_health()
+            .note_transport_error(route, provider_id, reason)
     }
 
     pub fn events(&self) -> &EventLog {

@@ -393,6 +393,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbase_empty_stop_sequence_ends_with_end_of_stream() {
+        // Живой дамп SandBase (19.12.2026, logs/dump_2026-12-19.jsonl.1):
+        // апстрим присылает role, пустую content, терминальный `stop` c
+        // usage.completion_tokens=0 и `[DONE]` — контента нет ни в одном кадре.
+        // Проба обязана дойти до конца потока и отдать EndOfStream (не Content),
+        // чтобы proxy.rs среагировал как на пустой HTTP 200.
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":0}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let outcome = probe_stream(
+            stream_of(vec![ok(body.as_bytes())]),
+            &OpenAiProtocol,
+            ProbeLimits::default(),
+        )
+        .await;
+        match outcome {
+            ProbeOutcome::Pass { prefix, reason, .. } => {
+                assert_eq!(reason, PassReason::EndOfStream, "пустой stop — не контент");
+                assert_eq!(prefix.as_ref(), body.as_bytes());
+            }
+            _ => panic!("ожидался Pass"),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_content_frame_reports_content_reason() {
+        // Здоровый поток: первый непустой content-кадр обязан завершить пробу
+        // причиной Content — она означает «failover больше невозможен».
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"привет\"}}]}\n\n"
+        );
+        let outcome = probe_stream(
+            stream_of(vec![ok(body.as_bytes())]),
+            &OpenAiProtocol,
+            ProbeLimits::default(),
+        )
+        .await;
+        match outcome {
+            ProbeOutcome::Pass { prefix, reason, .. } => {
+                assert_eq!(reason, PassReason::Content);
+                assert_eq!(prefix.as_ref(), body.as_bytes());
+            }
+            _ => panic!("ожидался Pass"),
+        }
+    }
+
+    #[tokio::test]
     async fn silence_before_busy_waits_for_the_frame() {
         // Живой случай 29.11.2026: `: waiting`/пинги, потом 11 с тишины,
         // затем кадр upstream_busy. Старая проба сдавалась по тишине и

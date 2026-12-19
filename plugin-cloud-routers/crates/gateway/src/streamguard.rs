@@ -339,7 +339,10 @@ mod tests {
         let err_at = out.find("empty_completion").expect("error");
         let done_at = out.find("data: [DONE]").expect("done");
         assert!(err_at < done_at, "ошибка обязана идти ДО [DONE]: {out}");
-        assert!(out.contains("думаю"), "reasoning клиенту сохраняется: {out}");
+        assert!(
+            out.contains("думаю"),
+            "reasoning клиенту сохраняется: {out}"
+        );
     }
 
     /// Полностью пустой `length` (бюджет выгорел до первого полезного токена;
@@ -353,7 +356,10 @@ mod tests {
         );
         let out = collect(stream_of(body)).await;
         assert!(out.contains("empty_completion"), "{out}");
-        assert!(out.contains("data: [DONE]"), "исходные кадры сохранены: {out}");
+        assert!(
+            out.contains("data: [DONE]"),
+            "исходные кадры сохранены: {out}"
+        );
     }
 
     /// `length` с уже начатым контентом — обрезка, поток байт-в-байт.

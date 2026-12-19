@@ -115,6 +115,14 @@ pub trait VendorProtocol: Send + Sync {
         true
     }
 
+    /// Нестримовое тело ответа пусто (нет сгенерированного контента/отказа).
+    ///
+    /// Дефолт `false`: неизвестные протоколы не осуждаются, failover по
+    /// пустоте работает только там, где адаптер умеет это доказать.
+    fn response_is_empty(&self, _content_type: &str, _body: &[u8]) -> bool {
+        false
+    }
+
     /// Поток протокола состоит из кадров, которые умеет разбирать
     /// [`Self::classify_stream_frame`]?
     ///
@@ -377,33 +385,50 @@ impl VendorProtocol for OpenAiProtocol {
         error_from_value(&value)
     }
 
-    /// Контентный кадр OpenAI: непустой `delta` (текст, reasoning, tool_calls)
-    /// либо терминальный `finish_reason`. Пустая `delta` и кадр с одной `role` —
-    /// метаданные, поток ещё не «ожил». Единственное исключение — пустой
-    /// терминальный `length`: бюджет вывода сожжён на скрытых рассуждениях ДО
-    /// первого полезного токена, это не контент, а отказ провайдера (инцидент
-    /// 12.12.2026: 41 запрос в LocalBookmarksHub — каждый пустой `length` на
-    /// первом участнике комбо уходил клиенту как «успех с пустотой», failover
-    /// на следующего участника не доходил). Такой кадр проба не признаёт
-    /// контентом → поток закрывается → `EndOfStream` → существующая ветка
-    /// пустого 200 в proxy (повтор/следующий участник комбо).
+    /// Контентный кадр OpenAI: непустой `delta` (текст, reasoning, tool_calls,
+    /// refusal/audio) либо `finish_reason == "content_filter"`. Пустая `delta`
+    /// (`stop`, `length`, прочие) — не контент: проба доходит до конца потока →
+    /// `EndOfStream` → пустой HTTP 200 / failover комбо. `content_filter` —
+    /// осознанный отказ модели по политике, а не пустой сбой апстрима.
     fn frame_has_content(&self, frame: &[u8]) -> bool {
         let signals = frame_signals(frame);
-        // Непустой delta — контент при любом finish_reason (включая length
-        // после реальных токенов: это усечённый, но настоящий ответ).
-        // Разбор делегирован FrameSignals — единый источник (см. там же);
-        // поведение прежнее, включая кадры без delta с терминальным
-        // finish_reason.
         if signals.has_content || signals.has_reasoning || signals.has_tool_calls {
             return true;
         }
-        // Пустой delta: терминальный кадр считается контентом, КРОМЕ `length` —
-        // он означает «бюджет исчерпан до первого токена», а не ответ.
-        signals
-            .finish_reason
-            .as_deref()
-            .map(|reason| reason != "length")
-            .unwrap_or(false)
+        matches!(signals.finish_reason.as_deref(), Some("content_filter"))
+    }
+
+    /// Нестримовый ответ OpenAI без сгенерированного контента и без
+    /// `content_filter` — пустой HTTP 200 (SandBase `completion_tokens: 0`,
+    /// инцидент 12.12 `length`, `choices: []`).
+    /// Не-OpenAI/битый JSON/не-JSON content-type не осуждаются.
+    fn response_is_empty(&self, content_type: &str, body: &[u8]) -> bool {
+        if !content_type.is_empty() && !content_type.to_ascii_lowercase().contains("json") {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return false;
+        };
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        let Some(choices) = object.get("choices").and_then(|c| c.as_array()) else {
+            return false;
+        };
+        if choices.is_empty() {
+            return true;
+        }
+        for choice in choices {
+            if let Some(message) = choice.get("message").and_then(|m| m.as_object()) {
+                if object_has_content(message) {
+                    return false;
+                }
+            }
+            if choice.get("finish_reason").and_then(|v| v.as_str()) == Some("content_filter") {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -432,6 +457,35 @@ fn delta_field_nonempty(value: Option<&serde_json::Value>) -> bool {
     }
 }
 
+fn object_has_plain_content(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["content", "refusal", "audio"]
+        .iter()
+        .any(|field| delta_field_nonempty(object.get(*field)))
+}
+
+fn object_has_reasoning(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|field| delta_field_nonempty(object.get(*field)))
+}
+
+fn object_has_tool_calls(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["tool_calls", "function_call"]
+        .iter()
+        .any(|field| delta_field_nonempty(object.get(*field)))
+}
+
+/// Есть ли в объекте сообщения/дельты хоть какой-то полезный контент.
+///
+/// Единый предикат для стрима (`FrameSignals`) и нестрима
+/// (`response_is_empty`): поля `content`, `reasoning_content`, `reasoning`,
+/// `tool_calls`, `function_call`, `refusal`, `audio`.
+pub(crate) fn object_has_content(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object_has_plain_content(object)
+        || object_has_reasoning(object)
+        || object_has_tool_calls(object)
+}
+
 /// Разобрать payload кадра в FrameSignals. Кадр без choices (usage-кадр и
 /// т.п.) даёт только error/finish — сигнатура не врёт о содержимом.
 /// `[DONE]`/пинг/мусор — все флаги false, finish None.
@@ -452,11 +506,9 @@ pub(crate) fn frame_signals(frame: &[u8]) -> FrameSignals {
         return signals;
     };
     if let Some(delta) = choice.get("delta").and_then(|d| d.as_object()) {
-        signals.has_content = delta_field_nonempty(delta.get("content"));
-        signals.has_reasoning = delta_field_nonempty(delta.get("reasoning_content"))
-            || delta_field_nonempty(delta.get("reasoning"));
-        signals.has_tool_calls = delta_field_nonempty(delta.get("tool_calls"))
-            || delta_field_nonempty(delta.get("function_call"));
+        signals.has_content = object_has_plain_content(delta);
+        signals.has_reasoning = object_has_reasoning(delta);
+        signals.has_tool_calls = object_has_tool_calls(delta);
     }
     signals.finish_reason = choice
         .get("finish_reason")
@@ -826,17 +878,36 @@ mod tests {
         assert!(p.frame_has_content(
             r#"data: {"choices":[{"delta":{"reasoning_content":"думаю"}}]}"#.as_bytes()
         ));
+        assert!(p.frame_has_content(
+            r#"data: {"choices":[{"delta":{"reasoning":"думаю"}}]}"#.as_bytes()
+        ));
         assert!(
             p.frame_has_content(br#"data: {"choices":[{"delta":{"tool_calls":[{"id":"1"}]}}]}"#)
         );
-        assert!(p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#));
-        // Пустой терминальный `length` — НЕ контент: бюджет сожжён до первого
-        // токена (инцидент 12.12.2026). Проба обязана дойти до EndOfStream,
-        // чтобы сработала ветка пустого 200 / failover комбо.
-        assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#));
-        // А вот `length` ПОСЛЕ реальных токенов в той же delta — контент
-        // (усечённый настоящий ответ, проба уже «ожила» раньше или сейчас).
-        assert!(p.frame_has_content(br#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}"#));
+        assert!(
+            p.frame_has_content(br#"data: {"choices":[{"delta":{"function_call":{"name":"f"}}}]}"#)
+        );
+        assert!(p.frame_has_content(
+            r#"data: {"choices":[{"delta":{"refusal":"не могу"}}]}"#.as_bytes()
+        ));
+        assert!(p.frame_has_content(br#"data: {"choices":[{"delta":{"audio":{"data":"AA=="}}}]}"#));
+        // Пустой терминальный `stop`/`length` — НЕ контент: иначе SandBase
+        // (200 SSE с пустым stop) и инцидент 12.12 уходили клиенту как успех.
+        assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#));
+        assert!(!p.frame_has_content(
+            br#"data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#
+        ));
+        assert!(
+            !p.frame_has_content(br#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#)
+        );
+        // Осознанный отказ по политике — не пустой сбой апстрима.
+        assert!(p.frame_has_content(
+            br#"data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#
+        ));
+        // А вот контент ПОСЛЕ реальных токенов в той же delta — контент.
+        assert!(p.frame_has_content(
+            br#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}"#
+        ));
         // Пустая delta / только role — ещё не контент.
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#));
         assert!(!p.frame_has_content(br#"data: {"choices":[{"delta":{"content":""}}]}"#));
@@ -845,11 +916,59 @@ mod tests {
         assert!(!p.frame_has_content(b"data: [DONE]"));
     }
 
+    #[test]
+    fn response_is_empty_detects_openai_empty_200() {
+        let p = OpenAiProtocol;
+        let json = "application/json";
+        // SandBase: content="", stop, completion_tokens=0.
+        let sandbase = br#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"completion_tokens":0}}"#;
+        assert!(p.response_is_empty(json, sandbase));
+        // Инцидент 12.12: пустой length даже с completion_tokens=50.
+        let length = br#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"completion_tokens":50}}"#;
+        assert!(p.response_is_empty(json, length));
+        assert!(p.response_is_empty(json, br#"{"choices":[]}"#));
+        assert!(
+            p.response_is_empty("", sandbase),
+            "пустой content-type допускается"
+        );
+
+        // Непустой контент/инструменты/reasoning/refusal/content_filter.
+        assert!(!p.response_is_empty(
+            json,
+            br#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+        ));
+        assert!(!p.response_is_empty(
+            json,
+            br#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"1","function":{"name":"f"}}]},"finish_reason":"tool_calls"}]}"#
+        ));
+        assert!(!p.response_is_empty(
+            json,
+            r#"{"choices":[{"message":{"content":"","reasoning_content":"думаю"},"finish_reason":"stop"}]}"#.as_bytes()
+        ));
+        assert!(!p.response_is_empty(
+            json,
+            r#"{"choices":[{"message":{"content":"","refusal":"не могу"},"finish_reason":"stop"}]}"#.as_bytes()
+        ));
+        assert!(!p.response_is_empty(
+            json,
+            br#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}]}"#
+        ));
+
+        // Не-OpenAI / битый JSON / не-JSON content-type не осуждаются.
+        assert!(!p.response_is_empty(json, b"{broken"));
+        assert!(!p.response_is_empty("text/html", sandbase));
+        assert!(!p.response_is_empty(json, br#"{"data":[{"id":"x"}]}"#));
+        assert!(!p.response_is_empty(json, b"[]"));
+    }
+
     /// FrameSignals — единый источник предикатов (вердикт §5.2): проба и
     /// наблюдатель читают одни флаги; reasoning виден в ОБОИХ именах полей.
     #[test]
     fn frame_signals_cover_both_reasoning_fields_and_finish() {
-        let s = frame_signals(r#"data: {"choices":[{"delta":{"reasoning":"думаю"},"finish_reason":"length"}]}"#.as_bytes());
+        let s = frame_signals(
+            r#"data: {"choices":[{"delta":{"reasoning":"думаю"},"finish_reason":"length"}]}"#
+                .as_bytes(),
+        );
         assert!(s.has_reasoning, "OpenRouter-имя reasoning обязано читаться");
         assert!(!s.has_content && !s.has_tool_calls && !s.has_error);
         assert_eq!(s.finish_reason.as_deref(), Some("length"));

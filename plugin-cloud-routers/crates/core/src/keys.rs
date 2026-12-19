@@ -35,7 +35,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{KeyMode, RetryConfig};
 
@@ -1472,6 +1472,25 @@ const SESSION_BINDING_TTL: Duration = Duration::from_secs(45 * 60);
 /// Верхняя граница числа привязок: защита от утечки при потоке уникальных сессий.
 const SESSION_BINDINGS_MAX: usize = 512;
 
+/// Снимок состояния квоты ключа (внешние метаданные, не отказы апстрима).
+///
+/// Ядро не зависит от `chrono`: время хранится как [`SystemTime`]. Снимок
+/// используется режимом [`KeyMode::NearestReset`] для приоритета ключей по
+/// времени до сброса окна.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyQuotaSnapshot {
+    /// Конец текущего окна; `None` — окно ещё не начато или неизвестно.
+    pub reset_at: Option<SystemTime>,
+    /// Бесплатная квота исчерпана по данным платформы.
+    pub exhausted: bool,
+    /// Включены ли `:free`-модели для аккаунта.
+    pub models_enabled: bool,
+    /// Использовано процентов (для диагностики/UI, в сортировке не участвует).
+    pub used_pct: Option<u8>,
+    /// Когда снимок был получен.
+    pub observed_at: SystemTime,
+}
+
 #[derive(Debug, Default)]
 struct RotationState {
     /// Активный ключ провайдера (fill-first): пока жив — все запросы идут в него.
@@ -1492,6 +1511,9 @@ struct RotationState {
     last_kind: HashMap<CooldownKey, FailureKind>,
     /// Режим `equal_distribution`: `(провайдер, сессия) -> ключ`.
     sessions: HashMap<(String, String), SessionBinding>,
+    /// Снимки квот по `(provider_id, key.uid)` — неизменяемая идентичность,
+    /// а не человекочитаемый `key.id` (у которого бывают дубли).
+    quota: HashMap<(String, String), KeyQuotaSnapshot>,
 }
 
 /// Готовность ключей провайдера к запросу по конкретной модели.
@@ -1807,6 +1829,25 @@ impl KeyRotation {
         }
     }
 
+    /// Записать снимок квоты ключа.
+    ///
+    /// Кулдауны не трогаются: реактивный `429` авторитетнее 15-секундного
+    /// кэша платформы, поэтому уже выставленный кулдаун живёт до своего срока.
+    pub fn record_key_quota(&self, provider_id: &str, key_uid: &str, snapshot: KeyQuotaSnapshot) {
+        let mut state = self.lock();
+        state
+            .quota
+            .insert((provider_id.to_string(), key_uid.to_string()), snapshot);
+    }
+
+    /// Последний снимок квоты ключа (read-only).
+    pub fn quota_snapshot(&self, provider_id: &str, key_uid: &str) -> Option<KeyQuotaSnapshot> {
+        self.lock()
+            .quota
+            .get(&(provider_id.to_string(), key_uid.to_string()))
+            .cloned()
+    }
+
     /// Успех ключа: сбрасывает серию провалов и подтверждает активность.
     pub fn mark_success(&self, provider_id: &str, key_id: &str) {
         self.mark_success_for(provider_id, key_id, None);
@@ -1963,6 +2004,41 @@ impl KeyRotation {
         }
         let now = Instant::now();
         let mut state = self.lock();
+
+        // Приоритет по ближайшему сбросу окна (TokenHarbor): stateless-режим.
+        // `session`, `state.active` и `state.sessions` здесь не читаются и не
+        // пишутся — выбор определяется только снимками квот и доступностью.
+        if mode == KeyMode::NearestReset {
+            let is_free = model.is_some_and(|m| m.ends_with(":free"));
+            let wall_now = SystemTime::now();
+            let chosen = eligible
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| available_for(&state, provider_id, &k.id, model, now))
+                .min_by_key(|(idx, k)| {
+                    let snapshot = state.quota.get(&(provider_id.to_string(), k.uid.clone()));
+                    let Some(snap) = snapshot else {
+                        // Без снимка — последний уровень, в порядке конфига.
+                        return (false, 2u8, Duration::MAX, *idx);
+                    };
+                    let reset_future = snap
+                        .reset_at
+                        .and_then(|r| r.duration_since(wall_now).ok())
+                        .filter(|d| !d.is_zero());
+                    // `reset_at` в прошлом — окно уже сброшено, а не «исчерпано».
+                    let exhausted_now =
+                        snap.exhausted && snap.reset_at.map_or(true, |r| r > wall_now);
+                    // Штраф free-tier только для бесплатных моделей: на платной
+                    // модели `exhausted`/`models_enabled=false` не относятся к делу.
+                    let blocked = is_free && (exhausted_now || !snap.models_enabled);
+                    match reset_future {
+                        Some(rem) => (blocked, 0u8, rem, *idx),
+                        None => (blocked, 1u8, Duration::MAX, *idx),
+                    }
+                })
+                .map(|(_, k)| k.id.clone());
+            return chosen;
+        }
 
         // Без идентификатора сессии распределять нечего: ведём себя как
         // fill-first, чтобы выбор оставался предсказуемым.
@@ -3847,5 +3923,390 @@ mod tests {
             Some("k1".to_string()),
             "сессии другого провайдера не должны сдвигать выбор"
         );
+    }
+
+    fn snap(
+        reset_at: Option<SystemTime>,
+        exhausted: bool,
+        models_enabled: bool,
+    ) -> KeyQuotaSnapshot {
+        KeyQuotaSnapshot {
+            reset_at,
+            exhausted,
+            models_enabled,
+            used_pct: Some(0),
+            observed_at: SystemTime::now(),
+        }
+    }
+
+    fn future(d: Duration) -> SystemTime {
+        SystemTime::now() + d
+    }
+
+    #[test]
+    fn nearest_reset_picks_nearest_future_reset() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true), key("c", true)];
+        rot.record_key_quota(
+            "th",
+            "uid-a",
+            snap(Some(future(Duration::from_secs(3 * 86400))), false, true),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(2 * 3600))), false, true),
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("b".to_string()),
+            "ближайший будущий сброс важнее дальнего"
+        );
+    }
+
+    #[test]
+    fn nearest_reset_expired_and_unstarted_after_future_reset() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true), key("c", true)];
+        rot.record_key_quota(
+            "th",
+            "uid-a",
+            snap(
+                Some(SystemTime::now() - Duration::from_secs(60)),
+                false,
+                true,
+            ),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(2 * 3600))), false, true),
+        );
+        rot.record_key_quota("th", "uid-c", snap(None, false, false));
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("b".to_string()),
+            "активное будущее окно раньше просроченного и неначатого"
+        );
+
+        // Без активных будущих окон просроченное и неначатое идут в порядке конфига.
+        let rot2 = KeyRotation::new();
+        rot2.record_key_quota("th", "uid-a", snap(None, false, true));
+        rot2.record_key_quota(
+            "th",
+            "uid-b",
+            snap(
+                Some(SystemTime::now() - Duration::from_secs(60)),
+                false,
+                true,
+            ),
+        );
+        assert_eq!(
+            rot2.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("a".to_string())
+        );
+    }
+
+    #[test]
+    fn nearest_reset_keys_without_snapshot_come_last() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(3 * 86400))), false, true),
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("b".to_string()),
+            "ключ со снимком важнее ключа без снимка"
+        );
+    }
+
+    #[test]
+    fn nearest_reset_penalizes_exhausted_or_disabled_only_on_free_models() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true), key("c", true)];
+        rot.record_key_quota(
+            "th",
+            "uid-a",
+            snap(Some(future(Duration::from_secs(3600))), true, true),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(3 * 86400))), false, true),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-c",
+            snap(Some(future(Duration::from_secs(2 * 3600))), false, false),
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("b".to_string()),
+            "исчерпанный и выключенный free-tier штрафуются на :free"
+        );
+        // Если все исчерпаны — берётся ближайший будущий сброс.
+        let rot_all = KeyRotation::new();
+        rot_all.record_key_quota(
+            "th",
+            "uid-a",
+            snap(Some(future(Duration::from_secs(3 * 86400))), true, true),
+        );
+        rot_all.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(2 * 3600))), true, true),
+        );
+        assert_eq!(
+            rot_all.pick_key_for(
+                "th",
+                &keys[..2],
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("b".to_string())
+        );
+        // На платной модели штрафа нет.
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("deepseek-v4.1-flash"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("a".to_string()),
+            "на платной модели exhausted/models_enabled не штрафуют"
+        );
+    }
+
+    #[test]
+    fn nearest_reset_expired_exhausted_is_not_exhausted() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        let past = SystemTime::now() - Duration::from_secs(60);
+        rot.record_key_quota("th", "uid-a", snap(Some(past), true, true));
+        rot.record_key_quota("th", "uid-b", snap(Some(past), false, true));
+        // Оба просрочены и без штрафа; tie-break — порядок конфига (a).
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("a".to_string()),
+            "exhausted с истёкшим reset_at не считается исчерпанным"
+        );
+    }
+
+    #[test]
+    fn nearest_reset_respects_cooldowns_and_allowed() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        rot.record_key_quota(
+            "th",
+            "uid-a",
+            snap(Some(future(Duration::from_secs(3600))), false, true),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(2 * 3600))), false, true),
+        );
+        rot.mark_failure_for(
+            "th",
+            "a",
+            FailureKind::ProviderTransient,
+            Some(Duration::from_secs(60)),
+            Some("m:free"),
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("b".to_string()),
+            "модельный кулдаун исключает ключ с минимальным reset_at"
+        );
+        rot.mark_failure(
+            "th",
+            "b",
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            None,
+            "оба ключа спят — возврат None без сброса кулдаунов"
+        );
+        let allowed = vec!["a".to_string()];
+        rot.clear_all();
+        rot.record_key_quota(
+            "th",
+            "uid-a",
+            snap(Some(future(Duration::from_secs(3600))), false, true),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(60))), false, true),
+        );
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                Some(&allowed),
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            Some("a".to_string()),
+            "allowed ограничивает кандидатов"
+        );
+    }
+
+    #[test]
+    fn nearest_reset_does_not_touch_active_or_sessions() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true), key("b", true)];
+        rot.record_key_quota(
+            "th",
+            "uid-b",
+            snap(Some(future(Duration::from_secs(60))), false, true),
+        );
+        let _ = rot.pick_key_for(
+            "th",
+            &keys,
+            None,
+            None,
+            KeyMode::EqualDistribution,
+            Some("s1"),
+        );
+        let before_active = rot.state.lock().unwrap().active.clone();
+        let before_sessions = rot.state.lock().unwrap().sessions.len();
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                Some("s1")
+            ),
+            Some("b".to_string())
+        );
+        let state = rot.state.lock().unwrap();
+        assert_eq!(state.active, before_active);
+        assert_eq!(state.sessions.len(), before_sessions);
+    }
+
+    #[test]
+    fn nearest_reset_snapshots_use_uid_not_id() {
+        let rot = KeyRotation::new();
+        let mut a = key("k", true);
+        a.uid = "u1".to_string();
+        let mut b = key("k", true);
+        b.uid = "u2".to_string();
+        rot.record_key_quota(
+            "th",
+            "u1",
+            snap(Some(future(Duration::from_secs(60))), false, true),
+        );
+        rot.record_key_quota(
+            "th",
+            "u2",
+            snap(Some(future(Duration::from_secs(3600))), true, true),
+        );
+        assert!(!rot.quota_snapshot("th", "u1").unwrap().exhausted);
+        assert!(rot.quota_snapshot("th", "u2").unwrap().exhausted);
+        assert_eq!(rot.state.lock().unwrap().quota.len(), 2);
+        let _ = (a, b);
+    }
+
+    #[test]
+    fn record_key_quota_keeps_cooldowns_and_clear_all_clears_quota() {
+        let rot = KeyRotation::new();
+        let keys = vec![key("a", true)];
+        rot.mark_failure_for(
+            "th",
+            "a",
+            FailureKind::ProviderTransient,
+            Some(Duration::from_secs(60)),
+            Some("m:free"),
+        );
+        rot.record_key_quota(
+            "th",
+            "uid-a",
+            snap(Some(future(Duration::from_secs(60))), false, true),
+        );
+        assert!(rot.quota_snapshot("th", "uid-a").is_some());
+        assert_eq!(
+            rot.pick_key_for(
+                "th",
+                &keys,
+                None,
+                Some("m:free"),
+                KeyMode::NearestReset,
+                None
+            ),
+            None,
+            "запись снимка не снимает модельный кулдаун"
+        );
+        rot.clear_all();
+        assert!(rot.quota_snapshot("th", "uid-a").is_none());
     }
 }

@@ -29,11 +29,12 @@
 //! (первого запроса не было): `*_at` приходят `null`, проценты — 0.
 
 use chrono::{DateTime, Utc};
-use cloud_routers_core::config::{AccountKey, GatewayConfig, ProviderConfig};
+use cloud_routers_core::config::{AccountKey, GatewayConfig, KeyMode, ProviderConfig};
+use cloud_routers_core::keys::KeyQuotaSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use crate::key_check::{
@@ -50,6 +51,13 @@ pub(crate) const MIN_ALLOWANCE_INTERVAL: Duration = Duration::ZERO;
 pub(crate) const FALLBACK_ALLOWANCE_WAIT: Duration = Duration::from_secs(25);
 /// Конечный бюджет повторных запросов ТОГО ЖЕ ключа (плюс его первая попытка).
 pub(crate) const MAX_ALLOWANCE_RETRIES: usize = 2;
+
+/// Интервал фонового обновления снимков квот для `nearest_reset`-провайдеров.
+const NEAREST_RESET_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Снимок моложе этого срока считается свежим: фоновый тик не ходит в сеть.
+const NEAREST_RESET_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
+/// Точный текст ошибки [`TokenHarborPacer::begin`], когда серия уже идёт.
+const SERIES_BUSY_ERROR: &str = "проверка квоты TokenHarbor через этот маршрут уже идёт";
 
 #[derive(Default)]
 struct AllowanceRouteState {
@@ -75,7 +83,7 @@ impl TokenHarborPacer {
         let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
         let state = routes.entry(route.to_string()).or_default();
         if state.running {
-            return Err("проверка квоты TokenHarbor через этот маршрут уже идёт".to_string());
+            return Err(SERIES_BUSY_ERROR.to_string());
         }
         state.running = true;
         Ok(TokenHarborSeries {
@@ -313,15 +321,49 @@ pub struct TokenHarborAllowanceDto {
     pub time_left_text: String,
 }
 
+/// Срок сброса окна: `reset_at`, а при его отсутствии — дублирующее
+/// `period_ends_at`. Единый источник правды для DTO и снимка квоты.
+fn effective_reset_at(raw: &TokenHarborAllowance) -> Option<&str> {
+    raw.reset_at.as_deref().or(raw.period_ends_at.as_deref())
+}
+
+/// Использовано процентов (округлено, 0–100) — SSOT для DTO и снимка.
+fn rounded_used_pct(raw: &TokenHarborAllowance) -> u8 {
+    raw.used_pct.unwrap_or(0.0).clamp(0.0, 100.0).round() as u8
+}
+
+fn system_time_from_utc(dt: DateTime<Utc>) -> SystemTime {
+    let secs = dt.timestamp();
+    let nanos = dt.timestamp_subsec_nanos() as u64;
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::from_secs(secs as u64) + Duration::from_nanos(nanos)
+    } else {
+        // Для отрицательного timestamp() секунды уже округлены вниз (например,
+        // -1.5 с → -2 с + 500 мс).
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + Duration::from_nanos(nanos)
+    }
+}
+
+/// Снимок квоты для ядра (`NearestReset`) из сырого ответа платформы.
+pub(crate) fn snapshot_from_allowance(
+    raw: &TokenHarborAllowance,
+    observed_at: DateTime<Utc>,
+) -> KeyQuotaSnapshot {
+    KeyQuotaSnapshot {
+        reset_at: effective_reset_at(raw)
+            .and_then(parse_reset)
+            .map(system_time_from_utc),
+        exhausted: raw.exhausted.unwrap_or(false),
+        models_enabled: raw.models_enabled.unwrap_or(true),
+        used_pct: Some(rounded_used_pct(raw)),
+        observed_at: system_time_from_utc(observed_at),
+    }
+}
+
 /// Достроить DTO из сырого ответа на момент `now`.
 pub fn allowance_dto(raw: &TokenHarborAllowance, now: DateTime<Utc>) -> TokenHarborAllowanceDto {
-    let used = raw.used_pct.unwrap_or(0.0).clamp(0.0, 100.0);
-    let used_pct = used.round() as u8;
-    let reset_at = raw
-        .reset_at
-        .as_ref()
-        .or(raw.period_ends_at.as_ref())
-        .cloned();
+    let used_pct = rounded_used_pct(raw);
+    let reset_at = effective_reset_at(raw).map(str::to_string);
     let time_left_text = match reset_at.as_deref() {
         Some(r) => format_time_left(r, now),
         None => "окно ещё не начато".to_string(),
@@ -419,7 +461,15 @@ pub(crate) async fn run_paced_plan(
     plan: CheckPlan,
     minimum_interval: Duration,
 ) -> Result<KeyCheckSummary, String> {
-    run_paced_plan_events(state, provider, plan, minimum_interval, &mut NoopSink).await
+    run_paced_plan_events(
+        state,
+        provider,
+        plan,
+        minimum_interval,
+        &mut NoopSink,
+        false,
+    )
+    .await
 }
 
 /// Та же серия, но с публикацией NDJSON-событий в `sink` (стриминговый путь).
@@ -432,6 +482,7 @@ pub(crate) async fn run_paced_plan_events(
     plan: CheckPlan,
     minimum_interval: Duration,
     sink: &mut dyn CheckEventSink,
+    quiet: bool,
 ) -> Result<KeyCheckSummary, String> {
     let target = plan
         .target_urls
@@ -496,6 +547,7 @@ pub(crate) async fn run_paced_plan_events(
 
     let mut results = Vec::with_capacity(keys.len());
     let mut halted = false;
+    let mut changed = false;
     for (index, item) in keys.iter().enumerate() {
         sink.emit(CheckStreamEvent::KeyStarted {
             uid: item.uid.clone(),
@@ -554,12 +606,14 @@ pub(crate) async fn run_paced_plan_events(
                 series.apply_server_wait(wait);
                 if retries < MAX_ALLOWANCE_RETRIES {
                     retries += 1;
-                    state.events().host_info(format!(
-                        "ключ {} {}: платформа ограничила частоту allowance-проверок; повторю этот же ключ через {} с",
-                        provider.id,
-                        item.id,
-                        wait.as_secs()
-                    ));
+                    if !quiet {
+                        state.events().host_info(format!(
+                            "ключ {} {}: платформа ограничила частоту allowance-проверок; повторю этот же ключ через {} с",
+                            provider.id,
+                            item.id,
+                            wait.as_secs()
+                        ));
+                    }
                     sink.emit(CheckStreamEvent::KeyRetryWait {
                         uid: item.uid.clone(),
                         wait_secs: wait.as_secs(),
@@ -573,9 +627,28 @@ pub(crate) async fn run_paced_plan_events(
             break response;
         };
 
-        let allowance =
-            parse_allowance(&response.body).map(|raw| allowance_dto(&raw, chrono::Utc::now()));
+        let now = chrono::Utc::now();
+        let raw = parse_allowance(&response.body);
+        let allowance = raw.as_ref().map(|raw| allowance_dto(raw, now));
         let verdict = classify_tokenharbor(response.status, &response.body);
+        if verdict == CheckVerdict::Valid {
+            if let Some(raw) = raw.as_ref() {
+                let snapshot = snapshot_from_allowance(raw, now);
+                let old = state.rotation().quota_snapshot(&provider.id, &item.uid);
+                let differs = old.as_ref().map_or(true, |old| {
+                    old.reset_at != snapshot.reset_at
+                        || old.exhausted != snapshot.exhausted
+                        || old.models_enabled != snapshot.models_enabled
+                        || old.used_pct != snapshot.used_pct
+                });
+                if differs {
+                    changed = true;
+                }
+                state
+                    .rotation()
+                    .record_key_quota(&provider.id, &item.uid, snapshot);
+            }
+        }
         let exhausted_rate_limit =
             response.status == Some(429) && is_check_rate_limited(&response.body);
         let detail = if exhausted_rate_limit {
@@ -613,7 +686,7 @@ pub(crate) async fn run_paced_plan_events(
                 "ключ {} {}: квота не прочитана — {}",
                 provider.id, item.id, detail
             ));
-        } else {
+        } else if !quiet {
             state.events().host_info(format!(
                 "ключ {} {} ({}): {}",
                 provider.id,
@@ -644,10 +717,17 @@ pub(crate) async fn run_paced_plan_events(
         .iter()
         .filter(|r| r.verdict == CheckVerdict::Unknown)
         .count();
-    state.events().host_info(format!(
+    let summary_text = format!(
         "проверка ключей «{}» (allowance): валидных {valid}, в лимите {limited}, невалидных {invalid}, неизвестно {unknown}",
         provider.name
-    ));
+    );
+    if !quiet {
+        state.events().host_info(summary_text);
+    } else if changed {
+        state.events().host_info(format!("фоновая {summary_text}"));
+    } else if invalid > 0 || limited > 0 || unknown > 0 {
+        state.events().host_warn(format!("фоновая {summary_text}"));
+    }
     let summary = KeyCheckSummary {
         models: plan.models,
         via_relay: plan.via_relay,
@@ -658,6 +738,91 @@ pub(crate) async fn run_paced_plan_events(
         summary: summary.clone(),
     });
     Ok(summary)
+}
+
+fn has_stale_nearest_reset_snapshot(
+    state: &crate::app::AppState,
+    provider: &ProviderConfig,
+) -> bool {
+    provider
+        .keys
+        .iter()
+        .filter(|k| k.is_active && !k.key.trim().is_empty())
+        .any(
+            |k| match state.rotation().quota_snapshot(&provider.id, &k.uid) {
+                None => true,
+                Some(snapshot) => snapshot
+                    .observed_at
+                    .elapsed()
+                    .map(|age| age >= NEAREST_RESET_FRESH_FOR)
+                    .unwrap_or(true),
+            },
+        )
+}
+
+async fn refresh_nearest_reset_providers_once(state: &crate::app::AppState) {
+    if state.is_draining() {
+        return;
+    }
+    let config = state.config();
+    let targets: Vec<ProviderConfig> = config
+        .providers
+        .iter()
+        .filter(|p| {
+            is_tokenharbor_provider(p)
+                && p.is_enabled
+                && p.key_mode == KeyMode::NearestReset
+                && p.keys
+                    .iter()
+                    .any(|k| k.is_active && !k.key.trim().is_empty())
+        })
+        .cloned()
+        .collect();
+    for provider in targets {
+        if state.is_draining() {
+            break;
+        }
+        if !has_stale_nearest_reset_snapshot(state, &provider) {
+            continue;
+        }
+        if let Err(error) =
+            crate::key_check::check_tokenharbor_provider_quiet(state, &provider).await
+        {
+            if error == SERIES_BUSY_ERROR {
+                // Ручная проверка или предыдущий тик уже идёт — тихо пропускаем.
+                continue;
+            }
+            state.events().host_warn(format!(
+                "фоновая проверка квоты TokenHarbor «{}» не удалась: {}",
+                provider.name, error
+            ));
+        }
+    }
+}
+
+/// Один внеплановый тик фонового обновления (например, при переключении
+/// провайдера в `nearest_reset`). Ошибки только логируются.
+pub async fn refresh_nearest_reset_once(state: crate::app::AppState) {
+    refresh_nearest_reset_providers_once(&state).await;
+}
+
+/// Фоновый цикл обновления снимков квот TokenHarbor для провайдеров в режиме
+/// `nearest_reset`: первый тик сразу (в отдельной задаче) и далее раз в 10 мин.
+///
+/// Запускается ТОЛЬКО из боевого старта (`main.rs` / `runner.rs`), не из
+/// `server::build()` и не из `AppState::new()`: иначе тесты/библиотечные
+/// встраивания получали бы скрытую сетевую задачу.
+pub async fn run_nearest_reset_refresher(
+    state: crate::app::AppState,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
+    loop {
+        refresh_nearest_reset_providers_once(&state).await;
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep(NEAREST_RESET_REFRESH_INTERVAL) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -771,6 +936,50 @@ mod tests {
         let dto = allowance_dto(&raw, Utc::now());
         assert_eq!(dto.used_pct, 0);
         assert_eq!(dto.remaining_pct, 100);
+    }
+
+    #[test]
+    fn snapshot_from_allowance_uses_reset_and_clamps_percent() {
+        let now = dt("2026-11-05T10:00:00+00:00");
+        let raw = parse_allowance(sample()).unwrap();
+        let snap = snapshot_from_allowance(&raw, now);
+        assert_eq!(
+            snap.reset_at,
+            Some(system_time_from_utc(dt("2026-11-12T09:12:44.512+00:00")))
+        );
+        assert!(!snap.exhausted);
+        assert!(snap.models_enabled);
+        assert_eq!(snap.used_pct, Some(12));
+        assert_eq!(snap.observed_at, system_time_from_utc(now));
+
+        // Fallback на period_ends_at, если reset_at отсутствует.
+        let fallback = TokenHarborAllowance {
+            period_ends_at: Some("2026-11-12T09:12:44+00:00".into()),
+            used_pct: Some(140.0),
+            exhausted: Some(true),
+            models_enabled: Some(false),
+            ..Default::default()
+        };
+        let snap = snapshot_from_allowance(&fallback, now);
+        assert_eq!(
+            snap.reset_at,
+            Some(system_time_from_utc(dt("2026-11-12T09:12:44+00:00")))
+        );
+        assert!(snap.exhausted);
+        assert!(!snap.models_enabled);
+        assert_eq!(snap.used_pct, Some(100));
+
+        // Неактивированное окно и отрицательный процент.
+        let idle = TokenHarborAllowance {
+            activated: Some(false),
+            used_pct: Some(-7.0),
+            ..Default::default()
+        };
+        let snap = snapshot_from_allowance(&idle, now);
+        assert_eq!(snap.reset_at, None);
+        assert_eq!(snap.used_pct, Some(0));
+        assert!(snap.models_enabled);
+        assert!(!snap.exhausted);
     }
 
     #[test]

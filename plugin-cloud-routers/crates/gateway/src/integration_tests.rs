@@ -1145,6 +1145,76 @@ fn state_combo_with_attempts(
     (AppState::new(&dir).expect("state"), dir)
 }
 
+/// Связка `fast` из `a/m1` → `b/m1` с явным `supports_images` в каталоге
+/// моделей (`None` — каталог о модальности молчал). Для тестов мгновенного
+/// пропуска текстовых моделей на запросах с картинками.
+fn state_combo_with_supports(
+    a_base: &str,
+    a_supports_images: Option<bool>,
+    b_base: Option<&str>,
+    b_supports_images: Option<bool>,
+) -> (AppState, std::path::PathBuf) {
+    let dir = tmp_dir("combo-img");
+    let mut cfg = GatewayConfig::default();
+    cfg.retry = cloud_routers_core::config::RetryConfig {
+        max_attempts: 1,
+        base_delay_ms: 1,
+        max_delay_ms: 5,
+        jitter_percent: 0,
+        probe_hard_cap_secs: 5,
+        ..Default::default()
+    };
+    let mut members = vec![ComboMember {
+        provider_id: "a".into(),
+        model_id: "m1".into(),
+        key_ids: None,
+    }];
+    cfg.providers.push(ProviderConfig {
+        id: "a".into(),
+        name: "A".into(),
+        base_url: a_base.to_string(),
+        is_enabled: true,
+        relay_id: None,
+        keys: vec![key("ka1", "sk-a1", true)],
+        models: vec![DiscoveredModel {
+            id: "m1".into(),
+            supports_images: a_supports_images,
+            ..Default::default()
+        }],
+        visible_models: vec!["m1".into()],
+        ..Default::default()
+    });
+    if let Some(b_base) = b_base {
+        members.push(ComboMember {
+            provider_id: "b".into(),
+            model_id: "m1".into(),
+            key_ids: None,
+        });
+        cfg.providers.push(ProviderConfig {
+            id: "b".into(),
+            name: "B".into(),
+            base_url: b_base.to_string(),
+            is_enabled: true,
+            relay_id: None,
+            keys: vec![key("kb1", "sk-b1", true)],
+            models: vec![DiscoveredModel {
+                id: "m1".into(),
+                supports_images: b_supports_images,
+                ..Default::default()
+            }],
+            visible_models: vec!["m1".into()],
+            ..Default::default()
+        });
+    }
+    cfg.combos.push(ComboConfig {
+        name: "fast".into(),
+        members,
+    });
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    cloud_routers_core::save_config(&dir, &cfg).expect("save config");
+    (AppState::new(&dir).expect("state"), dir)
+}
+
 #[tokio::test]
 async fn user_combo_routes_to_first_member_and_rewrites_model_id() {
     // Счастливый путь: запрос `model=fast` уходит первому участнику, и апстрим
@@ -4175,6 +4245,218 @@ async fn user_combo_stream_fails_over_on_empty_length() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Пустой нестримовый SandBase-200 (живой дамп 19.12.2026): HTTP 200,
+/// `content:""`, `finish_reason:"stop"`, `usage.completion_tokens: 0`.
+/// До ТЗ спеца такой ответ уходил клиенту «успехом», и failover не срабатывал.
+fn empty_nonstream_json_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"id":"chatcmpl-x","choices":[{"message":{"content":"","role":"assistant"},"finish_reason":"stop"}],"usage":{"completion_tokens":0,"prompt_tokens":10}}"#
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+/// Та же SandBase-пустота, но в потоковом виде (живой дамп
+/// logs/dump_2026-12-19.jsonl.1): role → пустая content → stop → `[DONE]`.
+fn empty_sandbase_sse_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":0}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+/// `tool_calls` при пустом `content` — НЕ пустой ответ: вызов инструмента и
+/// есть полезный результат, ключ обязан остаться успешным.
+fn tool_calls_nonstream_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"choices":[{"message":{"content":"","role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn user_combo_nonstream_empty_200_fails_over_to_second_member() {
+    // ТЗ спеца (03-ответ, п.10): нестримовый HTTP 200 без контента —
+    // `response_is_empty` распознаёт его ДО mark_success_for, участник
+    // получает класс ProviderTransient, связка идёт ко второму. Fail в
+    // метрику первого пишется ровно один раз (без двойного учёта).
+    let (base_a, mock_a) = start_mock(empty_nonstream_json_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "клиент видит успех второго участника"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\":true"),
+        "контент пришёл со второго участника: {text}"
+    );
+    assert_eq!(mock_a.chat_count(), 1, "первый участник опрошен один раз");
+    assert_eq!(mock_b.chat_count(), 1, "второй участник принял запрос");
+
+    // Метрика первого участника: ровно одна попытка и один Fail —
+    // успех (mark_success_for) на пустом ответе не фиксируется.
+    let s = state.metrics().series("a", "m1");
+    assert_eq!(s.attempts, 1, "пустой 200 — ровно одна попытка в метрике");
+    assert_eq!(s.fails, 1, "пустой 200 обязан быть Fail, а не Success");
+    let sb = state.metrics().series("b", "m1");
+    assert_eq!(sb.fails, 0, "второй участник успешен");
+
+    let events = state.events().since(0);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == "warn" && e.message.contains("пустой HTTP 200")),
+        "журнал объясняет отказ участника: {:?}",
+        events.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn user_combo_stream_empty_sandbase_fails_over_like_provider_transient() {
+    // Потоковый вариант того же живого дефекта: проба доходит до EndOfStream,
+    // пустой 200 помечает участника ProviderTransient-exhausted, и связка
+    // переходит ко второму участнику внутри одного запроса.
+    let (base_a, mock_a) = start_mock(empty_sandbase_sse_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state,
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "успех второго участника");
+    let text = body_string(r).await;
+    assert!(
+        text.contains("\"ok\""),
+        "контент пришёл со второго участника: {text}"
+    );
+    assert!(
+        !text.contains("completion_tokens\":0"),
+        "пустые кадры первого участника не должны дойти до клиента: {text}"
+    );
+    assert_eq!(mock_a.chat_count(), 1, "первый участник опрошен один раз");
+    assert_eq!(mock_b.chat_count(), 1, "второй участник принял запрос");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tool_calls_with_empty_content_is_not_empty_200() {
+    // `content:""` с `tool_calls` — законный результат (вызов инструмента),
+    // а не пустой ответ: первый участник остаётся успешным, второй не опрашивается.
+    let (base_a, mock_a) = start_mock(tool_calls_nonstream_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = body_string(r).await;
+    assert!(
+        text.contains("tool_calls"),
+        "tool_calls — контент, ответ первого участника должен дойти: {text}"
+    );
+    assert_eq!(mock_a.chat_count(), 1);
+    assert_eq!(
+        mock_b.chat_count(),
+        0,
+        "второй участник не должен опрашиваться: tool_calls — не пустота"
+    );
+    let s = state.metrics().series("a", "m1");
+    assert_eq!(s.fails, 0, "tool_calls — успех, не Fail");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sole_provider_nonstream_empty_200_retries_same_key_then_502() {
+    // Одиночный путь: пустой 200 — свойство провайдера, не ключа. Ключ не
+    // кулдаунится, запрос повторяется ТЕМ ЖЕ ключом до исчерпания попыток,
+    // затем клиент получает 502 upstream_empty_response (а не пустой 200).
+    let (base, mock) = start_mock(empty_nonstream_json_behavior()).await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_GATEWAY,
+        "пустой 200 обязан стать 502, а не уйти клиенту успехом"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("upstream_empty_response"),
+        "код ошибки обязателен: {text}"
+    );
+    assert_eq!(
+        mock.chat_count(),
+        2,
+        "обе попытки — тем же ключом, без ротации"
+    );
+    assert_eq!(
+        mock.auths(),
+        vec!["Bearer sk-1", "Bearer sk-1"],
+        "повтор строго тем же ключом"
+    );
+    let s = state.metrics().series("mock", "m1");
+    assert_eq!(s.attempts, 2);
+    assert_eq!(s.fails, 2, "каждая пустая попытка — Fail");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn busy_inside_stream_retries_same_key_without_cooldown() {
     // ТЗ 08.12.2026: «занят» внутри 200 SSE — свойство провайдера, а не ключа.
@@ -6678,6 +6960,7 @@ async fn tokenharbor_streamed_check_emits_events_in_order() {
         plan,
         std::time::Duration::ZERO,
         &mut sink,
+        false,
     )
     .await
     .expect("streamed run");
@@ -6787,6 +7070,7 @@ async fn tokenharbor_stream_cancel_releases_lock_and_keeps_server_wait() {
                 plan,
                 std::time::Duration::ZERO,
                 &mut s,
+                false,
             )
             .await;
         }
@@ -6825,6 +7109,7 @@ async fn tokenharbor_stream_cancel_releases_lock_and_keeps_server_wait() {
         plan,
         std::time::Duration::ZERO,
         &mut sink2,
+        false,
     )
     .await
     .expect("вторая серия после отмены стартует (замок снят)");
@@ -7347,6 +7632,154 @@ async fn combo_member_image_rejection_skips_only_image_requests() {
     assert_eq!(r.status(), StatusCode::OK);
     let _ = body_string(r).await;
     assert_eq!(mock_a.chat_count(), 2, "без картинок участник пробуется");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_catalog_text_only_member_is_skipped_for_images_without_attempt() {
+    // Каталог `GET /models` сообщил `supports_images=false` — запрос с
+    // картинкой пропускает участника СРАЗУ, без сетевой попытки и без
+    // карантина; картинки при этом не вырезаются, ответ даёт следующий.
+    let (base_a, mock_a) = start_mock(ok_sse_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo_with_supports(&base_a, Some(false), Some(&base_b), Some(true));
+
+    let with_image = serde_json::json!({
+        "model": "fast",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]}],
+        "stream": true
+    });
+    let r = post_chat(state.clone(), with_image).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "картинку принял второй участник"
+    );
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        0,
+        "текстовая по каталогу пропущена без сетевой попытки"
+    );
+    assert_eq!(mock_b.chat_count(), 1);
+    assert!(
+        state.member_health().cooling("a", "m1").is_none(),
+        "модальность — не поломка, карантина нет"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_catalog_text_only_member_still_serves_text_requests() {
+    // Текстовый запрос в ту же связку не затрагивается: идёт к первому
+    // участнику как обычно.
+    let (base_a, mock_a) = start_mock(ok_sse_behavior()).await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo_with_supports(&base_a, Some(false), Some(&base_b), Some(true));
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 1, "текстовый запрос идёт в первого");
+    assert_eq!(mock_b.chat_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_catalog_text_only_sole_member_still_hits_upstream_for_real_error() {
+    // Единственный участник с `supports_images=false` и запрос с картинкой:
+    // пропускать некого — идём в апстрим и отдаём его РЕАЛЬНУЮ ошибку, а не
+    // синтетику «переходим к следующему».
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        404,
+        r#"{"error":{"message":"No endpoints found that support image input"}}"#,
+    ))
+    .await;
+    let (state, dir) = state_combo_with_supports(&base_a, Some(false), None, None);
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::NOT_FOUND,
+        "последний/единственный участник обязан вернуть реальный 404"
+    );
+    let text = body_string(r).await;
+    assert!(
+        text.contains("support image input"),
+        "ошибка апстрима должна сохраниться: {text}"
+    );
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "единственный участник получил запрос"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_catalog_unknown_member_is_tried_then_remembered_after_real_404() {
+    // Каталог молчит (`None`): первая попытка с картинкой идёт в участника
+    // как раньше, реальный 404 запоминается `RequestCompatibility`, и только
+    // затем следующие запросы с картинкой его пропускают.
+    let (base_a, mock_a) = start_mock_with(
+        ok_sse_behavior(),
+        MockBehavior::error(
+            404,
+            r#"{"error":{"message":"No endpoints found that support image input"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo_with_supports(&base_a, None, Some(&base_b), Some(true));
+
+    let with_image = serde_json::json!({
+        "model": "fast",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]}],
+        "stream": true
+    });
+    let r = post_chat(state.clone(), with_image.clone()).await;
+    assert_eq!(r.status(), StatusCode::OK, "ответил второй участник");
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "неизвестная модальность — проба как раньше"
+    );
+    assert_eq!(mock_b.chat_count(), 1);
+
+    let r = post_chat(state.clone(), with_image).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "после реального 404 участник пропущен по памяти"
+    );
+    assert_eq!(mock_b.chat_count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

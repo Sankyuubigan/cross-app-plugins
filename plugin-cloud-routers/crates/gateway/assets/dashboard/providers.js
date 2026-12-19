@@ -418,12 +418,15 @@ function providerCard(p, isFirst, isLast) {
 
   // Режим ключей — только при ≥2 ключах: при одном различие не наблюдаемо.
   // `fill_first` — по очереди до лимита токенов, `equal_distribution` — сессия
-  // закрепляется за ключом, нагрузка распределяется по RPM (Q5 эксперта).
+  // закрепляется за ключом, нагрузка распределяется по RPM (Q5 эксперта),
+  // `nearest_reset` — каждый запрос берёт ключ с ближайшим сбросом квоты
+  // (TokenHarbor; компаратор в `core::keys`, 03-ответ спеца).
   const keyModeSelect = !keyless && p.keys.length >= 2
     ? `<label class="gw-inline">ключи ` +
       `<select class="gw-prov-key-mode" data-provider="${esc(p.id)}">` +
-      `<option value="fill_first"${p.key_mode === 'equal_distribution' ? '' : ' selected'}>по очереди (лимит токенов)</option>` +
+      `<option value="fill_first"${p.key_mode === 'fill_first' ? ' selected' : ''}>по очереди (лимит токенов)</option>` +
       `<option value="equal_distribution"${p.key_mode === 'equal_distribution' ? ' selected' : ''}>равномерно по сессиям (RPM)</option>` +
+      `<option value="nearest_reset"${p.key_mode === 'nearest_reset' ? ' selected' : ''}>по ближайшему сбросу квоты</option>` +
       `</select></label>`
     : '';
 
@@ -513,7 +516,7 @@ function bindProviderButtons() {
   // Привязка релея: пустое значение — «напрямую» (null), непустое — id слота.
   $$('.gw-prov-relay').forEach(el => el.addEventListener('change', () =>
     patchProvider(el.dataset.provider, { relay_id: el.value === '' ? null : el.value })));
-  // Режим ключей: fill_first ↔ equal_distribution (пишет в конфиг провайдера).
+  // Режим ключей: fill_first ↔ equal_distribution ↔ nearest_reset (пишет в конфиг провайдера).
   $$('.gw-prov-key-mode').forEach(el => el.addEventListener('change', () =>
     patchProvider(el.dataset.provider, { key_mode: el.value })));
 

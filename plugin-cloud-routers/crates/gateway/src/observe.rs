@@ -178,41 +178,6 @@ pub fn inspect_frame(
     }
 }
 
-/// Содержимое не-стримового тела одним взглядом (verdict спеца §5.2/§5.3,
-/// метрика, НЕ failover): `saw_content` по тем же правилам, что у стрима —
-/// пустой `choices[0].message.content` при `finish_reason="length"` или
-/// без него провайдеру в стабильность НЕ засчитывается. Тело уже в памяти,
-/// чтение ничего не стоит; failover на этом пути остаётся прежним
-/// (passthrough) — инспекцию с переключением комбо отложили осознанно.
-fn buffered_has_content(body: &[u8], adapter: &dyn crate::protocol::VendorProtocol) -> bool {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    let Some(message) = value
-        .pointer("/choices/0/message")
-        .and_then(|m| m.as_object())
-    else {
-        // Не чат-ответ — не судим: метрика не вправе обвинять провайдера
-        // в том, что мы не измеряли (как inspectable=false у стрима).
-        return true;
-    };
-    let nonempty = |field: &str| match message.get(field) {
-        Some(serde_json::Value::String(s)) => !s.is_empty(),
-        Some(serde_json::Value::Array(a)) => !a.is_empty(),
-        Some(serde_json::Value::Object(o)) => !o.is_empty(),
-        _ => false,
-    };
-    if nonempty("content")
-        || nonempty("reasoning_content")
-        || nonempty("reasoning")
-        || nonempty("tool_calls")
-    {
-        return true;
-    }
-    let _ = adapter; // сигнатура под будущий протокол-специфичный разбор
-    false
-}
-
 /// Нормализация `usage` от разных вендоров.
 ///
 /// Формы (проверено по дампам и документации провайдеров):
@@ -502,7 +467,14 @@ impl<S> Drop for AttemptObserver<S> {
 /// провайдеров кладут его на верхний уровень.
 impl ObserveCtx {
     /// Ответ пришёл целиком (не поток): исход и `usage` — из тела.
+    /// `content_type` нужен адаптеру для единого предиката пустоты
+    /// (`response_is_empty`); тесты могут передавать `""`.
     pub fn record_buffered(&self, body: &[u8]) {
+        self.record_buffered_with_type("", body);
+    }
+
+    /// То же с явным `content-type` ответа (боевой нестримовый путь).
+    pub fn record_buffered_with_type(&self, content_type: &str, body: &[u8]) {
         let mut state = Observed::default();
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
             if value.get("error").is_some() {
@@ -512,9 +484,8 @@ impl ObserveCtx {
                 merge_usage(usage, &mut state);
             }
         }
-        // Пустой content в целиком прочитанном теле — провайдер сжёг бюджет
-        // в пустоту при HTTP 200: в стабильность Fail, как у стрима (§5.2).
-        if !self.inspectable || buffered_has_content(body, self.adapter.as_ref()) {
+        // Единый источник правды: та же проверка, что решает failover в proxy.
+        if !self.inspectable || !self.adapter.response_is_empty(content_type, body) {
             state.saw_content = true;
         }
         let record = AttemptRecord {
@@ -797,6 +768,42 @@ mod tests {
         let s = m.series("p", "m");
         assert_eq!(s.attempts, 1);
         assert_eq!(s.fails, 1, "пустой length обязан быть Fail в метрике");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Пустой non-stream SandBase-200 (`content:""`, `stop`, completion 0,
+    /// живой дамп 19.12.2026): общий предикат `response_is_empty` обязан
+    /// засчитать попытку Fail ровно один раз — а не дважды (метрика + прокси).
+    #[test]
+    fn buffered_empty_sandbase_stop_is_single_failure() {
+        let m = Arc::new(Metrics::new());
+        let dir = std::env::temp_dir().join(format!(
+            "cr-observe-empty-sb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let usage = UsageStore::load(&dir);
+        let ctx = ObserveCtx {
+            sink: Arc::new(ObserveSink::new(m.clone(), usage.clone())),
+            provider: "p".into(),
+            model: "m".into(),
+            key_uid: "uid-key".into(),
+            limit_hit_unix: Arc::new(AtomicU64::new(0)),
+            started: Instant::now(),
+            initial_ttft_ms: None,
+            wait_ms: 0,
+            inspectable: true,
+            adapter: Arc::new(OpenAiProtocol),
+        };
+        let body = br#"{"choices":[{"message":{"content":"","role":"assistant"},"finish_reason":"stop"}],"usage":{"completion_tokens":0,"prompt_tokens":10}}"#;
+        ctx.record_buffered_with_type("application/json", body);
+        let s = m.series("p", "m");
+        assert_eq!(s.attempts, 1, "пустой 200 — ровно одна попытка в метрике");
+        assert_eq!(s.fails, 1, "пустой stop-200 обязан быть Fail в метрике");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -448,7 +448,15 @@ async fn run_plan_inner(
     plan: CheckPlan,
     tokenharbor_minimum_interval: std::time::Duration,
 ) -> Result<KeyCheckSummary, String> {
-    run_plan_inner_sink(state, provider, plan, tokenharbor_minimum_interval, &mut crate::tokenharbor_check::NoopSink).await
+    run_plan_inner_sink(
+        state,
+        provider,
+        plan,
+        tokenharbor_minimum_interval,
+        &mut crate::tokenharbor_check::NoopSink,
+        false,
+    )
+    .await
 }
 
 /// Полная проверка провайдера со стримом NDJSON-событий (только TokenHarbor):
@@ -462,7 +470,26 @@ pub async fn check_provider_keys_streamed(
 ) -> Result<KeyCheckSummary, String> {
     let plan = build_check_plan(provider, &state.config(), requested)?;
     let minimum = crate::tokenharbor_check::MIN_ALLOWANCE_INTERVAL;
-    run_plan_inner_sink(state, provider, plan, minimum, sink).await
+    run_plan_inner_sink(state, provider, plan, minimum, sink, false).await
+}
+
+/// Тихая проверка TokenHarbor для фонового обновления снимков квот:
+/// те же запросы и пейсер, но без построчных host_info в журнале.
+pub(crate) async fn check_tokenharbor_provider_quiet(
+    state: &AppState,
+    provider: &ProviderConfig,
+) -> Result<KeyCheckSummary, String> {
+    let plan = build_check_plan(provider, &state.config(), None)?;
+    let minimum = crate::tokenharbor_check::MIN_ALLOWANCE_INTERVAL;
+    run_plan_inner_sink(
+        state,
+        provider,
+        plan,
+        minimum,
+        &mut crate::tokenharbor_check::NoopSink,
+        true,
+    )
+    .await
 }
 
 async fn run_plan_inner_sink(
@@ -471,6 +498,7 @@ async fn run_plan_inner_sink(
     plan: CheckPlan,
     tokenharbor_minimum_interval: std::time::Duration,
     sink: &mut dyn crate::tokenharbor_check::CheckEventSink,
+    quiet: bool,
 ) -> Result<KeyCheckSummary, String> {
     if plan.kind == KeyCheckKind::TokenHarborAllowance {
         return crate::tokenharbor_check::run_paced_plan_events(
@@ -479,6 +507,7 @@ async fn run_plan_inner_sink(
             plan,
             tokenharbor_minimum_interval,
             sink,
+            quiet,
         )
         .await;
     }

@@ -86,16 +86,33 @@ pub async fn serve_embedded(data_dir: &Path) -> Result<EmbeddedHandle, String> {
     let addr: SocketAddr = listener
         .local_addr()
         .map_err(|e| format!("Не удалось определить адрес шлюза: {}", e))?;
-    let router = server::build(state);
+    let router = server::build(state.clone());
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (refresh_tx, refresh_rx) = tokio::sync::oneshot::channel::<()>();
+    let refresher_state = state;
     let task = tokio::spawn(async move {
         let shutdown = async move {
             let _ = rx.await;
         };
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await
-        {
+        let refresher =
+            crate::tokenharbor_check::run_nearest_reset_refresher(refresher_state, refresh_rx);
+        tokio::pin!(refresher);
+        let serve = async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown)
+                .await
+        };
+        tokio::pin!(serve);
+        // Оба future живут в одной задаче: Drop/abort EmbeddedHandle отменяет
+        // и сервер, и фоновый опрос (никаких сиротских задач).
+        let serve_result = tokio::select! {
+            res = &mut serve => {
+                let _ = refresh_tx.send(());
+                res
+            }
+            _ = &mut refresher => Ok(()),
+        };
+        if let Err(e) = serve_result {
             log::error!("embedded-шлюз остановился с ошибкой: {e}");
         }
     });

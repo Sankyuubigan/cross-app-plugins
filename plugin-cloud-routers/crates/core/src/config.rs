@@ -299,6 +299,10 @@ pub enum KeyMode {
     #[default]
     #[serde(alias = "session_balance")]
     EqualDistribution,
+    /// Приоритет по ближайшему сбросу квоты: каждый запрос берёт допустимый
+    /// ключ с наименьшим временем до конца текущего окна (см. `keys.rs`).
+    /// Используется для TokenHarbor, где остаток окна не переносится.
+    NearestReset,
 }
 
 /// Один облачный провайдер с набором ключей и списком обнаруженных моделей.
@@ -799,6 +803,12 @@ pub struct DiscoveredModel {
     pub object: Option<String>,
     /// Unix-время создания, если провайдер его отдаёт.
     pub created: Option<u64>,
+    /// Принимает ли модель картинки: по `input_modalities` из ответа
+    /// `GET /models` (OpenRouter: `input_modalities` / `architecture.input_modalities`).
+    /// Каталог — лишь подсказка: `None` (поля нет/битое) = модальность неизвестна,
+    /// истина остаётся за реальным ответом апстрима (404 image input → память).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
 }
 
 impl Default for DiscoveredModel {
@@ -807,6 +817,7 @@ impl Default for DiscoveredModel {
             id: String::new(),
             object: None,
             created: None,
+            supports_images: None,
         }
     }
 }
@@ -1236,8 +1247,7 @@ mod tests {
             }],
             models: vec![DiscoveredModel {
                 id: "m".into(),
-                object: None,
-                created: None,
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -1377,8 +1387,7 @@ mod tests {
             .iter()
             .map(|id| DiscoveredModel {
                 id: id.to_string(),
-                object: None,
-                created: None,
+                ..Default::default()
             })
             .collect();
         p.hidden_models = vec!["m2".into(), " m4 ".into()];
@@ -1395,8 +1404,7 @@ mod tests {
         let mut p = provider("openrouter", "https://openrouter.ai/api/v1");
         p.models = vec![DiscoveredModel {
             id: "m1".into(),
-            object: None,
-            created: None,
+            ..Default::default()
         }];
         p.visible_models = vec!["m1".into()];
         p.hidden_models = vec!["m2".into()];
@@ -2094,5 +2102,21 @@ mod tests {
         )
         .expect("явный fill_first читается");
         assert_eq!(explicit.key_mode, KeyMode::FillFirst);
+    }
+
+    #[test]
+    fn key_mode_nearest_reset_round_trips_and_keeps_default() {
+        assert_eq!(
+            serde_json::to_string(&KeyMode::NearestReset).expect("serialize"),
+            "\"nearest_reset\""
+        );
+        let parsed: KeyMode =
+            serde_json::from_str("\"nearest_reset\"").expect("nearest_reset читается");
+        assert_eq!(parsed, KeyMode::NearestReset);
+        assert_eq!(
+            KeyMode::default(),
+            KeyMode::EqualDistribution,
+            "дефолт не меняется при добавлении режима"
+        );
     }
 }

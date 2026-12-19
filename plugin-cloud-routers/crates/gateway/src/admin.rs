@@ -165,6 +165,10 @@ struct ProviderDto {
     keys: Vec<KeyDto>,
     models: Vec<String>,
     models_count: usize,
+    /// `supports_images` каждой модели, у которой каталог `GET /models`
+    /// сообщил модальность (id → понимает ли картинки). Ключа нет —
+    /// модальность неизвестна, дашборд не рисует бейдж и шлюз не скипает.
+    model_supports_images: std::collections::BTreeMap<String, bool>,
     /// Модели, отмеченные для чата (`ProviderConfig::visible_models`):
     /// дашборд рисует по ним состояние галочек на вкладке «Модели».
     visible_models: Vec<String>,
@@ -281,6 +285,11 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
             .collect(),
         models: p.models.iter().map(|m| m.id.clone()).collect(),
         models_count: p.models.len(),
+        model_supports_images: p
+            .models
+            .iter()
+            .filter_map(|m| m.supports_images.map(|v| (m.id.clone(), v)))
+            .collect(),
         visible_models: p.visible_models.clone(),
         routable: p.is_routable(),
         key_check: key_check::key_check_kind(p).map(|k| k.as_str().to_string()),
@@ -895,6 +904,16 @@ async fn patch_provider(
             .host_info(format!("обновлён провайдер «{}»", id));
     }
     notify_host(&state, "provider-updated");
+    // Переключение в `nearest_reset` у TokenHarbor: сразу запускаем разовый
+    // фоновый тик, чтобы снимки квот появились без ручной кнопки «Проверить».
+    if patch.key_mode == Some(cloud_routers_core::config::KeyMode::NearestReset)
+        && crate::tokenharbor_check::is_tokenharbor_provider(&updated)
+    {
+        let refresh_state = state.clone();
+        tokio::spawn(async move {
+            crate::tokenharbor_check::refresh_nearest_reset_once(refresh_state).await;
+        });
+    }
     Ok(Json(provider_dto(&state, &updated)))
 }
 

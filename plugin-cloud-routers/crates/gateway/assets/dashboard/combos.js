@@ -338,6 +338,19 @@ function goneBadgeHtml(m, st) {
   return `<span class="gw-badge gw-warn" title="${esc(goneNote(m, st))}">${label}</span>`;
 }
 
+/** Бейдж модальности модели участника: «vision» / «только текст» по данным
+ *  `GET /models` (`model_supports_images` у провайдера, обновляется кнопкой
+ *  «Обновить модели» на вкладке «Модели»). Нет данных — бейджа нет: каталог
+ *  молчит о многих провайдерах, неизвестность не равна «только текст». */
+function visionBadgeHtml(m, st) {
+  const map = st.provider && st.provider.model_supports_images;
+  const known = map ? Object.prototype.hasOwnProperty.call(map, m.model_id) : false;
+  if (!known) return '';
+  return map[m.model_id]
+    ? '<span class="gw-badge gw-ok" title="Модель понимает картинки — по данным GET /models провайдера (обновляется кнопкой «Обновить модели»)">vision</span>'
+    : '<span class="gw-badge gw-warn" title="Модель не принимает картинки — по данным GET /models провайдера (обновляется кнопкой «Обновить модели»). Запрос с картинкой уйдёт следующему участнику; шлюз картинки не вырезает">только текст</span>';
+}
+
 /** Карточка связки: имя + цепочка участников с пометкой ключей и
  *  повисших целей; в шапке — сколько участников исчезло. */
 function comboCard(c) {
@@ -357,6 +370,7 @@ function comboCard(c) {
     const arrow = i === 0 ? '' : '<span class="gw-combo-arrow">→ </span>';
     return `<div class="gw-combo-step">${arrow}<span class="gw-combo-num">${step}</span>` +
       `<span class="gw-mono">${memberTargetHtml(m, st)}</span>` +
+      visionBadgeHtml(m, st) +
       goneBadgeHtml(m, st) +
       `<span class="gw-hint"> · ключи: ${esc(keysNote)}</span>` +
       `<span class="gw-combo-stat gw-muted" data-combo-stat` +

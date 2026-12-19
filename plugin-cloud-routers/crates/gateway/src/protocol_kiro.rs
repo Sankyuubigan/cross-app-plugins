@@ -282,10 +282,11 @@ pub fn parse_kiro_models(body: &str) -> Result<Vec<DiscoveredModel>, String> {
             continue;
         }
         seen.push(id.to_string());
+        // Модальностей в каталоге Kiro нет — `supports_images` остаётся None.
         out.push(DiscoveredModel {
             id: id.to_string(),
             object: Some("model".to_string()),
-            created: None,
+            ..Default::default()
         });
     }
     if out.is_empty() {

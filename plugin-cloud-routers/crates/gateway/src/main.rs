@@ -236,6 +236,17 @@ async fn run() -> Result<(), String> {
 
     let listener = tokio::net::TcpListener::from_std(listener)
         .map_err(|e| format!("Не удалось передать listener в tokio: {}", e))?;
+    // Фоновое обновление снимков квот TokenHarbor стартует только в боевом
+    // запуске (не в server::build): задача живёт до сигнала остановки ниже.
+    let refresher_state = state.clone();
+    let (refresh_tx, refresh_rx) = tokio::sync::oneshot::channel::<()>();
+    let refresher = tokio::spawn(async move {
+        cloud_routers_gateway::tokenharbor_check::run_nearest_reset_refresher(
+            refresher_state,
+            refresh_rx,
+        )
+        .await;
+    });
     let router = server::build(state);
 
     let result = tokio::select! {
@@ -247,6 +258,8 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
     };
+    let _ = refresh_tx.send(());
+    let _ = refresher.await;
 
     // Запись о процессе снимается на любом выходе: оставленный PID сделал бы
     // статус шлюза в панели неверным (плагин решил бы, что сервер жив).

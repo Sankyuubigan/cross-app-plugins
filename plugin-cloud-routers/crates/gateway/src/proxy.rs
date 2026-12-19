@@ -663,6 +663,22 @@ fn has_suitable_member_after(config: &GatewayConfig, combo: &ComboConfig, idx: u
     })
 }
 
+/// Подсказка каталога `GET /models`: принимает ли модель картинки
+/// (`DiscoveredModel::supports_images`). `None` — каталог молчит о модальности
+/// (не считаем текстовой и идём в апстрим, как раньше).
+fn catalog_supports_images(
+    config: &GatewayConfig,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<bool> {
+    config
+        .provider(provider_id)?
+        .models
+        .iter()
+        .find(|m| m.id == model_id)?
+        .supports_images
+}
+
 async fn route_user_combo(
     state: &AppState,
     headers: &HeaderMap,
@@ -957,6 +973,34 @@ async fn route_user_combo(
                                 member.provider_id
                             ),
                             "payload_too_large",
+                        ));
+                    }
+                    continue;
+                }
+                // Каталог `GET /models` сообщил, что модель text-only
+                // (`Some(false)`): запрос с картинкой пропускаем без сетевой
+                // попытки — картинки не вырезаем, свойство запроса, как и
+                // выше. Проверка ПОСЛЕ `shape_rejection`: реальный
+                // `404 image input` остаётся источником истины и перекрывает
+                // каталог (даже если в каталоге `true`). Синтетика — только
+                // для показа клиенту, если реальной ошибки ещё нет; карантина
+                // участнику нет (модальность — не поломка).
+                if shape.has_images
+                    && catalog_supports_images(config, &member.provider_id, &member.model_id)
+                        == Some(false)
+                {
+                    state.events().warn(format!(
+                        "связка «{}»: участник {}/{} («{}») не принимает картинки по каталогу — пропуск без попытки; дальше есть пригодный участник",
+                        combo.name, idx + 1, total, member.provider_id
+                    ));
+                    if last.is_none() {
+                        last = Some(openai_error(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Участник «{}» не принимает картинки по данным каталога — переходим к следующему.",
+                                member.provider_id
+                            ),
+                            "invalid_request_error",
                         ));
                     }
                     continue;
@@ -3133,97 +3177,50 @@ async fn route_provider_inner(
                             // пустотой». Пока байт не ушло, попытку можно
                             // повторить (эксперт: empty 200 ретраится).
                             if reason == crate::streamprobe::PassReason::EndOfStream {
-                                state.dump().response(
-                                    requested_model,
-                                    &provider_id,
-                                    &key_id,
-                                    final_status.as_u16(),
-                                    attempt_started.elapsed().as_millis() as u64,
-                                    false,
-                                    &prefix,
-                                    prefix.len() as u64,
-                                    true,
-                                );
-                                provider_transient_streak =
-                                    provider_transient_streak.saturating_add(1);
-                                state.events().warn(format!(
-                                    "ключ {} провайдера «{}» ({}): пустой HTTP 200 (поток закрылся без контента){}",
-                                    key_id,
-                                    provider_id,
-                                    route_note,
-                                    if budget.in_combo() {
-                                        " — в связке не повторяем, отдаём класс отказа участника"
-                                    } else {
-                                        ", повторяем тем же ключом"
-                                    }
-                                ));
-                                // Метрика: пустой 200 — отказ провайдера, а не
-                                // «ответ без usage».
-                                observed_attempt.record_failure(
-                                    AttemptOutcomeKind::Fail,
-                                    attempt_started.elapsed().as_millis() as u64,
-                                );
-                                last = Some(openai_error(
-                                    StatusCode::BAD_GATEWAY,
-                                    format!(
-                                        "Провайдер «{}» вернул пустой ответ: поток закрылся без единого кадра",
-                                        provider_id
-                                    ),
-                                    "upstream_empty_response",
-                                ));
-                                // Баг 1 ТЗ 09.12.2026: в связке второй удар в ту
-                                // же пару не делаем.
-                                if budget.in_combo() {
-                                    return AttemptOutcome::exhausted_by(
-                                        MemberFailure::ProviderTransient,
-                                        last.take().unwrap_or_else(|| {
-                                            openai_error(
-                                                StatusCode::BAD_GATEWAY,
-                                                format!(
-                                                    "Провайдер «{}» вернул пустой ответ",
-                                                    provider_id
-                                                ),
-                                                "upstream_empty_response",
-                                            )
-                                        }),
-                                    );
+                                // Реакция — в общем `handle_empty_200` ниже:
+                                // путь потока и путь обычного JSON должны
+                                // дампить/считать/переключать участника
+                                // одинаково. Здесь только переносим префикс.
+                                Passthrough {
+                                    response: None,
+                                    body_hint: None,
+                                    empty_body: Some(prefix),
                                 }
-                                continue;
-                            }
-                            // Потолок пробы, а в префиксе — только SSE-комментарии
-                            // (`: waiting for the model`, `: ping`): это ОЧЕРЕДЬ
-                            // апстрима, а не размышление модели. Thinking-модель
-                            // присылает `data:` role-чанк или молчит (пустой
-                            // префикс сюда не попадает). Поток клиенту не отдан
-                            // ни байтом — очередь считается занятостью, попытка
-                            // повторяется (эксперт 02.12.2026; живой случай
-                            // 100milionseek: busy-кадр приходит до ~160 с).
-                            // В связке пустой префикс при `HardCap` — тоже зависание
-                            // канала: заголовки `200` ушли, а байтов нет. Считать это
-                            // «думающей моделью» нельзя, у связки есть следующий
-                            // участник. Одиночному пути проброс оставляем: переходить
-                            // некуда, а поздно пришедший кадр ещё может спасти ответ.
-                            let silent_hard_cap = prefix.is_empty() && budget.in_combo();
-                            if matches!(reason, crate::streamprobe::PassReason::HardCap)
-                                && (prefix_is_comments_only(&prefix) || silent_hard_cap)
-                            {
-                                let waited = attempt_started.elapsed();
-                                // Очередь апстрима — провайдерная занятость:
-                                // ключ не кулдауним, растим серию.
-                                provider_transient_streak =
-                                    provider_transient_streak.saturating_add(1);
-                                state.dump().response(
-                                    requested_model,
-                                    &provider_id,
-                                    &key_id,
-                                    final_status.as_u16(),
-                                    waited.as_millis() as u64,
-                                    false,
-                                    &prefix,
-                                    prefix.len() as u64,
-                                    true,
-                                );
-                                state.events().warn(format!(
+                            } else {
+                                // Потолок пробы, а в префиксе — только SSE-комментарии
+                                // (`: waiting for the model`, `: ping`): это ОЧЕРЕДЬ
+                                // апстрима, а не размышление модели. Thinking-модель
+                                // присылает `data:` role-чанк или молчит (пустой
+                                // префикс сюда не попадает). Поток клиенту не отдан
+                                // ни байтом — очередь считается занятостью, попытка
+                                // повторяется (эксперт 02.12.2026; живой случай
+                                // 100milionseek: busy-кадр приходит до ~160 с).
+                                // В связке пустой префикс при `HardCap` — тоже зависание
+                                // канала: заголовки `200` ушли, а байтов нет. Считать это
+                                // «думающей моделью» нельзя, у связки есть следующий
+                                // участник. Одиночному пути проброс оставляем: переходить
+                                // некуда, а поздно пришедший кадр ещё может спасти ответ.
+                                let silent_hard_cap = prefix.is_empty() && budget.in_combo();
+                                if matches!(reason, crate::streamprobe::PassReason::HardCap)
+                                    && (prefix_is_comments_only(&prefix) || silent_hard_cap)
+                                {
+                                    let waited = attempt_started.elapsed();
+                                    // Очередь апстрима — провайдерная занятость:
+                                    // ключ не кулдауним, растим серию.
+                                    provider_transient_streak =
+                                        provider_transient_streak.saturating_add(1);
+                                    state.dump().response(
+                                        requested_model,
+                                        &provider_id,
+                                        &key_id,
+                                        final_status.as_u16(),
+                                        waited.as_millis() as u64,
+                                        false,
+                                        &prefix,
+                                        prefix.len() as u64,
+                                        true,
+                                    );
+                                    state.events().warn(format!(
                                     "ключ {} провайдера «{}» ({}): апстрим держал запрос в очереди {} с и не прислал ни одного кадра данных — считаем занятостью{}",
                                     key_id,
                                     provider_id,
@@ -3235,11 +3232,11 @@ async fn route_provider_inner(
                                         ", повторяем тем же ключом"
                                     }
                                 ));
-                                observed_attempt.record_failure(
-                                    AttemptOutcomeKind::Fail,
-                                    waited.as_millis() as u64,
-                                );
-                                last = Some(upstream_busy_response(
+                                    observed_attempt.record_failure(
+                                        AttemptOutcomeKind::Fail,
+                                        waited.as_millis() as u64,
+                                    );
+                                    last = Some(upstream_busy_response(
                                     &provider_id,
                                     &key_id,
                                     &crate::protocol::StreamError {
@@ -3252,11 +3249,11 @@ async fn route_provider_inner(
                                     },
                                     None,
                                 ));
-                                // Баг 1 ТЗ 09.12.2026: 60 с + 30 с повтора — до
-                                // 75 % бюджета связки на участника, который уже
-                                // молчит. В связке выходим сразу.
-                                if budget.in_combo() {
-                                    return AttemptOutcome::exhausted_by(
+                                    // Баг 1 ТЗ 09.12.2026: 60 с + 30 с повтора — до
+                                    // 75 % бюджета связки на участника, который уже
+                                    // молчит. В связке выходим сразу.
+                                    if budget.in_combo() {
+                                        return AttemptOutcome::exhausted_by(
                                         MemberFailure::ProviderTransient,
                                         last.take().unwrap_or_else(|| {
                                             openai_error(
@@ -3269,45 +3266,46 @@ async fn route_provider_inner(
                                             )
                                         }),
                                     );
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            // Сдача пробы по тишине/потолку — не ошибка, но и не
-                            // норма: поздняя ошибка апстрима уйдёт клиенту как
-                            // есть, и failover не сработает. Без этой строки
-                            // такой случай неотличим от здорового потока —
-                            // именно на этом разбор 27.11.2026 и застрял.
-                            if matches!(reason, crate::streamprobe::PassReason::HardCap) {
-                                state.events().warn(format!(
+                                // Сдача пробы по тишине/потолку — не ошибка, но и не
+                                // норма: поздняя ошибка апстрима уйдёт клиенту как
+                                // есть, и failover не сработает. Без этой строки
+                                // такой случай неотличим от здорового потока —
+                                // именно на этом разбор 27.11.2026 и застрял.
+                                if matches!(reason, crate::streamprobe::PassReason::HardCap) {
+                                    state.events().warn(format!(
                                     "ключ {} провайдера «{}» ({}): проба не дождалась контента за {} с (потолок ожидания), отдаём поток как есть — поздняя ошибка апстрима клиенту не будет заменена",
                                     key_id,
                                     provider_id,
                                     route_note,
                                     attempt_started.elapsed().as_secs(),
                                 ));
+                                }
+                                // Наблюдателю нужен TTFT, измеренный пробой: она уже
+                                // прочитала первый содержательный кадр, и без якоря
+                                // генерация получилась бы нулевой.
+                                let observed_stream = observed_attempt
+                                    .clone()
+                                    .with_inspectable(true)
+                                    .with_initial_ttft(
+                                        matches!(reason, crate::streamprobe::PassReason::Content)
+                                            .then(|| attempt_started.elapsed().as_millis() as u64),
+                                    );
+                                build_stream_passthrough(
+                                    final_status,
+                                    content_type,
+                                    prefix,
+                                    rest,
+                                    Some(dump_ctx),
+                                    Some((
+                                        provider.protocol,
+                                        std::sync::Arc::from(provider.busy_error_codes.clone()),
+                                    )),
+                                    Some(observed_stream),
+                                )
                             }
-                            // Наблюдателю нужен TTFT, измеренный пробой: она уже
-                            // прочитала первый содержательный кадр, и без якоря
-                            // генерация получилась бы нулевой.
-                            let observed_stream = observed_attempt
-                                .clone()
-                                .with_inspectable(true)
-                                .with_initial_ttft(
-                                    matches!(reason, crate::streamprobe::PassReason::Content)
-                                        .then(|| attempt_started.elapsed().as_millis() as u64),
-                                );
-                            build_stream_passthrough(
-                                final_status,
-                                content_type,
-                                prefix,
-                                rest,
-                                Some(dump_ctx),
-                                Some((
-                                    provider.protocol,
-                                    std::sync::Arc::from(provider.busy_error_codes.clone()),
-                                )),
-                                Some(observed_stream),
-                            )
                         }
                         crate::streamprobe::ProbeOutcome::Broken(e) => {
                             // Обрыв до первого содержательного кадра: клиенту не
@@ -3764,14 +3762,54 @@ async fn route_provider_inner(
                         response,
                         adapter.as_ref(),
                         Some(dump_ctx),
-                        // Кадры не разбирались (обычный JSON или бинарный
-                        // EventStream Kiro): наблюдатель не вправе судить об
-                        // отказе — только `record_buffered` для JSON.
-                        Some(observed_attempt.clone().with_inspectable(false)),
+                        // Обычный JSON разбирается тем же адаптером, что и
+                        // поток: `response_is_empty` — его правило. Kiro
+                        // остаётся ненаблюдаемым (`stream_frames_are_inspectable`
+                        // = false), его тело не судим.
+                        Some(
+                            observed_attempt
+                                .clone()
+                                .with_inspectable(adapter.stream_frames_are_inspectable()),
+                        ),
                     )
                     .await
                 };
-                let body_hint = summarize(passthrough.body_hint.as_deref());
+                let (passthrough_response, body_hint) = match passthrough {
+                    Passthrough {
+                        response: Some(response),
+                        body_hint,
+                        ..
+                    } => (response, body_hint),
+                    Passthrough {
+                        response: None,
+                        empty_body,
+                        ..
+                    } => {
+                        // Пустой HTTP 200: ни dump, ни record_buffered здесь
+                        // уже не было — единая реакция ниже. В связке helper
+                        // вернёт исход участника, на одиночном пути положит
+                        // `last` и мы повторим тем же ключом.
+                        let body = empty_body.unwrap_or_default();
+                        if let Some(outcome) = handle_empty_200(
+                            state,
+                            requested_model,
+                            &provider_id,
+                            &key_id,
+                            &route_note,
+                            final_status,
+                            attempt_started,
+                            &body,
+                            &observed_attempt,
+                            &mut provider_transient_streak,
+                            &mut last,
+                            budget.in_combo(),
+                        ) {
+                            return outcome;
+                        }
+                        continue;
+                    }
+                };
+                let body_hint = summarize(body_hint.as_deref());
                 state.events().info(format!(
                     "ответ {} от провайдера «{}» ключ {} (HTTP {}){}",
                     requested_model,
@@ -3791,7 +3829,7 @@ async fn route_provider_inner(
                     .rotation()
                     .mark_success_for(&provider_id, &key_id, Some(&upstream_model));
                 return AttemptOutcome::served(attach_permits(
-                    passthrough.response,
+                    passthrough_response,
                     key_permit.into_iter().chain(model_permit).collect(),
                 ));
             }
@@ -3836,10 +3874,90 @@ async fn route_provider_inner(
 }
 
 /// Что-то, что удалось отдать клиенту, плюс короткая выжимка для журнала.
+///
+/// `response == None` — нестримовый HTTP 200, который адаптер признал пустым:
+/// тело ещё не отдано клиенту и лежит в `empty_body`, решение принимает
+/// [`handle_empty_200`]. Такой ответ нельзя ни дампить, ни считать успехом
+/// здесь: иначе пустой 200 попадёт в метрики как served и failover не сработает.
 struct Passthrough {
-    response: Response,
+    response: Option<Response>,
     /// Первые символы тела, если оно не потоковое — попадают в журнал.
     body_hint: Option<String>,
+    /// Сырое тело пустого HTTP 200: префикс потока либо нестримовое тело.
+    empty_body: Option<Bytes>,
+}
+
+/// Единая реакция на пустой HTTP 200 (0 completion-токенов либо поток,
+/// закрывшийся без контента).
+///
+/// Вызывается из одного места в `route_provider_inner` для обоих путей:
+/// проба потока вернула `EndOfStream` и нестримовый `response_is_empty`.
+/// Возвращает `Some(исход)` только в связке: участник исчерпан классом
+/// `ProviderTransient`, и `route_user_combo` решает, идти ли дальше. На
+/// одиночном пути `None` — вызывающий кладёт `last` и повторяет тем же ключом.
+#[allow(clippy::too_many_arguments)]
+fn handle_empty_200(
+    state: &AppState,
+    requested_model: &str,
+    provider_id: &str,
+    key_id: &str,
+    route_note: &str,
+    final_status: StatusCode,
+    attempt_started: Instant,
+    body: &[u8],
+    observed_attempt: &crate::observe::ObserveCtx,
+    provider_transient_streak: &mut u32,
+    last: &mut Option<Response>,
+    in_combo: bool,
+) -> Option<AttemptOutcome> {
+    // Дамп — ровно один раз и только здесь: build_passthrough_response для
+    // пустого нестрима тело не пишет, проба потока — тоже (префикс приходит
+    // сюда). Иначе пустой ответ занимал бы два файла и две метрики.
+    state.dump().response(
+        requested_model,
+        provider_id,
+        key_id,
+        final_status.as_u16(),
+        attempt_started.elapsed().as_millis() as u64,
+        false,
+        body,
+        body.len() as u64,
+        true,
+    );
+    *provider_transient_streak = provider_transient_streak.saturating_add(1);
+    state.events().warn(format!(
+        "ключ {} провайдера «{}» ({}): пустой HTTP 200 (0 completion-токенов / поток закрылся без контента){}",
+        key_id,
+        provider_id,
+        route_note,
+        if in_combo {
+            " — в связке не повторяем, отдаём класс отказа участника"
+        } else {
+            ", повторяем тем же ключом"
+        }
+    ));
+    // Метрика: пустой 200 — отказ провайдера, а не «ответ без usage».
+    observed_attempt.record_failure(
+        AttemptOutcomeKind::Fail,
+        attempt_started.elapsed().as_millis() as u64,
+    );
+    let response = openai_error(
+        StatusCode::BAD_GATEWAY,
+        format!(
+            "Провайдер «{}» вернул пустой ответ: HTTP 200 без сгенерированного контента",
+            provider_id
+        ),
+        "upstream_empty_response",
+    );
+    if in_combo {
+        // Баг 1 ТЗ 09.12.2026: в связке второй удар в ту же пару не делаем.
+        return Some(AttemptOutcome::exhausted_by(
+            MemberFailure::ProviderTransient,
+            response,
+        ));
+    }
+    *last = Some(response);
+    None
 }
 
 /// Превратить ответ апстрима в ответ клиенту без буферизации потока.
@@ -3905,18 +4023,31 @@ async fn build_passthrough_response(
                 )
             });
         return Passthrough {
-            response,
+            response: Some(response),
             body_hint: None,
+            empty_body: None,
         };
     }
 
     match upstream.bytes().await {
         Ok(bytes) => {
+            // Пустой нестримовый 200 решает адаптер (SSOT `response_is_empty`).
+            // Тело ещё не ушло клиенту: не дампим и не пишем метрику здесь —
+            // возвращаем байты, `route_provider_inner` вызовет единый
+            // `handle_empty_200` ровно один раз.
+            if adapter.response_is_empty(&content_type, &bytes) {
+                return Passthrough {
+                    response: None,
+                    body_hint: None,
+                    empty_body: Some(bytes),
+                };
+            }
             let hint = String::from_utf8_lossy(&bytes[..bytes.len().min(400)]).to_string();
             if let Some(ctx) = observer {
                 // Нестримовой ответ читается целиком — `usage` и его исход
-                // берутся из тела один раз, здесь же.
-                ctx.record_buffered(&bytes);
+                // берутся из тела один раз, здесь же. Content-type важен:
+                // не-JSON (HTML CDN, бинарь) адаптер не судит.
+                ctx.record_buffered_with_type(&content_type, &bytes);
             }
             if let Some(ctx) = dump {
                 ctx.dumper.response(
@@ -3951,8 +4082,9 @@ async fn build_passthrough_response(
                     )
                 });
             Passthrough {
-                response,
+                response: Some(response),
                 body_hint: Some(hint),
+                empty_body: None,
             }
         }
         Err(e) => {
@@ -3976,15 +4108,16 @@ async fn build_passthrough_response(
                 );
             }
             Passthrough {
-                response: openai_error(
+                response: Some(openai_error(
                     StatusCode::BAD_GATEWAY,
                     format!(
                         "Не удалось прочитать ответ апстрима: {}",
                         crate::neterr::describe(&e)
                     ),
                     "upstream_read_error",
-                ),
+                )),
                 body_hint: None,
+                empty_body: None,
             }
         }
     }
@@ -4142,8 +4275,9 @@ where
             )
         });
     Passthrough {
-        response,
+        response: Some(response),
         body_hint: None,
+        empty_body: None,
     }
 }
 

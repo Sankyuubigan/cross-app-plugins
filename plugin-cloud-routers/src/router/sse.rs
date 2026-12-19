@@ -495,12 +495,13 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}\n\n";
         let (result, scan) = accumulate(body);
         match super::super::client::classify_sse_result(result, scan) {
-            Err(super::super::client_error::CloudStreamError::LengthNoContent {
-                frames,
-            }) => {
+            Err(super::super::client_error::CloudStreamError::LengthNoContent { frames }) => {
                 assert_eq!(frames, 1);
             }
-            other => panic!("ожидался LengthNoContent, получено: {:?}", other.map(|_| "Ok")),
+            other => panic!(
+                "ожидался LengthNoContent, получено: {:?}",
+                other.map(|_| "Ok")
+            ),
         }
 
         // Прочий названный finish_reason без payload → Ok разрешён
@@ -567,11 +568,7 @@ mod tests {
         assert!(result.content.is_empty());
         assert_eq!(result.reasoning, "думаю");
         // classify_sse_result (UI-ядро) по-прежнему Ok — payload есть.
-        assert!(super::super::client::classify_sse_result(
-            result.clone(),
-            scan
-        )
-        .is_ok());
+        assert!(super::super::client::classify_sse_result(result.clone(), scan).is_ok());
         // А content_only-обёртка пустой content превращает в Err.
         let err = super::super::client::empty_content_error(&result);
         assert!(

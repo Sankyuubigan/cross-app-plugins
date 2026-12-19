@@ -47,7 +47,10 @@
       hasUpdate: false,
       installed: null,
       available: null,
-      reason: ""
+      reason: "",
+      kind: "none",
+      installedBuiltAt: null,
+      availableBuiltAt: null
     };
     if (router) return states.get(router) ?? empty;
     const any = Array.from(states.values()).find((s) => s.hasUpdate);
@@ -88,11 +91,16 @@
   // guest-js/web-components.ts
   function updateStateLabel(s) {
     const fmt = (v) => v ? `v${v}` : "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u0430";
-    if (s.hasUpdate) {
-      return `\u{1F525} \u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435: ${fmt(s.installed)} \u2192 ${fmt(s.available)}. ${s.reason}`;
+    switch (s.kind) {
+      case "update":
+        return `\u{1F525} \u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435: ${fmt(s.installed)} \u2192 ${fmt(s.available)}. ${s.reason}`;
+      case "downgrade":
+        return s.reason || `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0431\u043E\u043B\u0435\u0435 \u043D\u043E\u0432\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)} (\u043D\u0430\u0439\u0434\u0435\u043D\u0430 ${fmt(s.available)})`;
+      case "unknown":
+        return s.reason || `\u041F\u043E\u0440\u044F\u0434\u043E\u043A \u0432\u0435\u0440\u0441\u0438\u0439 ${fmt(s.installed)} \u0438 ${fmt(s.available)} \u043D\u0435 \u043E\u043F\u0440\u0435\u0434\u0435\u043B\u0451\u043D`;
+      default:
+        return s.reason ? `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)}. ${s.reason}` : `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)}`;
     }
-    if (s.reason) return `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)}. ${s.reason}`;
-    return `\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F ${fmt(s.installed)}`;
   }
   var STYLE = `
   :host {
@@ -961,7 +969,15 @@
       const label = this.root.querySelector(".progress-status");
       const box = this.root.querySelector(".progress-container");
       if (btn) btn.disabled = true;
-      this.renderUpdateState({ hasUpdate: false, installed: null, available: null, reason: "" });
+      this.renderUpdateState({
+        hasUpdate: false,
+        installed: null,
+        available: null,
+        reason: "",
+        kind: "none",
+        installedBuiltAt: null,
+        availableBuiltAt: null
+      });
       try {
         const next = await checkUpdate(router);
         if (box) box.classList.add("on");
@@ -1001,12 +1017,20 @@
       } catch {
         return;
       }
-      setUpdateState(router, {
-        hasUpdate: false,
-        installed: this.status?.version ?? null,
-        available: null,
-        reason: "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E"
-      });
+      try {
+        const fresh = await checkUpdate(router);
+        setUpdateState(router, fresh);
+      } catch {
+        setUpdateState(router, {
+          hasUpdate: false,
+          installed: this.status?.version ?? null,
+          available: null,
+          reason: "\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430; \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u043D\u0435 \u0443\u0434\u0430\u043B\u0430\u0441\u044C",
+          kind: "none",
+          installedBuiltAt: null,
+          availableBuiltAt: null
+        });
+      }
     }
     /**
      * Снять «armed»-состояние кнопки «Переустановить» (таймер отката).
@@ -1393,10 +1417,11 @@
     renderUpdateState(s) {
       const badge = this.root.querySelector("#updateBadge");
       const updateBtn = this.root.querySelector(".install-update");
-      const display = s.hasUpdate ? "inline-flex" : "none";
+      const show = s.hasUpdate && s.kind === "update";
+      const display = show ? "inline-flex" : "none";
       if (badge) {
         badge.style.display = display;
-        badge.textContent = s.hasUpdate ? "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435" : "";
+        badge.textContent = show ? "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435" : "";
         badge.title = updateStateLabel(s);
       }
       if (updateBtn) updateBtn.style.display = display;

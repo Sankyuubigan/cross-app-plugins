@@ -212,9 +212,45 @@ pub fn parse_models_response(body: &str) -> Result<Vec<DiscoveredModel>, String>
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
             created: item.get("created").and_then(|v| v.as_u64()),
+            supports_images: parse_supports_images(item),
         });
     }
     Ok(out)
+}
+
+/// Список input-модальностей из поля провайдера: массив строк или одна строка.
+fn input_modalities_list(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(s) => vec![s.to_lowercase()],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.to_lowercase())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `supports_images` модели по метаданным `GET /models`.
+///
+/// Источники по порядку: `input_modalities` (OpenRouter), `architecture.input_modalities`
+/// (OpenRouter-совместимые), `modalities.input` (omni-провайдеры). Берётся первый
+/// непустой список: содержит `image` → `Some(true)`, не содержит → `Some(false)`.
+/// Поля нет / пустой / битый формат → `None` (неизвестно, не считаем текстовой).
+fn parse_supports_images(item: &serde_json::Value) -> Option<bool> {
+    let sources = [
+        item.get("input_modalities"),
+        item.pointer("/architecture/input_modalities"),
+        item.pointer("/modalities/input"),
+    ];
+    for source in sources.into_iter().flatten() {
+        let modalities = input_modalities_list(source);
+        if modalities.is_empty() {
+            continue;
+        }
+        return Some(modalities.iter().any(|m| m == "image"));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -588,5 +624,89 @@ mod tests {
     fn parse_models_response_accepts_empty_list() {
         let models = parse_models_response(r#"{"data":[]}"#).expect("parse");
         assert!(models.is_empty());
+    }
+
+    #[test]
+    fn parse_supports_images_from_catalog_modalities() {
+        // OpenRouter: top-level `input_modalities`, массив с image → vision.
+        let body = r#"{"data":[
+            {"id":"vision-1","input_modalities":["text","image"]},
+            {"id":"text-1","input_modalities":["text"]},
+            {"id":"text-2","input_modalities":["TEXT","AUDIO"]},
+            {"id":"arch-vision","architecture":{"input_modalities":["text","image"]}},
+            {"id":"arch-text","architecture":{"input_modalities":["text"]}},
+            {"id":"omni-vision","modalities":{"input":["image","text"]}},
+            {"id":"scalar","input_modalities":"image"}
+        ]}"#;
+        let models = parse_models_response(body).expect("parse");
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap().supports_images;
+        assert_eq!(by_id("vision-1"), Some(true));
+        assert_eq!(by_id("text-1"), Some(false));
+        // Регистронезависимость: TEXT/AUDIO без image — текстовая.
+        assert_eq!(by_id("text-2"), Some(false));
+        assert_eq!(by_id("arch-vision"), Some(true));
+        assert_eq!(by_id("arch-text"), Some(false));
+        assert_eq!(by_id("omni-vision"), Some(true));
+        // Одна строка вместо массива тоже принимается.
+        assert_eq!(by_id("scalar"), Some(true));
+    }
+
+    #[test]
+    fn parse_supports_images_unknown_when_absent_or_broken() {
+        // Нет поля / пустой список / не-строки / null — везде `None`,
+        // «неизвестно» ≠ «только текст»: истину скажет реальный апстрим.
+        let body = r#"{"data":[
+            {"id":"plain"},
+            {"id":"empty","input_modalities":[]},
+            {"id":"broken","input_modalities":[{"x":1},42]},
+            {"id":"null","input_modalities":null},
+            {"id":"arch-null","architecture":{"input_modalities":null}}
+        ]}"#;
+        let models = parse_models_response(body).expect("parse");
+        for m in &models {
+            assert_eq!(m.supports_images, None, "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn parse_supports_images_falls_through_empty_source() {
+        // Пустой/битый источник не закрывает следующие — берётся первый
+        // непустой список: `architecture` пуст → смотрим `modalities.input`.
+        let body = r#"{"data":[
+            {"id":"m1","architecture":{"input_modalities":[]},"modalities":{"input":["image"]}},
+            {"id":"m2","input_modalities":[],"architecture":{"input_modalities":["text","image"]}}
+        ]}"#;
+        let models = parse_models_response(body).expect("parse");
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap().supports_images;
+        assert_eq!(by_id("m1"), Some(true));
+        assert_eq!(by_id("m2"), Some(true));
+    }
+
+    #[test]
+    fn discovered_model_deserializes_old_json_without_supports_images() {
+        // Старый gateway.json без поля обязан читаться как `None`.
+        let json = r#"{"id":"m1","object":"model","created":123}"#;
+        let m: DiscoveredModel = serde_json::from_str(json).expect("old json");
+        assert_eq!(m.id, "m1");
+        assert_eq!(m.created, Some(123));
+        assert_eq!(m.supports_images, None);
+    }
+
+    #[test]
+    fn discovered_model_roundtrips_supports_images() {
+        let m = DiscoveredModel {
+            supports_images: Some(false),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&m).expect("ser");
+        assert_eq!(
+            serde_json::from_str::<DiscoveredModel>(&json).unwrap(),
+            m,
+            "round-trip"
+        );
+        // `None` не пишется в конфиг — старые записи не обрастают null-полями.
+        assert!(!serde_json::to_string(&DiscoveredModel::default())
+            .unwrap()
+            .contains("supports_images"));
     }
 }

@@ -356,13 +356,8 @@ pub fn chat_completion_content_only(
     req: &ChatRequest,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, CloudStreamError> {
-    let result = chat_completion_stream_result_cancellable(
-        base_url,
-        api_key,
-        req,
-        |_delta| {},
-        cancel,
-    )?;
+    let result =
+        chat_completion_stream_result_cancellable(base_url, api_key, req, |_delta| {}, cancel)?;
     // Баг №2 спеца (дыра §3.5): reasoning в результате НЕ делает ответ
     // непустым для машинного потребителя. Ядро стрима при
     // reasoning + finish="length" возвращает Ok с пустым content
