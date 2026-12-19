@@ -93,6 +93,6 @@ function isolateBuildTemp(cfg) {
 // Команды, которые порождают дерево процессов сборки. `doctor` — read-only
 // диагностика, `init` — только раскладка шаблонов: им временная папка не нужна,
 // и создавать папки у пользователя «просто так» нельзя.
-const SPAWNING_COMMANDS = new Set(['build', 'prep', 'installer', 'release', 'test', 'version']);
+const SPAWNING_COMMANDS = new Set(['build', 'prep', 'gateway', 'installer', 'release', 'test', 'version']);
 
 module.exports = { isolateBuildTemp, resolveScratchDir, defaultScratchDir, SPAWNING_COMMANDS };

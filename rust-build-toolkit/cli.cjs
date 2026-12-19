@@ -3,6 +3,8 @@
 // Subcommands:
 //   build      - dev build (version bump + npm + icons + tauri build + launch app)
 //   prep       - prep-only (version bump + npm + icons) — шаг 1 generate_installer.bat
+//   gateway    - пересобрать только бинарь шлюза cloud-routers под текущую версию хоста
+//                (без bump; единственный вход сборки шлюза — см. crates/gateway/build.rs)
 //   installer  - full NSIS installer build + verification
 //   release    - full release (build + sign + gh release + latest.json + commit/push)
 //   test       - cargo test (filter)
@@ -14,7 +16,7 @@
 const { loadProjectConfig } = require('./lib/config.cjs');
 const { isolateBuildTemp, SPAWNING_COMMANDS } = require('./lib/scratch.cjs');
 
-const COMMANDS = ['build', 'prep', 'installer', 'release', 'test', 'version', 'doctor', 'init'];
+const COMMANDS = ['build', 'prep', 'gateway', 'installer', 'release', 'test', 'version', 'doctor', 'init'];
 
 function parseArgs(argv) {
     const args = { command: null, project: null, extras: [], flags: {} };
@@ -53,7 +55,7 @@ async function main() {
     const command = argv.command;
 
     if (!command) {
-        console.log('Usage: node cli.cjs <build|prep|installer|release|test|version|doctor|init> [--project <dir>] [args]');
+        console.log('Usage: node cli.cjs <build|prep|gateway|installer|release|test|version|doctor|init> [--project <dir>] [args]');
         console.log('  --project <dir> — корень Tauri-проекта (иначе: текущая рабочая папка).');
         process.exit(1);
     }
@@ -81,6 +83,8 @@ async function main() {
             return require('./lib/build.cjs').run(cfg, { prepOnly: !!argv.flags.prepOnly });
         case 'prep':
             return require('./lib/build.cjs').run(cfg, { prepOnly: true });
+        case 'gateway':
+            return require('./lib/gateway-build.cjs').buildGatewayOnly(cfg);
         case 'installer':
             return require('./lib/installer.cjs').run(cfg);
         case 'release':

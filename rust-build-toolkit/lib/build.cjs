@@ -169,6 +169,12 @@ function prep(cfg, opts = {}) {
         console.log(`Version: ${hostBase} (kept)`);
     }
 
+    // Версия хоста — общая для всего билда, а не только для дочернего cargo
+    // шлюза: core компилируется и в само приложение (plugin-cloud-routers
+    // зависит от него), и его build.rs читает тот же env. Один SSOT на процесс
+    // сборки — иначе приложение и шлюз получили бы разные базы версии.
+    process.env.GATEWAY_HOST_VERSION = hostBase;
+
     // Gateway собирается ЗДЕСЬ, а не в .bat: prep — единственная точка, где
     // известна только что бампнутая версия хоста (GATEWAY_HOST_VERSION). Для проектов
     // без gateway ключ отсутствует и вызов — no-op.

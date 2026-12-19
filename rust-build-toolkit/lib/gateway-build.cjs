@@ -6,8 +6,9 @@
 //
 // SSOT версии хоста — readVersion(cfg) ПОСЛЕ bumpVersion в prep(). Мы не
 // переписываем Cargo.toml gateway: версия computed самим крейтом в build.rs
-// как <GATEWAY_HOST_VERSION>+<hash исходников>. Прямая сборка без toolkit
-// падает обратно на base из Cargo.toml (см. crates/gateway/build.rs).
+// как <GATEWAY_HOST_VERSION>+<hash исходников>. Прямая release-сборка без
+// toolkit запрещена на уровне crates/gateway/build.rs (падает, а не выпускает
+// бинарь с фиктивной базой `dev`).
 
 const fs = require('fs');
 const path = require('path');
@@ -66,4 +67,20 @@ function buildGateway(cfg, hostBase) {
     return dest;
 }
 
-module.exports = { buildGateway };
+// Команда `gateway`: пересобрать только бинарь шлюза под ТЕКУЩИЙ релиз хоста.
+// Версия читается, но не бампается — это не новый релиз, а обновление бинаря
+// внутри уже существующей версии. Ручного пути (`build-gateway.bat`) больше нет:
+// единственный вход — тулкит, он же SSOT версии.
+function buildGatewayOnly(cfg) {
+    if (!cfg.gatewayWorkspaceDir) {
+        throw new Error(
+            'gatewayWorkspaceDir не задан в .build-config.json — проект не собирает шлюз'
+        );
+    }
+    const { readVersion } = require('./version.cjs');
+    const hostBase = readVersion(cfg);
+    console.log(`[gateway] host version ${hostBase} (без bump)`);
+    return buildGateway(cfg, hostBase);
+}
+
+module.exports = { buildGateway, buildGatewayOnly };
