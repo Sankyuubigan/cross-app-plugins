@@ -201,11 +201,9 @@ export function applyComboStats() {
     } else {
       quar.hidden = false;
       quar.textContent = `⛔ ${fmtLeft(q.remaining_sec)}`;
-      const qparts = [
-        `Участник в карантине: ${q.reason}`,
-        `отказов подряд ${q.streak}`,
-        `осталось ${fmtLeft(q.remaining_sec)}`,
-      ];
+      const qparts = [`Участник в карантине: ${q.reason}`];
+      if (q.streak) qparts.push(`отказов подряд ${q.streak}`);
+      qparts.push(`осталось ${fmtLeft(q.remaining_sec)}`);
       if (q.skips) qparts.push(`пропущено запросов ${q.skips}`);
       qparts.push('к апстриму не обращаемся, пока есть участник ниже');
       quar.title = qparts.join(' · ');

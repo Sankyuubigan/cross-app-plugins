@@ -3265,7 +3265,11 @@ async fn metrics_reports_degraded_route_for_combo_header() {
     .expect("json");
 
     let routes = v["routes"].as_array().expect("routes — массив");
-    assert_eq!(routes.len(), 1, "ровно один деградированный маршрут: {routes:?}");
+    assert_eq!(
+        routes.len(),
+        1,
+        "ровно один деградированный маршрут: {routes:?}"
+    );
     assert_eq!(routes[0]["key"], "direct");
     assert_eq!(routes[0]["degraded"], true);
     assert_eq!(routes[0]["reason"], "tls handshake eof");
@@ -6715,7 +6719,10 @@ async fn tokenharbor_streamed_check_emits_events_in_order() {
             assert_eq!(uid, "uid-k2");
             assert_eq!(*wait_secs, 0);
             assert_eq!(*attempt, 1);
-            assert_eq!(*max_retries, crate::tokenharbor_check::MAX_ALLOWANCE_RETRIES);
+            assert_eq!(
+                *max_retries,
+                crate::tokenharbor_check::MAX_ALLOWANCE_RETRIES
+            );
         }
         _ => unreachable!(),
     }
@@ -6750,7 +6757,10 @@ async fn tokenharbor_stream_cancel_releases_lock_and_keeps_server_wait() {
     let base = allowance_echo_serve(echo.clone()).await;
     let (state, dir) = state_for(
         &base,
-        vec![key("k1", "th-cancel-1", true), key("k2", "th-cancel-2", true)],
+        vec![
+            key("k1", "th-cancel-1", true),
+            key("k2", "th-cancel-2", true),
+        ],
     );
     let provider = state.config().provider("mock").expect("provider").clone();
     let plan =
@@ -6760,10 +6770,7 @@ async fn tokenharbor_stream_cancel_releases_lock_and_keeps_server_wait() {
     struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<Ev>>>);
     impl crate::tokenharbor_check::CheckEventSink for SharedSink {
         fn emit(&mut self, event: Ev) {
-            self.0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(event);
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).push(event);
         }
     }
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Ev>::new()));
@@ -7196,6 +7203,335 @@ async fn model_check_reports_failure_with_status() {
             .is_some_and(|d| d.contains("overloaded")),
         "деталь обязана содержать текст апстрима: {:?}",
         results[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─────────────── ТЗ спеца 19.12.2026, этап 5: форма запроса ───────────────
+
+#[tokio::test]
+async fn combo_member_tools_grammar_rejection_is_remembered_per_schema() {
+    // `400 guided_decoding` — свойство СХЕМЫ tools, а не участника: карантина
+    // нет, но следующий запрос с той же схемой этот участник пропускает без
+    // сетевой попытки. Запрос без tools идёт к нему снова (признаки
+    // ортогональны — ТЗ спеца 19.12.2026, этапы 2 и 4).
+    let (base_a, mock_a) = start_mock_with(
+        ok_sse_behavior(),
+        MockBehavior::error(
+            400,
+            r#"{"error":{"message":"guided_decoding failed: grammar is over the limit","code":"guided_decoding"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let with_tools = serde_json::json!({
+        "model": "fast",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}],
+        "tool_choice": "auto"
+    });
+
+    // 1) Первый запрос: `a` отверг грамматику, ответил `b`.
+    let r = post_chat(state.clone(), with_tools.clone()).await;
+    assert_eq!(r.status(), StatusCode::OK, "ответ дал второй участник");
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 1);
+    assert_eq!(mock_b.chat_count(), 1);
+    assert!(
+        state.member_health().cooling("a", "m1").is_none(),
+        "грамматика tools — не карантин участника"
+    );
+
+    // 2) Тот же запрос: `a` пропущен без сетевой попытки.
+    let r = post_chat(state.clone(), with_tools).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "схема tools запомнена — в `a` второй раз не ходим"
+    );
+    assert_eq!(mock_b.chat_count(), 2);
+
+    // 3) Без tools — `a` снова пригоден.
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 2, "без tools участник снова пробуется");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_member_image_rejection_skips_only_image_requests() {
+    // `400 does not support images` — свойство формы запроса: запоминаем
+    // признак «не принимает картинки», текстовые запросы идут к участнику
+    // как обычно (ТЗ спеца 19.12.2026, этап 4).
+    let (base_a, mock_a) = start_mock_with(
+        ok_sse_behavior(),
+        MockBehavior::error(
+            400,
+            r#"{"error":{"message":"This model does not support images"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+
+    let with_image = serde_json::json!({
+        "model": "fast",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]}],
+        "stream": true
+    });
+
+    let r = post_chat(state.clone(), with_image.clone()).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "картинку принял второй участник"
+    );
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 1);
+    assert_eq!(mock_b.chat_count(), 1);
+
+    // Тот же запрос с картинкой: `a` пропущен без попытки.
+    let r = post_chat(state.clone(), with_image).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "признак «не принимает картинки» запомнен"
+    );
+    assert_eq!(mock_b.chat_count(), 2);
+
+    // Текстовый запрос — `a` снова пригоден.
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 2, "без картинок участник пробуется");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn combo_exhausted_keys_are_skipped_by_rotation_without_error_spam() {
+    // SSOT кулдаунов — `KeyRotation` (ТЗ спеца 19.12.2026, этап 3): после
+    // `429 insufficient_quota` ключ спит 6 ч, и следующий запрос пропускает
+    // участника ДО сетевой попытки. В журнале — WARN, а не ERROR «все ключи
+    // исчерпаны/мертвы»: это штатное состояние, а не поломка.
+    let (base_a, mock_a) = start_mock(MockBehavior::error(
+        429,
+        r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+    ))
+    .await;
+    let (base_b, mock_b) = start_mock(ok_sse_behavior()).await;
+    // Две попытки на участника: первая ловит 429 и ставит ключ в 6-часовой
+    // кулдаун, вторая доходит до `all_keys_terminal_for` и отдаёт Neutral —
+    // как в бою (`max_attempts` = 20). С одной попыткой цикл обрывался на
+    // «лимит попыток 1/1», и участник уходил в 15-секундный карантин
+    // `MemberHealth` вместо SSOT-кулдауна `KeyRotation`.
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        2,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "ответ дал второй участник");
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "первый участник получил 429 один раз"
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(
+        mock_a.chat_count(),
+        1,
+        "ключ в 6-часовом кулдауне — к апстриму не ходим"
+    );
+    assert_eq!(mock_b.chat_count(), 2);
+
+    let events = state.events().since(0);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == "warn" && e.message.contains("все ключи в кулдауне")),
+        "журнал честно объясняет пропуск: {:?}",
+        events.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.level == "error" && e.message.contains("все ключи")),
+        "штатный кулдаун не должен кричать ERROR: {:?}",
+        events.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sole_transient_with_retry_after_waits_instead_of_immediate_retry() {
+    // Баг №3 ТЗ спеца 19.12.2026: на одиночном пути первый `ProviderTransient`
+    // повторялся через 0 мс, а `Retry-After` апстрима терялся. Теперь явный
+    // срок — нижняя граница паузы даже при первой ошибке.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior {
+            chat_status: 429,
+            chat_content_type: "application/json".into(),
+            chat_body: br#"{"error":{"message":"upstream overloaded","code":"upstream_busy"}}"#
+                .to_vec(),
+            chat_headers: vec![("retry-after".into(), "1".into())],
+            models_body: models_body_json(),
+            ..Default::default()
+        },
+        1,
+    )
+    .await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true)],
+        RetryConfig {
+            // Три попытки: пауза по `Retry-After` сама расходует одну
+            // (цикл считает ожидание попыткой), поэтому при `2` повтор
+            // не начинался вовсе — «лимит попыток 2/2» отдавал 429.
+            max_attempts: 3,
+            base_delay_ms: 1,
+            max_delay_ms: 5_000,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "повтор после паузы удался");
+    let _ = body_string(r).await;
+    assert_eq!(mock.chat_count(), 2, "ровно один повтор");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "Retry-After: 1 с — нижняя граница паузы, а не 0 мс: {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn metrics_reports_keys_exhausted_from_key_rotation() {
+    // Дашборд обязан видеть «ключи исчерпаны» и после отказа от 30-минутного
+    // таймера `MemberHealth`: источник — `KeyRotation` (`probe_member_keys`),
+    // остаток — точный (6 ч), `source: "key_rotation"` (ТЗ спеца 19.12.2026,
+    // этап 3).
+    let (base_a, _mock_a) = start_mock(MockBehavior::error(
+        429,
+        r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+    ))
+    .await;
+    let (base_b, _mock_b) = start_mock(ok_sse_behavior()).await;
+    // Две попытки — как в бою: участник обязан уйти в SSOT-кулдаун
+    // `KeyRotation` (Neutral), а не в 15-секундный карантин `MemberHealth`,
+    // иначе синтез `keys_exhausted` дедуплицируется карантином.
+    let (state, dir) = state_combo_with_attempts(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+        2,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+
+    let app = crate::server::build(state.clone());
+    let r = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+
+    let members = v["members"].as_array().expect("members — массив");
+    let entry = members
+        .iter()
+        .find(|m| m["provider_id"] == "a" && m["model_id"] == "m1")
+        .unwrap_or_else(|| panic!("нет записи keys_exhausted для a/m1: {members:?}"));
+    assert_eq!(entry["class"], "keys_exhausted");
+    assert_eq!(entry["source"], "key_rotation");
+    assert_eq!(entry["terminal"], true);
+    assert!(
+        entry["remaining_sec"].as_u64().expect("remaining_sec") > 60,
+        "остаток берётся из KeyRotation (6 ч), а не из 30-минутного таймера: {entry:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

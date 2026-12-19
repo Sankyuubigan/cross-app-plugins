@@ -33,10 +33,11 @@ use axum::response::{IntoResponse, Response};
 use cloud_routers_core::config::RetryConfig;
 use cloud_routers_core::config::{trim_base_url, ComboConfig, GatewayConfig, ProviderConfig};
 use cloud_routers_core::keys::{
-    backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, parse_rate_limit_reset,
-    parse_retry_after, positive_jitter, prefer_second_level_bucket, FailureKind,
+    backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, extract_error_meta,
+    parse_rate_limit_reset, parse_retry_after, positive_jitter, prefer_second_level_bucket,
+    FailureKind, MemberKeysStatus,
 };
-use cloud_routers_core::member_health::MemberFailure;
+use cloud_routers_core::member_health::{MemberFailure, RequestShape};
 use cloud_routers_core::models::{resolve_combo, resolve_user_combo};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -207,6 +208,16 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
     }
 
     let config = state.config();
+    // Форма запроса считается ОДИН раз из сырого тела (ТЗ спеца 19.12.2026,
+    // этап 4): размер — это `body.len()`, а не повторная сериализация payload;
+    // картинки и схема tools — из уже разобранного JSON. Дальше форма только
+    // читается: связка, `route_provider` и память совместимости видят одну
+    // и ту же шкалу.
+    let shape = RequestShape {
+        body_bytes: body.len() as u64,
+        has_images: request_has_images(&payload),
+        tools_hash: tools_schema_hash(&payload),
+    };
     // Метка запроса для gateway.log (заголовок `x-request-id`): см. `reqtag`.
     let tag = crate::reqtag::from_headers(&headers);
     let known: Vec<String> = cloud_routers_core::models::list_all_combos(&config)
@@ -221,7 +232,7 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         let mut disconnect = DisconnectLogGuard::new(state.clone(), model.clone());
         let response = crate::reqtag::with_tag(
             tag,
-            route_user_combo(&state, &headers, &payload, &config, combo),
+            route_user_combo(&state, &headers, &payload, &shape, &config, combo),
         )
         .await;
         // Ответ сформирован — это не обрыв клиента; Drop не должен логировать.
@@ -251,6 +262,7 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         &state,
         &headers,
         &payload,
+        &shape,
         &config,
         provider,
         upstream_model,
@@ -364,8 +376,13 @@ enum MemberVerdict {
     Neutral,
     /// Участник отдал ответ клиенту — карантин снимается, серия обнуляется.
     Served,
-    /// Участник не смог принять запрос — класс для карантина участника.
-    Failed(MemberFailure),
+    /// Участник не смог принять запрос — класс для карантина участника и
+    /// срок, который назвал апстрим (`Retry-After`): он — нижняя граница
+    /// карантина, а не потолок (ТЗ спеца 19.12.2026, этап 4).
+    Failed {
+        class: MemberFailure,
+        retry_after: Option<Duration>,
+    },
 }
 
 /// Маркер ответа: он синтезирован шлюзом, обращения к апстриму не было.
@@ -425,9 +442,22 @@ impl AttemptOutcome {
 
     /// Участник исчерпан по конкретной причине — она и ставит карантин.
     fn exhausted_by(reason: MemberFailure, response: Response) -> Self {
+        Self::exhausted_by_with_retry_after(reason, None, response)
+    }
+
+    /// То же, но с `Retry-After` апстрима: срок входит в карантин как
+    /// нижняя граница (`mark_failure_with_retry_after`).
+    fn exhausted_by_with_retry_after(
+        reason: MemberFailure,
+        retry_after: Option<Duration>,
+        response: Response,
+    ) -> Self {
         Self {
             kind: AttemptKind::Exhausted,
-            verdict: MemberVerdict::Failed(reason),
+            verdict: MemberVerdict::Failed {
+                class: reason,
+                retry_after,
+            },
             response,
         }
     }
@@ -447,7 +477,10 @@ impl AttemptOutcome {
     fn member_unavailable_by(reason: MemberFailure, response: Response) -> Self {
         Self {
             kind: AttemptKind::MemberUnavailable,
-            verdict: MemberVerdict::Failed(reason),
+            verdict: MemberVerdict::Failed {
+                class: reason,
+                retry_after: None,
+            },
             response,
         }
     }
@@ -634,6 +667,7 @@ async fn route_user_combo(
     state: &AppState,
     headers: &HeaderMap,
     payload: &serde_json::Value,
+    shape: &RequestShape,
     config: &GatewayConfig,
     combo: &ComboConfig,
 ) -> Response {
@@ -774,10 +808,7 @@ async fn route_user_combo(
                         route_key,
                         human_duration(remaining),
                     ));
-                    if route_block
-                        .as_ref()
-                        .map_or(true, |(r, ..)| remaining < *r)
-                    {
+                    if route_block.as_ref().map_or(true, |(r, ..)| remaining < *r) {
                         route_block = Some((remaining, route_key.clone(), reason));
                     }
                     continue;
@@ -804,29 +835,116 @@ async fn route_user_combo(
                     continue;
                 }
             }
-            // ── Размерный лимит участника (E3; перенос в связку 09.12.2026) ──
-            // `413` говорит «этот РАЗМЕР мне велик», а не «я сломан»: порог
-            // помнится полчаса, и запрос такого размера и больше пропускается
-            // без сетевой попытки. Но пропуск — решение о ЦЕПОЧКЕ, а не об
-            // участнике (ТЗ спеца Q3+Q7), поэтому он только здесь и только
+            // ── Pre-flight ключей (ТЗ спеца 19.12.2026, этап 3) ────────────
+            // Ротация — SSOT по кулдаунам ключей. Если идти некуда, попытку не
+            // начинаем: `route_provider` вернул бы синтетику, а связка — ERROR
+            // и лишний карантин участника (рассинхрон 6 ч KeyRotation против
+            // 30 мин MemberHealth). `AllCooling` с не-терминальной причиной
+            // попадает в `nearest`: честное ожидание ближайшего пробуждения.
+            if matches!(
+                provider.auth,
+                cloud_routers_core::protocol::ProviderAuth::ApiKeys
+            ) {
+                match state.rotation().probe_member_keys(
+                    &member.provider_id,
+                    &provider.keys,
+                    member.key_ids.as_deref(),
+                    Some(&member.model_id),
+                ) {
+                    MemberKeysStatus::Ready => {}
+                    MemberKeysStatus::NoEligibleKeys => {
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») пропущен — нет доступных ключей, к апстриму не обращаемся",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id
+                        ));
+                        if last.is_none() {
+                            last = Some(openai_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!(
+                                    "У участника «{}» нет доступных ключей",
+                                    member.provider_id
+                                ),
+                                "insufficient_quota",
+                            ));
+                        }
+                        continue;
+                    }
+                    MemberKeysStatus::AllCooling {
+                        remaining,
+                        terminal,
+                        kind,
+                    } => {
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») пропущен — все ключи в кулдауне ещё {} ({}){}",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id,
+                            human_duration(remaining),
+                            kind.map(|k| k.label()).unwrap_or("причина неизвестна"),
+                            if terminal { ", ждать бессмысленно" } else { "" },
+                        ));
+                        // Терминальный сон (ключ мёртв/квота) — не повод ждать:
+                        // в `nearest` он не попадает, остаётся синтетика.
+                        if !terminal {
+                            let class = match kind {
+                                Some(
+                                    FailureKind::KeyDead
+                                    | FailureKind::KeyExhausted
+                                    | FailureKind::QuotaExceededUnhinted
+                                    | FailureKind::ModelQuotaExhausted,
+                                ) => MemberFailure::KeysExhausted,
+                                Some(FailureKind::ChannelBusy) => MemberFailure::ChannelBusy,
+                                _ => MemberFailure::ProviderTransient,
+                            };
+                            if nearest.map_or(true, |(r, ..)| remaining < r) {
+                                nearest = Some((
+                                    remaining,
+                                    member.provider_id.as_str(),
+                                    member.model_id.as_str(),
+                                    class,
+                                ));
+                            }
+                        }
+                        if last.is_none() {
+                            last = Some(openai_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!(
+                                    "У участника «{}» все ключи в кулдауне",
+                                    member.provider_id
+                                ),
+                                "insufficient_quota",
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+            // ── Совместимость с формой запроса (E3 + ТЗ спеца 19.12.2026) ──
+            // Участник мог уже отвергать этот размер (`413`), картинки или
+            // конкретную схему tools (`guided_decoding`/`structural_tag`).
+            // Это свойство ЗАПРОСА, а не участника: пропуск — решение о
+            // ЦЕПОЧКЕ (ТЗ спеца Q3+Q7), поэтому он только здесь и только
             // когда дальше есть куда идти. Участник, оставшийся единственным
             // пригодным, обязан сходить в апстрим: лимит мог вырасти, а
             // синтетика «переходим к следующему» не имеет права подменять
-            // клиенту реальный `413`.
-            if let Some(limit) = state
-                .member_health()
-                .rejected_above(&member.provider_id, &member.model_id)
-            {
-                let bytes = payload_bytes(payload);
-                if bytes >= limit && has_suitable_member_after(config, combo, idx) {
+            // клиенту реальный `413`/`400`.
+            if has_suitable_member_after(config, combo, idx) {
+                if let Some(rejection) = state.member_health().shape_rejection(
+                    &member.provider_id,
+                    &member.model_id,
+                    shape,
+                ) {
                     state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») уже отвергал запрос {} КБ (порог {} КБ) — пропускаем без попытки, дальше есть пригодный участник",
+                        "связка «{}»: участник {}/{} («{}») пропущен без попытки — {}; дальше есть пригодный участник",
                         combo.name,
                         idx + 1,
                         total,
                         member.provider_id,
-                        bytes / 1024,
-                        limit / 1024
+                        rejection.label()
                     ));
                     // Пропуск без обращения к апстриму не подменяет реальную
                     // ошибку предыдущей позиции (как и прежде: синтетика нужна
@@ -835,7 +953,7 @@ async fn route_user_combo(
                         last = Some(openai_error(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             format!(
-                                "Участник «{}» уже отвергал запрос такого размера — переходим к следующему.",
+                                "Участник «{}» уже отвергал такую форму запроса — переходим к следующему.",
                                 member.provider_id
                             ),
                             "payload_too_large",
@@ -894,6 +1012,7 @@ async fn route_user_combo(
                 state,
                 headers,
                 payload,
+                shape,
                 config,
                 provider,
                 member.model_id.clone(),
@@ -950,20 +1069,24 @@ async fn route_user_combo(
                         ));
                     }
                 }
-                MemberVerdict::Failed(class) => {
-                    let len = state.member_health().mark_failure(
+                MemberVerdict::Failed { class, retry_after } => {
+                    let len = state.member_health().mark_failure_with_retry_after(
                         &member.provider_id,
                         &member.model_id,
                         class,
+                        retry_after,
                     );
                     state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») — {}: карантин {} с",
+                        "связка «{}»: участник {}/{} («{}») — {}: карантин {} с{}",
                         combo.name,
                         idx + 1,
                         total,
                         member.provider_id,
                         class.label(),
-                        len.as_secs().max(1)
+                        len.as_secs().max(1),
+                        retry_after
+                            .map(|ra| format!(" (Retry-After {} с — нижняя граница)", ra.as_secs()))
+                            .unwrap_or_default()
                     ));
                 }
                 MemberVerdict::Neutral => {}
@@ -978,7 +1101,7 @@ async fn route_user_combo(
                     // только читается. Без причины в журнале «переход к следующему»
                     // не отличить от «провайдер не отдаёт модель».
                     let why = match outcome.verdict {
-                        MemberVerdict::Failed(reason) => format!(" ({})", reason.label()),
+                        MemberVerdict::Failed { class, .. } => format!(" ({})", class.label()),
                         MemberVerdict::Neutral | MemberVerdict::Served => String::new(),
                     };
                     if idx + 1 < total {
@@ -1045,9 +1168,7 @@ async fn route_user_combo(
             ));
             return openai_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!(
-                    "Транспорт «{route_key}» временно недоступен: {route_reason}"
-                ),
+                format!("Транспорт «{route_key}» временно недоступен: {route_reason}"),
                 "upstream_connection_error",
             );
         }
@@ -1123,30 +1244,31 @@ type ProbeGuardArg = Option<crate::route_health::ProbeGuard>;
 
 /// Прогнать запрос через одного провайдера: сборка кандидатов, цикл попыток,
 /// честная ошибка в конце.
- ///
- /// Единая точка логики попыток для обоих форматов запросов: per-provider комбо
- /// (`resolve_combo`) и участники пользовательской связки (`route_user_combo`).
- /// Двух копий цикла быть не должно — правила ретраев разъехались бы при
- /// первой же правке.
- ///
- /// `allowed_keys` — подмножество ключей участника связки: `Some(ids)` — только
- /// эти ключи (в порядке массива), `None` — все активные ключи провайдера.
- /// `attempts_used` — сколько обращений к апстриму уже сделано (вложенный
- /// keep-alive-цикл продолжает бюджет, а не начинает 20 заново).
- /// `wait_notify` — канал SSE keep-alive: пока шлюз спит, в него уходят
- /// комментарии `: gateway retry N/M waiting Xs`.
- /// `pre_wait` — пауза, уже назначенная внешним контуром (SSE keep-alive
- /// вернул клиенту 200 и передал ожидание сюда): спим ДО первой попытки,
- /// иначе клиент получил бы поток и тишину вместо работающего backoff.
- /// `budget` — бюджет фазы failover запроса клиента (дедлайн перехода между
- /// участниками связки + наличие неиспробованных участников). Дедлайн общий для
- /// всех участников связки, включая последнего; без дедлайна только
- /// единственный путь — см. [`RouteBudget`].
+///
+/// Единая точка логики попыток для обоих форматов запросов: per-provider комбо
+/// (`resolve_combo`) и участники пользовательской связки (`route_user_combo`).
+/// Двух копий цикла быть не должно — правила ретраев разъехались бы при
+/// первой же правке.
+///
+/// `allowed_keys` — подмножество ключей участника связки: `Some(ids)` — только
+/// эти ключи (в порядке массива), `None` — все активные ключи провайдера.
+/// `attempts_used` — сколько обращений к апстриму уже сделано (вложенный
+/// keep-alive-цикл продолжает бюджет, а не начинает 20 заново).
+/// `wait_notify` — канал SSE keep-alive: пока шлюз спит, в него уходят
+/// комментарии `: gateway retry N/M waiting Xs`.
+/// `pre_wait` — пауза, уже назначенная внешним контуром (SSE keep-alive
+/// вернул клиенту 200 и передал ожидание сюда): спим ДО первой попытки,
+/// иначе клиент получил бы поток и тишину вместо работающего backoff.
+/// `budget` — бюджет фазы failover запроса клиента (дедлайн перехода между
+/// участниками связки + наличие неиспробованных участников). Дедлайн общий для
+/// всех участников связки, включая последнего; без дедлайна только
+/// единственный путь — см. [`RouteBudget`].
 #[allow(clippy::too_many_arguments)]
 fn route_provider<'a>(
     state: &'a AppState,
     headers: &'a HeaderMap,
     payload: &'a serde_json::Value,
+    shape: &'a RequestShape,
     config: &'a GatewayConfig,
     provider: ProviderConfig,
     upstream_model: String,
@@ -1172,6 +1294,7 @@ fn route_provider<'a>(
             state,
             headers,
             payload,
+            shape,
             config,
             provider,
             upstream_model,
@@ -1192,6 +1315,7 @@ async fn route_provider_inner(
     state: &AppState,
     headers: &HeaderMap,
     payload: &serde_json::Value,
+    shape: &RequestShape,
     config: &GatewayConfig,
     provider: ProviderConfig,
     upstream_model: String,
@@ -1534,6 +1658,7 @@ async fn route_provider_inner(
                             state,
                             headers,
                             payload,
+                            shape,
                             config,
                             provider,
                             upstream_model,
@@ -1583,6 +1708,14 @@ async fn route_provider_inner(
                 allowed_keys,
                 Some(&upstream_model),
             );
+            // `Retry-After` апстрима — нижняя граница паузы (ТЗ спеца
+            // 19.12.2026): для `ProviderTransient` кулдаун ключа в
+            // `KeyRotation` не пишется, поэтому `min_cd` здесь всегда был
+            // `None`, и срок провайдера терялся. Берём максимум обоих.
+            let min_cd = match (min_cd, last_retry_after) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             let wait = retry_wait(
                 attempts_used + 1,
                 &config.retry,
@@ -1658,10 +1791,49 @@ async fn route_provider_inner(
                         allowed_keys,
                         Some(&upstream_model),
                     ) {
-                        state.events().error(format!(
-                            "провайдер «{}»: все ключи исчерпаны/мертвы для модели «{}» — без повторов",
-                            provider_id, upstream_model
-                        ));
+                        // Точный уровень и причина (ТЗ спеца 19.12.2026, этап 4):
+                        // мёртвые ключи — ERROR (нужен человек), квота/кулдаун —
+                        // WARN (пройдёт само). Причину даёт тот же SSOT
+                        // `key_status`, что и решение о терминальности.
+                        match state.rotation().probe_member_keys(
+                            &provider_id,
+                            &provider.keys,
+                            allowed_keys,
+                            Some(&upstream_model),
+                        ) {
+                            MemberKeysStatus::AllCooling {
+                                kind: Some(FailureKind::KeyDead),
+                                ..
+                            } => {
+                                state.events().error(format!(
+                                    "провайдер «{}»: все ключи мертвы (401/403) для модели «{}» — без повторов",
+                                    provider_id, upstream_model
+                                ));
+                            }
+                            MemberKeysStatus::AllCooling { kind, .. } => {
+                                let reason = match kind {
+                                    Some(FailureKind::KeyExhausted) => "квота ключей исчерпана",
+                                    Some(FailureKind::ModelQuotaExhausted) => {
+                                        "модель в квотном кулдауне"
+                                    }
+                                    Some(FailureKind::QuotaExceededUnhinted) => {
+                                        "мягкий лимит quota_exceeded"
+                                    }
+                                    Some(FailureKind::KeyRateLimit) => "лимит RPM/TPM",
+                                    _ => "кулдаун",
+                                };
+                                state.events().warn(format!(
+                                    "провайдер «{}»: все ключи в кулдауне ({}) для модели «{}» — без повторов",
+                                    provider_id, reason, upstream_model
+                                ));
+                            }
+                            _ => {
+                                state.events().warn(format!(
+                                    "провайдер «{}»: нет подходящих ключей для модели «{}» — без повторов",
+                                    provider_id, upstream_model
+                                ));
+                            }
+                        }
                         let response = last.unwrap_or_else(|| {
                             openai_error(
                                 StatusCode::PAYMENT_REQUIRED,
@@ -1678,12 +1850,14 @@ async fn route_provider_inner(
                         // помечал позицию «испробованной», перетирал ошибку
                         // предыдущего участника синтетикой 402 и накручивал
                         // карантин MemberHealth без единой новой ошибки.
-                        // Класс KeysExhausted — только когда последний живой
-                        // ключ упал именно в этом вызове.
+                        // ТЗ спеца 19.12.2026 (этап 3): таймер карантина
+                        // `KeysExhausted` (300 с ×2, потолок 30 мин) рассинхронен
+                        // с кулдауном KeyRotation (6 ч) — SSOT остаётся за
+                        // ротацией, поэтому исход `Neutral` в обоих случаях.
                         return if attempted.is_empty() {
                             AttemptOutcome::skipped(response)
                         } else {
-                            AttemptOutcome::exhausted_by(MemberFailure::KeysExhausted, response)
+                            AttemptOutcome::exhausted(response)
                         };
                     }
                     // В связке ждать чужой кулдаун нельзя: пока этот участник спит,
@@ -1811,6 +1985,7 @@ async fn route_provider_inner(
                             state,
                             headers,
                             payload,
+                            shape,
                             config,
                             provider,
                             upstream_model,
@@ -2008,9 +2183,7 @@ async fn route_provider_inner(
                 let failure_reason = crate::neterr::describe(&e);
                 if route_transport {
                     match probe_guard.take() {
-                        Some(guard) => {
-                            guard.settle_transport_error(&provider_id, &failure_reason)
-                        }
+                        Some(guard) => guard.settle_transport_error(&provider_id, &failure_reason),
                         None => {
                             state.note_route_transport_error(
                                 &route_key,
@@ -2172,13 +2345,6 @@ async fn route_provider_inner(
                         },
                     );
                 }
-                let is_busy_body = detail.contains("upstream_busy")
-                    || detail.contains("overloaded")
-                    || detail.contains("service_busy")
-                    || provider.busy_error_codes.iter().any(|c| {
-                        let c = c.trim();
-                        !c.is_empty() && detail.to_lowercase().contains(&c.to_lowercase())
-                    });
                 // Модель недоступна у этого провайдера: запрос валиден, ключ
                 // жив, другие ключи получат тот же 404 — их не перебираем.
                 //
@@ -2344,7 +2510,7 @@ async fn route_provider_inner(
                             // Запоминаем размер: следующие запросы такого же и
                             // большего размера этот участник пропустит без
                             // сетевой попытки (проверка — в начале попытки).
-                            let bytes = payload_bytes(payload);
+                            let bytes = shape.body_bytes;
                             state.member_health().note_rejected_above(
                                 &provider_id,
                                 &upstream_model,
@@ -2355,6 +2521,42 @@ async fn route_provider_inner(
                                 key_id, provider_id, route_note, bytes / 1024
                             ));
                             return AttemptOutcome::member_unavailable(response);
+                        }
+                        // Картинки и грамматика tools — тоже свойство ФОРМЫ
+                        // запроса, а не участника (ТЗ спеца 19.12.2026, этап 4):
+                        // запоминаем признак, чтобы следующие запросы с ним
+                        // пропускали участника без сетевой попытки. Вердикт
+                        // остаётся `Neutral` — карантина участнику нет.
+                        if is_image_input_unsupported(status, &detail) {
+                            state
+                                .member_health()
+                                .note_images_unsupported(&provider_id, &upstream_model);
+                            state.events().warn(format!(
+                                "ключ {} провайдера «{}» ({}): HTTP {} — участник не принимает картинки, карантина нет, признак запомнен",
+                                key_id,
+                                provider_id,
+                                route_note,
+                                status.as_u16()
+                            ));
+                            return AttemptOutcome::member_unavailable(response);
+                        }
+                        if let Some(hash) = shape.tools_hash {
+                            if is_tools_grammar_rejected(status, &detail) {
+                                state.member_health().note_tools_rejected(
+                                    &provider_id,
+                                    &upstream_model,
+                                    hash,
+                                );
+                                state.events().warn(format!(
+                                    "ключ {} провайдера «{}» ({}): HTTP {} — участник отверг грамматику tools (схема {:016x}), карантина нет, схема запомнена",
+                                    key_id,
+                                    provider_id,
+                                    route_note,
+                                    status.as_u16(),
+                                    hash
+                                ));
+                                return AttemptOutcome::member_unavailable(response);
+                            }
                         }
                         // 400 — вина КЛИЕНТА, а не свойство участника: карантина
                         // нет — ровно как у 413 выше, и одинаково для ЛЮБОЙ
@@ -2492,6 +2694,16 @@ async fn route_provider_inner(
                 // transient-отказов он не растит (ниже сразу выходим).
                 if kind == FailureKind::ProviderTransient {
                     provider_transient_streak = provider_transient_streak.saturating_add(1);
+                    // Явный срок от апстрима на одиночном пути: не повторяем
+                    // через 0 мс — выдерживаем `ra` даже при `streak == 1`
+                    // (ТЗ спеца 19.12.2026). Без срока поведение прежнее: один
+                    // немедленный повтор, пауза после `streak >= 2`.
+                    if !budget.in_combo() {
+                        if let Some(ra) = retry_after.filter(|d| !d.is_zero()) {
+                            let wait = ra.min(Duration::from_millis(config.retry.max_delay_ms));
+                            provider_backoff = Some(std::time::Instant::now() + wait);
+                        }
+                    }
                 } else {
                     provider_transient_streak = 0;
                 }
@@ -2651,13 +2863,18 @@ async fn route_provider_inner(
                     | FailureKind::ModelQuotaExhausted => AttemptOutcomeKind::KeyFail,
                     _ => AttemptOutcomeKind::Fail,
                 };
-                // Первый 402/429 по ключу за сутки: «ключ упёрся в лимит».
-                // Это не то же самое, что мёртвый ключ (401/403), и владельцу
-                // важно видеть, в какой день ключ перестал влезать в квоту.
-                if matches!(status.as_u16(), 402 | 429) && kind != FailureKind::RelayDown {
-                    // RelayDown по 402 — это мёртвая платформа релея, а не
-                    // «ключ упёрся в лимит»: limit-hit в книгу учёта ключа не
-                    // пишется (10.12.2026).
+                // Первый реальный лимит ключа/модели за сутки: «ключ упёрся в
+                // лимит». Мёртвый ключ (401/403) сюда не входит, а transient,
+                // занятость канала, мёртвый релей и CDN-блок — не лимиты ключа
+                // вовсе (ТЗ спеца 19.12.2026, этап 4): раньше любой 429/402
+                // писал limit-hit, включая отказы, где ключ не проверялся.
+                if matches!(
+                    kind,
+                    FailureKind::KeyExhausted
+                        | FailureKind::ModelQuotaExhausted
+                        | FailureKind::KeyRateLimit
+                        | FailureKind::QuotaExceededUnhinted
+                ) {
                     observed_attempt.note_limit_hit();
                 }
                 observed_attempt
@@ -2673,8 +2890,8 @@ async fn route_provider_inner(
                 // а не сам релей (иначе клиент видит «релей мёртв»). Это
                 // 502 с типом `api_connection_error` воркера; живой HTTP-ответ
                 // upstream fetch failed встречается только через Route::Relay.
-                let relay_upstream_failed = up.route.is_relay()
-                    && detail.contains("upstream fetch failed");
+                let relay_upstream_failed =
+                    up.route.is_relay() && detail.contains("upstream fetch failed");
                 last = Some(if relay_upstream_failed {
                     with_retry_after(
                         openai_error(
@@ -2685,20 +2902,43 @@ async fn route_provider_inner(
                         status,
                         retry_after,
                     )
-                } else if kind == FailureKind::ProviderTransient && is_busy_body {
+                } else if kind == FailureKind::ProviderTransient
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                    && cloud_routers_core::keys::classify_with_retry_after(
+                        429,
+                        &detail,
+                        &provider.busy_error_codes,
+                        &config.retry.quota_error_markers,
+                        retry_after,
+                    ) == Some(FailureKind::ProviderTransient)
+                {
+                    // «Занято» определяем классом, а не повторным поиском строк
+                    // в теле (ТЗ спеца 19.12.2026, этап 4): тот же классификатор
+                    // на статусе 429 возвращает `ProviderTransient` только когда
+                    // коды/маркеры тела говорят о busy. Нестандартный статус
+                    // (503/529/5xx) переписываем в 429 — его ретраят все клиенты;
+                    // настоящий 429 отдаём ниже как есть, чтобы не потерять
+                    // `metadata` и `Retry-After` апстрима. Обычный 5xx без
+                    // busy-признаков сохраняет свой статус.
                     match crate::protocol::error_from_value(
                         &serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
                     ) {
-                        Some(error) => upstream_busy_response(&provider_id, &key_id, &error),
-                        None => openai_error(
-                            StatusCode::TOO_MANY_REQUESTS,
-                            format!(
-                                "[провайдер {}, ключ {}] апстрим занят (HTTP {})",
-                                provider_id,
-                                key_id,
-                                status.as_u16()
+                        Some(error) => {
+                            upstream_busy_response(&provider_id, &key_id, &error, retry_after)
+                        }
+                        None => with_retry_after(
+                            openai_error(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                format!(
+                                    "[провайдер {}, ключ {}] апстрим занят (HTTP {})",
+                                    provider_id,
+                                    key_id,
+                                    status.as_u16()
+                                ),
+                                openai_error_type(kind),
                             ),
-                            openai_error_type(kind),
+                            StatusCode::TOO_MANY_REQUESTS,
+                            retry_after,
                         ),
                     }
                 } else {
@@ -3010,6 +3250,7 @@ async fn route_provider_inner(
                                             waited.as_secs()
                                         ),
                                     },
+                                    None,
                                 ));
                                 // Баг 1 ТЗ 09.12.2026: 60 с + 30 с повтора — до
                                 // 75 % бюджета связки на участника, который уже
@@ -3183,8 +3424,12 @@ async fn route_provider_inner(
                                         AttemptOutcomeKind::Fail,
                                         attempt_started.elapsed().as_millis() as u64,
                                     );
-                                    last =
-                                        Some(upstream_busy_response(&provider_id, &key_id, &error));
+                                    last = Some(upstream_busy_response(
+                                        &provider_id,
+                                        &key_id,
+                                        &error,
+                                        None,
+                                    ));
                                     // Баг 1 ТЗ 09.12.2026: busy-кадр в связке —
                                     // это тоже transient, повторять его нельзя.
                                     if budget.in_combo() {
@@ -3312,8 +3557,12 @@ async fn route_provider_inner(
                                             prefix.len() as u64,
                                             true,
                                         );
-                                        let response =
-                                            upstream_busy_response(&provider_id, &key_id, &error);
+                                        let response = upstream_busy_response(
+                                            &provider_id,
+                                            &key_id,
+                                            &error,
+                                            None,
+                                        );
                                         if budget.in_combo() {
                                             state.events().warn(format!(
                                                 "ключ {} провайдера «{}» ({}): канал модели «{}» занят внутри 200 SSE ({}) — ключ не виноват, отдаём класс отказа участника",
@@ -3903,11 +4152,14 @@ where
 /// Наружу — **429**, а не исходный статус: 429 понимают и ретраят все клиенты
 /// (Cursor, Cline, Roo, ZCode), тогда как 200 с error-кадром или нестандартный
 /// 529 — нет. Исходный код апстрима (`upstream_busy`) сохраняется в теле:
-/// диагностика не теряется, а `type` приведён к OpenAI-форме.
+/// диагностика не теряется, а `type` приведён к OpenAI-форме. `retry_after`
+/// (если апстрим назвал срок) становится заголовком `Retry-After` — нижней
+/// границей ожидания для клиента.
 fn upstream_busy_response(
     provider_id: &str,
     key_id: &str,
     error: &crate::protocol::StreamError,
+    retry_after: Option<Duration>,
 ) -> Response {
     let body = json!({
         "error": {
@@ -3917,7 +4169,11 @@ fn upstream_busy_response(
             "code": error.code,
         }
     });
-    (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response()
+    with_retry_after(
+        (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response(),
+        StatusCode::TOO_MANY_REQUESTS,
+        retry_after,
+    )
 }
 
 /// Запрос вместе с клиентом, которому принадлежат его транспортные настройки.
@@ -3976,9 +4232,7 @@ fn reachability_suffix(e: &reqwest::Error) -> String {
 /// и релей не смешивать).
 fn transport_head(is_relay: bool, route_note: &str, provider_id: &str) -> String {
     if is_relay {
-        format!(
-            "Не удалось связаться с релеем провайдера «{provider_id}» ({route_note})"
-        )
+        format!("Не удалось связаться с релеем провайдера «{provider_id}» ({route_note})")
     } else {
         format!("Не удалось связаться с провайдером «{provider_id}» ({route_note})")
     }
@@ -4075,11 +4329,7 @@ fn upstream_error_response(
             ),
         };
         return with_retry_after(
-            openai_error(
-                status,
-                message,
-                openai_error_type(kind),
-            ),
+            openai_error(status, message, openai_error_type(kind)),
             status,
             retry_after,
         );
@@ -4384,14 +4634,87 @@ fn summarize(body: Option<&str>) -> String {
     }
 }
 
-/// Размер запроса в байтах — так его видит размерный лимит участника (E3).
+/// FNV-1a 64 — единая утилита детерминированного хэша.
 ///
-/// Считается по тому же `payload`, который уходит апстриму: сравнение
-/// «отвергнутый размер» ↔ «текущий размер» обязано быть в одной шкале.
-fn payload_bytes(payload: &serde_json::Value) -> u64 {
-    serde_json::to_vec(payload)
-        .map(|v| v.len() as u64)
-        .unwrap_or(0)
+/// Стабилен между запусками (в отличие от `DefaultHasher`), поэтому годится и
+/// для идентификатора сессии, и для хэша схемы tools в памяти совместимости.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+/// Есть ли в сообщениях изображения (`image_url`/`input_image`/`image`).
+///
+/// Проверяются только `messages[*].content`-части: именно так картинки
+/// приходят в OpenAI-совместимом формате. Текст и прочие поля не трогаем.
+fn request_has_images(payload: &serde_json::Value) -> bool {
+    let Some(messages) = payload.get("messages").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    messages.iter().any(|msg| match msg.get("content") {
+        Some(serde_json::Value::Array(parts)) => parts.iter().any(|part| {
+            part.get("type")
+                .and_then(|t| t.as_str())
+                .map(|t| matches!(t, "image_url" | "input_image" | "image"))
+                .unwrap_or(false)
+                || part.get("image_url").is_some()
+        }),
+        _ => false,
+    })
+}
+
+/// Участник не принимает картинки (`404 No endpoints found that support image
+/// input`, `400 image input is not supported`).
+fn is_image_input_unsupported(status: StatusCode, detail: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST && status != StatusCode::NOT_FOUND {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    [
+        "support image input",
+        "filter by image support",
+        "image input is not supported",
+        "does not support images",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Участник отверг грамматику tools (`guided_decoding`, `structural_tag`,
+/// `grammar is over N bytes`).
+fn is_tools_grammar_rejected(status: StatusCode, detail: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    ["guided_decoding", "structural_tag", "grammar is over"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Детерминированный хэш схемы tools (`tools` + `tool_choice`).
+///
+/// `None` — tools нет (или `tool_choice: "none"`): запоминать нечего.
+/// Хэш нужен, чтобы участник, отвергший грамматику конкретной схемы
+/// (`guided_decoding`/`structural_tag`), пропускался только для этой схемы,
+/// а не для всех запросов с tools.
+fn tools_schema_hash(payload: &serde_json::Value) -> Option<u64> {
+    let tools = payload.get("tools")?.as_array()?;
+    if tools.is_empty() {
+        return None;
+    }
+    if payload.get("tool_choice").and_then(|v| v.as_str()) == Some("none") {
+        return None;
+    }
+    let material = json!({
+        "tools": tools,
+        "tool_choice": payload.get("tool_choice").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    Some(fnv1a_64(material.to_string().as_bytes()))
 }
 
 /// Убрать из `payload` поля, которые ОТКЛЮЧАЮТ thinking, оставив всё остальное.
@@ -4498,12 +4821,7 @@ fn session_key(headers: &HeaderMap, payload: &serde_json::Value, model: &str) ->
         }
     }
     // FNV-1a 64: стабилен между запусками (DefaultHasher этого не обещает).
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in material.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", fnv1a_64(material.as_bytes()))
 }
 
 /// Пауза перед попыткой `attempt` (1-based).
@@ -4566,8 +4884,12 @@ fn log_4xx_diagnostic(
         .unwrap_or_default();
     top_keys.sort_unstable();
     let head: String = body.chars().take(400).collect();
+    // Чей лимит и какой код назвал провайдер — SSOT `keys::extract_error_meta`
+    // (ТЗ спеца 19.12.2026, этап 4): раньше журнал 4xx не видел
+    // `limit_source`, и «квота общего пула» выглядела как лимит ключа.
+    let meta = extract_error_meta(body);
     state.events().warn(format!(
-        "4xx {} от провайдера «{}» модель «{}» ключ {}: stream={} msg_count={} total_chars={} max_tokens={} has_tools={} top_level_keys=[{}] retry_src={} retry_raw_s={} headers=[{}] тело(≤400): {}",
+        "4xx {} от провайдера «{}» модель «{}» ключ {}: stream={} msg_count={} total_chars={} max_tokens={} has_tools={} top_level_keys=[{}] retry_src={} retry_raw_s={} limit_src={} provider_code={} headers=[{}] тело(≤400): {}",
         status.as_u16(),
         provider_id,
         upstream_model,
@@ -4583,6 +4905,8 @@ fn log_4xx_diagnostic(
             .raw
             .map(|d| d.as_secs().to_string())
             .unwrap_or_else(|| "нет".to_string()),
+        meta.limit_source.as_deref().unwrap_or("нет"),
+        meta.provider_error_code.as_deref().unwrap_or("нет"),
         retry.whitelisted_headers,
         head.replace('\n', " ")
     ));
@@ -4806,6 +5130,7 @@ async fn keepalive_retry_response(
     state: &AppState,
     headers: &HeaderMap,
     payload: &serde_json::Value,
+    shape: &RequestShape,
     config: &GatewayConfig,
     provider: ProviderConfig,
     upstream_model: String,
@@ -4833,6 +5158,7 @@ async fn keepalive_retry_response(
     let state_cloned = state.clone();
     let headers_cloned = headers.clone();
     let payload_cloned = payload.clone();
+    let shape_owned = *shape;
     let config_cloned = config.clone();
     let allowed_owned: Option<Vec<String>> = allowed_keys.map(|v| v.to_vec());
     let model_owned = requested_model.to_string();
@@ -4846,6 +5172,7 @@ async fn keepalive_retry_response(
             &state_cloned,
             &headers_cloned,
             &payload_cloned,
+            &shape_owned,
             &config_cloned,
             provider,
             upstream_owned,
@@ -4944,7 +5271,11 @@ pub async fn fetch_provider_models(
         }
         Err(e) => {
             if crate::neterr::is_route_transport_error(&e) {
-                state.note_route_transport_error(&route_key, &provider.id, &crate::neterr::describe(&e));
+                state.note_route_transport_error(
+                    &route_key,
+                    &provider.id,
+                    &crate::neterr::describe(&e),
+                );
             }
             let route_note = up.route.describe(provider.relay_id.as_deref());
             return Err(format!(
@@ -5061,7 +5392,11 @@ pub async fn ping_provider(
         }
         Err(e) => {
             if crate::neterr::is_route_transport_error(&e) {
-                state.note_route_transport_error(&route_key, &provider.id, &crate::neterr::describe(&e));
+                state.note_route_transport_error(
+                    &route_key,
+                    &provider.id,
+                    &crate::neterr::describe(&e),
+                );
             }
             return Err(transport_unreachable_message(
                 up.route.is_relay(),
@@ -5256,7 +5591,10 @@ mod tests {
     fn relay_upstream_failed_message_blames_provider_not_relay() {
         let detail = r#"{"error":{"message":"upstream fetch failed: connect ECONNREFUSED 1.2.3.4:443","type":"api_connection_error"}}"#;
         let msg = relay_upstream_failed_message("groq", "через релей «vercel-a»", detail);
-        assert!(msg.contains("жив, но с него недоступен сам провайдер"), "{msg}");
+        assert!(
+            msg.contains("жив, но с него недоступен сам провайдер"),
+            "{msg}"
+        );
         assert!(msg.contains("ECONNREFUSED"), "{msg}");
         assert!(msg.contains("не релей"), "{msg}");
     }

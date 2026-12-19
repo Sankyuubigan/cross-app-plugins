@@ -21,10 +21,10 @@
 //! Сообщения на русском и конкретные: «Провайдер не найден» бесполезно,
 //! «У провайдера «groq» нет включённых ключей — добавьте ключ» помогает.
 
+use crate::tokenharbor_check::CheckEventSink as _;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use crate::tokenharbor_check::CheckEventSink as _;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -2422,11 +2422,10 @@ fn relay_slot_unreachable(
     // Признак из цепочки (neterr SSOT) называем отдельно: DNS — проблема
     // резолва/блока домена, TLS-reset — похоже на вмешательство провайдера;
     // без признака — прежний общий список причин, без домыслов.
-    let hint = crate::neterr::reachability_hint(&crate::neterr::chain_text(e))
-        .unwrap_or(
-            "вероятные причины: деплой удалён, URL неверен или соединение \
+    let hint = crate::neterr::reachability_hint(&crate::neterr::chain_text(e)).unwrap_or(
+        "вероятные причины: деплой удалён, URL неверен или соединение \
              перехватывается на пути",
-        );
+    );
     let msg = format!(
         "Релей недоступен: {} (соединение не установилось — {hint})",
         crate::neterr::describe(e)
@@ -2551,7 +2550,8 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
     // процентом успешности (процент выводится всегда — требование владельца).
     // Это состояние памяти процесса: ровно как кулдауны ключей, перезапуск его
     // не сохраняет (в отличие от истории попыток ниже).
-    let members: Vec<serde_json::Value> = state
+    let config = state.config();
+    let mut members: Vec<serde_json::Value> = state
         .member_health()
         .snapshot()
         .into_iter()
@@ -2567,6 +2567,78 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
             })
         })
         .collect();
+    // Синтез `keys_exhausted` из KeyRotation (ТЗ спеца 19.12.2026, этап 3).
+    // MemberHealth больше не держит таймер KeysExhausted (он рассинхронен с
+    // кулдауном ротации), а KeyRotation знает точный остаток (60 с – 24 ч).
+    // Показываем участникам пользовательских связок, если свежего карантина
+    // MemberHealth по этой паре нет: иначе UI терял бы бейдж «⛔» после 30 мин.
+    let mut quarantined: std::collections::HashSet<(String, String)> = members
+        .iter()
+        .filter_map(|m| {
+            Some((
+                m.get("provider_id")?.as_str()?.to_string(),
+                m.get("model_id")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    for combo in &config.combos {
+        for member in &combo.members {
+            let Some(provider) = config.provider(&member.provider_id) else {
+                continue;
+            };
+            if !matches!(
+                provider.auth,
+                cloud_routers_core::protocol::ProviderAuth::ApiKeys
+            ) {
+                continue;
+            }
+            if !quarantined.insert((member.provider_id.clone(), member.model_id.clone())) {
+                continue;
+            }
+            let cloud_routers_core::keys::MemberKeysStatus::AllCooling {
+                remaining,
+                terminal,
+                kind,
+            } = state.rotation().probe_member_keys(
+                &member.provider_id,
+                &provider.keys,
+                member.key_ids.as_deref(),
+                Some(&member.model_id),
+            )
+            else {
+                continue;
+            };
+            let reason = match kind {
+                Some(cloud_routers_core::keys::FailureKind::KeyDead) => {
+                    "все разрешённые ключи выключены/мертвы"
+                }
+                Some(cloud_routers_core::keys::FailureKind::ModelQuotaExhausted) => {
+                    "модель в квотном кулдауне на ключах"
+                }
+                Some(cloud_routers_core::keys::FailureKind::KeyExhausted) => {
+                    "квота ключей исчерпана"
+                }
+                Some(cloud_routers_core::keys::FailureKind::QuotaExceededUnhinted) => {
+                    "мягкий лимит quota_exceeded на ключах"
+                }
+                Some(cloud_routers_core::keys::FailureKind::KeyRateLimit) => {
+                    "лимит RPM/TPM на ключах"
+                }
+                _ => "все ключи в кулдауне",
+            };
+            members.push(serde_json::json!({
+                "provider_id": member.provider_id,
+                "model_id": member.model_id,
+                "class": "keys_exhausted",
+                "reason": reason,
+                "remaining_sec": remaining.as_secs().max(1),
+                "streak": 0,
+                "skips": 0,
+                "terminal": terminal,
+                "source": "key_rotation",
+            }));
+        }
+    }
     // Живая работа связок: кто сейчас обрабатывает запрос и кто последним
     // отдал ответ. Состояние памяти процесса (как карантины выше):
     // перезапуск = пустая секция, что честно подписано в дашборде.
@@ -2598,7 +2670,6 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
     // `proxy:<spec>` / `relay:<id>` / `direct`. Дедуп по ключу: несколько
     // провайдеров на одном SOCKS — один маршрут и один бейдж. Здоровые
     // маршруты не отдаём: дашборду нужен только факт деградации.
-    let config = state.config();
     let mut degraded_routes: std::collections::BTreeMap<String, (u64, String, Vec<String>)> =
         std::collections::BTreeMap::new();
     for provider in &config.providers {
@@ -3181,10 +3252,10 @@ async fn check_provider_keys(
     let summary = key_check::check_provider_keys(&state, &provider, requested.as_deref())
         .await
         .map_err(bad_request)?;
-    Ok(Json(
-        serde_json::to_value(&summary).expect("сводка проверки сериализуется"),
+    Ok(
+        Json(serde_json::to_value(&summary).expect("сводка проверки сериализуется"))
+            .into_response(),
     )
-    .into_response())
 }
 
 /// Query стрима проверки ключей: `?stream=1` включает NDJSON-ответ.
