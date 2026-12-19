@@ -89,7 +89,8 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    const SSE_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+    const SSE_REPLY: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
         data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n\
         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
         data: [DONE]\n\n";
@@ -109,10 +110,9 @@ mod tests {
                     .map(|value| value.trim().parse().unwrap_or(0))
                     .unwrap_or(0);
                 if raw.len() >= head_end + 4 + content_length {
-                    let body = String::from_utf8_lossy(
-                        &raw[head_end + 4..head_end + 4 + content_length],
-                    )
-                    .into_owned();
+                    let body =
+                        String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + content_length])
+                            .into_owned();
                     return Some((head, body));
                 }
             }
@@ -185,7 +185,10 @@ mod tests {
     }
 
     /// Тело мультимодального chat-запроса, реально дошедшего до стаб-сервера.
-    fn captured_multimodal_body(disable_reasoning: bool, reasoning_budget: u32) -> serde_json::Value {
+    fn captured_multimodal_body(
+        disable_reasoning: bool,
+        reasoning_budget: u32,
+    ) -> serde_json::Value {
         let (addr, rx) = spawn_stub_server();
         let engine = LlamaEngine::connect_external(
             &format!("http://{addr}"),
