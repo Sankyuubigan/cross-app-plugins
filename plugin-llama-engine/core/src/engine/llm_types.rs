@@ -211,6 +211,77 @@ pub fn build_json_only_grammar() -> String {
 /// «- Сверка…», вердикты вышли без завершённой проверки).
 pub const THINK_BODY_RULE: &str = "think-char ::= [^<] | \"<\" [^/] | \"</\" [^t] | \"</t\" [^h] | \"</th\" [^i] | \"</thi\" [^n] | \"</thin\" [^k]";
 
+/// Верхняя граница повторения, которую парсер грамматики движка сохраняет.
+///
+/// llama.cpp (`src/llama-grammar.cpp`, `MAX_REPETITION_THRESHOLD`, сборка
+/// b13372 / 571cefad8) при `n > 2000` МОЛЧА подменяет `{m,n}` на `{m,}` —
+/// без ошибки и без верхней границы. Инцидент 19.12.2026: авто-потолок think
+/// `think-char{375} think-char{0,2625}` превращался в `think-char{375}
+/// think-char*`, сигнал-агент выжигал весь `n_predict` в думателе (3 из 3
+/// вызовов, 5168–6457 симв, слепой Phase 2). Любой `{m,n}` обязан идти
+/// через [`bounded_repeat`].
+pub const GRAMMAR_MAX_REPETITION: usize = 2000;
+
+/// Ограниченное повторение `rule` в диапазоне `[min, max]`, разбитое на звенья,
+/// которые движок сохраняет как есть: `[375, 3000]` → `think-char{375}
+/// think-char{0,2000} think-char{0,625}`. Сумма звеньев равна исходному
+/// диапазону; каждое звено начинается с новой ссылки на правило — парсер
+/// обнуляет счётчик сложности на ссылке, поэтому цепочка любого размера
+/// проходит проверку `n_prev_rules * total_rules`.
+pub fn bounded_repeat(rule: &str, min: usize, max: usize) -> String {
+    let cap = GRAMMAR_MAX_REPETITION;
+    if max == 0 {
+        return format!("{rule}{{0}}");
+    }
+    let mut out = Vec::new();
+    let mut must = min.min(max);
+    while must > cap {
+        out.push(format!("{rule}{{{cap}}}"));
+        must -= cap;
+    }
+    if must > 0 {
+        out.push(format!("{rule}{{{must}}}"));
+    }
+    let mut opt = max.saturating_sub(min);
+    while opt > cap {
+        out.push(format!("{rule}{{0,{cap}}}"));
+        opt -= cap;
+    }
+    if opt > 0 {
+        out.push(format!("{rule}{{0,{opt}}}"));
+    }
+    out.join(" ")
+}
+
+/// Квантификаторы `{m,n}` грамматики, которые движок сделает безграничными
+/// (`n > GRAMMAR_MAX_REPETITION`). Пустой результат — все потолки настоящие.
+/// Страж для тестов потребителей: снятый движком потолок выглядит в тексте
+/// грамматики как честный.
+pub fn repetitions_engine_unbounds(grammar: &str) -> Vec<String> {
+    let bytes = grammar.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let close = match grammar[i..].find('}') {
+                Some(c) => i + c,
+                None => break,
+            };
+            let inner = &grammar[i + 1..close];
+            let upper = inner.rsplit(',').next().unwrap_or("");
+            if let Ok(n) = upper.parse::<usize>() {
+                if n > GRAMMAR_MAX_REPETITION {
+                    found.push(grammar[i..=close].to_string());
+                }
+            }
+            i = close + 1;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
 /// Универсальная гибридная грамматика (Method 3 из docs/gbnf.md).
 /// Оборачивает базовую JSON-GBNF в think-block: модель может думать в <think>...</think>,
 /// а может сразу выдать JSON. Works для thinking и non-thinking моделей.
@@ -247,11 +318,11 @@ pub fn get_hybrid_grammar_with_think_budget(base_gbnf: &str, budget_chars: usize
     let think_end = "</think>";
     format!(
         "root ::= think-block json-object\n\
-         think-block ::= \"{ts}\" think-char{{0,{budget}}} \"{te}\" | \"\"\n\n{tbr}\n\n{body}",
+         think-block ::= \"{ts}\" {repeat} \"{te}\" | \"\"\n\n{tbr}\n\n{body}",
         ts = think_start,
         te = think_end,
         tbr = THINK_BODY_RULE,
-        budget = budget_chars,
+        repeat = bounded_repeat("think-char", 0, budget_chars),
         body = renamed,
     )
 }
@@ -779,11 +850,61 @@ mod tests {
     }
 
     #[test]
+    fn bounded_repeat_splits_into_engine_safe_links() {
+        assert_eq!(
+            bounded_repeat("think-char", 0, 3000),
+            "think-char{0,2000} think-char{0,1000}"
+        );
+        assert_eq!(
+            bounded_repeat("think-char", 375, 3000),
+            "think-char{375} think-char{0,2000} think-char{0,625}"
+        );
+        assert_eq!(
+            bounded_repeat("think-char", 37, 300),
+            "think-char{37} think-char{0,263}"
+        );
+        assert_eq!(bounded_repeat("think-char", 0, 2000), "think-char{0,2000}");
+        assert_eq!(bounded_repeat("think-char", 2000, 2000), "think-char{2000}");
+        assert_eq!(
+            bounded_repeat("think-char", 0, 6000),
+            "think-char{0,2000} think-char{0,2000} think-char{0,2000}"
+        );
+        assert_eq!(bounded_repeat("think-char", 0, 0), "think-char{0}");
+    }
+
+    #[test]
+    fn repetitions_engine_unbounds_catches_the_silently_dropped_ceiling() {
+        // Бывшая форма хоста (19.12.2026): звено 2625 движок снимает молча.
+        assert_eq!(
+            repetitions_engine_unbounds("x ::= think-char{375} think-char{0,2625} \"</think>\""),
+            vec!["{0,2625}".to_string()]
+        );
+        assert!(repetitions_engine_unbounds(
+            "x ::= think-char{375} think-char{0,2000} think-char{0,625}"
+        )
+        .is_empty());
+        assert!(repetitions_engine_unbounds("x ::= think-char*").is_empty());
+        // Литеральные скобки JSON — не квантификаторы.
+        assert!(repetitions_engine_unbounds("json-object ::= \"{\" ws \"}\"").is_empty());
+    }
+
+    #[test]
     fn json_contract_grammar_bounds_think_by_engine_budgets() {
         let base = build_json_object_grammar_with_keys(&["has_problem".to_string()], &[]);
         let g = get_json_contract_grammar(&base, 2048, 1500, 1);
         assert!(g.contains("root ::= think-block json-object"), "{}", g);
-        assert!(g.contains("think-char{0,3000}"), "нет авто-потолка: {}", g);
+        // Потолок 3000 эмитится звеньями ≤ потолка движка: `{0,3000}` движок
+        // молча превращает в `{0,}` (llama-grammar.cpp, MAX_REPETITION_THRESHOLD).
+        assert!(
+            g.contains("think-char{0,2000} think-char{0,1000}"),
+            "нет авто-потолка: {}",
+            g
+        );
+        assert!(
+            repetitions_engine_unbounds(&g).is_empty(),
+            "движок снимет потолок: {:?}",
+            repetitions_engine_unbounds(&g)
+        );
         assert!(
             g.contains("think-char ::= [^<]"),
             "тело think не разрешает «<»: {}",

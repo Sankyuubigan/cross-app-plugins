@@ -45,13 +45,14 @@ pub use config::{
     ModelMeta, ModelParams,
 };
 pub use llm::{
-    auto_think_budget_chars, auto_think_budget_chars_with_envelope,
+    auto_think_budget_chars, auto_think_budget_chars_with_envelope, bounded_repeat,
     build_json_object_grammar_with_keys, build_json_only_grammar, chain_err, estimate_vram_mb,
     estimate_vram_mb_with_spec, extract_f32_from_gguf, extract_gguf_arch, extract_model_filename,
     extract_u32_from_gguf, extract_u32_with_arch, get_hybrid_grammar,
-    get_hybrid_grammar_with_think_budget, get_json_contract_grammar, strict_json_string_rules,
-    ChatAttachment, FunctionDef, GrammarSpec, LlamaEngine, LlmMessage, PromptFormat, ToolCall,
-    ToolDefinition, CHARS_PER_TOKEN, ENVELOPE_TOKENS, THINK_BODY_RULE,
+    get_hybrid_grammar_with_think_budget, get_json_contract_grammar, repetitions_engine_unbounds,
+    strict_json_string_rules, ChatAttachment, FunctionDef, GrammarSpec, LlamaEngine, LlmMessage,
+    PromptFormat, ToolCall, ToolDefinition, CHARS_PER_TOKEN, ENVELOPE_TOKENS,
+    GRAMMAR_MAX_REPETITION, THINK_BODY_RULE,
 };
 pub use llm_gguf::{
     extract_context_length, extract_i64_array_from_gguf, extract_i64_array_with_arch,

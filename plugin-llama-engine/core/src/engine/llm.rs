@@ -35,12 +35,13 @@ pub use super::llm_gguf::{
     extract_u32_with_arch,
 };
 pub use super::llm_types::{
-    auto_think_budget_chars, auto_think_budget_chars_with_envelope, build_base_grammar,
-    build_json_object_grammar_with_keys, build_json_only_grammar, extract_model_filename,
-    get_hybrid_grammar, get_hybrid_grammar_with_think_budget, get_json_contract_grammar,
-    strict_json_string_rules, ChatAttachment, FunctionDef, GenerationResult, GrammarSpec,
-    LlmMessage, LlmMetrics, PromptFormat, ToolCall, ToolDefinition, CHARS_PER_TOKEN,
-    ENVELOPE_TOKENS, THINK_BODY_RULE,
+    auto_think_budget_chars, auto_think_budget_chars_with_envelope, bounded_repeat,
+    build_base_grammar, build_json_object_grammar_with_keys, build_json_only_grammar,
+    extract_model_filename, get_hybrid_grammar, get_hybrid_grammar_with_think_budget,
+    get_json_contract_grammar, repetitions_engine_unbounds, strict_json_string_rules,
+    ChatAttachment, FunctionDef, GenerationResult, GrammarSpec, LlmMessage, LlmMetrics,
+    PromptFormat, ToolCall, ToolDefinition, CHARS_PER_TOKEN, ENVELOPE_TOKENS,
+    GRAMMAR_MAX_REPETITION, THINK_BODY_RULE,
 };
 
 /// Таймаут ожидания готовности движка (загрузка модели в память)
@@ -4552,7 +4553,13 @@ mod tests {
     /// никогда, независимо от счётчиков.
     #[test]
     fn reasoning_truncated_is_false_when_budget_zero() {
-        assert!(!detect_reasoning_truncated(0, false, false, Some(1500), 1500));
+        assert!(!detect_reasoning_truncated(
+            0,
+            false,
+            false,
+            Some(1500),
+            1500
+        ));
         assert!(!detect_reasoning_truncated(0, false, false, None, 1500));
     }
 
@@ -4560,16 +4567,40 @@ mod tests {
     /// не ведёт, обрыв невозможен даже при гигантских счётчиках.
     #[test]
     fn reasoning_truncated_is_false_when_reasoning_disabled() {
-        assert!(!detect_reasoning_truncated(1500, true, false, Some(1500), 1500));
+        assert!(!detect_reasoning_truncated(
+            1500,
+            true,
+            false,
+            Some(1500),
+            1500
+        ));
         assert!(!detect_reasoning_truncated(1500, true, false, None, 9999));
     }
 
     /// Основной путь (usage): ниже бюджета — false, на границе и выше — true.
     #[test]
     fn reasoning_truncated_by_usage_tokens() {
-        assert!(!detect_reasoning_truncated(1500, false, false, Some(1499), 0));
-        assert!(detect_reasoning_truncated(1500, false, false, Some(1500), 0));
-        assert!(detect_reasoning_truncated(1500, false, false, Some(2048), 0));
+        assert!(!detect_reasoning_truncated(
+            1500,
+            false,
+            false,
+            Some(1499),
+            0
+        ));
+        assert!(detect_reasoning_truncated(
+            1500,
+            false,
+            false,
+            Some(1500),
+            0
+        ));
+        assert!(detect_reasoning_truncated(
+            1500,
+            false,
+            false,
+            Some(2048),
+            0
+        ));
     }
 
     /// Usage присутствует — он решает; чанки его не перекрывают в обе стороны.
@@ -4577,9 +4608,21 @@ mod tests {
     fn reasoning_truncated_usage_takes_priority_over_chunks() {
         // Сервер честно говорит «ниже бюджета», хотя чанков насчиталось много
         // (мультитокеновые дельты) — не обрыв.
-        assert!(!detect_reasoning_truncated(1500, false, false, Some(10), 5000));
+        assert!(!detect_reasoning_truncated(
+            1500,
+            false,
+            false,
+            Some(10),
+            5000
+        ));
         // И наоборот: usage на бюджете при малых чанках — обрыв.
-        assert!(detect_reasoning_truncated(1500, false, false, Some(1500), 3));
+        assert!(detect_reasoning_truncated(
+            1500,
+            false,
+            false,
+            Some(1500),
+            3
+        ));
     }
 
     /// Фолбэк без usage: счёт непустых reasoning-чанков против бюджета.
@@ -5483,7 +5526,10 @@ mod tests {
     #[test]
     fn holdback_passes_plain_text_without_delay() {
         let mut h = ReasoningSentinelHoldback::new(REASONING_BUDGET_SENTINEL);
-        assert_eq!(h.push("обычная мысль без скобок"), "обычная мысль без скобок");
+        assert_eq!(
+            h.push("обычная мысль без скобок"),
+            "обычная мысль без скобок"
+        );
         let (tail, forced) = h.finish();
         assert_eq!(tail, "");
         assert!(!forced);
@@ -5556,9 +5602,10 @@ mod tests {
         let active = serde_json::to_value(make(&stop, Some(REASONING_BUDGET_SENTINEL)))
             .expect("сериализация");
         assert_eq!(
-            active.get("reasoning_budget_message").and_then(|v| v.as_str()),
+            active
+                .get("reasoning_budget_message")
+                .and_then(|v| v.as_str()),
             Some(REASONING_BUDGET_SENTINEL)
         );
     }
-
 }
