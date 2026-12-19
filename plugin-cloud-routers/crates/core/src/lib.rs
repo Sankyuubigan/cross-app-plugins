@@ -54,7 +54,7 @@ pub use config::{
     AccountKey, ComboConfig, ComboMember, DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,
 };
 pub use dangling::{DanglingKind, DanglingMember};
-pub use keys::{FailureKind, KeyRotation};
+pub use keys::{FailureKind, KeyRotation, MemberKeysStatus};
 pub use member_health::MemberFailure;
 pub use models::{combo_id, list_all_combos, resolve_combo, resolve_user_combo};
 pub use presets::{ProviderPreset, ProviderPresetsCatalog};

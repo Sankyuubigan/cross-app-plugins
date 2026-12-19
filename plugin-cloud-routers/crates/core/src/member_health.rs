@@ -198,17 +198,91 @@ struct Record {
     skips: u64,
 }
 
-/// Сколько держится память о размере, который участник отверг (`413`).
+/// Сколько держится память о несовместимости формы запроса (`413`, картинки,
+/// схема tools).
 ///
 /// Полчаса: коротко относительно жизни процесса, но заведомо дольше одной
 /// сессии чата. Сброс — при смене релея/ключей (там лимит мог измениться).
 const REJECTED_ABOVE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Размерный лимит участника: запрос больше `bytes` он уже отвергал.
-#[derive(Debug, Clone, Copy)]
-struct RejectedAbove {
-    bytes: u64,
-    until: Instant,
+/// Сколько отвергнутых схем tools помнить на пару «провайдер + модель».
+///
+/// Схема tools у клиента одна-две; 16 — с запасом на смену набора инструментов
+/// в течение получаса. Вытесняется самая старая запись, память не растёт.
+const MAX_REJECTED_TOOL_HASHES: usize = 16;
+
+/// Память совместимости участника с ФОРМОЙ запроса.
+///
+/// Три **ортогональных** признака, а не один общий хэш (ТЗ спеца 18.12.2026):
+/// добавление картинки не должно протухать память про tools и наоборот —
+/// иначе запрос с картинкой «забывал» бы, что эта схема tools уже отвергнута.
+#[derive(Debug, Clone, Default)]
+struct MemberCompatibility {
+    /// `413`: запрос больше `bytes` участник уже отвергал (порог + срок).
+    rejected_above_bytes: Option<(u64, Instant)>,
+    /// `404/400 image input`: участник не принимает изображения.
+    rejects_images_until: Option<Instant>,
+    /// `400 guided_decoding/structural_tag`: отвергнутые схемы tools (хэш → срок).
+    rejected_tools_hashes: HashMap<u64, Instant>,
+}
+
+impl MemberCompatibility {
+    /// Вычистить просроченное; `true` — помнить больше нечего.
+    fn prune(&mut self, now: Instant) -> bool {
+        if self
+            .rejected_above_bytes
+            .is_some_and(|(_, until)| now >= until)
+        {
+            self.rejected_above_bytes = None;
+        }
+        if self.rejects_images_until.is_some_and(|until| now >= until) {
+            self.rejects_images_until = None;
+        }
+        self.rejected_tools_hashes.retain(|_, until| now < *until);
+        self.rejected_above_bytes.is_none()
+            && self.rejects_images_until.is_none()
+            && self.rejected_tools_hashes.is_empty()
+    }
+}
+
+/// Форма запроса, которую участник может не принять.
+///
+/// Считается ОДИН раз на запрос клиента (в `proxy.rs`) и проверяется у каждого
+/// участника: размер тела, наличие картинок, хэш схемы tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestShape {
+    /// Размер тела запроса в байтах (сырое тело, без повторной сериализации).
+    pub body_bytes: u64,
+    /// В сообщениях есть изображения (`image_url`/`input_image`/`image`).
+    pub has_images: bool,
+    /// Детерминированный хэш `(tools, tool_choice)`; `None` — tools нет.
+    pub tools_hash: Option<u64>,
+}
+
+/// Причина, по которой участник пропускается без обращения к апстриму.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeRejection {
+    /// Запрос больше порога, который участник уже отвергал (`413`).
+    PayloadTooLarge { limit_bytes: u64 },
+    /// Участник не принимает изображения (`404/400 image input`).
+    ImagesUnsupported,
+    /// Участник отверг именно эту схему tools (`400 guided_decoding`).
+    ToolsRejected,
+}
+
+impl ShapeRejection {
+    /// Человекочитаемая причина для журнала и подсказки в дашборде.
+    pub fn label(self) -> String {
+        match self {
+            ShapeRejection::PayloadTooLarge { limit_bytes } => {
+                format!("запрос больше {limit_bytes} Б, которые участник уже отвергал")
+            }
+            ShapeRejection::ImagesUnsupported => "участник не принимает изображения".to_string(),
+            ShapeRejection::ToolsRejected => {
+                "участник отверг эту схему tools (guided decoding)".to_string()
+            }
+        }
+    }
 }
 
 /// Карантин участников связок: карта «(провайдер, модель) → карантин».
@@ -219,9 +293,9 @@ struct RejectedAbove {
 #[derive(Debug)]
 pub struct MemberHealth {
     records: Mutex<HashMap<MemberKey, Record>>,
-    /// «Выше этого размера — 413» (E3). Отдельно от карантина: участник здоров,
-    /// просто не принимает такие большие запросы.
-    rejected: Mutex<HashMap<MemberKey, RejectedAbove>>,
+    /// Память совместимости с формой запроса (размер, картинки, схема tools).
+    /// Отдельно от карантина: участник здоров, просто не принимает такую форму.
+    compat: Mutex<HashMap<MemberKey, MemberCompatibility>>,
     /// Множитель всех длительностей (`f64::to_bits`). Прод = 1.0; тесты ставят
     /// крошечный, чтобы ждать миллисекунды, а не минуты, не трогая константы
     /// классов. Атомик, а не поле под мьютексом: масштаб читается в каждом
@@ -252,7 +326,7 @@ impl MemberHealth {
         );
         Self {
             records: Mutex::new(HashMap::new()),
-            rejected: Mutex::new(HashMap::new()),
+            compat: Mutex::new(HashMap::new()),
             time_scale: AtomicU64::new(time_scale.to_bits()),
         }
     }
@@ -322,6 +396,22 @@ impl MemberHealth {
         model_id: &str,
         class: MemberFailure,
     ) -> Duration {
+        self.mark_failure_with_retry_after(provider_id, model_id, class, None)
+    }
+
+    /// То же, но с учётом срока, который назвал апстрим (`Retry-After`).
+    ///
+    /// `Retry-After` — **нижняя граница**, а не потолок (правило
+    /// `docs/README.md`): апстрим просит не бить раньше срока, поэтому карантин
+    /// не может быть короче него. Потолок — `max(потолок класса, 15 мин)`, чтобы
+    /// один злой заголовок не вывел участника на часы.
+    pub fn mark_failure_with_retry_after(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        class: MemberFailure,
+        retry_after: Option<Duration>,
+    ) -> Duration {
         let now = Instant::now();
         let mut records = self.lock();
         self.prune(&mut records, now);
@@ -333,7 +423,12 @@ impl MemberHealth {
             .get(&key)
             .map(|r| r.streak.saturating_add(1))
             .unwrap_or(1);
-        let len = self.quarantine_len(class, streak);
+        let mut len = self.quarantine_len(class, streak);
+        if let Some(ra) = retry_after.filter(|ra| *ra > Duration::ZERO) {
+            let ceiling = self.scale(class.cap().max(Duration::from_secs(15 * 60)));
+            let floor = self.scale(ra).min(ceiling);
+            len = len.max(floor);
+        }
         let skips = records.get(&key).map(|r| r.skips).unwrap_or(0);
         records.insert(
             key,
@@ -428,7 +523,7 @@ impl MemberHealth {
     /// Снять карантины одного провайдера (например, владелец сбросил ключ) —
     /// вернуть число снятых.
     pub fn clear_provider(&self, provider_id: &str) -> usize {
-        self.rejected
+        self.compat
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, _| k.provider_id != provider_id);
@@ -456,7 +551,7 @@ impl MemberHealth {
 
     /// Снять все карантины — вернуть число снятых.
     pub fn clear_all(&self) -> usize {
-        self.rejected
+        self.compat
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -466,6 +561,26 @@ impl MemberHealth {
         n
     }
 
+    /// Запись совместимости участника: создать по требованию, просроченное
+    /// вычистить на лету (фонового уборщика здесь нет — как и у карантинов).
+    fn compat_with<R>(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        f: impl FnOnce(&mut MemberCompatibility) -> R,
+    ) -> R {
+        let now = Instant::now();
+        let mut compat = self.compat.lock().unwrap_or_else(|e| e.into_inner());
+        compat.retain(|_, c| !c.prune(now));
+        let entry = compat
+            .entry(MemberKey {
+                provider_id: provider_id.to_string(),
+                model_id: model_id.to_string(),
+            })
+            .or_default();
+        f(entry)
+    }
+
     /// Запомнить, что участник отверг запрос такого размера (`413`).
     ///
     /// Это не отказ участника: он честно сказал «слишком много». Знание живёт
@@ -473,29 +588,90 @@ impl MemberHealth {
     /// лимит, но за минуту он точно не изменился.
     pub fn note_rejected_above(&self, provider_id: &str, model_id: &str, bytes: u64) {
         let until = Instant::now() + self.scale(REJECTED_ABOVE_TTL);
-        self.rejected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                MemberKey {
-                    provider_id: provider_id.to_string(),
-                    model_id: model_id.to_string(),
-                },
-                RejectedAbove { bytes, until },
-            );
+        self.compat_with(provider_id, model_id, |c| {
+            c.rejected_above_bytes = Some((bytes, until));
+        });
     }
 
     /// Порог размера, выше которого участник уже отказывал, если он ещё помнится.
     pub fn rejected_above(&self, provider_id: &str, model_id: &str) -> Option<u64> {
         let now = Instant::now();
-        let mut rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
-        rejected.retain(|_, r| now < r.until);
-        rejected
+        let mut compat = self.compat.lock().unwrap_or_else(|e| e.into_inner());
+        compat.retain(|_, c| !c.prune(now));
+        compat
             .get(&MemberKey {
                 provider_id: provider_id.to_string(),
                 model_id: model_id.to_string(),
             })
-            .map(|r| r.bytes)
+            .and_then(|c| c.rejected_above_bytes)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Запомнить, что участник не принимает изображения (`404/400 image input`).
+    pub fn note_images_unsupported(&self, provider_id: &str, model_id: &str) {
+        let until = Instant::now() + self.scale(REJECTED_ABOVE_TTL);
+        self.compat_with(provider_id, model_id, |c| {
+            c.rejects_images_until = Some(until);
+        });
+    }
+
+    /// Запомнить, что участник отверг именно эту схему tools
+    /// (`400 guided_decoding` / `structural_tag`).
+    pub fn note_tools_rejected(&self, provider_id: &str, model_id: &str, tools_hash: u64) {
+        let until = Instant::now() + self.scale(REJECTED_ABOVE_TTL);
+        self.compat_with(provider_id, model_id, |c| {
+            if c.rejected_tools_hashes.len() >= MAX_REJECTED_TOOL_HASHES
+                && !c.rejected_tools_hashes.contains_key(&tools_hash)
+            {
+                // Вытесняем самую раннюю по сроку запись: набор tools у клиента
+                // меняется редко, но память не должна расти без предела.
+                if let Some(oldest) = c
+                    .rejected_tools_hashes
+                    .iter()
+                    .min_by_key(|(_, until)| **until)
+                    .map(|(h, _)| *h)
+                {
+                    c.rejected_tools_hashes.remove(&oldest);
+                }
+            }
+            c.rejected_tools_hashes.insert(tools_hash, until);
+        });
+    }
+
+    /// Проверить форму запроса у участника: `Some(причина)` — пропустить без
+    /// обращения к апстриму.
+    ///
+    /// Единая точка проверки в `route_user_combo`: три признака проверяются
+    /// независимо, поэтому запрос с картинкой не «забывает» про tools и наоборот.
+    pub fn shape_rejection(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        shape: &RequestShape,
+    ) -> Option<ShapeRejection> {
+        let now = Instant::now();
+        let mut compat = self.compat.lock().unwrap_or_else(|e| e.into_inner());
+        compat.retain(|_, c| !c.prune(now));
+        let c = compat.get(&MemberKey {
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+        })?;
+        if let Some((bytes, _)) = c.rejected_above_bytes {
+            // `>=`, а не `>`: повтор ТОГО ЖЕ запроса тоже должен пропускаться
+            // (прежняя проверка в `route_user_combo` была `bytes >= limit`).
+            if shape.body_bytes >= bytes {
+                return Some(ShapeRejection::PayloadTooLarge { limit_bytes: bytes });
+            }
+        }
+        if shape.has_images && c.rejects_images_until.is_some() {
+            return Some(ShapeRejection::ImagesUnsupported);
+        }
+        if let Some(hash) = shape.tools_hash {
+            if c.rejected_tools_hashes.contains_key(&hash) {
+                return Some(ShapeRejection::ToolsRejected);
+            }
+        }
+        None
     }
 }
 
@@ -741,6 +917,142 @@ mod tests {
         assert!(
             h2.cooling("p2", "m1").is_some(),
             "чужой провайдер не тронут"
+        );
+    }
+
+    #[test]
+    fn request_shape_features_are_orthogonal() {
+        // ТЗ спеца 18.12.2026: три признака независимы. Общий `shape_hash` из
+        // (tools + картинки) протухал бы: добавление картинки «забывало» бы
+        // отвергнутую схему tools и наоборот.
+        let h = fast();
+        let tools = RequestShape {
+            body_bytes: 100,
+            has_images: false,
+            tools_hash: Some(42),
+        };
+        h.note_tools_rejected("p", "m", 42);
+        assert_eq!(
+            h.shape_rejection("p", "m", &tools),
+            Some(ShapeRejection::ToolsRejected)
+        );
+        // Другая схема tools — не блокируется.
+        let other_tools = RequestShape {
+            tools_hash: Some(43),
+            ..tools
+        };
+        assert_eq!(h.shape_rejection("p", "m", &other_tools), None);
+        // Без tools — не блокируется.
+        let no_tools = RequestShape {
+            tools_hash: None,
+            ..tools
+        };
+        assert_eq!(h.shape_rejection("p", "m", &no_tools), None);
+
+        // Картинки — отдельный признак: блокируют только запросы с картинками.
+        h.note_images_unsupported("p", "m");
+        let image_no_tools = RequestShape {
+            body_bytes: 100,
+            has_images: true,
+            tools_hash: None,
+        };
+        assert_eq!(
+            h.shape_rejection("p", "m", &image_no_tools),
+            Some(ShapeRejection::ImagesUnsupported)
+        );
+        assert_eq!(h.shape_rejection("p", "m", &no_tools), None);
+        // С картинкой и чужой схемой tools — всё равно картинки.
+        let image_other_tools = RequestShape {
+            has_images: true,
+            ..other_tools
+        };
+        assert_eq!(
+            h.shape_rejection("p", "m", &image_other_tools),
+            Some(ShapeRejection::ImagesUnsupported)
+        );
+
+        // Размер — третий независимый признак.
+        h.note_rejected_above("p", "m", 1000);
+        let big = RequestShape {
+            body_bytes: 2000,
+            has_images: false,
+            tools_hash: None,
+        };
+        assert_eq!(
+            h.shape_rejection("p", "m", &big),
+            Some(ShapeRejection::PayloadTooLarge { limit_bytes: 1000 })
+        );
+        let small = RequestShape {
+            body_bytes: 500,
+            ..big
+        };
+        assert_eq!(h.shape_rejection("p", "m", &small), None);
+
+        // Сброс провайдера чистит все три признака разом.
+        h.clear_provider("p");
+        assert_eq!(h.shape_rejection("p", "m", &tools), None);
+        assert_eq!(h.shape_rejection("p", "m", &image_no_tools), None);
+        assert_eq!(h.shape_rejection("p", "m", &big), None);
+    }
+
+    #[test]
+    fn request_shape_memory_expires() {
+        let h = MemberHealth::with_time_scale(0.0001); // 30 мин → 180 мс
+        h.note_images_unsupported("p", "m");
+        h.note_tools_rejected("p", "m", 7);
+        let shape = RequestShape {
+            body_bytes: 10,
+            has_images: true,
+            tools_hash: Some(7),
+        };
+        assert!(h.shape_rejection("p", "m", &shape).is_some());
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            h.shape_rejection("p", "m", &shape),
+            None,
+            "истёкшая память не применяется"
+        );
+    }
+
+    #[test]
+    fn retry_after_is_lower_bound_not_ceiling() {
+        // Правило docs/README.md: `Retry-After` — нижняя граница. Карантин не
+        // может быть короче срока апстрима, но и не режется до него.
+        let h = MemberHealth::new();
+        // retry-after 5 с при базе 15 с: остаётся 15 с (не 5!).
+        assert_eq!(
+            h.mark_failure_with_retry_after(
+                "p",
+                "m",
+                MemberFailure::ProviderTransient,
+                Some(Duration::from_secs(5))
+            ),
+            Duration::from_secs(15)
+        );
+        // retry-after 59 с: карантин не короче 59 с.
+        assert_eq!(
+            h.mark_failure_with_retry_after(
+                "p2",
+                "m",
+                MemberFailure::ProviderTransient,
+                Some(Duration::from_secs(59))
+            ),
+            Duration::from_secs(59)
+        );
+        // Абсурдный срок (10 ч) ограничен потолком 15 мин.
+        assert_eq!(
+            h.mark_failure_with_retry_after(
+                "p3",
+                "m",
+                MemberFailure::ProviderTransient,
+                Some(Duration::from_secs(10 * 60 * 60))
+            ),
+            Duration::from_secs(15 * 60)
+        );
+        // Без срока — прежнее поведение.
+        assert_eq!(
+            h.mark_failure("p4", "m", MemberFailure::ProviderTransient),
+            Duration::from_secs(15)
         );
     }
 
