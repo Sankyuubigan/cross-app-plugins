@@ -1106,7 +1106,10 @@ pub fn install(
             dest.display()
         );
 
-        let mut cfg = cfg_now;
+        // Свежий конфиг, а не снимок до drain: пока шлюз обновлялся, пользователь
+        // мог переключить чекбоксы в панели (`auto_update` / `start_on_launch`).
+        // Запись снимка затирала бы эту правку.
+        let mut cfg = config::load_config(app, router_id);
         cfg.installed_version = Some(version.clone());
         config::save_config(app, router_id, &cfg)?;
 
@@ -1383,7 +1386,9 @@ pub fn rollback(
             dest.display()
         );
 
-        let mut cfg = cfg_now;
+        // Свежий конфиг по той же причине, что у установки: снимок до drain
+        // мог разойтись с правкой пользователя в панели.
+        let mut cfg = config::load_config(app, router_id);
         cfg.installed_version = Some(version.clone());
         config::save_config(app, router_id, &cfg)?;
 

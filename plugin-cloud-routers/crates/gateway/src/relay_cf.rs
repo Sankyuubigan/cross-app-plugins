@@ -345,8 +345,14 @@ fn write_cf_slot(
                 slot.id.clone()
             }
             None => {
+                let mut candidate = SLOT_ID_CF.to_string();
+                let mut n = 2u32;
+                while c.is_relay_name_taken(&candidate) {
+                    candidate = format!("{SLOT_ID_CF}-{n}");
+                    n += 1;
+                }
                 let mut slot = RelaySlot {
-                    id: SLOT_ID_CF.to_string(),
+                    id: candidate,
                     kind: RELAY_KIND_CLOUDFLARE.to_string(),
                     ..Default::default()
                 };

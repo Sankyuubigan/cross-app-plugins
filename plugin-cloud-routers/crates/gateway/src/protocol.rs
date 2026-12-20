@@ -31,16 +31,28 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cloud_routers_core::config::DiscoveredModel;
 use cloud_routers_core::config::{GatewayConfig, ProviderConfig};
 
-use crate::upstream::{resolve_route, Route, CHAT_COMPLETIONS_PATH, MODELS_PATH};
+use crate::upstream::{
+    resolve_routes, ResolvedRoute, CHAT_COMPLETIONS_PATH, MODELS_PATH,
+};
 
 /// Запрос к апстриму, готовый к отправке через `reqwest`.
 ///
 /// Тело — байты (уже сериализованный JSON): адаптер сам решает формат.
+/// `routes` — упорядоченные кандидаты (Direct или цепочка слотов релея),
+/// `headers` — без route-заголовков: их добавляет `build_reqwest` на копии
+/// заголовков для конкретного кандидата.
 pub struct UpstreamRequest {
-    pub route: Route,
+    pub routes: Vec<ResolvedRoute>,
     pub method: reqwest::Method,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+}
+
+impl UpstreamRequest {
+    /// Первый кандидат (для путей без failover и обратной совместимости).
+    pub fn primary_route(&self) -> &ResolvedRoute {
+        &self.routes[0]
+    }
 }
 
 /// Контракт вендора. Реализация обязана быть чистой функцией от
@@ -297,15 +309,11 @@ impl VendorProtocol for OpenAiProtocol {
         config: &GatewayConfig,
         credential: &str,
     ) -> Result<UpstreamRequest, String> {
-        let route = resolve_route(provider, config, MODELS_PATH)?;
+        let routes = resolve_routes(provider, config, MODELS_PATH)?;
         let mut headers = HeaderMap::new();
         Self::insert_auth(&mut headers, credential);
-        // Релей без этих заголовков отвечает 401 «missing or invalid
-        // x-relay-token» (кейс 25.10.2026 — «Обновить модели» у Google): чат
-        // ставит их через chat_request, а этот путь был единственным без них.
-        crate::upstream::apply_route_headers(&route, &mut headers);
         Ok(UpstreamRequest {
-            route,
+            routes,
             method: reqwest::Method::GET,
             headers,
             body: Vec::new(),
@@ -346,10 +354,9 @@ impl VendorProtocol for OpenAiProtocol {
         let bytes = serde_json::to_vec(&body)
             .map_err(|e| format!("Не удалось сериализовать тело запроса: {}", e))?;
 
-        let route = resolve_route(provider, config, CHAT_COMPLETIONS_PATH)?;
+        let routes = resolve_routes(provider, config, CHAT_COMPLETIONS_PATH)?;
         let mut headers = crate::upstream::forward_headers(client_headers);
         Self::insert_auth(&mut headers, credential);
-        crate::upstream::apply_route_headers(&route, &mut headers);
         // `content-type` только когда есть тело (бывшее правило build_request).
         if !bytes.is_empty() {
             headers.insert(
@@ -358,7 +365,7 @@ impl VendorProtocol for OpenAiProtocol {
             );
         }
         Ok(UpstreamRequest {
-            route,
+            routes,
             method: reqwest::Method::POST,
             headers,
             body: bytes,
@@ -595,7 +602,7 @@ mod tests {
         let req = p.models_request(&provider(), &cfg, "gsk-1").expect("req");
         assert_eq!(req.method, reqwest::Method::GET);
         assert_eq!(
-            req.route.request_url(),
+            req.routes[0].request_url(),
             "https://api.groq.com/openai/v1/models"
         );
         assert_eq!(
@@ -672,13 +679,17 @@ mod tests {
             ..Default::default()
         };
         let req = p.models_request(&provider, &cfg, "gsk-1").expect("req");
-        assert!(req.route.is_relay());
+        assert!(req.routes[0].is_relay());
         assert_eq!(
-            req.route.request_url(),
+            req.routes[0].request_url(),
             "https://relay.workers.dev/api/gateway/models"
         );
+        // Служебные заголовки воркера применяются к копии на отправке
+        // (build_reqwest_for_route), а не живут в общих headers запроса.
+        let mut relay_headers = req.headers.clone();
+        crate::upstream::apply_route_headers(&req.routes[0].route, &mut relay_headers);
         assert_eq!(
-            req.headers
+            relay_headers
                 .get(crate::upstream::HDR_RELAY_TOKEN)
                 .expect("token")
                 .to_str()
@@ -686,7 +697,7 @@ mod tests {
             "s3cret"
         );
         assert_eq!(
-            req.headers
+            relay_headers
                 .get(crate::upstream::HDR_TARGET_URL)
                 .expect("target")
                 .to_str()
@@ -714,7 +725,7 @@ mod tests {
             .expect("req");
         assert_eq!(req.method, reqwest::Method::POST);
         assert_eq!(
-            req.route.request_url(),
+            req.routes[0].request_url(),
             "https://api.groq.com/openai/v1/chat/completions"
         );
         let body: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
@@ -754,7 +765,7 @@ mod tests {
             )
             .expect("req");
         assert_eq!(
-            req.route.request_url(),
+            req.routes[0].request_url(),
             "https://openrouter.ai/api/v1/chat/completions",
             "один `/v1`: версия из базы, без дубля в пути"
         );

@@ -500,99 +500,215 @@ async fn probe_model(
         Ok(up) => up,
         Err(e) => return failed(model, ModelVerdict::BadRequest, None, 0, e),
     };
-    let req = match crate::proxy::build_reqwest(state, &up) {
-        Ok(req) => req,
-        Err(e) => return failed(model, ModelVerdict::BadRequest, None, 0, e),
-    };
-
-    let started = Instant::now();
-    let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
-        use futures_util::StreamExt;
-        let response = req
-            .execute()
-            .await
-            .map_err(|e| format!("сеть: {}", crate::neterr::describe(&e)))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Ok::<_, String>(ProbeAnswer::HttpError {
-                status: status.as_u16(),
-                body: text,
-            });
+    let total = up.routes.len();
+    let mut last_channel_failure: Option<ModelCheckResult> = None;
+    let mut unavailable_notes: Vec<String> = Vec::new();
+    for (idx, candidate) in up.routes.iter().enumerate() {
+        if idx > 0 && state.is_draining() {
+            unavailable_notes.push("шлюз останавливается".to_string());
+            break;
         }
-        let is_sse = response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| adapter.is_stream_response(v))
-            .unwrap_or(false);
-        if !is_sse {
-            let text = response.text().await.unwrap_or_default();
-            if text.trim().is_empty() {
-                return Ok(ProbeAnswer::Empty);
+        let route_key = candidate.route_key();
+        let guard = match state.route_health().try_acquire_route(&route_key) {
+            crate::route_health::RoutePick::Ready(g) => g,
+            crate::route_health::RoutePick::Degraded { remaining, reason } => {
+                unavailable_notes.push(format!(
+                    "{}: пауза ещё {} ({reason})",
+                    candidate.describe(None),
+                    remaining.as_secs()
+                ));
+                continue;
             }
-            return Ok(ProbeAnswer::JsonOk);
-        }
-        let mut stream = response.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
-        loop {
-            match stream.next().await {
-                Some(Ok(chunk)) => {
-                    buf.extend_from_slice(&chunk);
-                    while let Some(end) = crate::streamprobe::frame_end(&buf) {
-                        let frame: Vec<u8> = buf.drain(..end).collect();
-                        if let Some(error) = adapter.classify_stream_frame(&frame) {
-                            return Ok(ProbeAnswer::StreamError(error));
-                        }
-                        if adapter.frame_has_content(&frame) {
-                            return Ok(ProbeAnswer::Content);
+        };
+        let req = match crate::proxy::build_reqwest_for_route(state, &up, candidate) {
+            Ok(req) => req,
+            Err(e) => return failed(model, ModelVerdict::BadRequest, None, 0, e),
+        };
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
+            use futures_util::StreamExt;
+            let response = req
+                .execute()
+                .await
+                .map_err(|e| format!("сеть: {}", crate::neterr::describe(&e)))?;
+            let status = response.status();
+            if !status.is_success() {
+                let text = response.text().await.unwrap_or_default();
+                return Ok::<_, String>(ProbeAnswer::HttpError {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            let is_sse = response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| adapter.is_stream_response(v))
+                .unwrap_or(false);
+            if !is_sse {
+                let text = response.text().await.unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Ok(ProbeAnswer::Empty);
+                }
+                return Ok(ProbeAnswer::JsonOk);
+            }
+            let mut stream = response.bytes_stream();
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buf.extend_from_slice(&chunk);
+                        while let Some(end) = crate::streamprobe::frame_end(&buf) {
+                            let frame: Vec<u8> = buf.drain(..end).collect();
+                            if let Some(error) = adapter.classify_stream_frame(&frame) {
+                                return Ok(ProbeAnswer::StreamError(error));
+                            }
+                            if adapter.frame_has_content(&frame) {
+                                return Ok(ProbeAnswer::Content);
+                            }
                         }
                     }
+                    Some(Err(e)) => {
+                        return Err(format!("сеть: {}", crate::neterr::describe(&e)));
+                    }
+                    None => return Ok(ProbeAnswer::Empty),
                 }
-                Some(Err(e)) => {
-                    return Err(format!("сеть: {}", crate::neterr::describe(&e)));
+            }
+        })
+        .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        match outcome {
+            Err(_) => {
+                let recovered = match guard {
+                    Some(g) => g.settle_success(),
+                    None => state.route_health().note_success(&route_key),
+                };
+                state.note_route_success(&route_key, recovered);
+                return failed(
+                    model,
+                    ModelVerdict::Timeout,
+                    None,
+                    latency_ms,
+                    format!(
+                        "не ответила за {} с — возможна очередь у провайдера; ретраи могут помочь",
+                        CHECK_TIMEOUT.as_secs()
+                    ),
+                );
+            }
+            Ok(Err(e)) => {
+                state.note_route_transport_error(&route_key, &provider.id, &e);
+                last_channel_failure = Some(failed(
+                    model,
+                    ModelVerdict::UpstreamError,
+                    None,
+                    latency_ms,
+                    e,
+                ));
+                if idx + 1 < total {
+                    continue;
                 }
-                None => return Ok(ProbeAnswer::Empty),
+                return last_channel_failure.take().unwrap();
+            }
+            Ok(Ok(ProbeAnswer::HttpError { status, body })) => {
+                let kind = cloud_routers_core::keys::classify_with_retry_after_via_relay(
+                    status,
+                    &body,
+                    &provider.busy_error_codes,
+                    &config.retry.quota_error_markers,
+                    None,
+                    candidate.is_relay(),
+                );
+                let relay_upstream_failed =
+                    candidate.is_relay() && body.contains("upstream fetch failed");
+                let channel_down = matches!(
+                    kind,
+                    Some(
+                        cloud_routers_core::keys::FailureKind::RelayDown
+                            | cloud_routers_core::keys::FailureKind::CdnBlocked
+                    )
+                ) || relay_upstream_failed;
+                if kind == Some(cloud_routers_core::keys::FailureKind::RelayDown) {
+                    if let Some(g) = guard {
+                        g.release();
+                    }
+                    state.route_health().note_relay_platform_down(
+                        &route_key,
+                        &provider.id,
+                        "платформа релея отказала (RelayDown)",
+                    );
+                } else if channel_down {
+                    if let Some(g) = guard {
+                        g.release();
+                    }
+                } else {
+                    let recovered = match guard {
+                        Some(g) => g.settle_success(),
+                        None => state.route_health().note_success(&route_key),
+                    };
+                    state.note_route_success(&route_key, recovered);
+                }
+                let verdict = http_verdict(model, status, &body, latency_ms, provider);
+                if channel_down {
+                    last_channel_failure = Some(verdict);
+                    if idx + 1 < total {
+                        continue;
+                    }
+                    return last_channel_failure.take().unwrap();
+                }
+                return verdict;
+            }
+            Ok(Ok(ProbeAnswer::Content | ProbeAnswer::JsonOk)) => {
+                let recovered = match guard {
+                    Some(g) => g.settle_success(),
+                    None => state.route_health().note_success(&route_key),
+                };
+                state.note_route_success(&route_key, recovered);
+                return result(
+                    model,
+                    ModelVerdict::Ok,
+                    CheckSource::Probe,
+                    Some(200),
+                    latency_ms,
+                    Some(format!("ответила первым кадром за {latency_ms} мс")),
+                );
+            }
+            Ok(Ok(ProbeAnswer::Empty)) => {
+                let recovered = match guard {
+                    Some(g) => g.settle_success(),
+                    None => state.route_health().note_success(&route_key),
+                };
+                state.note_route_success(&route_key, recovered);
+                return failed(
+                    model,
+                    ModelVerdict::UpstreamError,
+                    Some(200),
+                    latency_ms,
+                    "HTTP 200, но поток закрылся без единого кадра".to_string(),
+                );
+            }
+            Ok(Ok(ProbeAnswer::StreamError(error))) => {
+                let recovered = match guard {
+                    Some(g) => g.settle_success(),
+                    None => state.route_health().note_success(&route_key),
+                };
+                state.note_route_success(&route_key, recovered);
+                return stream_verdict(model, &error, latency_ms, provider);
             }
         }
-    })
-    .await;
-    let latency_ms = started.elapsed().as_millis() as u64;
-
-    match outcome {
-        Err(_) => failed(
-            model,
-            ModelVerdict::Timeout,
-            None,
-            latency_ms,
-            format!(
-                "не ответила за {} с — возможна очередь у провайдера; ретраи могут помочь",
-                CHECK_TIMEOUT.as_secs()
-            ),
-        ),
-        Ok(Err(e)) => failed(model, ModelVerdict::UpstreamError, None, latency_ms, e),
-        Ok(Ok(ProbeAnswer::Content | ProbeAnswer::JsonOk)) => result(
-            model,
-            ModelVerdict::Ok,
-            CheckSource::Probe,
-            Some(200),
-            latency_ms,
-            Some(format!("ответила первым кадром за {latency_ms} мс")),
-        ),
-        Ok(Ok(ProbeAnswer::Empty)) => failed(
-            model,
-            ModelVerdict::UpstreamError,
-            Some(200),
-            latency_ms,
-            "HTTP 200, но поток закрылся без единого кадра".to_string(),
-        ),
-        Ok(Ok(ProbeAnswer::HttpError { status, body })) => {
-            http_verdict(model, status, &body, latency_ms, provider)
-        }
-        Ok(Ok(ProbeAnswer::StreamError(error))) => {
-            stream_verdict(model, &error, latency_ms, provider)
-        }
     }
+    if let Some(result) = last_channel_failure {
+        return result;
+    }
+    let detail = if unavailable_notes.is_empty() {
+        "ни один кандидат маршрута не ответил".to_string()
+    } else {
+        format!(
+            "ни один кандидат маршрута не доступен: {}",
+            unavailable_notes.join("; ")
+        )
+    };
+    failed(model, ModelVerdict::UpstreamError, None, 0, detail)
 }
 
 /// Вердикт по HTTP-статусу пробы.

@@ -42,7 +42,8 @@
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use cloud_routers_core::config::{
-    GatewayConfig, ProviderConfig, RelaySlot, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5, RELAY_KIND_PROXY,
+    GatewayConfig, ProviderConfig, RelayComboConfig, RelaySlot, ResolvedRelayRef,
+    PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5, RELAY_ID_DEFAULT, RELAY_KIND_PROXY,
 };
 
 /// Префикс пути релея, под которым живёт Edge-воркер.
@@ -170,46 +171,177 @@ impl Route {
     }
 }
 
+/// Готовый маршрут вместе с идентичностью фактического слота (None для Direct).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedRoute {
+    /// Id фактического слота релея (None для прямого маршрута).
+    pub slot_id: Option<String>,
+    /// Имя комбо релеев, если цепочка раскрыта через комбо.
+    pub combo_name: Option<String>,
+    pub route: Route,
+}
+
+impl ResolvedRoute {
+    pub fn direct(url: String) -> Self {
+        Self {
+            slot_id: None,
+            combo_name: None,
+            route: Route::Direct { url },
+        }
+    }
+
+    pub fn request_url(&self) -> &str {
+        self.route.request_url()
+    }
+
+    pub fn target_url(&self) -> &str {
+        self.route.target_url()
+    }
+
+    pub fn is_relay(&self) -> bool {
+        self.route.is_relay()
+    }
+
+    pub fn proxy(&self) -> Option<&ProxySpec> {
+        self.route.proxy()
+    }
+
+    /// Секрет воркер-релея этого кандидата (`None` для прямого/прокси/без секрета).
+    pub fn relay_token(&self) -> Option<&str> {
+        match &self.route {
+            Route::Relay { token, .. } => token.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Ключ здоровья маршрута — SSOT: всегда по фактическому слоту.
+    pub fn route_key(&self) -> String {
+        match &self.route {
+            Route::Direct { .. } => "direct".to_string(),
+            Route::Proxied { proxy, .. } => format!("proxy:{}", proxy.describe()),
+            Route::Relay { .. } => format!(
+                "relay:{}",
+                self.slot_id.as_deref().unwrap_or("?")
+            ),
+        }
+    }
+
+    /// Описание для журнала: реальный слот + имя комбо, если запрос шёл через него.
+    pub fn describe(&self, via_combo: Option<&str>) -> String {
+        let combo = via_combo.or(self.combo_name.as_deref());
+        let base = match &self.route {
+            Route::Direct { .. } => "напрямую".to_string(),
+            Route::Relay { url, .. } => {
+                let slot = self.slot_id.as_deref().unwrap_or("?");
+                let host = url
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(url.as_str())
+                    .split('/')
+                    .next()
+                    .unwrap_or("");
+                format!("через релей «{slot}» ({host})")
+            }
+            Route::Proxied { proxy, .. } => {
+                let slot = self.slot_id.as_deref().unwrap_or("?");
+                format!("через прокси «{slot}» ({})", proxy.describe())
+            }
+        };
+        match combo {
+            Some(c) => format!("{base} [комбо «{c}»]"),
+            None => base,
+        }
+    }
+}
+
+/// Раскрыть ссылку релея в упорядоченный список слотов и имя комбо (если это комбо).
+pub fn relay_slots_for_ref<'a>(
+    config: &'a GatewayConfig,
+    id: &str,
+) -> Result<(Vec<&'a RelaySlot>, Option<String>), String> {
+    if id == RELAY_ID_DEFAULT {
+        return Err(format!(
+            "«{RELAY_ID_DEFAULT}» резолвится через active_relay, а не напрямую"
+        ));
+    }
+    match config.resolve_relay_ref(id) {
+        Some(ResolvedRelayRef::Slot(slot)) => Ok((vec![slot], None)),
+        Some(ResolvedRelayRef::Combo(combo)) => {
+            let mut slots = Vec::with_capacity(combo.members.len());
+            for member in &combo.members {
+                match config.relays.iter().find(|s| s.id == *member) {
+                    Some(slot) => slots.push(slot),
+                    None => {
+                        return Err(format!(
+                            "комбо релеев «{}» ссылается на слот «{member}», которого нет среди релеев",
+                            combo.name
+                        ));
+                    }
+                }
+            }
+            if slots.is_empty() {
+                return Err(format!(
+                    "комбо релеев «{id}» пуст — добавьте хотя бы один слот"
+                ));
+            }
+            Ok((slots, Some(combo.name.clone())))
+        }
+        None => Err(format!("релей «{id}» не найден среди слотов и комбо релеев")),
+    }
+}
+
+/// Упорядоченные слоты провайдера: None — напрямую; `__default__` — активный
+/// слот или комбо; имя комбо — его участники; id слота — один слот.
+pub fn provider_relay_slots<'a>(
+    provider: &ProviderConfig,
+    config: &'a GatewayConfig,
+) -> Result<Option<(Vec<&'a RelaySlot>, Option<String>)>, String> {
+    let Some(slot_id) = provider.relay_id.as_deref() else {
+        return Ok(None);
+    };
+    if slot_id == RELAY_ID_DEFAULT {
+        let Some(active) = config.active_relay.as_deref() else {
+            return Err(format!(
+                "Провайдер «{}» ходит через релей по умолчанию, но активного релея нет: назначьте слот по умолчанию на вкладке «Релей»",
+                provider.id
+            ));
+        };
+        let (slots, combo) = relay_slots_for_ref(config, active).map_err(|e| {
+            format!(
+                "Провайдер «{}» ходит через релей по умолчанию («{active}»): {e}",
+                provider.id
+            )
+        })?;
+        return Ok(Some((slots, combo)));
+    }
+    let (slots, combo) = relay_slots_for_ref(config, slot_id).map_err(|e| {
+        format!(
+            "Провайдер «{}» привязан к релею «{slot_id}», но {e}",
+            provider.id
+        )
+    })?;
+    Ok(Some((slots, combo)))
+}
+
 /// Слот релея, к которому привязан провайдер (`relay_id`). SSOT привязки.
 ///
-/// Общий источник для `resolve_route`, Kiro-протокола и проверки ключей:
-/// релеи не универсальны, у провайдера — свой слот, и все точки маршрутизации
-/// обязаны резолвить его одинаково. Ошибки — человекочитаемые и по-честному
-/// жёсткие: молчаливого прямого запроса нет (см. тест
-/// `relay_without_url_is_a_hard_error_not_silent_direct`).
+/// Оставлена для точечных вызовов, которым нужен ровно один слот (совместимость
+/// и тесты). Маршрутизация идёт через [`routes_with_relay_slots`] /
+/// [`resolve_routes`], чтобы комбо релеев работало везде одинаково.
 pub fn provider_relay_slot<'a>(
     provider: &ProviderConfig,
     config: &'a GatewayConfig,
 ) -> Result<&'a RelaySlot, String> {
-    let Some(slot_id) = provider.relay_id.as_deref() else {
-        return Err(format!(
+    match provider_relay_slots(provider, config)? {
+        Some((slots, _)) => slots
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Провайдер «{}»: цепочка релеев пуста", provider.id)),
+        None => Err(format!(
             "Провайдер «{}» не привязан к слоту релея (relay_id не задан)",
             provider.id
-        ));
-    };
-    // «По умолчанию» (заявка 10.12.2026): активный слот резолвится здесь, в
-    // единственном месте маршрутизации, — смена дефолта на вкладке «Релей»
-    // меняет маршрут таких провайдеров на следующий запрос. Жесткая ошибка
-    // без активного слота — по тому же принципу, что и без URL: молчаливой
-    // подмены прямым запросом нет.
-    if slot_id == cloud_routers_core::config::RELAY_ID_DEFAULT {
-        return config.active_slot().ok_or_else(|| {
-            format!(
-                "Провайдер «{}» ходит через релей по умолчанию, но активного релея нет: назначьте слот по умолчанию на вкладке «Релей»",
-                provider.id
-            )
-        });
+        )),
     }
-    config
-        .relays
-        .iter()
-        .find(|s| s.id == slot_id)
-        .ok_or_else(|| {
-            format!(
-            "Провайдер «{}» привязан к релею «{slot_id}», но такого слота нет в конфиге (удалён?)",
-            provider.id
-        )
-        })
 }
 
 /// Токен релея для привязки провайдера: секрет ЕГО слота, пустой — `None`.
@@ -319,19 +451,103 @@ pub fn route_with_relay_slot(
     direct_url: String,
     relay_suffix: &str,
 ) -> Result<Route, String> {
-    let slot = provider_relay_slot(provider, config)?;
+    Ok(routes_with_relay_slots(provider, config, direct_url, relay_suffix)?
+        .into_iter()
+        .next()
+        .expect("routes_with_relay_slots непуст")
+        .route)
+}
+
+/// Маршрут для одного слота (с проверкой его URL/прокси-спеки).
+pub fn route_for_slot(
+    slot: &RelaySlot,
+    combo_name: Option<String>,
+    direct_url: String,
+    relay_suffix: &str,
+) -> Result<ResolvedRoute, String> {
+    let slot_id = Some(slot.id.clone());
     if slot.kind == RELAY_KIND_PROXY {
-        return Ok(Route::Proxied {
-            url: direct_url,
-            proxy: proxy_spec_from_slot(slot)?,
+        return Ok(ResolvedRoute {
+            slot_id,
+            combo_name,
+            route: Route::Proxied {
+                url: direct_url,
+                proxy: proxy_spec_from_slot(slot)?,
+            },
         });
     }
-    let relay = relay_route_base(provider, config)?;
-    Ok(Route::Relay {
-        url: format!("{relay}{RELAY_PATH_PREFIX}{relay_suffix}"),
-        target_url: direct_url,
-        token: relay_route_token(provider, config)?,
+    let relay = match slot
+        .url
+        .as_deref()
+        .and_then(cloud_routers_core::config::relay_base_url)
+    {
+        Some(base) => base,
+        None => {
+            let described = slot
+                .url
+                .as_deref()
+                .filter(|s| !cloud_routers_core::config::trim_base_url(s).is_empty())
+                .map_or_else(
+                    || "не задан".to_string(),
+                    |raw| format!("задан без http:// или https:// префикса: «{raw}»"),
+                );
+            return Err(format!(
+                "Релей «{}»: URL релея {}",
+                slot.id, described
+            ));
+        }
+    };
+    Ok(ResolvedRoute {
+        slot_id,
+        combo_name,
+        route: Route::Relay {
+            url: format!("{relay}{RELAY_PATH_PREFIX}{relay_suffix}"),
+            target_url: direct_url,
+            token: slot.usable_secret().filter(|t| !t.trim().is_empty()),
+        },
     })
+}
+
+/// Все кандидаты маршрута провайдера: Direct или цепочка слотов (комбо/слот).
+///
+/// Одиночный слот с битой спекой — жёсткая ошибка. В комбо битый слот
+/// пропускается с `warn`; если годных нет — ошибка со всеми причинами.
+pub fn routes_with_relay_slots(
+    provider: &ProviderConfig,
+    config: &GatewayConfig,
+    direct_url: String,
+    relay_suffix: &str,
+) -> Result<Vec<ResolvedRoute>, String> {
+    let Some((slots, combo)) = provider_relay_slots(provider, config)? else {
+        return Ok(vec![ResolvedRoute::direct(direct_url)]);
+    };
+    if slots.len() == 1 && combo.is_none() {
+        return Ok(vec![route_for_slot(
+            slots[0],
+            combo,
+            direct_url,
+            relay_suffix,
+        )?]);
+    }
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for slot in slots {
+        match route_for_slot(slot, combo.clone(), direct_url.clone(), relay_suffix) {
+            Ok(r) => valid.push(r),
+            Err(e) => {
+                log::warn!("cloud-routers: слот релея пропущен: {e}");
+                errors.push(e);
+            }
+        }
+    }
+    if valid.is_empty() {
+        return Err(format!(
+            "Провайдер «{}»: ни один слот цепочки релеев не годен: {}",
+            provider.id,
+            errors.join("; ")
+        ));
+    }
+    Ok(valid)
 }
 
 /// Собрать маршрут для апстрим-пути — ресурс **относительно** `base_url`.
@@ -346,15 +562,25 @@ pub fn resolve_route(
     config: &GatewayConfig,
     upstream_path: &str,
 ) -> Result<Route, String> {
+    Ok(resolve_routes(provider, config, upstream_path)?
+        .into_iter()
+        .next()
+        .expect("resolve_routes непуст")
+        .route)
+}
+
+/// Все кандидаты маршрута для апстрим-пути (ресурс относительно `base_url`).
+pub fn resolve_routes(
+    provider: &ProviderConfig,
+    config: &GatewayConfig,
+    upstream_path: &str,
+) -> Result<Vec<ResolvedRoute>, String> {
     let direct = format!(
         "{}{}",
         cloud_routers_core::config::trim_base_url(&provider.base_url),
         upstream_path
     );
-    if provider.relay_id.is_none() {
-        return Ok(Route::Direct { url: direct });
-    }
-    route_with_relay_slot(provider, config, direct, upstream_path)
+    routes_with_relay_slots(provider, config, direct, upstream_path)
 }
 
 /// Отобрать заголовки клиента для пересылки апстриму.
@@ -909,6 +1135,125 @@ mod tests {
             r.describe(None),
             "через релей «?» (relay-abc123.vercel.app)"
         );
+    }
+
+    #[test]
+    fn combo_routes_resolve_slots_default_and_mixed_chain() {
+        let base = "https://api.groq.com/openai/v1";
+        let cfg = || {
+            let mut c = GatewayConfig::default();
+            c.relays = vec![
+                slot("s1", Some("https://relay1.example"), Some("tok1")),
+                slot("s2", Some("https://relay2.example"), Some("tok2")),
+                {
+                    let mut px = slot("px", None, None);
+                    px.kind = RELAY_KIND_PROXY.into();
+                    px.proxy_type = Some(PROXY_TYPE_HTTP.into());
+                    px.host = Some("127.0.0.1".into());
+                    px.port = Some(3128);
+                    px
+                },
+            ];
+            c.relay_combos.push(RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["s1".into(), "px".into(), "s2".into()],
+            });
+            c
+        };
+
+        // Direct.
+        let p = provider(base, None);
+        let routes = resolve_routes(&p, &cfg(), CHAT_COMPLETIONS_PATH).expect("direct");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].slot_id, None);
+        assert_eq!(routes[0].combo_name, None);
+        assert_eq!(routes[0].route_key(), "direct");
+        assert_eq!(routes[0].describe(None), "напрямую");
+
+        // Один слот.
+        let p = provider(base, Some("s1"));
+        let routes = resolve_routes(&p, &cfg(), CHAT_COMPLETIONS_PATH).expect("slot");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].slot_id.as_deref(), Some("s1"));
+        assert_eq!(routes[0].combo_name, None);
+        assert_eq!(routes[0].route_key(), "relay:s1");
+        assert!(routes[0].describe(None).contains("через релей «s1»"));
+
+        // __default__ → слот.
+        let mut c = cfg();
+        c.active_relay = Some("s2".into());
+        let p = provider(base, Some(RELAY_ID_DEFAULT));
+        let routes = resolve_routes(&p, &c, CHAT_COMPLETIONS_PATH).expect("default slot");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].slot_id.as_deref(), Some("s2"));
+        assert_eq!(routes[0].combo_name, None);
+
+        // Комбо: worker → proxy → worker, фактический slot_id у каждого.
+        let p = provider(base, Some("chain"));
+        let routes = resolve_routes(&p, &cfg(), CHAT_COMPLETIONS_PATH).expect("combo");
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].slot_id.as_deref(), Some("s1"));
+        assert_eq!(routes[0].combo_name.as_deref(), Some("chain"));
+        assert_eq!(routes[0].route_key(), "relay:s1");
+        assert!(routes[0].describe(None).contains("через релей «s1»"));
+        assert!(routes[0].describe(None).contains("комбо «chain»"));
+
+        assert_eq!(routes[1].slot_id.as_deref(), Some("px"));
+        assert_eq!(routes[1].combo_name.as_deref(), Some("chain"));
+        assert!(matches!(&routes[1].route, Route::Proxied { .. }));
+        assert_eq!(routes[1].route_key(), "proxy:http://127.0.0.1:3128");
+        assert!(routes[1].describe(None).contains("через прокси «px»"));
+        assert!(routes[1].describe(None).contains("комбо «chain»"));
+
+        assert_eq!(routes[2].slot_id.as_deref(), Some("s2"));
+        assert_eq!(routes[2].route_key(), "relay:s2");
+
+        // __default__ → комбо.
+        let mut c = cfg();
+        c.active_relay = Some("chain".into());
+        let p = provider(base, Some(RELAY_ID_DEFAULT));
+        let routes = resolve_routes(&p, &c, CHAT_COMPLETIONS_PATH).expect("default combo");
+        assert_eq!(routes.len(), 3);
+        assert!(routes
+            .iter()
+            .all(|r| r.combo_name.as_deref() == Some("chain")));
+        assert_eq!(routes[0].slot_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn combo_routes_skip_broken_member_and_fail_when_all_broken() {
+        let base = "https://api.groq.com/openai/v1";
+        let mut c = GatewayConfig::default();
+        c.relays = vec![
+            slot("bad", None, None),
+            slot("good", Some("https://good.example"), Some("tok")),
+        ];
+        c.relay_combos.push(RelayComboConfig {
+            name: "mixed".into(),
+            members: vec!["bad".into(), "good".into()],
+        });
+        c.relay_combos.push(RelayComboConfig {
+            name: "dead".into(),
+            members: vec!["bad".into()],
+        });
+
+        // Одиночный битый слот — жёсткая ошибка.
+        let p = provider(base, Some("bad"));
+        let err = resolve_routes(&p, &c, CHAT_COMPLETIONS_PATH).expect_err("single broken");
+        assert!(err.contains("URL релея не задан"), "{err}");
+
+        // Комбо: битый пропущен с warn, живой остался.
+        let p = provider(base, Some("mixed"));
+        let routes = resolve_routes(&p, &c, CHAT_COMPLETIONS_PATH).expect("one live");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].slot_id.as_deref(), Some("good"));
+        assert_eq!(routes[0].combo_name.as_deref(), Some("mixed"));
+
+        // Комбо, где все слоты битые — жёсткая ошибка со всеми причинами.
+        let p = provider(base, Some("dead"));
+        let err = resolve_routes(&p, &c, CHAT_COMPLETIONS_PATH).expect_err("all broken");
+        assert!(err.contains("ни один слот цепочки релеев не годен"), "{err}");
+        assert!(err.contains("bad"), "{err}");
     }
 
     #[test]

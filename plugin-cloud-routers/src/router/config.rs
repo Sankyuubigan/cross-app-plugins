@@ -125,7 +125,7 @@ impl FailedUpdate {
 }
 
 /// Конфиг роутера (секция `cloud_routers.<id>` в `app_config.json`).
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub struct RouterConfig {
     /// Порт HTTP-шлюза (дашборд + /v1).
@@ -182,6 +182,26 @@ pub struct RouterConfig {
 
 fn default_true() -> bool {
     true
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            port: None,
+            dir: None,
+            installed_version: None,
+            node_version: None,
+            failed_update: None,
+            // Те же значения, что у `#[serde(default = "default_true")]`: иначе
+            // `RouterConfig::default()` расходился бы с пустым JSON и код,
+            // строящий конфиг без десериализации, молча выключал автообновление.
+            auto_start: true,
+            start_on_launch: false,
+            auto_update: true,
+            api_key: None,
+            pending_no_login: false,
+        }
+    }
 }
 
 impl RouterConfig {
@@ -357,18 +377,29 @@ fn load_root(app: &AppHandle) -> serde_json::Value {
     })
 }
 
-/// Читает секцию `cloud_routers.<id>` из `app_config.json`.
-pub fn load_config(app: &AppHandle, router_id: RouterId) -> RouterConfig {
-    let root = load_root(app);
+/// Разбор корня конфига в секцию роутера (вынесено из `load_config` для тестов).
+pub(crate) fn router_config_from_root(
+    root: &serde_json::Value,
+    router_id: RouterId,
+) -> RouterConfig {
     let cloud = root.get("cloud_routers").cloned().unwrap_or_default();
     // Нет секции роутера → пустой объект, а не Null: Null не десериализуется
     // в RouterConfig, и serde-дефолты полей (`auto_start`, `auto_update` = true)
     // терялись бы — у свежего конфига автообновление молча оказывалось выключено.
-    let section = cloud
+    let mut section = cloud
         .get(router_id.as_str())
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    if section.is_null() {
+        section = serde_json::json!({});
+    }
     serde_json::from_value(section).unwrap_or_default()
+}
+
+/// Читает секцию `cloud_routers.<id>` из `app_config.json`.
+pub fn load_config(app: &AppHandle, router_id: RouterId) -> RouterConfig {
+    let root = load_root(app);
+    router_config_from_root(&root, router_id)
 }
 
 /// Сохраняет секцию `cloud_routers.<id>` в `app_config.json` field-preserving merge:
@@ -1193,5 +1224,30 @@ mod tests {
         let raw = serde_json::to_string(&cfg).unwrap();
         let back: RouterConfig = serde_json::from_str(&raw).unwrap();
         assert!(!back.auto_update);
+    }
+
+    #[test]
+    fn router_config_default_matches_serde_defaults() {
+        let d = RouterConfig::default();
+        assert!(d.auto_start, "ленивый автозапуск включён по умолчанию");
+        assert!(d.auto_update, "автообновление включено по умолчанию");
+        assert!(!d.start_on_launch, "старт при запуске выключен по умолчанию");
+        let serde_empty: RouterConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(d.auto_start, serde_empty.auto_start);
+        assert_eq!(d.auto_update, serde_empty.auto_update);
+        assert_eq!(d.start_on_launch, serde_empty.start_on_launch);
+    }
+
+    #[test]
+    fn router_config_from_root_handles_null_and_broken_sections() {
+        let null_section = serde_json::json!({"cloud_routers": {"gateway": null}});
+        let cfg = router_config_from_root(&null_section, RouterId::Gateway);
+        assert!(cfg.auto_update && cfg.auto_start, "null-секция = дефолт");
+        let broken = serde_json::json!({"cloud_routers": {"gateway": {"auto_update": "oops"}}});
+        let cfg = router_config_from_root(&broken, RouterId::Gateway);
+        assert!(cfg.auto_update, "битое поле не выключает дефолт");
+        let disabled = serde_json::json!({"cloud_routers": {"gateway": {"auto_update": false}}});
+        let cfg = router_config_from_root(&disabled, RouterId::Gateway);
+        assert!(!cfg.auto_update, "явное false сохраняется");
     }
 }

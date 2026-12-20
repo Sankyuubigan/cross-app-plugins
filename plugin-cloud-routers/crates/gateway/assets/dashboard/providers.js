@@ -377,9 +377,11 @@ function providerCard(p, isFirst, isLast) {
   // блокируется. Опция дефолта заблокирована, пока активного слота нет:
   // выбирать нечего, а маршрут падал бы ошибкой «активного релея нет».
   const isDefault = p.relay_id === '__default__';
-  const defaultLabel = state.activeRelay
-    ? `по умолчанию (${state.activeRelay})`
-    : 'по умолчанию (нет активного релея)';
+  const defaultLabel = !state.activeRelay
+    ? 'по умолчанию (нет активного релея)'
+    : state.activeRelayKind === 'combo'
+      ? `по умолчанию (комбо: ${state.activeRelay})`
+      : `по умолчанию (${state.activeRelay})`;
   const relayOptions = (state.relaySlots || [])
     .map(s => {
       const isProxy = s.kind === 'proxy';
@@ -391,12 +393,27 @@ function providerCard(p, isFirst, isLast) {
         p.relay_id === s.id ? ' selected' : ''}>${label}</option>`;
     })
     .join('');
+  const comboOptions = (state.relayCombos || [])
+    .map(c => `<option value="${esc(c.name)}"${
+      p.relay_id === c.name ? ' selected' : ''}>${esc(c.name)}</option>`)
+    .join('');
+  const relayGroups =
+    (relayOptions ? `<optgroup label="Релеи">${relayOptions}</optgroup>` : '') +
+    (comboOptions ? `<optgroup label="Комбо релеев">${comboOptions}</optgroup>` : '');
+  // Ссылка на уже удалённый слот/комбо остаётся помеченной записью: без неё
+  // селект молча показывал бы «напрямую» при фактическом relay_id.
+  const knownRelay = p.relay_id === '__default__' ||
+    (state.relaySlots || []).some(s => s.id === p.relay_id) ||
+    (state.relayCombos || []).some(c => c.name === p.relay_id);
+  const missingRelay = p.relay_id && !knownRelay
+    ? `<option value="${esc(p.relay_id)}" disabled selected>${esc(p.relay_id)} (удалён)</option>`
+    : '';
   const relaySelect =
     `<label class="gw-inline">релей ` +
     `<select class="gw-prov-relay" data-provider="${esc(p.id)}">` +
     `<option value="" ${!p.relay_id ? 'selected' : ''}>напрямую</option>` +
     `<option value="__default__" ${state.activeRelay ? '' : 'disabled'}${isDefault ? ' selected' : ''}>${esc(defaultLabel)}</option>` +
-    relayOptions +
+    missingRelay + relayGroups +
     `</select></label>`;
 
   // Кнопка «Проверить ключи» — по `key_check` (род проверки решает бэкенд,

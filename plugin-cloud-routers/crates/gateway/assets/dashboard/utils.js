@@ -30,6 +30,11 @@ export const state = {
   // рисует опции из relaySlots, activeRelay — слот по умолчанию.
   relaySlots: [],
   activeRelay: null,
+  // Комбо релеев (/api/relay/slots → combos) и вид активного релея
+  // ('slot' | 'combo' | null): селект привязки в карточке провайдера и
+  // вкладка «Релей» рисуют их из этих полей.
+  relayCombos: [],
+  activeRelayKind: null,
   // Последний результат проверки слота «Релей» (id → {text, cls}) — живой
   // статус зонда, а не конфиг: живёт в памяти вкладки до следующей проверки
   // или перезагрузки страницы, перерисовка карточек его восстанавливает.
@@ -303,4 +308,128 @@ export function keySpecsForPayload(parsed) {
   return parsed
     .filter(x => x.secret)
     .map(x => (x.name === null ? x.secret : { name: x.name, secret: x.secret }));
+}
+
+/**
+ * Перетаскивание элементов списка мышью (pointer-drag с RAF-автоскроллом).
+ *
+ * Общий механизм для редактора связок и комбо релеев: тянется элемент за
+ * ручку `handleSelector`, соседи плавно раздвигаются (transition на
+ * transform), «дырка» списка следует за курсором. Pointer events вместо
+ * HTML5 DnD: нативный DnD не даёт тени за курсором и плавной анимации
+ * соседей, а в WebView хоста ещё и ненадёжен. Позиция вставки считается по
+ * ИСХОДНЫМ центрам элементов (снимок в pointerdown) — без обратной связи от
+ * уже сдвинутых соседей; сдвиг соседа = высота тащимого элемента + gap,
+ * потому что «дырка» в списке — ровно его слот. При завершении с изменением
+ * порядка вызывается onReorder(from, target); перерисовку делает вызывающий.
+ */
+export function bindListDrag(box, itemSelector, handleSelector, onReorder) {
+  const container = typeof box === 'string' ? $(box) : box;
+  if (!container) return;
+  const handles = Array.from(container.querySelectorAll(handleSelector));
+  handles.forEach((handle) => {
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      const cards = [...container.querySelectorAll(itemSelector)];
+      const from = handles.indexOf(handle);
+      if (from < 0 || cards.length < 2) return;
+      const card = cards[from];
+      if (!card) return;
+      e.preventDefault();
+      const startY = e.clientY;
+      const gap = parseFloat(getComputedStyle(container).rowGap) || 10;
+      const slot = card.offsetHeight + gap; // высота «дырки» в списке
+      const centers = cards.map(c => {
+        const r = c.getBoundingClientRect();
+        return r.top + r.height / 2;
+      });
+      // Автоскролл у краёв (11.12.2026, жалоба владельца «приходится тянуть
+      // много раз мелкими шагами»): модалка прокручивается сама, пока курсор
+      // удерживается в верхней/нижней зоне, иначе за один захват недостижимы
+      // первый/последний элемент длинного списка. Скроллер — `.gw-modal`
+      // (overflow:auto); запасной путь — ближайший предок со скроллом.
+      let scroller = card.closest('.gw-modal');
+      if (!scroller) {
+        for (let p = card.parentElement; p; p = p.parentElement) {
+          if (p.scrollHeight > p.clientHeight) { scroller = p; break; }
+        }
+      }
+      const startScroll = scroller ? scroller.scrollTop : 0;
+      let target = from;
+      let lastY = e.clientY;
+      let appliedScroll = startScroll;
+      card.classList.add('gw-dragging');
+      // Единая точка расстановки: тащимый элемент — строго под курсором в
+      // ЭКРАННЫХ координатах (дельта прокрутки добавляется к dy), а индекс
+      // вставки — по снимку центров с поправкой на ту же дельту: центры
+      // сняты в момент pointerdown, курсор в «контентных» координатах уехал
+      // ровно на прокрученную дельту. Без поправки цель залипала бы у
+      // исходного видимого окна списка.
+      const apply = (clientY) => {
+        const sd = scroller ? scroller.scrollTop - startScroll : 0;
+        card.style.transition = 'none';
+        card.style.transform = `translateY(${clientY - startY + sd}px)`;
+        target = centers.filter((c, i) => i !== from && c < clientY + sd).length;
+        const shift = target > from ? -slot : slot;
+        cards.forEach((c, i) => {
+          if (i === from) return;
+          const between = target > from
+            ? (i > from && i <= target)
+            : (i >= target && i < from);
+          c.style.transition = 'transform .18s ease';
+          c.style.transform = between ? `translateY(${shift}px)` : '';
+        });
+      };
+      // RAF-цикл автоскролла: pointermove при удержанном неподвижном курсоре
+      // НЕ приходит, поэтому прокрутку и пересчёт ведёт цикл кадров.
+      // Скорость пропорциональна глубине проникновения в краевую зону
+      // (EDGE px), потолок — MAXV px/s; dt — реальный интервал кадров.
+      const EDGE = 56;
+      const MAXV = 1200;
+      let rafId = 0;
+      let lastT = 0;
+      const step = (t) => {
+        rafId = requestAnimationFrame(step);
+        const dt = lastT ? Math.min(50, t - lastT) : 16;
+        lastT = t;
+        if (scroller) {
+          const r = scroller.getBoundingClientRect();
+          let v = 0;
+          if (lastY < r.top + EDGE) v = -MAXV * Math.min(1, (r.top + EDGE - lastY) / EDGE);
+          else if (lastY > r.bottom - EDGE) v = MAXV * Math.min(1, (lastY - (r.bottom - EDGE)) / EDGE);
+          if (v) scroller.scrollTop += v * dt / 1000;
+          if (scroller.scrollTop !== appliedScroll) {
+            appliedScroll = scroller.scrollTop;
+            apply(lastY);
+          }
+        }
+      };
+      rafId = requestAnimationFrame(step);
+      const onMove = (ev) => {
+        lastY = ev.clientY;
+        apply(lastY);
+        if (scroller) appliedScroll = scroller.scrollTop;
+      };
+      const cleanup = () => {
+        cancelAnimationFrame(rafId);
+        card.classList.remove('gw-dragging');
+        cards.forEach(c => { c.style.transform = ''; c.style.transition = ''; });
+        document.removeEventListener('pointermove', onMove);
+        document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onCancel);
+        document.removeEventListener('keydown', onKey);
+      };
+      const finish = (commit) => {
+        cleanup();
+        if (commit && target !== from) onReorder(from, target);
+      };
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+      const onKey = (ev) => { if (ev.key === 'Escape') finish(false); };
+      document.addEventListener('pointermove', onMove);
+      document.addEventListener('pointerup', onUp);
+      document.addEventListener('pointercancel', onCancel);
+      document.addEventListener('keydown', onKey);
+    });
+  });
 }

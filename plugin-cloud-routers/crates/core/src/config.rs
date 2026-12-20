@@ -107,6 +107,88 @@ impl RelaySlot {
     }
 }
 
+/// Именованная упорядоченная цепочка слотов релея с failover.
+///
+/// Вложенность комбо в комбо запрещена: `members` ссылается только на
+/// [`GatewayConfig::relays`]. Пространство имён общее со слотами и
+/// `__default__` — см. [`GatewayConfig::resolve_relay_ref`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelayComboConfig {
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+impl RelayComboConfig {
+    /// Проверка состава комбо (без проверки коллизий имён — их ловит
+    /// [`GatewayConfig::validate`]).
+    pub fn validate(&self, relays: &[RelaySlot]) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Some(p) = validate_relay_id(&self.name, "имя комбо релеев") {
+            problems.push(p);
+        }
+        if self.members.is_empty() {
+            problems.push(format!(
+                "комбо релеев «{}»: должен быть хотя бы один слот",
+                self.name
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for member in &self.members {
+            if member.trim().is_empty() {
+                problems.push(format!(
+                    "комбо релеев «{}»: пустой id слота в списке участников",
+                    self.name
+                ));
+                continue;
+            }
+            if seen.contains(&member.as_str()) {
+                problems.push(format!(
+                    "комбо релеев «{}»: слот «{member}» указан несколько раз",
+                    self.name
+                ));
+            }
+            seen.push(member.as_str());
+            if !relays.iter().any(|s| s.id == *member) {
+                problems.push(format!(
+                    "комбо релеев «{}» ссылается на слот «{member}», которого нет среди релеев",
+                    self.name
+                ));
+            }
+        }
+        problems
+    }
+}
+
+/// Единая проверка имени/id в пространстве имён релеев
+/// (`relays ∪ relay_combos ∪ {"__default__"}`).
+pub fn validate_relay_id(id: &str, what: &str) -> Option<String> {
+    if id.trim().is_empty() {
+        return Some(format!("{what}: пустое имя"));
+    }
+    if id != id.trim() {
+        return Some(format!(
+            "{what} «{id}»: ведущие/хвостовые пробелы недопустимы"
+        ));
+    }
+    if id.contains('/') {
+        return Some(format!("{what} «{id}»: символ «/» запрещён"));
+    }
+    if id == RELAY_ID_DEFAULT {
+        return Some(format!(
+            "{what}: «{RELAY_ID_DEFAULT}» зарезервировано за привязкой по умолчанию"
+        ));
+    }
+    None
+}
+
+/// Резолвнутая ссылка на релей: конкретный слот или комбо (слоты внутри).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedRelayRef<'a> {
+    Slot(&'a RelaySlot),
+    Combo(&'a RelayComboConfig),
+}
+
 /// Политика временных повторов (`retry` в `gateway.json`).
 ///
 /// Значения — намеренно «терпеливые»: бесплатные/ноунейм-провайдеры часто
@@ -236,6 +318,10 @@ pub struct GatewayConfig {
     /// глобальный маршрут.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_relay: Option<String>,
+    /// Именованные цепочки слотов релея с failover. Порядок `members` —
+    /// приоритет. Ссылки — только на `relays` (вложенность запрещена).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_combos: Vec<RelayComboConfig>,
     /// Пользовательские комбо-связки: именованные цепочки участников с
     /// fallback. Порядок в списке = порядок в `/v1/models` и `/api/combos`.
     /// Пусто у всех старых конфигов — поле читается как пустой список.
@@ -269,6 +355,7 @@ impl Default for GatewayConfig {
             presets_sources: Vec::new(),
             relays: Vec::new(),
             active_relay: None,
+            relay_combos: Vec::new(),
             combos: Vec::new(),
             retry: RetryConfig::default(),
             extra: BTreeMap::new(),
@@ -1000,9 +1087,52 @@ impl GatewayConfig {
     }
 
     /// Слот релея по умолчанию (его наследуют новые провайдеры и legacy-флаг).
+    ///
+    /// `None`, если активного релея нет или активен комбо релеев: комбо — это
+    /// цепочка, а не один слот; единый резолв — [`Self::active_relay_ref`].
     pub fn active_slot(&self) -> Option<&RelaySlot> {
         let id = self.active_relay.as_deref()?;
         self.relays.iter().find(|s| s.id == id)
+    }
+
+    /// Комбо релеев по имени.
+    pub fn relay_combo(&self, name: &str) -> Option<&RelayComboConfig> {
+        self.relay_combos.iter().find(|c| c.name == name)
+    }
+
+    /// Единый резолв ссылки `relay_id`/`active_relay`: слот или комбо.
+    pub fn resolve_relay_ref(&self, id: &str) -> Option<ResolvedRelayRef<'_>> {
+        if let Some(slot) = self.relays.iter().find(|s| s.id == id) {
+            return Some(ResolvedRelayRef::Slot(slot));
+        }
+        self.relay_combo(id).map(ResolvedRelayRef::Combo)
+    }
+
+    /// Активный релей по умолчанию: слот или комбо.
+    pub fn active_relay_ref(&self) -> Option<ResolvedRelayRef<'_>> {
+        self.active_relay
+            .as_deref()
+            .and_then(|id| self.resolve_relay_ref(id))
+    }
+
+    /// Занято ли имя в общем пространстве имён релеев (слот, комбо или
+    /// зарезервированное `__default__`).
+    pub fn is_relay_name_taken(&self, name: &str) -> bool {
+        name == RELAY_ID_DEFAULT || self.resolve_relay_ref(name).is_some()
+    }
+
+    /// Провайдеры, чей маршрут зависит от переданного имени (прямая привязка
+    /// либо `__default__`, если это активный релей).
+    pub fn providers_affected_by_relay<'a>(&'a self, name: &str) -> Vec<&'a str> {
+        let is_default = self.active_relay.as_deref() == Some(name);
+        self.providers
+            .iter()
+            .filter(|p| {
+                p.relay_id.as_deref() == Some(name)
+                    || (is_default && p.relay_id.as_deref() == Some(RELAY_ID_DEFAULT))
+            })
+            .map(|p| p.id.as_str())
+            .collect()
     }
 
     /// Vercel-слот (тот, что знает конфиг-совместимая запись через панель).
@@ -1014,19 +1144,25 @@ impl GatewayConfig {
         self.relays.iter_mut().find(|s| s.kind == RELAY_KIND_VERCEL)
     }
 
-    /// URL релея для маршрутизации запросов: активный слот; в конфигах без
-    /// слотов (не мигрировали — не сохраняли после старта) - legacy-поле.
+    /// URL релея для legacy-чтения: активный слот; в конфигах без активного
+    /// релея — legacy-поле. Активный комбо релеев не даёт одного URL (`None`):
+    /// у него несколько слотов, маршрутизация идёт через [`Self::resolve_relay_ref`].
     pub fn relay_url(&self) -> Option<String> {
-        self.active_slot()
-            .and_then(|s| s.url.clone())
-            .or_else(|| self.vercel_relay_url.clone())
+        match self.active_relay_ref() {
+            Some(ResolvedRelayRef::Slot(s)) => s.url.clone(),
+            Some(ResolvedRelayRef::Combo(_)) => None,
+            None => self.vercel_relay_url.clone(),
+        }
     }
 
-    /// Секрет релея дляHeaders `x-relay-token`: активный слот, затем legacy.
+    /// Секрет релея для заголовка `x-relay-token`: активный слот, затем legacy.
+    /// Активный комбо релеев — `None` (у шагов свои секреты).
     pub fn relay_token(&self) -> Option<String> {
-        self.active_slot()
-            .and_then(|s| s.usable_secret())
-            .or_else(|| self.vercel_relay_token.clone())
+        match self.active_relay_ref() {
+            Some(ResolvedRelayRef::Slot(s)) => s.usable_secret(),
+            Some(ResolvedRelayRef::Combo(_)) => None,
+            None => self.vercel_relay_token.clone(),
+        }
     }
 
     /// Миграция legacy-полей релея в слоты. Идемпотентно, в памяти (файл
@@ -1150,8 +1286,14 @@ impl GatewayConfig {
             }
         }
         for slot in &self.relays {
-            if slot.id.trim().is_empty() {
-                problems.push("релей: пустой id слота".to_string());
+            if let Some(p) = validate_relay_id(&slot.id, "релей: id слота") {
+                problems.push(p);
+            }
+            if !slot.id.trim().is_empty()
+                && self.relays.iter().filter(|s| s.id == slot.id).count() > 1
+                && !problems.iter().any(|p| p.contains(&format!("дубликат id слота «{}»", slot.id)))
+            {
+                problems.push(format!("дубликат id слота релея «{}»", slot.id));
             }
             if slot.kind != RELAY_KIND_VERCEL
                 && slot.kind != RELAY_KIND_CLOUDFLARE
@@ -1196,21 +1338,37 @@ impl GatewayConfig {
             }
         }
         if let Some(id) = self.active_relay.as_deref() {
-            if !self.relays.iter().any(|s| s.id == id) {
-                problems.push(format!("активный релей «{id}» не найден среди слотов"));
+            if self.resolve_relay_ref(id).is_none() {
+                problems.push(format!(
+                    "активный релей «{id}» не найден ни среди слотов, ни среди комбо релеев"
+                ));
             }
+        }
+        let mut seen_relay_combos: Vec<&str> = Vec::new();
+        for c in &self.relay_combos {
+            if seen_relay_combos.contains(&c.name.as_str()) {
+                problems.push(format!("дубликат имени комбо релеев «{}»", c.name));
+            }
+            seen_relay_combos.push(&c.name);
+            if !c.name.trim().is_empty() && self.relays.iter().any(|s| s.id == c.name) {
+                problems.push(format!(
+                    "имя комбо релеев «{}» совпадает с id слота релея",
+                    c.name
+                ));
+            }
+            problems.extend(c.validate(&self.relays));
         }
         for p in &self.providers {
             if let Some(rid) = p.relay_id.as_deref() {
                 // «По умолчанию» — не слот: dangling здесь не ошибка, а честный
                 // статус «дефолта нет» — маршрут упадёт понятной ошибкой в
-                // `provider_relay_slot`, а не молчаливым прямым запросом.
+                // `resolve_relay_ref`, а не молчаливым прямым запросом.
                 if rid == RELAY_ID_DEFAULT {
                     continue;
                 }
-                if !self.relays.iter().any(|s| s.id == rid) {
+                if self.resolve_relay_ref(rid).is_none() {
                     problems.push(format!(
-                        "провайдер «{}» привязан к релею «{rid}», которого нет среди слотов",
+                        "провайдер «{}» привязан к релею «{rid}», которого нет ни среди слотов, ни среди комбо релеев",
                         p.id
                     ));
                 }
@@ -2104,6 +2262,233 @@ mod tests {
         )
         .expect("явный fill_first читается");
         assert_eq!(explicit.key_mode, KeyMode::FillFirst);
+    }
+
+    #[test]
+    fn relay_combo_roundtrip_and_old_config_empty() {
+        let raw = r#"{"port":20131,"providers":[]}"#;
+        let old: GatewayConfig = serde_json::from_str(raw).expect("parse old");
+        assert!(old.relay_combos.is_empty());
+
+        let mut c = GatewayConfig::default();
+        c.relays.push(relay_slot("s1"));
+        c.relay_combos.push(RelayComboConfig {
+            name: "chain".into(),
+            members: vec!["s1".into()],
+        });
+        let back: GatewayConfig =
+            serde_json::from_value(serde_json::to_value(&c).expect("serialize"))
+                .expect("parse back");
+        assert_eq!(back.relay_combos, c.relay_combos);
+        assert_eq!(
+            back.relay_combos[0],
+            RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["s1".into()],
+            }
+        );
+    }
+
+    fn relay_slot(id: &str) -> RelaySlot {
+        RelaySlot {
+            id: id.into(),
+            kind: RELAY_KIND_VERCEL.into(),
+            url: Some(format!("https://{id}.example")),
+            relay_secret: Some("tok".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn relay_combo_validate_rejects_bad_names_and_members() {
+        let slots = vec![relay_slot("s1"), relay_slot("s2")];
+        let check = |combo: RelayComboConfig, needle: &str| {
+            let problems = combo.validate(&slots);
+            assert!(
+                problems.iter().any(|p| p.contains(needle)),
+                "ожидали «{needle}» в {:?}",
+                problems
+            );
+        };
+        check(
+            RelayComboConfig {
+                name: "".into(),
+                members: vec!["s1".into()],
+            },
+            "пустое имя",
+        );
+        check(
+            RelayComboConfig {
+                name: " chain ".into(),
+                members: vec!["s1".into()],
+            },
+            "пробелы",
+        );
+        check(
+            RelayComboConfig {
+                name: "a/b".into(),
+                members: vec!["s1".into()],
+            },
+            "символ «/»",
+        );
+        check(
+            RelayComboConfig {
+                name: RELAY_ID_DEFAULT.into(),
+                members: vec!["s1".into()],
+            },
+            "зарезервировано",
+        );
+        check(
+            RelayComboConfig {
+                name: "chain".into(),
+                members: vec![],
+            },
+            "хотя бы один слот",
+        );
+        check(
+            RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["s1".into(), "s1".into()],
+            },
+            "несколько раз",
+        );
+        check(
+            RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["missing".into()],
+            },
+            "которого нет среди релеев",
+        );
+        // Вложенность: участник — имя другого комбо, не слот.
+        check(
+            RelayComboConfig {
+                name: "outer".into(),
+                members: vec!["inner".into()],
+            },
+            "которого нет среди релеев",
+        );
+        assert!(RelayComboConfig {
+            name: "chain".into(),
+            members: vec!["s1".into(), "s2".into()],
+        }
+        .validate(&slots)
+        .is_empty());
+    }
+
+    #[test]
+    fn gateway_validate_relay_combo_rules_and_refs() {
+        let mut c = GatewayConfig::default();
+        c.relays.push(relay_slot("s1"));
+        c.relay_combos.push(RelayComboConfig {
+            name: "chain".into(),
+            members: vec!["s1".into()],
+        });
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        assert!(matches!(
+            c.resolve_relay_ref("s1"),
+            Some(ResolvedRelayRef::Slot(_))
+        ));
+        assert!(matches!(
+            c.resolve_relay_ref("chain"),
+            Some(ResolvedRelayRef::Combo(_))
+        ));
+        assert!(c.resolve_relay_ref("nope").is_none());
+        assert!(c.is_relay_name_taken(RELAY_ID_DEFAULT));
+        assert!(c.is_relay_name_taken("s1"));
+        assert!(c.is_relay_name_taken("chain"));
+        assert!(!c.is_relay_name_taken("free"));
+
+        // active_relay и provider.relay_id могут ссылаться на комбо.
+        c.active_relay = Some("chain".into());
+        let mut p = provider("p", "https://a.dev");
+        p.relay_id = Some("chain".into());
+        c.providers.push(p);
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+
+        // Коллизия имени комбо с id слота.
+        c.relay_combos.push(RelayComboConfig {
+            name: "s1".into(),
+            members: vec!["s1".into()],
+        });
+        assert!(c.validate().iter().any(|m| m.contains("совпадает с id слота")));
+
+        // Дубликат имени комбо.
+        let mut dup = c.clone();
+        dup.relay_combos = vec![
+            RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["s1".into()],
+            },
+            RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["s1".into()],
+            },
+        ];
+        assert!(dup
+            .validate()
+            .iter()
+            .any(|m| m.contains("дубликат имени комбо релеев")));
+
+        // Дубликат slot.id, / и __default__ в slot.id.
+        let mut dup_slot = c.clone();
+        dup_slot.relays.push(relay_slot("s1"));
+        assert!(dup_slot
+            .validate()
+            .iter()
+            .any(|m| m.contains("дубликат id слота")));
+        let mut slash = c.clone();
+        slash.relays.push(relay_slot("bad/id"));
+        assert!(slash.validate().iter().any(|m| m.contains("символ «/»")));
+        let mut reserved = c.clone();
+        reserved.relays.push(relay_slot(RELAY_ID_DEFAULT));
+        assert!(reserved.validate().iter().any(|m| m.contains("зарезервировано")));
+
+        // Dangling ссылки active_relay и провайдера.
+        let mut dangling = c.clone();
+        dangling.active_relay = Some("ghost".into());
+        dangling.providers[0].relay_id = Some("ghost".into());
+        let problems = dangling.validate();
+        assert!(problems
+            .iter()
+            .any(|m| m.contains("активный релей «ghost» не найден")));
+        assert!(problems
+            .iter()
+            .any(|m| m.contains("привязан к релею «ghost»")));
+    }
+
+    #[test]
+    fn providers_affected_by_relay_tracks_direct_and_default_refs() {
+        let mut c = GatewayConfig::default();
+        c.relays.push(relay_slot("s1"));
+        c.relays.push(relay_slot("s2"));
+        c.active_relay = Some("chain".into());
+        c.relay_combos.push(RelayComboConfig {
+            name: "chain".into(),
+            members: vec!["s1".into(), "s2".into()],
+        });
+        let mut direct = provider("direct", "https://a.dev");
+        direct.relay_id = Some("chain".into());
+        let mut default = provider("default", "https://b.dev");
+        default.relay_id = Some(RELAY_ID_DEFAULT.into());
+        let mut slot = provider("slot", "https://c.dev");
+        slot.relay_id = Some("s1".into());
+        let mut none = provider("none", "https://d.dev");
+        none.relay_id = None;
+        c.providers = vec![direct, default, slot, none];
+        assert_eq!(
+            c.providers_affected_by_relay("chain"),
+            vec!["direct", "default"]
+        );
+        assert_eq!(c.providers_affected_by_relay("s1"), vec!["slot"]);
+        assert!(c.providers_affected_by_relay("s2").is_empty());
+
+        // Активен слот: дефолтная привязка следует за ним.
+        c.active_relay = Some("s1".into());
+        assert_eq!(
+            c.providers_affected_by_relay("s1"),
+            vec!["default", "slot"]
+        );
+        assert_eq!(c.providers_affected_by_relay("chain"), vec!["direct"]);
     }
 
     #[test]

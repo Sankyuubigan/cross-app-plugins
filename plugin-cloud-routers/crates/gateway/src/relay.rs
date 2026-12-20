@@ -72,19 +72,43 @@ const RELAY_TOKEN_ENV: &str = "RELAY_TOKEN";
 /// токен (пустой токен воркер примет как «не настроено» и отдаст `503`, а
 /// пользователь решил бы, что сломался релей, а не генератор).
 pub fn ensure_relay_token(state: &AppState) -> Result<String, String> {
-    if let Some(existing) = state
-        .config()
+    let config = state.config();
+    let combo_active = matches!(
+        config.active_relay_ref(),
+        Some(cloud_routers_core::config::ResolvedRelayRef::Combo(_))
+    );
+    // При активном комбо одного «активного» секрета нет: берём живой секрет
+    // первого шага (или legacy), чтобы не перезаписать секрет воркера слота.
+    let existing = config
         .relay_token()
-        .filter(|t| cloud_routers_core::is_usable_token(Some(t)))
-    {
+        .or_else(|| {
+            combo_active
+                .then(|| config.relays.iter().find_map(|s| s.usable_secret()))
+                .flatten()
+        })
+        .or_else(|| {
+            combo_active
+                .then(|| config.vercel_relay_token.clone())
+                .flatten()
+        })
+        .filter(|t| cloud_routers_core::is_usable_token(Some(t)));
+    if let Some(existing) = existing {
         return Ok(existing);
     }
+    drop(config);
     let fresh = cloud_routers_core::generate_relay_token().map_err(|e| e.to_string())?;
     let for_config = fresh.clone();
     // Секрет пишется в Vercel-слот, если он есть (миграция 23.10.2026);
-    // в конфигах без слотов — в legacy-поле (совместимая запись).
+    // в конфигах без слотов — в legacy-поле (совместимая запись). При активном
+    // комбо не трогаем секреты его шагов — новый секрет живёт в legacy до
+    // успешного деплоя, который создаст отдельный слот.
     state.update_config(move |c| {
-        if let Some(slot) = c.vercel_slot_mut() {
+        if matches!(
+            c.active_relay_ref(),
+            Some(cloud_routers_core::config::ResolvedRelayRef::Combo(_))
+        ) {
+            c.vercel_relay_token = Some(for_config);
+        } else if let Some(slot) = c.vercel_slot_mut() {
             slot.relay_secret = Some(for_config);
         } else {
             c.vercel_relay_token = Some(for_config);
@@ -175,6 +199,14 @@ pub async fn probe_relay_base(
 /// `admin::relay_slot_test` (своя проба с секретом слота).
 pub async fn probe_relay(state: &AppState) -> Result<RelayProbe, String> {
     let config = state.config();
+    if let Some(cloud_routers_core::config::ResolvedRelayRef::Combo(combo)) =
+        config.active_relay_ref()
+    {
+        return Err(format!(
+            "Активен комбо релеев «{}» — проверяйте входящие слоты кнопкой «Проверить» в их карточках",
+            combo.name
+        ));
+    }
     let raw = config
         .relay_url()
         .as_deref()
@@ -634,7 +666,7 @@ fn save_deployed_url(state: &AppState, url: &str, relay_secret: &str) -> Result<
         // дефолтом для новых привязок.
         let mut candidate = "vercel".to_string();
         let mut n = 2u32;
-        while c.relays.iter().any(|s| s.id == candidate) {
+        while c.is_relay_name_taken(&candidate) {
             candidate = format!("vercel-{n}");
             n += 1;
         }

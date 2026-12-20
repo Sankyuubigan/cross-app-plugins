@@ -86,7 +86,8 @@ pub enum FailureKind {
     /// и не провайдер. Живой случай 10.12.2026: мёртвый Vercel-релей при
     ///писывался ключам как `insufficient_quota` (6 ч карантина, перебор
     /// пула, «виснущее» комбо), владелец сам искал причину. Ключ не
-    /// наказывается, пул в запросе не перебирается, в связке — класс
+    /// наказывается (в `proxy.rs` ветка классификации пропускает
+    /// `mark_failure_for`), пул в запросе не перебирается, в связке — класс
     /// `ProviderTransient` участника (прецедент `CdnBlocked`).
     RelayDown,
     /// Канал заблокирован CDN-защитой (Cloudflare «Attention Required!»,
@@ -623,6 +624,28 @@ pub fn classify_with_retry_after(
     quota_extra: &[String],
     retry_after: Option<Duration>,
 ) -> Option<FailureKind> {
+    classify_with_retry_after_via_relay(
+        status,
+        body,
+        busy_extra,
+        quota_extra,
+        retry_after,
+        false,
+    )
+}
+
+/// То же, что [`classify_with_retry_after`], но с знанием, шёл ли запрос через
+/// релей. Маркеры самого воркера релея (`missing or invalid x-relay-token`,
+/// `relay is not configured`) считаются отказом релея ТОЛЬКО на relay-маршруте:
+/// тот же текст от прямого провайдера — настоящий отказ ключа/провайдера.
+pub fn classify_with_retry_after_via_relay(
+    status: u16,
+    body: &str,
+    busy_extra: &[String],
+    quota_extra: &[String],
+    retry_after: Option<Duration>,
+    via_relay: bool,
+) -> Option<FailureKind> {
     let base = classify_failure(status)?;
     let lower = body.to_lowercase();
 
@@ -638,9 +661,11 @@ pub fn classify_with_retry_after(
     // воркера — провайдер не вызывался, и базовый класс 402 → KeyExhausted
     // вешал на ключ чужую вину (10.12.2026, живой дамп: 44 случая по всем
     // провайдерам разом).
-    if is_relay_platform_failure(status, body) {
+    if is_relay_platform_failure_via_relay(status, body, via_relay) {
         return Some(FailureKind::RelayDown);
     }
+
+    let _ = &lower;
 
     // Точные коды — раньше текста: провайдер может упомянуть «quota» в
     // сообщении о временном лимите (и наоборот), а код однозначен. Квотные
@@ -815,6 +840,14 @@ pub fn is_cdn_block_page(status: u16, body: &str) -> bool {
 /// «воркер релея не стартовал», а не квоту/баланс ключа.
 pub const RELAY_DOWN_MARKERS: &[&str] = &["deployment_disabled"];
 
+/// Маркеры отказа САМОГО ВОРКЕРА релея (наши `relay-worker.js`): секрет не
+/// совпал (401) или в окружении воркера нет `RELAY_TOKEN` (503). Это отказ
+/// канала, а не ключа провайдера — ключ не проверялся и не должен выключаться.
+pub const RELAY_WORKER_DOWN_MARKERS: &[&str] = &[
+    "missing or invalid x-relay-token",
+    "relay is not configured",
+];
+
 /// Request id края Vercel: `fra1::1797746848-…`, `arn1::wvftb-…` — регион
 /// (3 строчные латинские буквы + цифры) и `::`. Такой id ставит только край
 /// Vercel; ни OpenRouter, ни другие провайдеры его не выдают.
@@ -834,15 +867,43 @@ fn is_vercel_edge_id(id: &str) -> bool {
 /// "id":"fra1::…"}}`. Живой случай 20.12.2026: deployment protection
 /// отвечает так ДО запуска воркера — провайдер не вызывался, ключ не
 /// проверялся, а классификатор 403 → KeyDead выключал живой ключ навсегда.
-fn is_vercel_edge_json_failure(trimmed: &str) -> bool {
+fn is_vercel_edge_json_failure(trimmed: &str, status: u16) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return false;
     };
-    value
-        .get("error")
-        .and_then(|e| e.get("id"))
+    let Some(error) = value.get("error") else {
+        return false;
+    };
+    let edge_id = error
+        .get("id")
         .and_then(|id| id.as_str())
-        .is_some_and(is_vercel_edge_id)
+        .is_some_and(is_vercel_edge_id);
+    if !edge_id {
+        return false;
+    }
+    // Одного id мало: провайдер мог вернуть собственное поле id, похожее на
+    // Vercel. Требуем, чтобы `error.code` совпадал со статусом ответа либо был
+    // известным кодом края Vercel (20.12.2026: `{"code":"403",...}`).
+    let code = error.get("code");
+    let matches_status = code
+        .and_then(|c| c.as_str())
+        .is_some_and(|c| c.trim() == status.to_string())
+        || code
+            .and_then(|c| c.as_u64())
+            .is_some_and(|c| c == u64::from(status));
+    let vercel_code = code
+        .and_then(|c| c.as_str())
+        .map(|c| c.trim().to_ascii_lowercase())
+        .is_some_and(|c| {
+            matches!(
+                c.as_str(),
+                "deployment_disabled"
+                    | "deployment_not_found"
+                    | "forbidden"
+                    | "payment_required"
+            )
+        });
+    matches_status || vercel_code
 }
 
 /// Тело — отказ самой платформы релея (Vercel `DEPLOYMENT_DISABLED` или
@@ -857,14 +918,30 @@ fn is_vercel_edge_json_failure(trimmed: &str) -> bool {
 ///
 /// Узкий детект намеренно: настоящий `402` с балансом у провайдера —
 /// JSON с кодом и без Vercel-id, и он сюда не попадает (проверено тестом).
+/// [`is_relay_platform_failure_via_relay`] для legacy-вызовов, где маршрут
+/// заранее известен как relay (прямые вызовы классифицируют через
+/// [`classify_with_retry_after_via_relay`] и `via_relay = false`).
 pub fn is_relay_platform_failure(status: u16, body: &str) -> bool {
-    if !(400..600).contains(&status) {
+    is_relay_platform_failure_via_relay(status, body, true)
+}
+
+/// [`is_relay_platform_failure`] с признаком relay-маршрута: признаки
+/// платформы релея (Vercel plain-text/JSON края и маркеры воркера
+/// [`RELAY_WORKER_DOWN_MARKERS`]) учитываются только когда запрос реально шёл
+/// через релей. На прямом запросе тот же текст — отказ провайдера/ключа.
+pub fn is_relay_platform_failure_via_relay(status: u16, body: &str, via_relay: bool) -> bool {
+    if !via_relay || !(400..600).contains(&status) {
         return false;
     }
     let trimmed = body.trim_start();
     if trimmed.starts_with('{') {
         // JSON провайдера — только если это формат края Vercel.
-        return is_vercel_edge_json_failure(trimmed);
+        if is_vercel_edge_json_failure(trimmed, status) {
+            return true;
+        }
+        // Ответ воркера релея (401/503 с его текстом).
+        let lower = body.to_lowercase();
+        return contains_any(&lower, RELAY_WORKER_DOWN_MARKERS);
     }
     if trimmed.starts_with('<') {
         // HTML (CDN) — не plain-text платформы релея.
@@ -878,6 +955,7 @@ pub fn is_relay_platform_failure(status: u16, body: &str) -> bool {
     }
     let lower = body[..cap].to_lowercase();
     contains_any(&lower, RELAY_DOWN_MARKERS)
+        || contains_any(&lower, RELAY_WORKER_DOWN_MARKERS)
 }
 
 /// Классифицировать код ошибки из тела ответа как «апстрим занят».
@@ -2401,9 +2479,15 @@ mod tests {
         // релею. Корзина RelayDown — прецедент CdnBlocked.
         let body =
             "Payment required\n\nDEPLOYMENT_DISABLED\n\narn1::wvftb-1796865718554-423ff83090b5\n";
+        let via_relay = Some(FailureKind::RelayDown);
         assert_eq!(
-            classify_failure_with_body(402, body, &[], &[]),
-            Some(FailureKind::RelayDown)
+            classify_with_retry_after_via_relay(402, body, &[], &[], None, true),
+            via_relay
+        );
+        assert_ne!(
+            classify_with_retry_after_via_relay(402, body, &[], &[], None, false),
+            via_relay,
+            "прямой запрос не может быть RelayDown по тексту Vercel"
         );
         assert!(is_relay_platform_failure(402, body));
         // Настоящий 402 с балансом (JSON провайдера) поведение не меняет:
@@ -2417,7 +2501,7 @@ mod tests {
         // воркер не стартовал, провайдер эти слова не говорил.
         let with_quota_word = "Payment required\n\nDEPLOYMENT_DISABLED insufficient_quota\n";
         assert_eq!(
-            classify_failure_with_body(402, with_quota_word, &[], &[]),
+            classify_with_retry_after_via_relay(402, with_quota_word, &[], &[], None, true),
             Some(FailureKind::RelayDown)
         );
         // Флаги класса: ключ жив, повторяется, кулдаун — минуты, не 6 ч.
@@ -2440,8 +2524,17 @@ mod tests {
         let body = r#"{"error":{"code":"403","message":"Forbidden","id":"fra1::1797746848-H6NCurTMUyqusXve8zr02PDuekxPfkja"}}"#;
         assert!(is_relay_platform_failure(403, body));
         assert_eq!(
-            classify_failure_with_body(403, body, &[], &[]),
+            classify_with_retry_after_via_relay(403, body, &[], &[], None, true),
             Some(FailureKind::RelayDown)
+        );
+        assert!(
+            is_relay_platform_failure_via_relay(403, body, false) == false,
+            "edge JSON не срабатывает на прямом запросе"
+        );
+        assert_ne!(
+            classify_with_retry_after_via_relay(403, body, &[], &[], None, false),
+            Some(FailureKind::RelayDown),
+            "прямой запрос к провайдеру с тем же телом не RelayDown"
         );
         assert!(!FailureKind::RelayDown.deactivates_key());
         // JSON провайдера с обычным id — по-прежнему KeyDead:
@@ -2456,6 +2549,55 @@ mod tests {
         assert!(!is_relay_platform_failure(403, lookalike));
         // 200 с Vercel-id — не отказ вовсе:
         assert!(!is_relay_platform_failure(200, body));
+        // error.code обязан соответствовать статусу или известному коду Vercel:
+        let wrong_code = r#"{"error":{"code":"500","message":"Forbidden","id":"fra1::1797746848-abc"}}"#;
+        assert!(!is_vercel_edge_json_failure(wrong_code, 403));
+        assert!(!is_relay_platform_failure(403, wrong_code));
+        let named_code = r#"{"error":{"code":"deployment_disabled","message":"x","id":"fra1::1797746848-abc"}}"#;
+        assert!(is_vercel_edge_json_failure(named_code, 403));
+        let number_code = r#"{"error":{"code":403,"message":"x","id":"fra1::1797746848-abc"}}"#;
+        assert!(is_vercel_edge_json_failure(number_code, 403));
+        assert!(!is_vercel_edge_json_failure(number_code, 401));
+    }
+
+    #[test]
+    fn relay_worker_markers_are_relay_down_only_via_relay() {
+        let cases = [
+            (
+                401,
+                r#"{"error":"missing or invalid x-relay-token"}"#,
+                Some(FailureKind::KeyDead),
+            ),
+            (
+                503,
+                r#"{"error":"relay is not configured"}"#,
+                Some(FailureKind::ProviderTransient),
+            ),
+        ];
+        for (status, body, direct_kind) in cases {
+            assert!(
+                is_relay_platform_failure_via_relay(status, body, true),
+                "via_relay=true должен давать RelayDown: {status} {body}"
+            );
+            assert_eq!(
+                classify_with_retry_after_via_relay(status, body, &[], &[], None, true),
+                Some(FailureKind::RelayDown)
+            );
+            assert!(
+                !is_relay_platform_failure_via_relay(status, body, false),
+                "via_relay=false не должен быть RelayDown: {status} {body}"
+            );
+            assert_ne!(
+                classify_with_retry_after_via_relay(status, body, &[], &[], None, false),
+                Some(FailureKind::RelayDown)
+            );
+            if let Some(expected) = direct_kind {
+                assert_eq!(
+                    classify_with_retry_after_via_relay(status, body, &[], &[], None, false),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]

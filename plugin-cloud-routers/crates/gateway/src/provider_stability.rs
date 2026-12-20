@@ -308,13 +308,17 @@ fn classify(status: u16, body: &str) -> Outcome {
     }
 }
 
-/// Повторить `build_reqwest` из `proxy.rs` на публичном API.
+/// Повторить `build_reqwest` из `proxy.rs` на публичном API для конкретного
+/// кандидата маршрута: заголовки воркера применяются к копии.
 fn build_request(
     client: &reqwest::Client,
     up: &UpstreamRequest,
+    route: &crate::upstream::ResolvedRoute,
 ) -> Result<reqwest::Request, String> {
-    let mut req = client.request(up.method.clone(), up.route.request_url());
-    for (name, value) in up.headers.iter() {
+    let mut req = client.request(up.method.clone(), route.request_url());
+    let mut headers = up.headers.clone();
+    crate::upstream::apply_route_headers(&route.route, &mut headers);
+    for (name, value) in headers.iter() {
         req = req.header(name, value);
     }
     req.body(up.body.clone())
@@ -372,13 +376,14 @@ pub async fn run_series(
         &payload,
         model,
     )?;
+    let candidate = up.primary_route();
     let client = state
-        .http_for(up.route.proxy())
+        .http_for(candidate.proxy())
         .map_err(|e| format!("не удалось создать HTTP-клиент: {e}"))?;
     // Собираем запрос сразу: ошибка конфигурации должна выйти до серии.
-    build_request(&client, &up)?;
+    build_request(&client, &up, candidate)?;
 
-    let route = up.route.describe(provider.relay_id.as_deref());
+    let route = candidate.describe(provider.relay_id.as_deref());
     let budget = params.budget();
     let pause = Duration::from_millis(params.pause_ms);
     let per_attempt = Duration::from_secs(params.timeout_secs);
@@ -400,7 +405,7 @@ pub async fn run_series(
             break;
         }
         let at_ms = elapsed.as_millis() as u64;
-        let request = build_request(&client, &up)?;
+        let request = build_request(&client, &up, candidate)?;
         let started = Instant::now();
         let outcome = match tokio::time::timeout(timeout, async {
             let resp = client

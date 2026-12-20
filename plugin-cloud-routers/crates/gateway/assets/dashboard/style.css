@@ -675,6 +675,102 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
  * читалась без слов. */
 .gw-combo-gone-note { margin-top: 4px; color: var(--gw-warning); }
 
+/* ── Релеи и комбо релеев ─────────────────────────────────────────────── */
+
+/* Активный по умолчанию слот/комбо: зелёный акцент на границе, левой полосе,
+ * фоне и внешнем контуре — статус виден с первого взгляда в обеих темах. */
+.gw-card.gw-relay-default {
+  border-color: color-mix(in srgb, var(--gw-success) 65%, var(--border));
+  border-left: 4px solid var(--gw-success);
+  background: color-mix(in srgb, var(--gw-success) 8%, var(--bg-panel));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--gw-success) 25%, transparent);
+}
+.gw-badge.gw-relay-default-badge {
+  background: var(--gw-success);
+  color: #0e1410;
+  border-color: var(--gw-success);
+  font-weight: 700;
+  letter-spacing: .03em;
+  padding: 2px 9px;
+  text-transform: uppercase;
+}
+.gw-badge.gw-relay-combo-badge {
+  background: var(--gw-primary);
+  color: #0e1410;
+  border-color: var(--gw-primary);
+  font-weight: 700;
+  letter-spacing: .03em;
+}
+.gw-relay-chain {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gw-relay-step {
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.gw-relay-step-num {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  min-width: 16px;
+}
+.gw-relay-step-id {
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.gw-relay-step-kind { color: var(--muted); }
+.gw-relay-step-status {
+  margin-left: auto;
+  color: var(--gw-warning);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.gw-relay-arrow {
+  color: var(--muted);
+  text-align: center;
+  line-height: 1;
+  font-size: 12px;
+}
+.gw-relay-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.gw-relay-member { padding: 8px 10px; }
+.gw-relay-member .gw-row { margin: 0; }
+.gw-relay-member select { flex: 1 1 220px; min-width: 180px; }
+.gw-relay-drag {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+  user-select: none;
+  touch-action: none;
+}
+.gw-relay-drag:hover { color: var(--text); }
+.gw-relay-drag:active { cursor: grabbing; }
+.gw-relay-member.gw-dragging {
+  position: relative;
+  z-index: 2;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  border-color: var(--gw-primary);
+  cursor: grabbing;
+}
+
 /* ── Журнал ──────────────────────────────────────────────────────────── */
 
 .gw-log {
@@ -811,6 +907,11 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   .gw-kv span { min-width: 0; }
   #models-search { flex: 1 1 auto; width: 100%; }
   .gw-combo-member select { min-width: 0; flex: 1 1 auto; }
+  .gw-relay-member { padding: 8px; }
+  .gw-relay-member select { min-width: 0; flex: 1 1 100%; }
+  .gw-relay-actions { justify-content: stretch; }
+  .gw-relay-actions button { flex: 1 1 auto; }
+  .gw-relay-step-status { margin-left: 0; flex: 1 1 100%; }
   .gw-toast { left: 10px; right: 10px; max-width: none; }
   .gw-modal { max-width: none; }
   .gw-page > .gw-cards { gap: 8px; }

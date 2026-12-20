@@ -56,6 +56,10 @@ struct Degraded {
     last_reason: String,
     probing: bool,
     providers_on_route: HashSet<String>,
+    /// Деградация вызвана отказом платформы релея (RelayDown), а не
+    /// транспортным отказом: пауза 60/120 с, снимается любым HTTP-ответом
+    /// с живым воркером.
+    relay_platform: bool,
 }
 
 /// Состояние одного маршрута.
@@ -163,6 +167,16 @@ impl RouteHealth {
             _ => MAX_BACKOFF.as_secs(),
         };
         Duration::from_secs(secs).min(MAX_BACKOFF)
+    }
+
+    /// Пауза Degraded по отказу платформы релея: первый отказ — 60 с,
+    /// повторные провальные пробы — 120 с.
+    fn relay_backoff(streak: u32) -> Duration {
+        if streak <= 1 {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(120)
+        }
     }
 
     /// Разрешение перед запросом на маршруте.
@@ -274,7 +288,12 @@ impl RouteHealth {
             if from_probe {
                 d.probing = false;
                 d.streak = d.streak.saturating_add(1);
-                d.until = now + Self::backoff(d.streak);
+                d.until = now
+                    + if d.relay_platform {
+                        Self::relay_backoff(d.streak)
+                    } else {
+                        Self::backoff(d.streak)
+                    };
                 d.providers_on_route.insert(provider_id.to_string());
             }
             return true;
@@ -293,11 +312,87 @@ impl RouteHealth {
                 last_reason: reason.to_string(),
                 probing: false,
                 providers_on_route: providers,
+                relay_platform: false,
             });
             state.recent_transport_fails.clear();
             return true;
         }
         false
+    }
+
+    /// Отказ самой платформы релея (RelayDown): одного факта достаточно для
+    /// немедленной Degraded-паузы маршрута-слота — 60 с, при повторной пробе
+    /// 120 с. Другие ключи/провайдеры через тот же слот не долбятся в мёртвую
+    /// платформу; healthy-слоты комбо продолжают работать.
+    pub fn note_relay_platform_down(&self, route: &str, provider_id: &str, reason: &str) {
+        let now = Instant::now();
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        let state = routes.entry(route.to_string()).or_default();
+        state
+            .recent_transport_fails
+            .insert(provider_id.to_string(), now);
+        if let Some(d) = state.degraded.as_mut() {
+            d.last_reason = reason.to_string();
+            d.streak = d.streak.saturating_add(1);
+            d.until = now + Self::relay_backoff(d.streak);
+            d.providers_on_route.insert(provider_id.to_string());
+            d.relay_platform = true;
+            d.probing = false;
+            return;
+        }
+        let mut providers = HashSet::new();
+        providers.insert(provider_id.to_string());
+        state.degraded = Some(Degraded {
+            until: now + Self::relay_backoff(1),
+            streak: 1,
+            last_reason: reason.to_string(),
+            probing: false,
+            providers_on_route: providers,
+            relay_platform: true,
+        });
+        state.recent_transport_fails.clear();
+    }
+
+    /// Полностью забыть маршрут (удаление слота/прокси из конфига): снимает
+    /// Degraded и окно отказов, чтобы ключ удалённого слота не воскрес.
+    pub fn clear_route(&self, route: &str) {
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        routes.remove(route);
+    }
+
+    /// Снять транспортные записи конкретных провайдеров на маршруте (при
+    /// удалении/отвязке провайдера). Сама Degraded-запись остаётся: маршрут
+    /// всё ещё может быть болен для остальных.
+    pub fn clear_providers(&self, route: &str, providers: &[String]) {
+        if providers.is_empty() {
+            return;
+        }
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = routes.get_mut(route) {
+            for p in providers {
+                state.recent_transport_fails.remove(p);
+                if let Some(d) = state.degraded.as_mut() {
+                    d.providers_on_route.remove(p);
+                }
+            }
+        }
+    }
+
+    /// Снимок всех Degraded-маршрутов из заданного списка ключей: (ключ,
+    /// остаток паузы, причина). Для UI/metrics — какие слоты сейчас мертвы.
+    pub fn snapshot_degraded_for_keys(&self, keys: &[String]) -> Vec<(String, Duration, String)> {
+        let now = Instant::now();
+        let routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        keys.iter()
+            .filter_map(|key| {
+                let d = routes.get(key)?.degraded.as_ref()?;
+                Some((
+                    key.clone(),
+                    d.until.saturating_duration_since(now),
+                    d.last_reason.clone(),
+                ))
+            })
+            .collect()
     }
 
     /// Текущая деградация маршрута: (остаток паузы, последняя причина).
@@ -319,6 +414,44 @@ impl RouteHealth {
             .and_then(|s| s.degraded.as_ref())
             .is_some()
     }
+
+    /// Захватить маршрут перед попыткой по единому правилу: Healthy →
+    /// `Ready(None)`, Degraded в паузе/чужой пробе → `Degraded` с остатком,
+    /// истёкшая пауза → `Ready(Some(guard))` (half-open проба).
+    pub fn try_acquire_route(self: &Arc<Self>, route: &str) -> RoutePick {
+        let now = Instant::now();
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        let state = routes.entry(route.to_string()).or_default();
+        let Some(d) = state.degraded.as_mut() else {
+            return RoutePick::Ready(None);
+        };
+        if now < d.until {
+            return RoutePick::Degraded {
+                remaining: d.until.saturating_duration_since(now),
+                reason: d.last_reason.clone(),
+            };
+        }
+        if d.probing {
+            return RoutePick::Degraded {
+                remaining: Duration::ZERO,
+                reason: d.last_reason.clone(),
+            };
+        }
+        d.probing = true;
+        RoutePick::Ready(Some(ProbeGuard {
+            health: Arc::clone(self),
+            route: route.to_string(),
+            settled: false,
+        }))
+    }
+}
+
+/// Итог [`RouteHealth::try_acquire_route`].
+pub enum RoutePick {
+    /// Маршрут здоров (guard=None) или это half-open проба (guard=Some).
+    Ready(Option<ProbeGuard>),
+    /// Маршрут Degraded: идти сейчас нельзя, остаток паузы и причина.
+    Degraded { remaining: Duration, reason: String },
 }
 
 /// Единый ключ маршрута: прокси-спека → `proxy:<describe>`, релей →
@@ -335,23 +468,59 @@ pub fn route_key_for(proxy: Option<&crate::upstream::ProxySpec>, relay_id: Optio
     "direct".to_string()
 }
 
+/// Ключи маршрутов провайдера по конфигу: по одному на каждый кандидат
+/// (слот комбо или одиночный слот; direct для непривязанного). Ошибка резолва
+/// (битая ссылка) не роняет запрос — тогда остаётся один `relay:<id>`/direct,
+/// чтобы ошибка конфигурации всё равно попала в журнал.
+pub fn route_keys_for_provider(
+    provider: &cloud_routers_core::config::ProviderConfig,
+    config: &cloud_routers_core::config::GatewayConfig,
+) -> Vec<String> {
+    match crate::upstream::provider_relay_slots(provider, config) {
+        Ok(Some((slots, _combo))) => slots.iter().map(|s| route_key_for_slot(s)).collect(),
+        Ok(None) => vec!["direct".to_string()],
+        Err(_) => {
+            if let Some(id) = provider.relay_id.as_deref() {
+                vec![format!("relay:{id}")]
+            } else {
+                vec!["direct".to_string()]
+            }
+        }
+    }
+}
+
+/// Ключ маршрута одного слота: proxy-слот → `proxy:<describe>`, воркер →
+/// `relay:<slot.id>`. Тот же формат, что у [`route_key_for`].
+pub fn route_key_for_slot(slot: &cloud_routers_core::config::RelaySlot) -> String {
+    if slot.kind == cloud_routers_core::config::RELAY_KIND_PROXY {
+        if let Ok(spec) = crate::upstream::proxy_spec_from_slot(slot) {
+            return format!("proxy:{}", spec.describe());
+        }
+    }
+    format!("relay:{}", slot.id)
+}
+
 /// Ключ маршрута провайдера по конфигу (прокси-слот через relay_id).
+/// Для комбо возвращает ключ ПЕРВОГО слота — для перечня всех кандидатов
+/// используй [`route_keys_for_provider`].
 pub fn route_key_for_provider(
     provider: &cloud_routers_core::config::ProviderConfig,
     config: &cloud_routers_core::config::GatewayConfig,
 ) -> String {
-    if let Some(id) = provider.relay_id.as_deref() {
-        if let Ok(slot) = crate::upstream::provider_relay_slot(provider, config) {
-            if slot.kind == cloud_routers_core::config::RELAY_KIND_PROXY {
-                if let Ok(spec) = crate::upstream::proxy_spec_from_slot(slot) {
-                    return format!("proxy:{}", spec.describe());
-                }
+    match crate::upstream::provider_relay_slots(provider, config) {
+        Ok(Some((slots, _combo))) => slots
+            .first()
+            .map(|s| route_key_for_slot(s))
+            .unwrap_or_else(|| "direct".to_string()),
+        Ok(None) => "direct".to_string(),
+        Err(_) => {
+            if let Some(id) = provider.relay_id.as_deref() {
+                format!("relay:{id}")
+            } else {
+                "direct".to_string()
             }
-            return format!("relay:{}", slot.id);
         }
-        return format!("relay:{id}");
     }
-    "direct".to_string()
 }
 
 #[cfg(test)]
@@ -441,6 +610,38 @@ mod tests {
             remaining > Duration::from_secs(15) && remaining <= Duration::from_secs(30),
             "повторная проба удлинила паузу: {remaining:?}"
         );
+    }
+
+    #[test]
+    fn relay_platform_down_degrades_once_heals_and_clears() {
+        let h = Arc::new(RouteHealth::default());
+        assert!(!h.is_degraded("relay:s1"));
+        h.note_relay_platform_down("relay:s1", "p1", "platform 403");
+        assert!(h.is_degraded("relay:s1"));
+        let (remaining, reason) = h.degraded_info("relay:s1").expect("info");
+        assert!(
+            remaining > Duration::from_secs(55) && remaining <= Duration::from_secs(60),
+            "первый отказ деградирует на 60 с: {remaining:?}"
+        );
+        assert_eq!(reason, "platform 403");
+        assert!(matches!(
+            h.try_acquire_route("relay:s1"),
+            RoutePick::Degraded { .. }
+        ));
+
+        let rec = h.note_success("relay:s1").expect("оживление");
+        assert!(rec.was_degraded);
+        assert!(!h.is_degraded("relay:s1"));
+        assert!(matches!(
+            h.try_acquire_route("relay:s1"),
+            RoutePick::Ready(None)
+        ));
+
+        h.note_relay_platform_down("relay:s2", "p1", "dead");
+        assert!(h.is_degraded("relay:s2"));
+        h.clear_route("relay:s2");
+        assert!(!h.is_degraded("relay:s2"));
+        assert!(h.degraded_info("relay:s2").is_none());
     }
 
     #[test]

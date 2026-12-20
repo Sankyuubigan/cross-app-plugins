@@ -112,16 +112,19 @@
     <h3>Мои релеи</h3>
     <div id="relay-slots" class="gw-cards"></div>
     <div class="gw-hint">
-      Каждый провайдер выбирает свой релей (воркер или прокси) в своей карточке
-      на вкладке «Провайдеры» — или «по умолчанию (… )», тогда применяется слот,
-      назначенный по умолчанию здесь (кнопка «Назначить по умолчанию» в карточке
-      слота; для таких провайдеров смена дефолта меняет маршрут сразу).
+      Каждый провайдер выбирает свой релей (воркер, прокси или комбо релеев) в
+      своей карточке на вкладке «Провайдеры» — или «по умолчанию (… )», тогда
+      применяется слот или комбо, назначенные по умолчанию здесь (кнопка
+      «Назначить по умолчанию» в карточке; для таких провайдеров смена дефолта
+      меняет маршрут сразу). Комбо релеев — упорядоченная цепочка слотов: при
+      отказе шага запрос переходит к следующему.
       Секрет <code>RELAY_TOKEN</code> общий для всех воркер-релеев.
     </div>
     <div class="gw-row">
       <button id="btn-open-proxy-modal" class="gw-ghost">Добавить сетевой прокси</button>
       <button id="btn-open-deploy-modal" class="gw-ghost">Развернуть автоматически</button>
       <button id="btn-open-manual-modal" class="gw-ghost">Развернуть вручную</button>
+      <button id="btn-open-relay-combo-modal" class="gw-primary">+ Добавить комбо релеев</button>
     </div>
   </div>
 </section>
@@ -224,6 +227,31 @@
     <div id="relay-token-manual" class="gw-hint" hidden></div>
     <div class="gw-row gw-modal-actions">
       <button id="btn-manual-modal-cancel" class="gw-ghost">Закрыть</button>
+    </div>
+  </div>
+</div>
+
+<!-- ───────────────── Модалка: комбо релеев ───────────────── -->
+<!-- Упорядоченная цепочка слотов: при отказе шага запрос переходит к
+     следующему. Порядок шагов — кнопками ↑/↓ или перетаскиванием. -->
+<div class="gw-modal-backdrop" id="relay-combo-modal" hidden>
+  <div class="gw-modal">
+    <h3 id="relay-combo-modal-title">Новое комбо релеев</h3>
+    <div class="gw-hint">Комбо — упорядоченная цепочка релеев: при отказе шага
+      запрос переходит к следующему.</div>
+    <label>Имя комбо
+      <input id="relay-combo-name" type="text" placeholder="fast-relays" autocomplete="off">
+      <span class="gw-hint" id="relay-combo-name-hint" hidden>Переименование не
+        поддерживается, чтобы не потерять привязки провайдеров.</span>
+    </label>
+    <div class="gw-combo-members-head">Шаги (порядок = приоритет)</div>
+    <div id="relay-combo-members" class="gw-combo-members"></div>
+    <div class="gw-row">
+      <button id="btn-relay-combo-add-member" class="gw-ghost">+ слот</button>
+    </div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-relay-combo-cancel" class="gw-ghost">Отмена</button>
+      <button id="btn-relay-combo-save" class="gw-primary">Сохранить</button>
     </div>
   </div>
 </div>

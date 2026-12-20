@@ -782,13 +782,14 @@ async fn patch_provider(
     // dangling-привязка не запишется никогда (ошибка → конфиг не тронут).
     if let Some(rid) = patch.relay_id.as_ref().and_then(|inner| inner.as_deref()) {
         // «По умолчанию» — не слот, а ссылка на активный: проверку существования
-        // пропускает (отсутствие активного слота — проблема маршрутизации
-        // с понятной ошибкой, а не этого PATCH).
+        // пропускает (отсутствие активного слота — проблема маршрутизации с
+        // понятной ошибкой, а не этого PATCH). Ссылка может указывать на слот
+        // ИЛИ на комбо релеев — единое пространство имён.
         if rid != cloud_routers_core::config::RELAY_ID_DEFAULT
-            && !state.config().relays.iter().any(|s| s.id == rid)
+            && state.config().resolve_relay_ref(rid).is_none()
         {
             return Err(bad_request(format!(
-                "релей «{rid}» не найден среди слотов (вкладка «Релей»)"
+                "релей или комбо релеев «{rid}» не найден (вкладка «Релей»)"
             )));
         }
     }
@@ -807,16 +808,15 @@ async fn patch_provider(
             // Валидация слота ДО мутабельного заёма провайдера: borrow checker
             // не позволяет читать `c.relays`, пока жив заём `p`.
             if let Some(rid) = patch.relay_id.as_ref().and_then(|inner| inner.as_deref()) {
-                // `None` = напрямую, `Some(id)` = слот из `relays`,
-                // `Some(RELAY_ID_DEFAULT)` = активный слот. Несуществующий
-                // слот — 400 с его именем, иначе запрос ходил бы ошибкой на
-                // каждом вызове (слоты редактируются в той же вкладке, рука
-                // дёргается легко).
+                // `None` = напрямую, `Some(id)` = слот или комбо релеев,
+                // `Some(RELAY_ID_DEFAULT)` = активный релей/комбо. Решающая
+                // проверка внутри записи (TOCTOU): несуществующая цель — 400,
+                // иначе dangling-привязка не запишется никогда.
                 if rid != cloud_routers_core::config::RELAY_ID_DEFAULT
-                    && !c.relays.iter().any(|s| s.id == rid)
+                    && c.resolve_relay_ref(rid).is_none()
                 {
                     return Err(format!(
-                        "релей «{rid}» не найден среди слотов (вкладка «Релей»)"
+                        "relay_bad_ref:релей или комбо релеев «{rid}» не найден (вкладка «Релей»)"
                     ));
                 }
             }
@@ -879,7 +879,10 @@ async fn patch_provider(
             }
             Ok(p.clone())
         })
-        .map_err(internal)?;
+        .map_err(|e| match e.strip_prefix("relay_bad_ref:") {
+            Some(msg) => bad_request(msg.to_string()),
+            None => internal(e),
+        })?;
 
     if relay_changed {
         // Смена канала обесценивает всё, что было навешано на старый выход:
@@ -2088,7 +2091,18 @@ async fn relay_slots_list(State(state): State<AppState>) -> Json<serde_json::Val
             active: config.active_relay.as_deref() == Some(s.id.as_str()),
         })
         .collect();
-    Json(serde_json::json!({ "slots": slots, "active": config.active_relay }))
+    let combos = crate::relay_combos_admin::relay_combos_dto(&config);
+    let active_kind = match config.active_relay_ref() {
+        Some(cloud_routers_core::config::ResolvedRelayRef::Slot(_)) => Some("slot"),
+        Some(cloud_routers_core::config::ResolvedRelayRef::Combo(_)) => Some("combo"),
+        None => None,
+    };
+    Json(serde_json::json!({
+        "slots": slots,
+        "active": config.active_relay,
+        "combos": combos,
+        "active_kind": active_kind,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2097,72 +2111,162 @@ struct RelaySlotIdBody {
     id: String,
 }
 
-/// Переключить активный путь доставки на слот.
+/// Переключить активный путь доставки на слот или комбо релеев.
+///
+/// Имя — общее пространство `relays ∪ relay_combos`: `active_relay` хранит
+/// полиморфную строку. Решающая проверка существования идёт ВНУТРИ
+/// `update_config` (между чтением и записью цель могла исчезнуть) — тогда
+/// честный 404, а не тихий 200 на несуществующий релей.
 async fn relay_slot_activate(
     State(state): State<AppState>,
     Json(body): Json<RelaySlotIdBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let id = body.id.clone();
-    let exists = state.config().relays.iter().any(|s| s.id == id);
-    if !exists {
-        return Err(not_found(format!("Слот релея «{}» не найден", id)));
+    if state.config().resolve_relay_ref(&id).is_none() {
+        return Err(not_found(format!(
+            "Релей или комбо релеев «{}» не найден",
+            id
+        )));
     }
+    let activated = id.clone();
     state
         .update_config(move |c| {
-            if c.relays.iter().any(|s| s.id == id) {
-                c.active_relay = Some(id.clone());
+            if c.resolve_relay_ref(&id).is_none() {
+                return Err(format!(
+                    "relay_not_found:Релей или комбо релеев «{id}» не найден"
+                ));
             }
+            c.active_relay = Some(id.clone());
             Ok(())
         })
-        .map_err(|e| internal(e))?;
+        .map_err(|e| match e.strip_prefix("relay_not_found:") {
+            Some(msg) => not_found(msg.to_string()),
+            None => internal(e),
+        })?;
     notify_host(&state, "relay-slot-activated");
-    Ok(Json(serde_json::json!({ "ok": true, "active": body.id })))
+    Ok(Json(serde_json::json!({ "ok": true, "active": activated })))
 }
 
-/// Удалить слот.
+/// Удалить слот с каскадной чисткой комбо и привязок провайдеров.
 ///
-/// Удаление АКТИВНОГО слота снимает его с активного пути (`active_relay: None`):
-/// доставка честно перестаёт работать, а не продолжает указывать на
-/// несуществующий релей. Провайдеры, привязанные к удалённому слоту,
-/// отвязываются в той же записи: иначе они остались бы с dangling `relay_id`,
-/// каждый их запрос падал бы конфигурационной ошибкой, а валидатор конфига
-/// ругался бы на состояние, созданное самим шлюзом. Отвязка происходит
-/// явно и попадает в журнал с именами провайдеров — не молчаливо.
+/// Удаление АКТИВНОГО слота (или опустевшего комбо, где оно было активным)
+/// снимает активный путь (`active_relay: None`): доставка честно перестаёт
+/// работать, а не продолжает указывать на несуществующий релей. Из всех комбо
+/// слот выкидывается; комбо без участников удаляется целиком. Провайдеры,
+/// привязанные к удалённому слоту/комбо, отвязываются в той же записи (иначе
+/// dangling `relay_id` ломал бы каждый запрос). После сохранения чистятся
+/// RouteHealth удалённого слота и карантины отвязанных провайдеров, событие в
+/// журнале перечисляет затронутые комбо и провайдеров — не молчаливо.
 async fn relay_slot_delete(
     State(state): State<AppState>,
     Json(body): Json<RelaySlotIdBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let id = body.id.clone();
-    let exists = state.config().relays.iter().any(|s| s.id == id);
-    if !exists {
-        return Err(not_found(format!("Слот релея «{}» не найден", id)));
-    }
-    let unbound = state
+    let slot_snapshot = state
+        .config()
+        .relays
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or_else(|| not_found(format!("Слот релея «{}» не найден", id)))?;
+    let id_for_err = id.clone();
+    let outcome = state
         .update_config(move |c| {
+            if !c.relays.iter().any(|s| s.id == id) {
+                return Err(format!(
+                    "relay_not_found:Слот релея «{id}» не найден"
+                ));
+            }
             c.relays.retain(|s| s.id != id);
-            if c.active_relay.as_deref() == Some(id.as_str()) {
+            let mut trimmed_combos: Vec<String> = Vec::new();
+            let mut deleted_combos: Vec<String> = Vec::new();
+            for combo in &mut c.relay_combos {
+                let before = combo.members.len();
+                combo.members.retain(|m| m != &id);
+                if combo.members.len() != before {
+                    if combo.members.is_empty() {
+                        deleted_combos.push(combo.name.clone());
+                    } else {
+                        trimmed_combos.push(combo.name.clone());
+                    }
+                }
+            }
+            if !deleted_combos.is_empty() {
+                c.relay_combos.retain(|x| !deleted_combos.contains(&x.name));
+            }
+            let active_was = c.active_relay.clone();
+            let cleared_active = active_was.as_deref() == Some(id.as_str())
+                || active_was
+                    .as_deref()
+                    .map(|a| deleted_combos.iter().any(|d| d == a))
+                    .unwrap_or(false);
+            if cleared_active {
                 c.active_relay = None;
             }
             let mut unbound: Vec<String> = Vec::new();
             for p in &mut c.providers {
-                if p.relay_id.as_deref() == Some(id.as_str()) {
+                let is_gone = p.relay_id.as_deref() == Some(id.as_str())
+                    || p
+                        .relay_id
+                        .as_deref()
+                        .map(|r| deleted_combos.iter().any(|d| d == r))
+                        .unwrap_or(false);
+                if is_gone {
                     p.relay_id = None;
                     unbound.push(p.id.clone());
                 }
             }
-            Ok(unbound)
+            let problems = c.validate();
+            if !problems.is_empty() {
+                return Err(problems.join("; "));
+            }
+            Ok((unbound, trimmed_combos, deleted_combos, cleared_active))
         })
-        .map_err(|e| internal(e))?;
+        .map_err(|e| match e.strip_prefix("relay_not_found:") {
+            Some(msg) => not_found(msg.to_string()),
+            None => internal(e),
+        })?;
+    let (unbound, trimmed_combos, deleted_combos, cleared_active) = outcome;
+
+    // Удалённый слот больше не существует — его запись в RouteHealth мертва.
+    state
+        .route_health()
+        .clear_route(&crate::route_health::route_key_for_slot(&slot_snapshot));
+    for pid in &unbound {
+        state.rotation().clear_cdn_blocked(pid);
+        state.member_health().clear_provider(pid);
+    }
+    let mut msg = format!("слот «{id_for_err}» удалён");
+    if !trimmed_combos.is_empty() {
+        msg.push_str(&format!(
+            "; урезаны комбо релеев: {}",
+            trimmed_combos.join(", ")
+        ));
+    }
+    if !deleted_combos.is_empty() {
+        msg.push_str(&format!(
+            "; удалены опустевшие комбо релеев: {}",
+            deleted_combos.join(", ")
+        ));
+    }
+    if cleared_active {
+        msg.push_str("; активный релей сброшен");
+    }
     if !unbound.is_empty() {
-        // `id` moved в замыкание — имя берём из `body` (не перемещён).
-        state.events().host_info(format!(
-            "слот «{}» удалён: отвязаны провайдеры {} — теперь идут напрямую",
-            body.id,
+        msg.push_str(&format!(
+            "; отвязаны провайдеры {} — теперь идут напрямую",
             unbound.join(", ")
         ));
     }
+    state.events().host_info(msg);
     notify_host(&state, "relay-slot-deleted");
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "unbound_providers": unbound,
+        "trimmed_combos": trimmed_combos,
+        "deleted_combos": deleted_combos,
+        "cleared_active": cleared_active,
+    })))
 }
 
 /// Тело создания прокси-слота.
@@ -2200,8 +2304,10 @@ async fn relay_slot_create(
             "Имя «{id}» зарезервировано: это привязка провайдера «по умолчанию», а не слот"
         )));
     }
-    if state.config().relays.iter().any(|s| s.id == id) {
-        return Err(bad_request(format!("Слот «{id}» уже существует")));
+    if state.config().is_relay_name_taken(&id) {
+        return Err(bad_request(format!(
+            "Имя «{id}» уже занято слотом или комбо релеев"
+        )));
     }
     let kind = body.proxy_type.trim().to_string();
     if kind != PROXY_TYPE_SOCKS5 && kind != PROXY_TYPE_HTTP {
@@ -2231,10 +2337,21 @@ async fn relay_slot_create(
     };
     state
         .update_config(move |c| {
+            // Решающая проверка внутри записи (TOCTOU): имя мог занять слот
+            // или комбо между снимком и записью.
+            if c.is_relay_name_taken(&slot.id) {
+                return Err(format!(
+                    "relay_name_taken:Имя «{}» уже занято слотом или комбо релеев",
+                    slot.id
+                ));
+            }
             c.relays.push(slot);
             Ok(())
         })
-        .map_err(|e| internal(e))?;
+        .map_err(|e| match e.strip_prefix("relay_name_taken:") {
+            Some(msg) => bad_request(msg.to_string()),
+            None => internal(e),
+        })?;
     state.events().host_info(format!(
         "добавлен прокси-релей «{id}»: {kind}://{host}:{port}"
     ));
@@ -2258,14 +2375,22 @@ async fn relay_slot_test(
         .find(|s| s.id == body.id)
         .ok_or_else(|| not_found(format!("Слот «{}» не найден", body.id)))?
         .clone();
-    match slot.kind.as_str() {
-        RELAY_KIND_PROXY => relay_slot_test_proxy(&state, &slot).await,
-        RELAY_KIND_VERCEL | RELAY_KIND_CLOUDFLARE => relay_slot_test_worker(&state, &slot).await,
-        other => Err(bad_request(format!(
-            "Слот «{}»: неизвестный вид «{}»",
-            body.id, other
-        ))),
-    }
+    let result = match slot.kind.as_str() {
+        RELAY_KIND_PROXY => relay_slot_test_proxy(&state, &slot).await?,
+        RELAY_KIND_VERCEL | RELAY_KIND_CLOUDFLARE => relay_slot_test_worker(&state, &slot).await?,
+        other => {
+            return Err(bad_request(format!(
+                "Слот «{}»: неизвестный вид «{}»",
+                body.id, other
+            )))
+        }
+    };
+    // Успешная ручная проверка — живой HTTP-ответ на маршруте слота: сразу
+    // снимает Degraded/RelayDown-паузу, не дожидаясь запроса чата.
+    let route_key = crate::route_health::route_key_for_slot(&slot);
+    let recovered = state.route_health().note_success(&route_key);
+    state.note_route_success(&route_key, recovered);
+    Ok(result)
 }
 
 /// Проверка прокси-слота: проба через прокси на ipify — пользователь видит
@@ -2692,14 +2817,29 @@ async fn get_metrics(State(state): State<AppState>) -> Response {
     let mut degraded_routes: std::collections::BTreeMap<String, (u64, String, Vec<String>)> =
         std::collections::BTreeMap::new();
     for provider in &config.providers {
-        let key = crate::route_health::route_key_for_provider(provider, &config);
-        let Some((remaining, reason)) = state.route_health().degraded_info(&key) else {
-            continue;
-        };
-        let entry = degraded_routes
-            .entry(key)
-            .or_insert_with(|| (remaining.as_secs().max(1), reason, Vec::new()));
-        entry.2.push(provider.id.clone());
+        let keys = crate::route_health::route_keys_for_provider(provider, &config);
+        let mut all_degraded = !keys.is_empty();
+        let mut degraded_keys: Vec<(String, u64, String)> = Vec::new();
+        for key in &keys {
+            match state.route_health().degraded_info(key) {
+                Some((remaining, reason)) => {
+                    degraded_keys.push((key.clone(), remaining.as_secs().max(1), reason));
+                }
+                None => all_degraded = false,
+            }
+        }
+        // Полный список деградированных ключей попадает в routes[] всегда:
+        // карточке комбо релеев нужен статус каждого шага. А `providers[]`
+        // включает только тех, у кого деградировали ВСЕ маршруты — иначе бейдж
+        // «релей недоступен» в комбо моделей врал бы, когда жив второй слот.
+        for (key, remaining_sec, reason) in degraded_keys {
+            let entry = degraded_routes
+                .entry(key)
+                .or_insert_with(|| (remaining_sec, reason, Vec::new()));
+            if all_degraded {
+                entry.2.push(provider.id.clone());
+            }
+        }
     }
     let routes: Vec<serde_json::Value> = degraded_routes
         .into_iter()
@@ -6578,6 +6718,308 @@ mod tests {
             .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert!(v["providers"].as_object().expect("obj").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn send_json(
+        app: axum::Router,
+        method: axum::http::Method,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        let status = r.status();
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn relay_combo_crud_validation_activation_and_patch() {
+        let dir = tmp("relay_combo_crud");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        for id in ["s1", "s2"] {
+            cfg.relays.push(cloud_routers_core::config::RelaySlot {
+                id: id.into(),
+                kind: "vercel".into(),
+                url: Some(format!("https://{id}.example")),
+                ..Default::default()
+            });
+        }
+        cfg.providers.push(ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://api.example/v1".into(),
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        let app = crate::server::build(state.clone());
+
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::PUT,
+            "/api/relay/combos/chain",
+            r#"{"members":["s1","s2"]}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/relay/combos")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let list: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(list["combos"][0]["name"], "chain");
+        assert_eq!(list["combos"][0]["active"], false);
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::PUT,
+            "/api/relay/combos/s1",
+            r#"{"members":["s1"]}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "коллизия имени со слотом");
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::PUT,
+            "/api/relay/combos/chain",
+            r#"{"members":["nope"]}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "несуществующий слот");
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/create",
+            r#"{"id":"chain","proxy_type":"http","host":"127.0.0.1","port":8080}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "имя комбо занято для слота");
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/activate",
+            r#"{"id":"chain"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/relay/slots")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let slots: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(slots["active_kind"], "combo");
+        assert_eq!(slots["combos"][0]["active"], true);
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::PATCH,
+            "/api/providers/p",
+            r#"{"relay_id":"chain"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            state.config().providers[0].relay_id.as_deref(),
+            Some("chain")
+        );
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/test",
+            r#"{}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "активный комбо — тест входящего 400");
+
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::DELETE,
+            "/api/relay/combos/nope",
+            r#"{}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_slot_delete_cascades_relay_combos() {
+        let dir = tmp("relay_combo_cascade");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        for id in ["s1", "s2", "s3"] {
+            cfg.relays.push(cloud_routers_core::config::RelaySlot {
+                id: id.into(),
+                kind: "vercel".into(),
+                url: Some(format!("https://{id}.example")),
+                ..Default::default()
+            });
+        }
+        cfg.relay_combos.push(cloud_routers_core::config::RelayComboConfig {
+            name: "trim".into(),
+            members: vec!["s1".into(), "s2".into()],
+        });
+        cfg.relay_combos.push(cloud_routers_core::config::RelayComboConfig {
+            name: "gone".into(),
+            members: vec!["s3".into()],
+        });
+        cfg.active_relay = Some("gone".into());
+        cfg.providers.push(ProviderConfig {
+            id: "p1".into(),
+            name: "P1".into(),
+            base_url: "https://api.example/v1".into(),
+            relay_id: Some("trim".into()),
+            ..Default::default()
+        });
+        cfg.providers.push(ProviderConfig {
+            id: "p2".into(),
+            name: "P2".into(),
+            base_url: "https://api.example/v1".into(),
+            relay_id: Some("gone".into()),
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        let app = crate::server::build(state.clone());
+
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/delete",
+            r#"{"id":"s3"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["cleared_active"], true);
+        assert!(v["deleted_combos"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .any(|x| x == "gone"));
+        assert!(v["unbound_providers"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .any(|x| x == "p2"));
+        let cfg = state.config();
+        assert!(cfg.active_relay.is_none());
+        assert!(cfg.relay_combo("gone").is_none());
+        assert_eq!(cfg.provider("p2").expect("p2").relay_id, None);
+
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/delete",
+            r#"{"id":"s1"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(v["trimmed_combos"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .any(|x| x == "trim"));
+        let cfg = state.config();
+        assert_eq!(
+            cfg.relay_combo("trim").expect("trim").members,
+            vec!["s2".to_string()]
+        );
+        assert_eq!(
+            cfg.provider("p1").expect("p1").relay_id.as_deref(),
+            Some("trim")
+        );
+
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/delete",
+            r#"{"id":"s2"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(v["deleted_combos"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .any(|x| x == "trim"));
+        let cfg = state.config();
+        assert!(cfg.relay_combo("trim").is_none());
+        assert_eq!(cfg.provider("p1").expect("p1").relay_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_slot_test_heals_degraded_route() {
+        let base = probe_worker_serve(ProbeWorkerMode::Ok).await;
+        let dir = tmp("relay_slot_heal");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.relays.push(cloud_routers_core::config::RelaySlot {
+            id: "vercel".into(),
+            kind: RELAY_KIND_VERCEL.into(),
+            url: Some(base),
+            relay_secret: Some("right".into()),
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        state
+            .route_health()
+            .note_relay_platform_down("relay:vercel", "p1", "platform 403");
+        assert!(state.route_health().is_degraded("relay:vercel"));
+
+        let app = crate::server::build(state.clone());
+        let (st, v) = send_json(
+            app,
+            axum::http::Method::POST,
+            "/api/relay/slots/test",
+            r#"{"id":"vercel"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(
+            !state.route_health().is_degraded("relay:vercel"),
+            "успешная проверка слота обязана снять деградацию"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

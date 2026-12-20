@@ -147,16 +147,13 @@ impl VendorProtocol for KiroProtocol {
         let url = models_url(&region, profile_arn.as_deref())?;
         let api_key_mode = is_api_key_mode(provider);
         let mut headers = Self::headers(credential, api_key_mode, profile_arn.as_deref())?;
-        // Релей/прокси: единый источник вида слота (route_with_relay_slot);
-        // заголовки воркера ставятся только для Relay, у прокси их нет.
-        let route = if provider.relay_id.is_some() {
-            crate::upstream::route_with_relay_slot(provider, config, url, "ListAvailableModels")?
+        let routes = if provider.relay_id.is_some() {
+            crate::upstream::routes_with_relay_slots(provider, config, url, "ListAvailableModels")?
         } else {
-            Route::Direct { url }
+            vec![crate::upstream::ResolvedRoute::direct(url)]
         };
-        crate::upstream::apply_route_headers(&route, &mut headers);
         Ok(UpstreamRequest {
-            route,
+            routes,
             method: reqwest::Method::GET,
             headers,
             body: Vec::new(),
@@ -180,18 +177,17 @@ impl VendorProtocol for KiroProtocol {
         let bytes = serde_json::to_vec(&body)
             .map_err(|e| format!("Не удалось сериализовать тело Kiro-запроса: {e}"))?;
         let first = CHAT_ENDPOINTS[0].to_string();
-        let (route, target) = if provider.relay_id.is_some() {
-            let route = crate::upstream::route_with_relay_slot(
+        let routes = if provider.relay_id.is_some() {
+            crate::upstream::routes_with_relay_slots(
                 provider,
                 config,
                 first.clone(),
                 "generateAssistantResponse",
-            )?;
-            let target = route.target_url().to_string();
-            (route, target)
+            )?
         } else {
-            (Route::Direct { url: first.clone() }, first)
+            vec![crate::upstream::ResolvedRoute::direct(first.clone())]
         };
+        let target = routes[0].target_url().to_string();
         let mut headers = Self::headers(
             credential,
             is_api_key_mode(provider),
@@ -205,13 +201,12 @@ impl VendorProtocol for KiroProtocol {
                 ),
             );
         }
-        crate::upstream::apply_route_headers(&route, &mut headers);
         headers.insert(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         );
         Ok(UpstreamRequest {
-            route,
+            routes,
             method: reqwest::Method::POST,
             headers,
             body: bytes,
@@ -605,8 +600,7 @@ mod tests {
             .models_request(&kiro_provider(), &cfg, "tok123")
             .expect("req");
         assert_eq!(up.method, reqwest::Method::GET);
-        assert!(up
-            .route
+        assert!(up.routes[0]
             .request_url()
             .contains("ListAvailableModels?origin=AI_EDITOR"));
         let auth = up.headers.get("authorization").expect("auth");
@@ -639,7 +633,7 @@ mod tests {
                 "m",
             )
             .expect("req");
-        assert_eq!(up.route.request_url(), CHAT_ENDPOINTS[0]);
+        assert_eq!(up.routes[0].request_url(), CHAT_ENDPOINTS[0]);
         let body: serde_json::Value = serde_json::from_slice(&up.body).expect("json");
         assert_eq!(body["conversationState"]["chatTriggerType"], "MANUAL");
     }

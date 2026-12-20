@@ -21,6 +21,7 @@ import {
 import { renderProviders, bindProviderExtras, refreshMetrics, refreshUsage } from './providers.js';
 import { renderCombos, bindComboExtras, applyComboStats } from './combos.js';
 import { refreshModelsModal, bindModelExtras } from './models.js';
+import { renderRelaySlots, bindRelayComboExtras } from './relay_combos.js';
 
 // ────────────────────────────── загрузка ──────────────────────────────
 
@@ -36,6 +37,8 @@ export async function refreshAll() {
     try { slots = await api('/api/relay/slots'); } catch { /* не критично */ }
     state.relaySlots = slots ? (slots.slots || []) : [];
     state.activeRelay = slots ? (slots.active ?? null) : null;
+    state.relayCombos = slots ? (slots.combos || []) : [];
+    state.activeRelayKind = slots ? (slots.active_kind ?? null) : null;
     renderHeader();
     renderProviders();
     // Модалка «Модели» — только если открыта: конфиг перечитывается по любому
@@ -164,76 +167,6 @@ function relayKindSync() {
   if (deployBtn) deployBtn.textContent = cf ? 'Развернуть на Cloudflare' : 'Развернуть на Vercel';
 }
 
-// ─────────────────────── слоты релеев ───────────────────────
-
-const SLOT_KIND_NAMES = { vercel: 'Vercel', cloudflare: 'Cloudflare Workers', proxy: 'Сетевой прокси' };
-
-function renderRelaySlots(r) {
-  const box = $('#relay-slots');
-  if (!box) return;
-  const slots = (r && r.slots) || [];
-  if (!slots.length) {
-    box.innerHTML =
-      '<div class="gw-empty">Релеев ещё нет — разверните авто-деплоем или вставьте URL вручную.</div>';
-    return;
-  }
-  box.innerHTML = slots.map((s) => {
-    const isProxy = s.kind === 'proxy';
-    const urlRow = s.url
-      ? `<div class="gw-kv"><span>URL</span><b class="gw-break"><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url)}</a></b></div>`
-      : '';
-    const cfRows = s.kind === 'cloudflare'
-      ? (s.cf_script_name ? `<div class="gw-kv"><span>Воркер</span><b>${esc(s.cf_script_name)}</b></div>` : '') +
-        (s.cf_account_id ? `<div class="gw-kv"><span>Аккаунт</span><b>${esc(s.cf_account_id)}</b></div>` : '')
-      : '';
-    // Прокси-слот маршрутизируется по host:port — вместо URL и секрета.
-    const proxyRows = isProxy
-      ? `<div class="gw-kv"><span>Тип</span><b>${esc(String(s.proxy_type || '').toUpperCase())}</b></div>` +
-        `<div class="gw-kv"><span>Хост</span><b class="gw-break">${esc(s.host || '')}:${esc(String(s.port ?? ''))}</b></div>`
-      : '';
-    const secret = s.relay_secret_set ? 'задан' : 'не задан — релей отвечает 503 на каждый запрос';
-    return `<div class="gw-card">` +
-      `<div class="gw-card-head"><span class="gw-name">${esc(SLOT_KIND_NAMES[s.kind] || s.kind)}</span>` +
-      `<span class="gw-id">${esc(s.id)}</span>` +
-      `${s.active ? '<span class="gw-badge">по умолчанию</span>' : ''}</div>` +
-      proxyRows + urlRow + cfRows +
-      (isProxy ? '' : `<div class="gw-kv"><span>Секрет RELAY_TOKEN</span><b>${secret}</b></div>`) +
-      `<div class="gw-row">` +
-      `<button class="gw-ghost" data-slot-test="${esc(s.id)}">Проверить</button>` +
-      `${s.active ? '' : `<button class="gw-ghost" data-slot-activate="${esc(s.id)}">Назначить по умолчанию</button>`}` +
-      `<button class="gw-ghost" data-slot-delete="${esc(s.id)}">Удалить</button>` +
-      `</div>` +
-      // Результат последней проверки (зонд в памяти вкладки) — класс и текст
-      // восстанавливаются после innerHTML, см. ниже: namespace-страж
-      // (server.rs) запрещает интерполяцию классов в шаблоне class="...".
-      `<div class="gw-test-result" data-test-result="${esc(s.id)}"></div></div>`;
-  }).join('');
-  $$('#relay-slots [data-test-result]').forEach((el) => {
-    const last = state.relayTestResults.get(el.dataset.testResult);
-    if (last) {
-      el.textContent = last.text;
-      el.className = `gw-test-result ${last.cls}`;
-    }
-  });
-  $$('#relay-slots [data-slot-test]').forEach(btn =>
-    btn.addEventListener('click', () => void testRelaySlot(btn.dataset.slotTest, btn)));
-  $$('#relay-slots [data-slot-activate]').forEach(btn =>
-    btn.addEventListener('click', () => void activateRelaySlot(btn.dataset.slotActivate, btn)));
-  $$('#relay-slots [data-slot-delete]').forEach(btn =>
-    btn.addEventListener('click', () => void deleteRelaySlot(btn.dataset.slotDelete, btn)));
-}
-
-async function activateRelaySlot(id, btn) {
-  busy(btn, true);
-  try {
-    await api('/api/relay/slots/activate', { method: 'POST', body: JSON.stringify({ id }) });
-    toast(`Релей по умолчанию: ${id}`);
-    await refreshAll();
-    notifyHost('relay-slot-activated');
-  } catch (e) { fail('Не удалось переключить релей', e); }
-  finally { busy(btn, false); }
-}
-
 /** Добавить прокси-слот (POST /api/relay/slots/create). Поля формы: имя,
  *  тип, хост, порт, опциональные логин/пароль. Локальная проверка — чтобы не
  *  гонять заведомо пустую форму на сервер; серверная валидация остаётся SSOT. */
@@ -275,55 +208,6 @@ async function addProxySlot(btn) {
     out.textContent = `не удалось: ${e.message}`;
     out.style.color = 'var(--gw-danger)';
   } finally { busy(btn, false); }
-}
-
-/** Проверка слота «Релей» (POST /api/relay/slots/test): сервер сам различает
- *  вид слота — прокси (проба через прокси на ipify) или воркер Vercel/CF
- *  (сквозная проба с секретом слота — IP выхода воркера; без секрета —
- *  availability-проба). Результат пишется строкой в карточку слота и живёт
- *  до следующей проверки/перезагрузки страницы: статус «проходит/заблокирован»
- *  не должен исчезать с тостом. Ошибка = «НЕ ПРОХОДИТ» с полной причиной. */
-async function testRelaySlot(id, btn) {
-  const out = document.querySelector(`[data-test-result="${CSS.escape(id)}"]`);
-  const show = (text, cls) => {
-    state.relayTestResults.set(id, { text, cls });
-    if (out) {
-      out.textContent = text;
-      out.className = `gw-test-result ${cls}`;
-    }
-  };
-  busy(btn, true);
-  try {
-    const r = await api('/api/relay/slots/test', { method: 'POST', body: JSON.stringify({ id }) });
-    if (r.ip) {
-      show(`Проходит: IP выхода ${r.ip}, ${r.latency_ms} мс`, 'gw-test-result-ok');
-      toast(`Релей «${id}»: проходит`);
-    } else {
-      show(`${r.note || 'Отвечает'}`, 'gw-test-result-warn');
-    }
-  } catch (e) {
-    show(`НЕ ПРОХОДИТ: ${e.message || e}`, 'gw-test-result-err');
-    toast(`Релей «${id}»: не проходит`, 'err');
-  } finally { busy(btn, false); }
-}
-
-async function deleteRelaySlot(id, btn) {
-  const slot = (state.relaySlots || []).find((s) => s.id === id);
-  const extra = slot && slot.kind === 'proxy'
-    ? 'Это сетевой прокси: сам прокси-сервер не удаляется, только слот в шлюзе.'
-    : 'Воркер на Vercel/Cloudflare останется работать; чтобы его убрать, удаляйте деплой в панели соответствующего сервиса.';
-  if (!(await confirmAction({
-    title: `Удалить релей «${id}»?`,
-    body: `${extra}\nУдалится только привязка в шлюзе. Провайдеры, привязанные к этому релею, потеряют привязку и пойдут напрямую.`,
-  }))) return;
-  busy(btn, true);
-  try {
-    await api('/api/relay/slots/delete', { method: 'POST', body: JSON.stringify({ id }) });
-    toast('Релей удалён');
-    await refreshAll();
-    notifyHost('relay-slot-deleted');
-  } catch (e) { fail('Не удалось удалить релей', e); }
-  finally { busy(btn, false); }
 }
 
 async function saveRelayUrl() {
@@ -632,6 +516,12 @@ function initTabs() {
     if (btn.dataset.tab === 'combos') {
       void refreshMetrics().then(() => applyComboStats());
     }
+    // Релей: свежие метрики — статусы деградации слотов и шагов комбо.
+    if (btn.dataset.tab === 'relay') {
+      void refreshMetrics().then(() => renderRelaySlots({
+        slots: state.relaySlots, combos: state.relayCombos,
+      }));
+    }
   }));
 }
 
@@ -641,6 +531,7 @@ function init() {
   bindLogPanel();
   bindModelExtras();
   bindComboExtras();
+  bindRelayComboExtras();
   $('#btn-sync-presets').addEventListener('click', (e) => void syncPresets(e.currentTarget));
   $('#btn-modal-sync').addEventListener('click', (e) => void syncPresets(e.currentTarget));
 

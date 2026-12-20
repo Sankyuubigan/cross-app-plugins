@@ -55,6 +55,8 @@ const DASHBOARD_UTILS_JS: &str = include_str!("../assets/dashboard/utils.js");
 const DASHBOARD_COMBOS_JS: &str = include_str!("../assets/dashboard/combos.js");
 /// ES-модуль вкладки «Модели» (отбор моделей, видимых в чате): импортируется app.js.
 const DASHBOARD_MODELS_JS: &str = include_str!("../assets/dashboard/models.js");
+/// ES-модуль вкладки «Релей» (слоты, комбо релеев, редактор): импортируется app.js.
+const DASHBOARD_RELAY_COMBOS_JS: &str = include_str!("../assets/dashboard/relay_combos.js");
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
     (
@@ -96,6 +98,10 @@ async fn dashboard_combos_js() -> Response {
 
 async fn dashboard_models_js() -> Response {
     asset("text/javascript; charset=utf-8", DASHBOARD_MODELS_JS)
+}
+
+async fn dashboard_relay_combos_js() -> Response {
+    asset("text/javascript; charset=utf-8", DASHBOARD_RELAY_COMBOS_JS)
 }
 
 /// `GET /health` — лёгкая проверка без чтения конфига.
@@ -179,12 +185,14 @@ pub fn build(state: AppState) -> Router {
         .route("/dashboard/providers.js", get(dashboard_providers_js))
         .route("/dashboard/combos.js", get(dashboard_combos_js))
         .route("/dashboard/models.js", get(dashboard_models_js))
+        .route("/dashboard/relay_combos.js", get(dashboard_relay_combos_js))
         .route("/dashboard/utils.js", get(dashboard_utils_js))
         .route("/style.css", get(dashboard_css))
         .route("/app.js", get(dashboard_js))
         .route("/", get(dashboard_html))
         .merge(admin::router(state.clone()))
         .merge(combos_admin::router(state.clone()))
+        .merge(crate::relay_combos_admin::router(state.clone()))
         .layer(
             CorsLayer::new()
                 .allow_origin(tower_http::cors::Any)
@@ -350,7 +358,7 @@ mod tests {
         // app.js — гвард обязан читать источники, а не «где удобно».
         // Прямые `assert`-строки для каждого файла ниже.
         let js_all = format!(
-            "{DASHBOARD_JS}\n{DASHBOARD_PROVIDERS_JS}\n{DASHBOARD_COMBOS_JS}\n{DASHBOARD_MODELS_JS}\n{DASHBOARD_UTILS_JS}\n"
+            "{DASHBOARD_JS}\n{DASHBOARD_PROVIDERS_JS}\n{DASHBOARD_COMBOS_JS}\n{DASHBOARD_MODELS_JS}\n{DASHBOARD_UTILS_JS}\n{DASHBOARD_RELAY_COMBOS_JS}\n"
         );
         let (js_n, js_bad) = dotted_tokens(&js_all);
         assert!(
@@ -582,6 +590,8 @@ mod tests {
             // падал бы HTTP 404, а страница молча оставалась без логики.
             ("/dashboard/providers.js", "text/javascript; charset=utf-8"),
             ("/dashboard/combos.js", "text/javascript; charset=utf-8"),
+            ("/dashboard/models.js", "text/javascript; charset=utf-8"),
+            ("/dashboard/relay_combos.js", "text/javascript; charset=utf-8"),
             ("/dashboard/utils.js", "text/javascript; charset=utf-8"),
             ("/style.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),

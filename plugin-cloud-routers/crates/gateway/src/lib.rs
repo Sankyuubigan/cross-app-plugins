@@ -43,6 +43,7 @@ pub mod provider_stability;
 pub mod proxy;
 pub mod relay;
 pub mod relay_cf;
+pub mod relay_combos_admin;
 pub mod reqtag;
 pub mod respawn;
 pub mod route_health;

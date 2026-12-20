@@ -40,7 +40,7 @@ use serde::Serialize;
 
 use crate::app::AppState;
 use crate::logbuf::mask_secret;
-use crate::upstream::{relay_route_base, HDR_RELAY_TOKEN, HDR_TARGET_URL, RELAY_PATH_PREFIX};
+use crate::upstream::{ResolvedRoute, HDR_RELAY_TOKEN, HDR_TARGET_URL};
 
 /// Запасная модель для проверки, если выбранного/найденного списка нет.
 ///
@@ -384,7 +384,7 @@ pub fn resolve_plan_route(
 pub fn ensure_relay_route(provider: &ProviderConfig, config: &GatewayConfig) -> Result<(), String> {
     // Общий helper релея: «слот удалён / URL не задан / без схемы» —
     // жёсткая ошибка, молчаливого прямого запроса нет.
-    relay_route_base(provider, config)?;
+    crate::upstream::relay_route_base(provider, config)?;
     let token_owned = crate::upstream::relay_route_token(provider, config)?;
     let token = token_owned
         .as_deref()
@@ -525,32 +525,41 @@ async fn run_plan_inner_sink(
     }
 
     let config = state.config();
-    // Прокси-слот: URL запроса остаётся прямым, весь трафик идёт выделенным
-    // клиентом; воркер-заголовки (`x-target-url`/`x-relay-token`) не ставятся.
-    let (relay_url, relay_token) = if plan.proxy.is_some() {
-        (None, None)
-    } else if plan.via_relay {
-        let relay = relay_route_base(provider, &config)?;
-        let token = crate::upstream::relay_route_token(provider, &config)?;
-        (Some(format!("{relay}{RELAY_PATH_PREFIX}")), token)
-    } else {
-        (None, None)
-    };
-
-    let client = match plan.proxy.as_ref() {
-        Some(spec) => crate::app::build_proxy_client(spec)?,
-        None => reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| {
-                format!(
-                    "не удалось собрать HTTP-клиент: {}",
-                    crate::neterr::chain_text(&e)
-                )
-            })?,
-    };
-    // Воркер-заголовки ставятся только для воркер-релея: у прокси их нет.
-    let use_worker = plan.via_relay && plan.proxy.is_none();
+    let default_client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| {
+            format!(
+                "не удалось собрать HTTP-клиент: {}",
+                crate::neterr::chain_text(&e)
+            )
+        })?;
+    // Кандидаты маршрута строятся один раз на цель: комбо релеев даёт цепочку
+    // слотов, одиночная привязка — один слот, без привязки — прямой запрос.
+    let mut candidates_by_target: Vec<Vec<CheckCandidate>> =
+        Vec::with_capacity(plan.target_urls.len());
+    for target in &plan.target_urls {
+        let mut candidates =
+            build_check_candidates(provider, &config, target, default_client.clone())?;
+        // Ручные тестовые планы могут нести прокси-спеку без relay_id.
+        if provider.relay_id.is_none() {
+            if let Some(spec) = plan.proxy.as_ref() {
+                if let Some(first) = candidates.first_mut() {
+                    first.route = ResolvedRoute {
+                        slot_id: None,
+                        combo_name: None,
+                        route: crate::upstream::Route::Proxied {
+                            url: target.clone(),
+                            proxy: spec.clone(),
+                        },
+                    };
+                    first.client = crate::app::build_proxy_client(spec)?;
+                    first.route_key = first.route.route_key();
+                }
+            }
+        }
+        candidates_by_target.push(candidates);
+    }
 
     // Метод и способ авторизации — по роду проверки: Gemini шлёт POST с
     // JSON-телом (`x-goog-api-key`), OpenRouter — GET без тела (Bearer).
@@ -581,21 +590,20 @@ async fn run_plan_inner_sink(
 
     let mut results = Vec::with_capacity(keys.len() * plan.models.len());
     for item in &keys {
-        for (model, target) in plan.models.iter().zip(&plan.target_urls) {
+        for (model_idx, model) in plan.models.iter().enumerate() {
+            let candidates = &candidates_by_target[model_idx];
             // Последовательно по одному запросу: спешки нет, а «выстрелы
             // пачкой» для релея и лимитов лишние.
-            let request_url = relay_url.clone().unwrap_or_else(|| target.clone());
             let CheckResponse {
                 status,
                 body,
                 transport,
                 ..
-            } = send_one(
-                &client,
-                &request_url,
-                use_worker,
-                target,
-                relay_token.as_deref(),
+            } = send_via_candidates(
+                state,
+                provider,
+                &config,
+                candidates,
                 // Method не Copy — клон дёшев (внутри Arc).
                 method.clone(),
                 auth,
@@ -603,17 +611,6 @@ async fn run_plan_inner_sink(
                 &item.key,
             )
             .await;
-            // RouteHealth: HTTP-ответ (любой) лечит маршрут; до-HTTP отказ —
-            // в память маршрута. Маршрут — единый ключ провайдера.
-            {
-                let route_key = crate::route_health::route_key_for_provider(provider, &config);
-                if status.is_some() {
-                    let recovered = state.route_health().note_success(&route_key);
-                    state.note_route_success(&route_key, recovered);
-                } else if transport {
-                    state.note_route_transport_error(&route_key, &provider.id, &body);
-                }
-            }
             let openrouter_info = match plan.kind {
                 KeyCheckKind::OpenRouterKeyInfo => crate::openrouter_check::parse_key_info(&body),
                 KeyCheckKind::GeminiCountTokens
@@ -970,6 +967,162 @@ pub(crate) struct CheckResponse {
     /// connect-timeout): RouteHealth обязан знать его отдельно от «HTTP нет»,
     /// иначе мёртвый SOCKS в проверке ключей невидим для маршрута.
     pub transport: bool,
+}
+
+/// Кандидат маршрута проверки ключей: фактический слот + собранный клиент.
+pub(crate) struct CheckCandidate {
+    pub route: ResolvedRoute,
+    pub client: reqwest::Client,
+    pub route_key: String,
+}
+
+/// Все кандидаты маршрута для target URL: прямой, слот или цепочка комбо.
+/// Прокси-слоты получают выделенный клиент; прямой и воркер-релей — общий.
+pub(crate) fn build_check_candidates(
+    provider: &ProviderConfig,
+    config: &GatewayConfig,
+    target: &str,
+    default_client: reqwest::Client,
+) -> Result<Vec<CheckCandidate>, String> {
+    let routes = crate::upstream::routes_with_relay_slots(
+        provider,
+        config,
+        target.to_string(),
+        "",
+    )?;
+    let mut out = Vec::with_capacity(routes.len());
+    for route in routes {
+        let client = match route.proxy() {
+            Some(spec) => crate::app::build_proxy_client(spec)?,
+            None => default_client.clone(),
+        };
+        let route_key = route.route_key();
+        out.push(CheckCandidate {
+            route,
+            client,
+            route_key,
+        });
+    }
+    Ok(out)
+}
+
+/// Отправить запрос проверки по кандидатам с переключением на отказ канала.
+/// RouteHealth ведётся по фактическому слоту каждого кандидата.
+pub(crate) async fn send_via_candidates(
+    state: &AppState,
+    provider: &ProviderConfig,
+    config: &GatewayConfig,
+    candidates: &[CheckCandidate],
+    method: reqwest::Method,
+    auth: CheckAuth,
+    json_body: Option<&str>,
+    secret: &str,
+) -> CheckResponse {
+    let total = candidates.len();
+    let mut last: Option<CheckResponse> = None;
+    let mut notes: Vec<String> = Vec::new();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let guard = match state.route_health().try_acquire_route(&candidate.route_key) {
+            crate::route_health::RoutePick::Ready(g) => g,
+            crate::route_health::RoutePick::Degraded { remaining, reason } => {
+                notes.push(format!(
+                    "{}: пауза ещё {} ({reason})",
+                    candidate.route.describe(None),
+                    remaining.as_secs()
+                ));
+                continue;
+            }
+        };
+        let response = send_one(
+            &candidate.client,
+            candidate.route.request_url(),
+            candidate.route.is_relay(),
+            candidate.route.target_url(),
+            candidate.route.relay_token(),
+            method.clone(),
+            auth,
+            json_body,
+            secret,
+        )
+        .await;
+        let kind = response.status.and_then(|status| {
+            cloud_routers_core::keys::classify_with_retry_after_via_relay(
+                status,
+                &response.body,
+                &provider.busy_error_codes,
+                &config.retry.quota_error_markers,
+                response
+                    .retry_after
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(std::time::Duration::from_secs),
+                candidate.route.is_relay(),
+            )
+        });
+        let relay_upstream_failed =
+            candidate.route.is_relay() && response.body.contains("upstream fetch failed");
+        let channel_down = matches!(
+            kind,
+            Some(
+                cloud_routers_core::keys::FailureKind::RelayDown
+                    | cloud_routers_core::keys::FailureKind::CdnBlocked
+            )
+        ) || relay_upstream_failed;
+        if kind == Some(cloud_routers_core::keys::FailureKind::RelayDown) {
+            if let Some(g) = guard {
+                g.release();
+            }
+            state.route_health().note_relay_platform_down(
+                &candidate.route_key,
+                &provider.id,
+                "платформа релея отказала (RelayDown)",
+            );
+        } else if channel_down {
+            if let Some(g) = guard {
+                g.release();
+            }
+        } else if response.status.is_some() {
+            let recovered = match guard {
+                Some(g) => g.settle_success(),
+                None => state.route_health().note_success(&candidate.route_key),
+            };
+            state.note_route_success(&candidate.route_key, recovered);
+        } else if response.transport {
+            match guard {
+                Some(g) => g.settle_transport_error(&provider.id, &response.body),
+                None => {
+                    state.note_route_transport_error(
+                        &candidate.route_key,
+                        &provider.id,
+                        &response.body,
+                    );
+                }
+            }
+        }
+        let switchable = channel_down || response.transport || response.status.is_none();
+        if switchable && idx + 1 < total {
+            notes.push(format!(
+                "{}: {}",
+                candidate.route.describe(None),
+                response.body.chars().take(200).collect::<String>()
+            ));
+            last = Some(response);
+            continue;
+        }
+        return response;
+    }
+    if let Some(r) = last {
+        return r;
+    }
+    CheckResponse {
+        status: None,
+        body: format!(
+            "ни один кандидат маршрута не доступен: {}",
+            notes.join("; ")
+        ),
+        retry_after: None,
+        transport: true,
+    }
 }
 
 pub(crate) async fn send_one(

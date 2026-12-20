@@ -337,6 +337,9 @@ struct AttemptOutcome {
     kind: AttemptKind,
     verdict: MemberVerdict,
     response: Response,
+    /// Исход можно переиграть на следующем слоте комбо релеев: отказ канала
+    /// (до-HTTP транспорт, RelayDown, CdnBlocked, worker `upstream fetch failed`).
+    relay_switchable: bool,
 }
 
 /// Вид исхода: что связка делает с ответом.
@@ -403,6 +406,7 @@ impl AttemptOutcome {
             kind: AttemptKind::Final,
             verdict: MemberVerdict::Neutral,
             response,
+            relay_switchable: false,
         }
     }
 
@@ -412,6 +416,7 @@ impl AttemptOutcome {
             kind: AttemptKind::Final,
             verdict: MemberVerdict::Served,
             response,
+            relay_switchable: false,
         }
     }
 
@@ -422,6 +427,7 @@ impl AttemptOutcome {
             kind: AttemptKind::Exhausted,
             verdict: MemberVerdict::Neutral,
             response,
+            relay_switchable: false,
         }
     }
 
@@ -459,6 +465,7 @@ impl AttemptOutcome {
                 retry_after,
             },
             response,
+            relay_switchable: false,
         }
     }
 
@@ -470,6 +477,7 @@ impl AttemptOutcome {
             kind: AttemptKind::Broken,
             verdict: MemberVerdict::Neutral,
             response,
+            relay_switchable: false,
         }
     }
 
@@ -482,6 +490,7 @@ impl AttemptOutcome {
                 retry_after: None,
             },
             response,
+            relay_switchable: false,
         }
     }
 
@@ -493,7 +502,14 @@ impl AttemptOutcome {
             kind: AttemptKind::MemberUnavailable,
             verdict: MemberVerdict::Neutral,
             response,
+            relay_switchable: false,
         }
+    }
+
+    /// Пометить исход как переигрываемый на следующем слоте комбо релеев.
+    fn with_relay_switchable(mut self) -> Self {
+        self.relay_switchable = true;
+        self
     }
 
     /// Ответ наружу — единственный способ достать `Response` из исхода.
@@ -803,52 +819,103 @@ async fn route_user_combo(
             // Пауза истекла → ровно одна half-open проба на маршрут; guard
             // держим до конца попытки route_provider.
             let route_key = crate::route_health::route_key_for_provider(&provider, config);
-            match state.route_health().probe_permit(&route_key) {
-                crate::route_health::ProbePermit::Allowed => {
-                    // Healthy — пробы нет; истёкшая пауза — пробу захватим
-                    // непосредственно перед попыткой (ниже), чтобы ранние
-                    // пропуски по размеру/бюджету её не держали.
-                }
-                crate::route_health::ProbePermit::WaitUntil(until) => {
-                    let remaining = until.saturating_duration_since(Instant::now());
-                    let (_, reason) = state
-                        .route_health()
-                        .degraded_info(&route_key)
-                        .unwrap_or((remaining, String::new()));
+            let is_relay_combo = matches!(
+                crate::upstream::provider_relay_slots(&provider, config),
+                Ok(Some((_, Some(_))))
+            );
+            if is_relay_combo {
+                // Провайдер за комбо релеев: пропускаем участника, только если
+                // деградировали ВСЕ слоты. Если жив хотя бы один — wrapper
+                // переберёт слоты сам и пропустит мёртвые по per-slot health.
+                let keys = crate::route_health::route_keys_for_provider(&provider, config);
+                let degraded: Vec<(String, Duration, String)> = keys
+                    .iter()
+                    .filter_map(|k| {
+                        state.route_health().is_degraded(k).then(|| {
+                            let (rem, reason) = state
+                                .route_health()
+                                .degraded_info(k)
+                                .unwrap_or((Duration::ZERO, String::new()));
+                            (k.clone(), rem, reason)
+                        })
+                    })
+                    .collect();
+                if !keys.is_empty() && degraded.len() == keys.len() {
+                    let remaining = degraded
+                        .iter()
+                        .map(|(_, r, _)| *r)
+                        .min()
+                        .unwrap_or(Duration::ZERO);
+                    let reason = degraded
+                        .iter()
+                        .map(|(k, _, r)| format!("{k}: {r}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
                     state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») пропущен по маршруту «{}»: транспорт временно недоступен ({reason}), пауза ещё {} — без карантина участника",
+                        "связка «{}»: участник {}/{} («{}») пропущен по комбо релеев: все слоты деградировали ({reason}), пауза ещё {} — без карантина участника",
                         combo.name,
                         idx + 1,
                         total,
                         member.provider_id,
-                        route_key,
                         human_duration(remaining),
                     ));
                     if route_block.as_ref().map_or(true, |(r, ..)| remaining < *r) {
-                        route_block = Some((remaining, route_key.clone(), reason));
+                        route_block = Some((
+                            remaining,
+                            format!("комбо релеев «{route_key}»"),
+                            reason,
+                        ));
                     }
                     continue;
                 }
-                crate::route_health::ProbePermit::Probing => {
-                    let (remaining, reason) = state
-                        .route_health()
-                        .degraded_info(&route_key)
-                        .unwrap_or((Duration::ZERO, String::new()));
-                    state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») пропущен по маршруту «{}»: идёт half-open проба другим запросом ({reason}) — без карантина участника",
-                        combo.name,
-                        idx + 1,
-                        total,
-                        member.provider_id,
-                        route_key,
-                    ));
-                    // Остаток неизвестен (проба может оживить раньше конца
-                    // паузы) — для ожидания берём 0: повторный проход после
-                    // сна всё равно проверит permit заново.
-                    if route_block.is_none() {
-                        route_block = Some((remaining, route_key.clone(), reason));
+            } else {
+                match state.route_health().probe_permit(&route_key) {
+                    crate::route_health::ProbePermit::Allowed => {
+                        // Healthy — пробы нет; истёкшая пауза — пробу захватим
+                        // непосредственно перед попыткой (ниже), чтобы ранние
+                        // пропуски по размеру/бюджету её не держали.
                     }
-                    continue;
+                    crate::route_health::ProbePermit::WaitUntil(until) => {
+                        let remaining = until.saturating_duration_since(Instant::now());
+                        let (_, reason) = state
+                            .route_health()
+                            .degraded_info(&route_key)
+                            .unwrap_or((remaining, String::new()));
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») пропущен по маршруту «{}»: транспорт временно недоступен ({reason}), пауза ещё {} — без карантина участника",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id,
+                            route_key,
+                            human_duration(remaining),
+                        ));
+                        if route_block.as_ref().map_or(true, |(r, ..)| remaining < *r) {
+                            route_block = Some((remaining, route_key.clone(), reason));
+                        }
+                        continue;
+                    }
+                    crate::route_health::ProbePermit::Probing => {
+                        let (remaining, reason) = state
+                            .route_health()
+                            .degraded_info(&route_key)
+                            .unwrap_or((Duration::ZERO, String::new()));
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») пропущен по маршруту «{}»: идёт half-open проба другим запросом ({reason}) — без карантина участника",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id,
+                            route_key,
+                        ));
+                        // Остаток неизвестен (проба может оживить раньше конца
+                        // паузы) — для ожидания берём 0: повторный проход после
+                        // сна всё равно проверит permit заново.
+                        if route_block.is_none() {
+                            route_block = Some((remaining, route_key.clone(), reason));
+                        }
+                        continue;
+                    }
                 }
             }
             // ── Pre-flight ключей (ТЗ спеца 19.12.2026, этап 3) ────────────
@@ -1051,7 +1118,12 @@ async fn route_user_combo(
             // перед попыткой, чтобы ранние пропуски (размерный лимит, исчерпанный
             // бюджет) не держали пробу вхолостую. Guard живёт в route_provider
             // до конца попытки; RAII-Drop без settle освободит пробу следующему.
-            let probe_guard: ProbeGuardArg = state.route_health().try_acquire_probe(&route_key);
+            let probe_guard: ProbeGuardArg = if is_relay_combo {
+                // Комбо релеев: здоровье/проба каждого слота — внутри wrapper.
+                None
+            } else {
+                state.route_health().try_acquire_probe(&route_key)
+            };
             let outcome = route_provider(
                 state,
                 headers,
@@ -1334,23 +1406,187 @@ fn route_provider<'a>(
     // только страхует: если inner вышел без обращения к апстриму, проба
     // освобождается без settle (Drop/release).
     Box::pin(async move {
-        route_provider_inner(
-            state,
-            headers,
-            payload,
-            shape,
-            config,
-            provider,
-            upstream_model,
-            allowed_keys,
-            requested_model,
-            attempts_used,
-            wait_notify,
-            pre_wait,
-            budget,
-            probe_guard,
-        )
-        .await
+        // Комбо релеев: каждый слот — отдельный кандидат. Провайдер-клон
+        // привязывается к ОДНОМУ слоту, поэтому цикл попыток/классификации
+        // работает так же, как для одиночного слота (маршрут, health,
+        // заголовки воркера). Переход на следующий слот — только по отказу
+        // канала (`relay_switchable`), обычные 4xx/5xx/429 слот не меняют.
+        let chain: Option<(String, Vec<String>)> =
+            match crate::upstream::provider_relay_slots(&provider, config) {
+                Ok(Some((slots, Some(combo_name)))) if !slots.is_empty() => Some((
+                    combo_name,
+                    slots.iter().map(|s| s.id.clone()).collect(),
+                )),
+                _ => None,
+            };
+        let Some((combo_name, chain)) = chain else {
+            return route_provider_inner(
+                state,
+                headers,
+                payload,
+                shape,
+                config,
+                provider,
+                upstream_model,
+                allowed_keys,
+                requested_model,
+                attempts_used,
+                wait_notify,
+                pre_wait,
+                budget,
+                probe_guard,
+                false,
+                false,
+            )
+            .await;
+        };
+        let total = chain.len();
+        let in_relay_chain = total > 1;
+        // Внешний guard для комбо не нужен: здоровье ведётся по каждому слоту.
+        if let Some(g) = probe_guard {
+            g.release();
+        }
+        let mut last_fail: Option<AttemptOutcome> = None;
+        let mut reasons: Vec<String> = Vec::new();
+        let mut all_transport = true;
+        for (i, slot_id) in chain.iter().enumerate() {
+            if i > 0 {
+                if state.is_draining() {
+                    reasons.push(format!("«{slot_id}»: шлюз останавливается"));
+                    break;
+                }
+                if budget.deadline().is_some_and(|d| Instant::now() >= d) {
+                    reasons.push(format!("«{slot_id}»: исчерпан бюджет перехода"));
+                    break;
+                }
+            }
+            let route_key = config
+                .relays
+                .iter()
+                .find(|s| s.id == *slot_id)
+                .map(crate::route_health::route_key_for_slot)
+                .unwrap_or_else(|| format!("relay:{slot_id}"));
+            let slot_guard = match state.route_health().try_acquire_route(&route_key) {
+                crate::route_health::RoutePick::Ready(g) => g,
+                crate::route_health::RoutePick::Degraded { remaining, reason } => {
+                    let why = format!("маршрут «{route_key}» деградировал: {reason}");
+                    state.events().warn(format!(
+                        "комбо релеев «{}»: слот «{}» ({}/{}) пропущен — {} (пауза {})",
+                        combo_name,
+                        slot_id,
+                        i + 1,
+                        total,
+                        why,
+                        human_duration(remaining)
+                    ));
+                    reasons.push(format!(
+                        "«{slot_id}»: {} (пауза {})",
+                        why,
+                        human_duration(remaining)
+                    ));
+                    continue;
+                }
+            };
+            let mut slot_provider = provider.clone();
+            slot_provider.relay_id = Some(slot_id.clone());
+            let has_next_slot = i + 1 < total;
+            let outcome = route_provider_inner(
+                state,
+                headers,
+                payload,
+                shape,
+                config,
+                slot_provider,
+                upstream_model.clone(),
+                allowed_keys,
+                requested_model,
+                attempts_used,
+                wait_notify.clone(),
+                pre_wait,
+                budget,
+                slot_guard,
+                in_relay_chain,
+                has_next_slot,
+            )
+            .await;
+            if !outcome.relay_switchable {
+                return outcome;
+            }
+            let (class, summary) = match outcome.verdict {
+                MemberVerdict::Failed { class, .. } => (class, class.label()),
+                _ => (MemberFailure::ProviderTransient, "отказ канала"),
+            };
+            if class != MemberFailure::Transport {
+                all_transport = false;
+            }
+            if i + 1 < total {
+                state.events().warn(format!(
+                    "комбо релеев «{}»: слот «{}» ({}/{}) недоступен ({}) — переходим к следующему слоту",
+                    combo_name,
+                    slot_id,
+                    i + 1,
+                    total,
+                    summary
+                ));
+                reasons.push(format!("«{slot_id}»: {}", summary));
+                last_fail = Some(outcome);
+                continue;
+            }
+            reasons.push(format!("«{slot_id}»: {}", summary));
+            last_fail = Some(outcome);
+        }
+        // Все слоты исчерпаны/пропущены.
+        if let Some(mut outcome) = last_fail {
+            if budget.in_combo() {
+                // Все попытки упали до HTTP — честный Transport; смешанные
+                // причины (RelayDown/CdnBlocked/upstream fetch) — ProviderTransient.
+                let class = if all_transport && !reasons.is_empty() {
+                    MemberFailure::Transport
+                } else {
+                    MemberFailure::ProviderTransient
+                };
+                match outcome.verdict {
+                    MemberVerdict::Failed { class: c, .. } if c == class => {}
+                    _ => {
+                        outcome = AttemptOutcome::exhausted_by(class, outcome.into_response());
+                    }
+                }
+                return outcome;
+            }
+            let detail = format!(
+                "Комбо релеев «{}»: все слоты недоступны — {}",
+                combo_name,
+                if reasons.is_empty() {
+                    "нет живых слотов".to_string()
+                } else {
+                    reasons.join("; ")
+                }
+            );
+            return AttemptOutcome::exhausted(openai_error(
+                StatusCode::BAD_GATEWAY,
+                detail,
+                "upstream_connection_error",
+            ));
+        }
+        let detail = format!(
+            "Комбо релеев «{}»: ни один слот не доступен сейчас — {}",
+            combo_name,
+            if reasons.is_empty() {
+                "все слоты на паузе".to_string()
+            } else {
+                reasons.join("; ")
+            }
+        );
+        let resp = openai_error(
+            StatusCode::BAD_GATEWAY,
+            detail,
+            "upstream_connection_error",
+        );
+        if budget.in_combo() {
+            AttemptOutcome::skipped(resp)
+        } else {
+            AttemptOutcome::exhausted(resp)
+        }
     })
 }
 
@@ -1370,6 +1606,8 @@ async fn route_provider_inner(
     pre_wait: Option<Duration>,
     budget: RouteBudget,
     probe_guard: ProbeGuardArg,
+    in_relay_chain: bool,
+    relay_has_next: bool,
 ) -> AttemptOutcome {
     let adapter = match crate::protocol::adapter_for(provider.protocol) {
         Ok(a) => a,
@@ -2155,7 +2393,7 @@ async fn route_provider_inner(
             request_dumped = true;
             // Query не пишется: у части провайдеров ключ живёт в query-параметре
             // (срезает сам дампер, см. bodydump::strip_query).
-            let url = up.route.request_url();
+            let url = up.primary_route().request_url();
             let stream = payload
                 .get("stream")
                 .and_then(|v| v.as_bool())
@@ -2169,7 +2407,7 @@ async fn route_provider_inner(
                 &up.body,
             );
         }
-        let route_note = up.route.describe(provider.relay_id.as_deref());
+        let route_note = up.primary_route().describe(provider.relay_id.as_deref());
         state.events().info(format!(
             "запрос {} (сессия {}) → провайдер «{}» модель «{}» ключ {} ({})",
             requested_model, session, provider_id, upstream_model, key_id, route_note
@@ -2204,18 +2442,7 @@ async fn route_provider_inner(
             ),
         };
         let response = match req.execute().await {
-            Ok(r) => {
-                // ЛЮБОЙ HTTP-ответ (200/4xx/5xx): маршрут жив. Сразу снимаем
-                // паузу Degraded и окно недавних отказов; если маршрут только
-                // что ожил — снимаются только Transport-карантины затронутых.
-                // Проба (если эта попытка — она) settled'ится здесь же.
-                let recovered = match probe_guard.take() {
-                    Some(guard) => guard.settle_success(),
-                    None => state.route_health().note_success(&route_key),
-                };
-                state.note_route_success(&route_key, recovered);
-                r
-            }
+            Ok(r) => r,
             Err(e) => {
                 // До-HTTP сбой (is_connect / TLS-eof / DNS / refused /
                 // connect-timeout / SOCKS handshake) — это НЕ «провайдер
@@ -2237,10 +2464,15 @@ async fn route_provider_inner(
                         }
                     }
                 }
-                observed_attempt.record_failure(
-                    AttemptOutcomeKind::Fail,
-                    attempt_started.elapsed().as_millis() as u64,
-                );
+                // Промежуточный слот relay-цепочки: отказ канала уйдёт на
+                // следующий слот, поэтому НЕ пишем ложный Fail в метрику
+                // модели (спец, Этап 4/8). Последний/одиночный — пишем.
+                if !relay_has_next {
+                    observed_attempt.record_failure(
+                        AttemptOutcomeKind::Fail,
+                        attempt_started.elapsed().as_millis() as u64,
+                    );
+                }
                 state.dump().transport_error(
                     requested_model,
                     &provider_id,
@@ -2262,6 +2494,8 @@ async fn route_provider_inner(
                     failure_reason,
                     if budget.in_combo() {
                         " — в связке не повторяем, отдаём класс отказа участника"
+                    } else if in_relay_chain {
+                        ", слот комбо релеев исчерпан — переходим к следующему слоту"
                     } else {
                         ", повторяем тем же ключом"
                     }
@@ -2271,7 +2505,7 @@ async fn route_provider_inner(
                 last = Some(openai_error(
                     StatusCode::BAD_GATEWAY,
                     transport_unreachable_message(
-                        up.route.is_relay(),
+                        up.primary_route().is_relay(),
                         &route_note,
                         &provider_id,
                         &e,
@@ -2287,13 +2521,13 @@ async fn route_provider_inner(
                 // В связке второго удара в ту же пару `(provider, key, model)`
                 // нет: участник сообщает класс отказа, решение «дальше»
                 // принимает `route_user_combo`.
-                if budget.in_combo() {
+                if budget.in_combo() || in_relay_chain {
                     let class = if route_transport {
                         MemberFailure::Transport
                     } else {
                         MemberFailure::ProviderTransient
                     };
-                    return AttemptOutcome::exhausted_by(
+                    let out = AttemptOutcome::exhausted_by(
                         class,
                         last.take().unwrap_or_else(|| {
                             openai_error(
@@ -2303,6 +2537,11 @@ async fn route_provider_inner(
                             )
                         }),
                     );
+                    return if in_relay_chain {
+                        out.with_relay_switchable()
+                    } else {
+                        out
+                    };
                 }
                 continue;
             }
@@ -2351,14 +2590,39 @@ async fn route_provider_inner(
                 // `quota_exceeded` со сроком — жёсткая квота, без — мягкая
                 // эскалация (ТЗ спеца 10.12.2026). Классификатор без срока
                 // вернул бы мягкую корзину и для ответа со сроком.
-                let kind = cloud_routers_core::keys::classify_with_retry_after(
+                let via_relay = up.primary_route().is_relay();
+                let kind = cloud_routers_core::keys::classify_with_retry_after_via_relay(
                     status.as_u16(),
                     &detail,
                     &provider.busy_error_codes,
                     &config.retry.quota_error_markers,
                     retry_after,
+                    via_relay,
                 )
                 .unwrap_or(kind);
+                // Воркер релея жив, но не достучался до провайдера: 502 с
+                // `upstream fetch failed` — это отказ канала/слота, а не ключа.
+                let relay_upstream_failed =
+                    via_relay && detail.contains("upstream fetch failed");
+                // Здоровье маршрута: ЛЮБОЙ HTTP-ответ, кроме RelayDown,
+                // доказывает, что канал жив. RelayDown (платформа релея или
+                // воркер без токена/env) — немедленная Degraded-пауза слота.
+                if kind == FailureKind::RelayDown {
+                    if let Some(guard) = probe_guard.take() {
+                        guard.release();
+                    }
+                    state.route_health().note_relay_platform_down(
+                        &route_key,
+                        &provider_id,
+                        "платформа релея отказала (RelayDown)",
+                    );
+                } else {
+                    let recovered = match probe_guard.take() {
+                        Some(guard) => guard.settle_success(),
+                        None => state.route_health().note_success(&route_key),
+                    };
+                    state.note_route_success(&route_key, recovered);
+                }
                 // Срок ожидания — единая точка: заголовок `Retry-After` или
                 // подсказка в теле (`retryAfterSeconds`, «resets at HH:MM UTC»).
                 // Дальше он идёт в кулдаун ключа, карантин участника, журнал и
@@ -2720,6 +2984,8 @@ async fn route_provider_inner(
                 if !is_fixed
                     && kind != FailureKind::ProviderTransient
                     && kind != FailureKind::RelayDown
+                    && !relay_upstream_failed
+                    && !(kind == FailureKind::CdnBlocked && in_relay_chain)
                 {
                     // Transient и RelayDown — отказ не ключа: провайдера
                     // самого канала (см. ниже). Кулдаун ключу не навешиваем,
@@ -2923,8 +3189,17 @@ async fn route_provider_inner(
                 ) {
                     observed_attempt.note_limit_hit();
                 }
-                observed_attempt
-                    .record_failure(outcome, attempt_started.elapsed().as_millis() as u64);
+                // Промежуточный слот relay-цепочки с отказом канала
+                // (RelayDown/CdnBlocked/upstream fetch failed) переигрывается
+                // на следующем слоте — ложный Fail модели не пишем.
+                let relay_channel_fail = in_relay_chain
+                    && (kind == FailureKind::RelayDown
+                        || kind == FailureKind::CdnBlocked
+                        || relay_upstream_failed);
+                if !(relay_has_next && relay_channel_fail) {
+                    observed_attempt
+                        .record_failure(outcome, attempt_started.elapsed().as_millis() as u64);
+                }
 
                 // Наружу: для «занято» — 429 независимо от того, пришёл отказ
                 // статусом или кадром в потоке (клиент должен видеть один и тот
@@ -2936,8 +3211,6 @@ async fn route_provider_inner(
                 // а не сам релей (иначе клиент видит «релей мёртв»). Это
                 // 502 с типом `api_connection_error` воркера; живой HTTP-ответ
                 // upstream fetch failed встречается только через Route::Relay.
-                let relay_upstream_failed =
-                    up.route.is_relay() && detail.contains("upstream fetch failed");
                 last = Some(if relay_upstream_failed {
                     with_retry_after(
                         openai_error(
@@ -3001,6 +3274,23 @@ async fn route_provider_inner(
                 // пойдут через тот же релей и получат тот же отказ. Не
                 // перебираем пул (10.12.2026: перебор по мёртвому релею
                 // вешал комбо и жег все ключи ложной квотой).
+                if relay_upstream_failed && in_relay_chain {
+                    let out = AttemptOutcome::exhausted_by(
+                        MemberFailure::ProviderTransient,
+                        last.take().unwrap_or_else(|| {
+                            openai_error(
+                                StatusCode::BAD_GATEWAY,
+                                format!(
+                                    "Провайдер «{}» недоступен с территории релея",
+                                    provider_id
+                                ),
+                                "upstream_connection_error",
+                            )
+                        }),
+                    )
+                    .with_relay_switchable();
+                    return out;
+                }
                 if kind == FailureKind::RelayDown {
                     let response = openai_error(
                         StatusCode::BAD_GATEWAY,
@@ -3015,16 +3305,26 @@ async fn route_provider_inner(
                             "провайдер «{}»: релей мёртв — остальные ключи не перебираем, отдаём класс отказа участника",
                             provider_id
                         ));
-                        return AttemptOutcome::exhausted_by(
+                        let out = AttemptOutcome::exhausted_by(
                             MemberFailure::ProviderTransient,
                             response,
                         );
+                        return if in_relay_chain {
+                            out.with_relay_switchable()
+                        } else {
+                            out
+                        };
                     }
                     state.events().warn(format!(
                         "провайдер «{}»: релей мёртв — остальные ключи не перебираем, отдаём ошибку клиенту",
                         provider_id
                     ));
-                    return AttemptOutcome::exhausted(response);
+                    let out = AttemptOutcome::exhausted(response);
+                    return if in_relay_chain {
+                        out.with_relay_switchable()
+                    } else {
+                        out
+                    };
                 }
                 // Блок CDN — свойство канала: остальные ключи пойдут через тот
                 // же заблокированный релей/прокси и получат тот же HTML. Не
@@ -3049,16 +3349,26 @@ async fn route_provider_inner(
                             "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, отдаём класс отказа участника",
                             provider_id
                         ));
-                        return AttemptOutcome::exhausted_by(
+                        let out = AttemptOutcome::exhausted_by(
                             MemberFailure::ProviderTransient,
                             response,
                         );
+                        return if in_relay_chain {
+                            out.with_relay_switchable()
+                        } else {
+                            out
+                        };
                     }
                     state.events().warn(format!(
                         "провайдер «{}»: канал заблокирован CDN — остальные ключи не перебираем, отдаём ошибку клиенту",
                         provider_id
                     ));
-                    return AttemptOutcome::exhausted(response);
+                    let out = AttemptOutcome::exhausted(response);
+                    return if in_relay_chain {
+                        out.with_relay_switchable()
+                    } else {
+                        out
+                    };
                 }
                 // ── Каскад-стоп (ТЗ спеца 10.12.2026): два разных ключа подряд ──
                 // с неподсказанным `429 quota_exceeded` в одном запросе.
@@ -3123,6 +3433,12 @@ async fn route_provider_inner(
                 continue;
             }
             None => {
+                // HTTP 2xx: канал жив, снимаем Degraded/окно отказов.
+                let recovered = match probe_guard.take() {
+                    Some(guard) => guard.settle_success(),
+                    None => state.route_health().note_success(&route_key),
+                };
+                state.note_route_success(&route_key, recovered);
                 // ── Окно «передумать»: ответ получен, но клиенту не отдан ────
                 // Апстрим умеет сообщать об отказе внутри успешного потока:
                 // HTTP 200 + `data: {"error":{...,"code":"upstream_busy"}}`. По
@@ -3341,7 +3657,7 @@ async fn route_provider_inner(
                             last = Some(openai_error(
                                 StatusCode::BAD_GATEWAY,
                                 stream_broken_message(
-                                    up.route.is_relay(),
+                                    up.primary_route().is_relay(),
                                     &route_note,
                                     &provider_id,
                                     &e,
@@ -4337,9 +4653,23 @@ pub(crate) fn build_reqwest(
     state: &AppState,
     up: &crate::protocol::UpstreamRequest,
 ) -> Result<PreparedRequest, String> {
-    let client = state.http_for(up.route.proxy())?;
-    let mut req = client.request(up.method.clone(), up.route.request_url());
-    for (name, value) in up.headers.iter() {
+    build_reqwest_for_route(state, up, up.primary_route())
+}
+
+/// Собрать запрос для КОНКРЕТНОГО кандидата маршрута: клиент прокси и
+/// служебные заголовки воркера берутся из `route`. Заголовки применяются
+/// только к копии (`apply_route_headers`), поэтому смена кандидата не может
+/// протащить `x-target-url`/`x-relay-token` от воркера к прокси.
+pub(crate) fn build_reqwest_for_route(
+    state: &AppState,
+    up: &crate::protocol::UpstreamRequest,
+    route: &crate::upstream::ResolvedRoute,
+) -> Result<PreparedRequest, String> {
+    let client = state.http_for(route.proxy())?;
+    let mut req = client.request(up.method.clone(), route.request_url());
+    let mut headers = up.headers.clone();
+    crate::upstream::apply_route_headers(&route.route, &mut headers);
+    for (name, value) in headers.iter() {
         req = req.header(name, value);
     }
     // Тело — `Vec<u8>`, ошибка сборки при этом не ожидается; на всякий случай
@@ -4347,7 +4677,7 @@ pub(crate) fn build_reqwest(
     let request = req.body(up.body.clone()).build().map_err(|e| {
         format!(
             "не собрался запрос к {}: {}",
-            up.route.request_url(),
+            route.request_url(),
             crate::neterr::chain_text(&e)
         )
     })?;
@@ -5384,6 +5714,134 @@ async fn keepalive_retry_response(
     AttemptOutcome::settled(response)
 }
 
+/// Результат успешного (до статуса) HTTP-запроса списка моделей по одному из
+/// кандидатов маршрута.
+struct ModelsFetch {
+    status: reqwest::StatusCode,
+    text: String,
+    via_relay: bool,
+    latency_ms: u64,
+}
+
+/// Общий перебор кандидатов для вспомогательных запросов списка моделей
+/// (обновление каталога, `ping`, diagnostics): тот же per-slot RouteHealth и
+/// переключение по отказу канала, что и в боевом `route_provider`.
+async fn fetch_models_with_fallback(
+    state: &AppState,
+    provider: &ProviderConfig,
+    config: &GatewayConfig,
+    up: &crate::protocol::UpstreamRequest,
+) -> Result<ModelsFetch, String> {
+    let mut last_err: Option<String> = None;
+    let total = up.routes.len();
+    for (idx, candidate) in up.routes.iter().enumerate() {
+        if idx > 0 && state.is_draining() {
+            last_err = Some("шлюз останавливается".to_string());
+            break;
+        }
+        let route_key = candidate.route_key();
+        let route_desc = candidate.describe(None);
+        let guard = match state.route_health().try_acquire_route(&route_key) {
+            crate::route_health::RoutePick::Ready(g) => g,
+            crate::route_health::RoutePick::Degraded { remaining, reason } => {
+                last_err = Some(format!(
+                    "маршрут «{route_key}» ({route_desc}) временно недоступен: {reason} (пауза {})",
+                    human_duration(remaining)
+                ));
+                continue;
+            }
+        };
+        let req = build_reqwest_for_route(state, up, candidate)?;
+        let started = std::time::Instant::now();
+        let response = match req.execute().await {
+            Ok(r) => r,
+            Err(e) => {
+                if crate::neterr::is_route_transport_error(&e) {
+                    match guard {
+                        Some(g) => g.settle_transport_error(&provider.id, &crate::neterr::describe(&e)),
+                        None => {
+                            state.note_route_transport_error(
+                                &route_key,
+                                &provider.id,
+                                &crate::neterr::describe(&e),
+                            );
+                        }
+                    }
+                }
+                last_err = Some(format!(
+                    "{}: {}{}",
+                    transport_head(candidate.is_relay(), &route_desc, &provider.name),
+                    crate::neterr::describe(&e),
+                    reachability_suffix(&e)
+                ));
+                if idx + 1 < total {
+                    continue;
+                }
+                break;
+            }
+        };
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let kind = cloud_routers_core::keys::classify_with_retry_after_via_relay(
+            status.as_u16(),
+            &text,
+            &provider.busy_error_codes,
+            &config.retry.quota_error_markers,
+            None,
+            candidate.is_relay(),
+        );
+        let relay_upstream_failed =
+            candidate.is_relay() && text.contains("upstream fetch failed");
+        let channel_down = matches!(
+            kind,
+            Some(
+                cloud_routers_core::keys::FailureKind::RelayDown
+                    | cloud_routers_core::keys::FailureKind::CdnBlocked
+            )
+        ) || relay_upstream_failed;
+        if kind == Some(cloud_routers_core::keys::FailureKind::RelayDown) {
+            if let Some(g) = guard {
+                g.release();
+            }
+            state.route_health().note_relay_platform_down(
+                &route_key,
+                &provider.id,
+                "платформа релея отказала (RelayDown)",
+            );
+        } else {
+            let recovered = match guard {
+                Some(g) => g.settle_success(),
+                None => state.route_health().note_success(&route_key),
+            };
+            state.note_route_success(&route_key, recovered);
+        }
+        if channel_down {
+            last_err = Some(format!(
+                "{} (HTTP {}): {}",
+                route_desc,
+                status.as_u16(),
+                text.chars().take(200).collect::<String>()
+            ));
+            if idx + 1 < total {
+                continue;
+            }
+            break;
+        }
+        return Ok(ModelsFetch {
+            status,
+            text,
+            via_relay: candidate.is_relay() || candidate.proxy().is_some(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    Err(last_err.unwrap_or_else(|| {
+        format!(
+            "Провайдер «{}»: ни один кандидат маршрута не ответил",
+            provider.name
+        )
+    }))
+}
+
 /// Реальный опрос списка моделей провайдера через его адаптер, без хардкода.///
 /// Ошибка возвращается пользователю как есть: молчаливый пустой список означал
 /// бы «у провайдера нет моделей», хотя на деле сломался ключ или сеть.
@@ -5395,44 +5853,16 @@ pub async fn fetch_provider_models(
     let adapter = crate::protocol::adapter_for(provider.protocol)?;
     let credential = credential_for(state, provider).await?;
     let up = adapter.models_request(provider, config, &credential)?;
-    let req = build_reqwest(state, &up)?;
-    // RouteHealth: любой HTTP-ответ лечит маршрут, до-HTTP отказ — в память
-    // маршрута (обновление моделей не должно оставаться слепым к мёртвому SOCKS).
-    let route_key = crate::route_health::route_key_for_provider(provider, config);
-    let response = match req.execute().await {
-        Ok(r) => {
-            let recovered = state.route_health().note_success(&route_key);
-            state.note_route_success(&route_key, recovered);
-            r
-        }
-        Err(e) => {
-            if crate::neterr::is_route_transport_error(&e) {
-                state.note_route_transport_error(
-                    &route_key,
-                    &provider.id,
-                    &crate::neterr::describe(&e),
-                );
-            }
-            let route_note = up.route.describe(provider.relay_id.as_deref());
-            return Err(format!(
-                "{}: {}{}",
-                transport_head(up.route.is_relay(), &route_note, &provider.name),
-                crate::neterr::describe(&e),
-                reachability_suffix(&e)
-            ));
-        }
-    };
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
+    let got = fetch_models_with_fallback(state, provider, config, &up).await?;
+    if !got.status.is_success() {
         return Err(format!(
             "Провайдер «{}» ответил HTTP {} на запрос моделей: {}",
             provider.name,
-            status.as_u16(),
-            text.chars().take(300).collect::<String>()
+            got.status.as_u16(),
+            got.text.chars().take(300).collect::<String>()
         ));
     }
-    adapter.parse_models(&text)
+    adapter.parse_models(&got.text)
 }
 
 /// Секрет для апстрима: ключ из ротации либо access-токен OAuth-сессии.
@@ -5516,49 +5946,21 @@ pub async fn ping_provider(
     let adapter = crate::protocol::adapter_for(provider.protocol)?;
     let credential = credential_for(state, provider).await?;
     let up = adapter.models_request(provider, config, &credential)?;
-    let started = std::time::Instant::now();
-    let req = build_reqwest(state, &up)?;
-    // RouteHealth: HTTP-ответ лечит маршрут; до-HTTP отказ идёт в его память.
-    let route_key = crate::route_health::route_key_for_provider(provider, config);
-    let response = match req.execute().await {
-        Ok(r) => {
-            let recovered = state.route_health().note_success(&route_key);
-            state.note_route_success(&route_key, recovered);
-            r
-        }
-        Err(e) => {
-            if crate::neterr::is_route_transport_error(&e) {
-                state.note_route_transport_error(
-                    &route_key,
-                    &provider.id,
-                    &crate::neterr::describe(&e),
-                );
-            }
-            return Err(transport_unreachable_message(
-                up.route.is_relay(),
-                &up.route.describe(provider.relay_id.as_deref()),
-                &provider.name,
-                &e,
-            ));
-        }
-    };
-    let status = response.status();
-    let latency_ms = started.elapsed().as_millis() as u64;
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
+    let got = fetch_models_with_fallback(state, provider, config, &up).await?;
+    if !got.status.is_success() {
         return Err(format!(
             "Провайдер «{}» ответил HTTP {} за {} мс",
             provider.name,
-            status.as_u16(),
-            latency_ms
+            got.status.as_u16(),
+            got.latency_ms
         ));
     }
-    let models_count = adapter.parse_models(&text).map(|m| m.len()).unwrap_or(0);
+    let models_count = adapter.parse_models(&got.text).map(|m| m.len()).unwrap_or(0);
     Ok(PingResult {
-        latency_ms,
+        latency_ms: got.latency_ms,
         models_count,
         // Прокси тоже релей для пользователя: подпись «(через релей)» честна.
-        via_relay: up.route.is_relay() || up.route.proxy().is_some(),
+        via_relay: got.via_relay,
         target: trim_base_url(&provider.base_url),
     })
 }

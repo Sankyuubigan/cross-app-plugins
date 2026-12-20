@@ -133,7 +133,7 @@ fn spawn_startup_tasks(app: &tauri::AppHandle) {
         let cfg = router::config::load_config(app, router_id);
         // Автообновление — только у нативного шлюза: у node-роутера обновление
         // тянется из npm и является явным действием пользователя.
-        let do_update = cfg.auto_update && router_id.is_native_gateway();
+        let do_update = cfg!(not(mobile)) && cfg.auto_update && router_id.is_native_gateway();
         if !cfg.start_on_launch && !do_update {
             continue;
         }

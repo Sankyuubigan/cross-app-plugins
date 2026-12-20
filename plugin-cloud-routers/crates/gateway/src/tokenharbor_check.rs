@@ -489,40 +489,49 @@ pub(crate) async fn run_paced_plan_events(
         .first()
         .cloned()
         .ok_or_else(|| "TokenHarbor: в плане нет allowance-эндпоинта".to_string())?;
-    // Ключ не содержит секретов: URL + прокси/релей отличают исходящие маршруты.
-    let route = format!(
-        "{target}|{}|{:?}|{}",
-        plan.via_relay,
-        plan.proxy.as_ref().map(|p| p.describe()),
-        provider.relay_id.as_deref().unwrap_or("")
-    );
-    let series = state.tokenharbor_pacer().begin(&route)?;
-    let client = match plan.proxy.as_ref() {
-        Some(spec) => crate::app::build_proxy_client(spec)?,
-        None => reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| {
-                format!(
-                    "не удалось собрать HTTP-клиент: {}",
-                    crate::neterr::chain_text(&e)
-                )
-            })?,
-    };
     let config = state.config();
-    let (relay_url, relay_token) = if plan.proxy.is_some() {
-        (None, None)
-    } else if plan.via_relay {
-        let relay = crate::upstream::relay_route_base(provider, &config)?;
-        let token = crate::upstream::relay_route_token(provider, &config)?;
-        (
-            Some(format!("{relay}{}", crate::upstream::RELAY_PATH_PREFIX)),
-            token,
+    let default_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| {
+            format!(
+                "не удалось собрать HTTP-клиент: {}",
+                crate::neterr::chain_text(&e)
+            )
+        })?;
+    let mut candidates = crate::key_check::build_check_candidates(
+        provider,
+        &config,
+        &target,
+        default_client,
+    )?;
+    if provider.relay_id.is_none() {
+        if let Some(spec) = plan.proxy.as_ref() {
+            if let Some(first) = candidates.first_mut() {
+                first.route = crate::upstream::ResolvedRoute {
+                    slot_id: None,
+                    combo_name: None,
+                    route: crate::upstream::Route::Proxied {
+                        url: target.clone(),
+                        proxy: spec.clone(),
+                    },
+                };
+                first.client = crate::app::build_proxy_client(spec)?;
+                first.route_key = first.route.route_key();
+            }
+        }
+    }
+    // Пейсер — на фактический маршрут кандидата; при смене слота комбо
+    // серия переоткрывается на новом ключе, прежний замок снимается Drop.
+    let pacer_key = |route_key: &str| {
+        format!(
+            "{target}|{}|{:?}|{route_key}",
+            plan.via_relay,
+            plan.proxy.as_ref().map(|p| p.describe()),
         )
-    } else {
-        (None, None)
     };
-    let use_worker = plan.via_relay && plan.proxy.is_none();
+    let mut active_series: Option<(usize, TokenHarborSeries)> = None;
+    let mut candidate_idx: usize = 0;
     let keys: Vec<AccountKey> = provider
         .keys
         .iter()
@@ -578,32 +587,116 @@ pub(crate) async fn run_paced_plan_events(
         }
         let mut retries = 0;
         let response = loop {
-            series.before_attempt(minimum_interval).await;
+            let candidate = &candidates[candidate_idx];
+            let guard = match state.route_health().try_acquire_route(&candidate.route_key) {
+                crate::route_health::RoutePick::Ready(g) => g,
+                crate::route_health::RoutePick::Degraded { remaining, reason } => {
+                    if candidate_idx + 1 < candidates.len() {
+                        active_series = None;
+                        candidate_idx += 1;
+                        continue;
+                    }
+                    break crate::key_check::CheckResponse {
+                        status: None,
+                        body: format!(
+                            "маршрут «{}» временно недоступен: {reason} (пауза {} с)",
+                            candidate.route_key,
+                            remaining.as_secs()
+                        ),
+                        retry_after: None,
+                        transport: true,
+                    };
+                }
+            };
+            if active_series.as_ref().map(|(i, _)| *i) != Some(candidate_idx) {
+                active_series = None;
+                let key = pacer_key(&candidate.route_key);
+                let series = state.tokenharbor_pacer().begin(&key)?;
+                active_series = Some((candidate_idx, series));
+            }
+            active_series
+                .as_ref()
+                .expect("серия только что открыта")
+                .1
+                .before_attempt(minimum_interval)
+                .await;
             let response = crate::key_check::send_one(
-                &client,
-                relay_url.as_deref().unwrap_or(&target),
-                use_worker,
-                &target,
-                relay_token.as_deref(),
+                &candidate.client,
+                candidate.route.request_url(),
+                candidate.route.is_relay(),
+                candidate.route.target_url(),
+                candidate.route.relay_token(),
                 reqwest::Method::GET,
                 CheckAuth::Bearer,
                 None,
                 &item.key,
             )
             .await;
-            // RouteHealth: HTTP-ответ лечит маршрут; до-HTTP отказ — в память.
-            {
-                let route_key = crate::route_health::route_key_for_provider(provider, &config);
-                if response.status.is_some() {
-                    let recovered = state.route_health().note_success(&route_key);
-                    state.note_route_success(&route_key, recovered);
-                } else if response.transport {
-                    state.note_route_transport_error(&route_key, &provider.id, &response.body);
+            let kind = response.status.and_then(|status| {
+                cloud_routers_core::keys::classify_with_retry_after_via_relay(
+                    status,
+                    &response.body,
+                    &provider.busy_error_codes,
+                    &config.retry.quota_error_markers,
+                    response
+                        .retry_after
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(Duration::from_secs),
+                    candidate.route.is_relay(),
+                )
+            });
+            let relay_upstream_failed =
+                candidate.route.is_relay() && response.body.contains("upstream fetch failed");
+            let channel_down = matches!(
+                kind,
+                Some(
+                    cloud_routers_core::keys::FailureKind::RelayDown
+                        | cloud_routers_core::keys::FailureKind::CdnBlocked
+                )
+            ) || relay_upstream_failed;
+            if kind == Some(cloud_routers_core::keys::FailureKind::RelayDown) {
+                if let Some(g) = guard {
+                    g.release();
                 }
+                state.route_health().note_relay_platform_down(
+                    &candidate.route_key,
+                    &provider.id,
+                    "платформа релея отказала (RelayDown)",
+                );
+            } else if channel_down {
+                if let Some(g) = guard {
+                    g.release();
+                }
+            } else if response.status.is_some() {
+                let recovered = match guard {
+                    Some(g) => g.settle_success(),
+                    None => state.route_health().note_success(&candidate.route_key),
+                };
+                state.note_route_success(&candidate.route_key, recovered);
+            } else if response.transport {
+                match guard {
+                    Some(g) => g.settle_transport_error(&provider.id, &response.body),
+                    None => {
+                        state.note_route_transport_error(
+                            &candidate.route_key,
+                            &provider.id,
+                            &response.body,
+                        );
+                    }
+                }
+            }
+            let switchable = channel_down || response.transport || response.status.is_none();
+            if switchable && candidate_idx + 1 < candidates.len() {
+                active_series = None;
+                candidate_idx += 1;
+                continue;
             }
             if response.status == Some(429) && is_check_rate_limited(&response.body) {
                 let wait = allowance_wait(response.retry_after.as_deref(), &response.body);
-                series.apply_server_wait(wait);
+                if let Some((_, series)) = active_series.as_ref() {
+                    series.apply_server_wait(wait);
+                }
                 if retries < MAX_ALLOWANCE_RETRIES {
                     retries += 1;
                     if !quiet {

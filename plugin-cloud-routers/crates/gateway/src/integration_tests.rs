@@ -184,6 +184,15 @@ impl MockState {
     }
 }
 
+async fn mock_ping() -> Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/plain")],
+        "203.0.113.7",
+    )
+        .into_response()
+}
+
 /// `GET /models` мока.
 async fn mock_models(State(s): State<Arc<MockState>>) -> Response {
     s.models_calls.fetch_add(1, Ordering::SeqCst);
@@ -316,10 +325,16 @@ fn mock_router(state: Arc<MockState>) -> Router {
         .route("/api/gateway/chat/completions", post(mock_chat))
         .route("/api/gateway/v1/chat/completions", post(mock_chat))
         .route("/api/gateway/models", get(mock_models))
+        .route("/api/gateway/__ping", get(mock_ping))
+        .route("/api/gateway", post(mock_chat))
         // Нативный путь проверки Gemini-ключей: сегмент начинается с буквы —
         // это литерал для axum 0.7, а не параметр. Другие тесты по нему не ходят.
         .route(
             "/v1beta/models/gemini-2.0-flash:countTokens",
+            post(mock_chat),
+        )
+        .route(
+            "/api/gateway/v1beta/models/gemini-2.0-flash:countTokens",
             post(mock_chat),
         )
         .with_state(state)
@@ -345,18 +360,30 @@ pub(crate) async fn start_mock(behavior: MockBehavior) -> (String, Arc<MockState
 #[derive(Default)]
 struct HttpProxyObserved {
     targets: Mutex<Vec<(String, String)>>,
+    header_names: Mutex<Vec<Vec<String>>>,
 }
 
 async fn http_proxy_handler(
     State(observed): State<Arc<HttpProxyObserved>>,
     method: axum::http::Method,
     uri: axum::http::Uri,
+    headers: HeaderMap,
 ) -> Response {
     observed
         .targets
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push((method.to_string(), uri.to_string()));
+    observed
+        .header_names
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(
+            headers
+                .keys()
+                .map(|k| k.as_str().to_ascii_lowercase())
+                .collect(),
+        );
     let body = if uri.path().ends_with("/chat/completions") {
         r#"{"id":"via-http-proxy","choices":[{"message":{"content":"ok"}}]}"#.to_string()
     } else {
@@ -7966,5 +7993,380 @@ async fn metrics_reports_keys_exhausted_from_key_rotation() {
         entry["remaining_sec"].as_u64().expect("remaining_sec") > 60,
         "остаток берётся из KeyRotation (6 ч), а не из 30-минутного таймера: {entry:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ───────────────────── комбо релеев: failover и здоровье ─────────────────────
+
+fn worker_slot(id: &str, base: &str) -> RelaySlot {
+    RelaySlot {
+        id: id.into(),
+        kind: cloud_routers_core::config::RELAY_KIND_VERCEL.into(),
+        url: Some(base.into()),
+        relay_secret: Some("secret".into()),
+        ..Default::default()
+    }
+}
+
+fn combo_retry() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 1,
+        base_delay_ms: 1,
+        max_delay_ms: 5,
+        jitter_percent: 0,
+        probe_hard_cap_secs: 5,
+        ..Default::default()
+    }
+}
+
+fn state_for_relay_ref(
+    base_url: &str,
+    keys: Vec<AccountKey>,
+    relays: Vec<RelaySlot>,
+    relay_ref: &str,
+    combo_members: Option<Vec<String>>,
+    retry: RetryConfig,
+) -> (AppState, std::path::PathBuf) {
+    let (state, dir) = state_for_retry(base_url, keys, retry);
+    state
+        .update_config(|cfg| {
+            cfg.relays = relays;
+            if let Some(members) = combo_members {
+                cfg.relay_combos
+                    .push(cloud_routers_core::config::RelayComboConfig {
+                        name: relay_ref.to_string(),
+                        members,
+                    });
+            }
+            cfg.providers[0].relay_id = Some(relay_ref.to_string());
+            Ok(())
+        })
+        .expect("relay config");
+    (state, dir)
+}
+
+fn relaydown_body() -> &'static str {
+    r#"{"error":{"code":"403","message":"Forbidden","id":"fra1::1797746848-H6NCurTMUyqusXve8zr02PDuekxPfkja"}}"#
+}
+
+#[tokio::test]
+async fn relay_combo_relaydown_fails_over_and_bypasses_degraded_slot() {
+    let (base1, mock1) = start_mock(MockBehavior::error(403, relaydown_body())).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let keys = vec![key("k1", "sk-1", true)];
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        keys.clone(),
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+    assert!(state.config().providers[0].keys[0].is_active, "ключ жив");
+    assert!(state.route_health().is_degraded("relay:s1"));
+    let s = state.metrics().series("mock", "m1");
+    assert_eq!(s.attempts, 1, "промежуточный слот не пишет Fail-метрику");
+    assert_eq!(s.fails, 0);
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock1.chat_count(), 1, "деградированный слот пропущен сразу");
+    assert_eq!(mock2.chat_count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_worker_token_401_fails_over_without_killing_key() {
+    let (base1, mock1) = start_mock(MockBehavior::error(
+        401,
+        r#"{"error":{"message":"missing or invalid x-relay-token"}}"#,
+    ))
+    .await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+    assert!(state.config().providers[0].keys[0].is_active);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_mixed_worker_then_proxy_sends_no_relay_headers() {
+    let (base1, _mock1) = start_mock(MockBehavior::error(403, relaydown_body())).await;
+    let (base2, _mock2) = start_mock(ok_chat_behavior()).await;
+    let (proxy_addr, observed) = start_http_proxy().await;
+    let proxy_slot = RelaySlot {
+        id: "px".into(),
+        kind: cloud_routers_core::config::RELAY_KIND_PROXY.into(),
+        proxy_type: Some(cloud_routers_core::config::PROXY_TYPE_HTTP.into()),
+        host: Some(proxy_addr.ip().to_string()),
+        port: Some(proxy_addr.port()),
+        ..Default::default()
+    };
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), proxy_slot],
+        "chain",
+        Some(vec!["s1".into(), "px".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let names = observed
+        .header_names
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(names.len(), 1);
+    assert!(!names[0].iter().any(|h| h == "x-relay-token" || h == "x-target-url"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_transport_and_cdn_blocks_fail_over() {
+    let (hole, _count) = start_black_hole().await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &hole), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock2.chat_count(), 1);
+    assert!(state.config().providers[0].keys[0].is_active);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (cdn, mock_cdn) = start_mock(MockBehavior::error(
+        403,
+        "<html><title>Just a moment...</title><body>cf-browser-verification</body></html>",
+    ))
+    .await;
+    let (ok_base, mock_ok) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &ok_base,
+        vec![key("k2", "sk-2", true)],
+        vec![worker_slot("s1", &cdn), worker_slot("s2", &ok_base)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    let cdn_status = r.status();
+    let cdn_body = body_string(r).await;
+    assert_eq!(cdn_status, StatusCode::OK, "{cdn_body}");
+    assert_eq!(mock_cdn.chat_count(), 1);
+    assert_eq!(mock_ok.chat_count(), 1);
+    assert!(state.config().providers[0].keys[0].is_active);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_ordinary_provider_errors_do_not_switch_slots() {
+    for (status, body) in [
+        (401u16, r#"{"error":{"message":"invalid_api_key"}}"#),
+        (429, r#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#),
+        (500, r#"{"error":{"message":"internal error"}}"#),
+    ] {
+        let (base1, mock1) = start_mock(MockBehavior::error(status, body)).await;
+        let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+        let (state, dir) = state_for_relay_ref(
+            &base2,
+            vec![key("k1", "sk-1", true)],
+            vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+            "chain",
+            Some(vec!["s1".into(), "s2".into()]),
+            combo_retry(),
+        );
+        let r = post_chat(
+            state.clone(),
+            serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+        )
+        .await;
+        assert_ne!(r.status(), StatusCode::OK, "status {status} сохранён");
+        assert_eq!(mock1.chat_count(), 1, "слот 1 спрошен");
+        assert_eq!(mock2.chat_count(), 0, "обычная ошибка не переключает слот");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn relay_combo_exhaustion_keeps_key_and_lists_slots() {
+    let (base1, mock1) = start_mock(MockBehavior::error(403, relaydown_body())).await;
+    let (base2, mock2) = start_mock(MockBehavior::error(403, relaydown_body())).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    let status = r.status();
+    let text = body_string(r).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    assert!(text.contains("s1") && text.contains("s2"), "{text}");
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+    assert!(state.config().providers[0].keys[0].is_active, "ключ не выключен");
+    assert!(state.config().providers[0].keys[1].is_active, "другой ключ не трогали");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_survives_single_degraded_slot_inside_provider_combo() {
+    // Провайдер-участник связки с комбо релеев [s1(Degraded), s2(Healthy)]
+    // не пропускается целиком: wrapper сам обойдёт слоты и возьмёт s2.
+    let (base1, mock1) = start_mock(ok_chat_behavior()).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    state
+        .update_config(|cfg| {
+            cfg.combos.push(ComboConfig {
+                name: "fast".into(),
+                members: vec![ComboMember {
+                    provider_id: "mock".into(),
+                    model_id: "m1".into(),
+                    key_ids: None,
+                }],
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .expect("combo");
+    state
+        .route_health()
+        .note_relay_platform_down("relay:s1", "mock", "platform 403");
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock1.chat_count(), 0, "деградированный слот не пробуется");
+    assert_eq!(mock2.chat_count(), 1);
+    assert!(
+        state.route_health().is_degraded("relay:s1"),
+        "успех s2 не лечит s1"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_aux_paths_use_second_slot() {
+    let (hole, _count) = start_black_hole().await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "AQ.Ab8-first", true)],
+        vec![worker_slot("s1", &hole), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let config = state.config();
+    let provider = config.providers[0].clone();
+    let models = proxy::fetch_provider_models(&state, &provider, &config)
+        .await
+        .expect("models через второй слот");
+    assert_eq!(models.len(), 2);
+    assert_eq!(mock2.chat_count(), 0, "models шли не через chat");
+
+    let summary = crate::key_check::run_plan(&state, &provider, gemini_check_plan(&base2))
+        .await
+        .expect("key check через второй слот");
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_drain_stops_before_second_slot() {
+    let mut fail = MockBehavior::error(403, relaydown_body());
+    fail.chat_delay_ms = 300;
+    let (base1, mock1) = start_mock(fail).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let request_state = state.clone();
+    let request = tokio::spawn(async move {
+        post_chat(
+            request_state,
+            serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if mock1.chat_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(mock1.chat_count() > 0);
+    let _inflight = state.start_drain();
+    let r = request.await.expect("request");
+    state.cancel_drain();
+    assert_ne!(r.status(), StatusCode::OK);
+    assert_eq!(mock2.chat_count(), 0, "при drain второй слот не стартует");
     let _ = std::fs::remove_dir_all(&dir);
 }
