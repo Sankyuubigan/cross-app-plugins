@@ -730,7 +730,7 @@ async function runCheckKeys() {
 // ─────────────────────── проверка ключей OpenRouter ───────────────────────
 
 /** Стр результата одного ключа OpenRouter: вердикт + тир + $-расход + лимит. */
-function openrouterRowHtml(x) {
+function openrouterRowHtml(x, freeUsage) {
   const base = checkRowHtml(x);
   const i = x.openrouter;
   if (!i) return base;
@@ -745,7 +745,75 @@ function openrouterRowHtml(x) {
       (i.limit_reset ? ` (сброс: ${esc(i.limit_reset)})` : ''),
     );
   }
+  const q = i.free_model_daily_requests;
+  if (q) {
+    parts.push(`осталось ${q.remaining} из ${q.limit} :free-запросов` +
+      (freeUsage ? ` (сброс 00:00 UTC ${esc(nextUtcDay(freeUsage.ymd))})` : ''));
+  }
   return base + `<div class="gw-hint gw-check-detail">${parts.join(' · ')}</div>`;
+}
+
+/**
+ * Инлайн-плашка остатка :free-квоты OpenRouter для строки ключа (справа, как
+ * у TokenHarbor/SandBase/Infron). Ширина полосы — остаток, подпись всегда
+ * начинается со слова «осталось».
+ */
+function openrouterInlineHtml(x, freeUsage) {
+  const i = x.openrouter;
+  const q = i && i.free_model_daily_requests;
+  if (!q) return '';
+  const remaining = Math.max(0, Number(q.remaining) || 0);
+  const limit = Math.max(0, Number(q.limit) || 0);
+  const tier = i.is_free_tier === true ? 'free' : i.is_free_tier === false ? 'paid' : 'тир неизвестен';
+  const money = v => (v == null ? '—' : `$${Number(v)}`);
+  const tip = [
+    `Бесплатные запросы OpenRouter за сегодня (UTC): осталось ${remaining} из ${limit}`,
+    `тир ${tier}`,
+    i.usage_daily != null ? `потрачено сегодня ${money(i.usage_daily)}` : '',
+    i.usage != null ? `потрачено всего ${money(i.usage)}` : '',
+    freeUsage ? `сброс 00:00 UTC ${nextUtcDay(freeUsage.ymd)}` : '',
+  ].filter(Boolean).join('. ');
+  return quotaMeterHtml({
+    remaining,
+    limit,
+    label: `осталось ${remaining} из ${limit}`,
+    title: tip,
+    exhausted: remaining === 0 && limit > 0,
+  });
+}
+
+/** Нарисовать результат проверки OpenRouter — свежий или из кэша. */
+function applyOpenRouterResult(id, r, at) {
+  const out = $(`#check-results-${CSS.escape(id)}`);
+  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
+  const byUid = new Map(r.results.map(x => [x.uid, x]));
+  let placed = 0;
+  if (card) {
+    card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
+      const x = byUid.get(row.dataset.uid);
+      if (!x) return;
+      const node = setInlineQuota(row, openrouterInlineHtml(x, r.free_usage));
+      if (node) placed += 1;
+    });
+  }
+  if (out) {
+    out.hidden = false;
+    const orphans = r.results.filter(x => !placed || !card
+      || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
+    const fu = r.free_usage;
+    const resetNote = fu ? ` Сброс квоты :free — 00:00 UTC ${esc(nextUtcDay(fu.ymd))}.` : '';
+    out.innerHTML =
+      `<div class="gw-row"><span class="gw-hint">Квота бесплатных запросов OpenRouter — ` +
+      `аккаунтная (у ключей одного аккаунта совпадает), показана справа в строках ключей.` +
+      `${resetNote} Проверено в ${esc(checkTime(at))}.</span>` +
+      `<span class="gw-spacer"></span>` +
+      `<button class="gw-ghost gw-btn-or-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
+      (r.results.length ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
+      orphans.map(x => openrouterRowHtml(x, r.free_usage)).join('');
+    const rb = out.querySelector('.gw-btn-or-refresh');
+    if (rb) rb.addEventListener('click', () => void runOpenRouterCheck(id));
+  }
+  return placed;
 }
 
 /**
@@ -777,20 +845,8 @@ async function runOpenRouterCheck(id) {
   }
   try {
     const r = await api(`/api/providers/${encodeURIComponent(id)}/keys/check`, { method: 'POST' });
-    if (out) {
-      out.innerHTML = (r.results.length
-        ? r.results.map(openrouterRowHtml).join('')
-        : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>');
-      const fu = r.free_usage;
-      if (fu) {
-        out.innerHTML +=
-          `<div class="gw-check-model-title">Бесплатные запросы сегодня</div>` +
-          `<div class="gw-hint gw-check-detail">Использовано ${esc(String(fu.used))} из ` +
-          `${esc(String(fu.limit))} (осталось ${esc(String(fu.remaining))}). ` +
-          `Сброс в 00:00 UTC ${esc(nextUtcDay(fu.ymd))} — квота аккаунта для :free-моделей; ` +
-          `партнёрские, освобождённые от лимита и платные модели могут отвечать и при нуле.</div>`;
-      }
-    }
+    applyOpenRouterResult(id, r, Date.now());
+    saveCheckCache(id, 'openrouter', r);
     const nValid = r.results.filter(x => x.verdict === 'valid').length;
     const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
     const nBad = r.results.filter(x => x.verdict === 'invalid').length;
@@ -826,6 +882,57 @@ function fmtTimeLeft(ms) {
   if (hours > 0) return `${hours} ч ${mins} мин`;
   // Хотя бы минута: «0 мин» при оставшихся секундах читается как «сброшено».
   return `${Math.max(mins, 1)} мин`;
+}
+
+// ── SSOT полосы остатка квоты (все провайдеры) ───────────────────────────
+//
+// Владелец 21.12.26: везде показываем, сколько ОСТАЛОСЬ, а не сколько
+// потрачено; зелёная полоса — «заряд батареи» (ширина = остаток/лимит),
+// подпись явно содержит слово «осталось». Все четыре рендера (TokenHarbor,
+// SandBase, Infron, OpenRouter) обязаны идти только через этот хелпер —
+// иначе семантика снова разъедется.
+
+/** Единый рендер: ширина полосы и подпись считаются ТОЛЬКО от remaining/limit. */
+function quotaMeterHtml(opts) {
+  const lim = Math.max(0, Number(opts.limit) || 0);
+  const rem = Math.max(0, Math.min(lim, Number(opts.remaining) || 0));
+  const pct = lim > 0 ? Math.round((rem * 100) / lim) : 0;
+  const exhausted = !!opts.exhausted;
+  const label = opts.label || `осталось ${rem} из ${lim}`;
+  return `<span class="gw-quota-inline" title="${esc(opts.title || label)}">` +
+    (opts.prefixHtml || '') +
+    `<span class="gw-quota-bar${exhausted ? ' gw-quota-bar--err' : ''}">` +
+    `<span class="gw-quota-fill${exhausted ? ' gw-quota-fill--err' : ''}"` +
+    ` style="width:${pct}%"></span></span>` +
+    `<span class="gw-quota-text${exhausted ? ' gw-quota-text--err' : ''}">${esc(label)}</span>` +
+    (opts.countdownHtml || '') +
+    `</span>`;
+}
+
+/** Отсчёт до сброса окна от серверного среза (`reset_at − server_now`). */
+function quotaCountdownHtml(resetAt, serverNow, exhausted, idleText) {
+  const resetMs = resetAt ? Date.parse(resetAt) : NaN;
+  const nowMs = serverNow ? Date.parse(serverNow) : NaN;
+  if (!Number.isFinite(resetMs) || !Number.isFinite(nowMs)) {
+    return `<span class="gw-quota-countdown gw-quota-countdown--idle">` +
+      `${esc(idleText || 'время сброса неизвестно')}</span>`;
+  }
+  const deadline = Date.now() + Math.max(0, resetMs - nowMs);
+  return `<span class="gw-quota-countdown${exhausted ? ' gw-quota-countdown--err' : ''}"` +
+    ` data-deadline="${deadline}">до сброса ${esc(fmtTimeLeft(deadline - Date.now()))}</span>`;
+}
+
+/** Вставить/заменить инлайн-плашку квоты справа в строке ключа (до распорки). */
+function setInlineQuota(row, html) {
+  if (!row) return null;
+  row.querySelectorAll('.gw-quota-inline').forEach((n) => n.remove());
+  if (!html) return null;
+  const holder = document.createElement('span');
+  holder.innerHTML = html;
+  const node = holder.firstElementChild;
+  if (!node) return null;
+  row.insertBefore(node, row.querySelector('.gw-spacer') || null);
+  return node;
 }
 
 // ── снимок последней проверки: пережить перезагрузку страницы ──────────────
@@ -913,36 +1020,35 @@ function tokenharborInlineHtml(x) {
   const a = x.allowance;
   if (!a) {
     const why = x.detail ? `: ${esc(x.detail)}` : '';
-    return `<span class="gw-th-inline">` + checkBadge(x.verdict) +
+    return `<span class="gw-quota-inline">` + checkBadge(x.verdict) +
       `<span class="gw-th-note">квота не прочитана${why}</span></span>`;
   }
+  const remaining = Math.max(0, Math.min(100, Number(a.remaining_pct) || 0));
   const used = Math.max(0, Math.min(100, Number(a.used_pct) || 0));
-  const resetMs = a.reset_at ? Date.parse(a.reset_at) : NaN;
-  const nowMs = a.server_now ? Date.parse(a.server_now) : NaN;
-  const left = (a.activated && Number.isFinite(resetMs) && Number.isFinite(nowMs))
-    ? { deadline: Date.now() + Math.max(0, resetMs - nowMs) }
-    : null;
-  const countdown = left
-    ? `<span class="gw-th-countdown${a.exhausted ? ' gw-th-exhausted' : ''}"` +
-      ` data-deadline="${left.deadline}">до сброса ${esc(fmtTimeLeft(left.deadline - Date.now()))}</span>`
-    : `<span class="gw-th-countdown gw-th-idle">окно квоты ещё не начато</span>`;
-  const title = `бесплатная квота TokenHarbor: использовано ${used}% из 100%`
+  const title = `бесплатная квота TokenHarbor: осталось ${remaining}% из 100%`
     + (a.models && a.models.length ? `, :free моделей ${a.models.length}` : '')
     + (a.models_enabled ? '' : ', :free-модели на аккаунте выключены');
-  return `<span class="gw-th-inline" title="${esc(title)}">` +
-    `<span class="gw-th-bar"><span class="gw-th-fill${a.exhausted ? ' gw-th-fill--err' : ''}"` +
-    ` style="width:${used}%"></span></span>` +
-    `<span class="gw-th-pct${a.exhausted ? ' gw-th-pct--err' : ''}">${esc(String(a.remaining_pct))}% квоты</span>` +
-    countdown +
-    `</span>`;
+  return quotaMeterHtml({
+    remaining,
+    limit: 100,
+    label: `осталось ${remaining}% из 100%`,
+    title,
+    exhausted: !!a.exhausted,
+    countdownHtml: quotaCountdownHtml(
+      a.activated ? a.reset_at : null,
+      a.server_now,
+      !!a.exhausted,
+      'окно квоты ещё не начато',
+    ),
+  });
 }
 
 /** Единый тикер отсчётов: пересчёт раз в 30 с от локальных часов. */
 let thTicker = null;
 function startThTicker() {
   if (thTicker) return;
-  thTicker = setInterval(() => {
-    $$('.gw-th-countdown[data-deadline]').forEach((el) => {
+    thTicker = setInterval(() => {
+    $$('.gw-quota-countdown[data-deadline]').forEach((el) => {
       const deadline = Number(el.dataset.deadline);
       if (!Number.isFinite(deadline)) return;
       el.textContent = `до сброса ${fmtTimeLeft(deadline - Date.now())}`;
@@ -962,21 +1068,11 @@ function applyTokenHarborResult(id, r, at) {
   let placed = 0;
   if (card) {
     card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
-      const stale = row.querySelector('.gw-th-inline');
-      if (stale) stale.remove();
       const x = byUid.get(row.dataset.uid);
       if (!x) return;
       shiftSnapshot(x, at);
-      // Разметку отдаёт tokenharborInlineHtml — вставляем сам узел, а не
-      // пустой span-контейнер: иначе при каждом «Обновить» в строке копились
-      // бы пустые обёртки.
-      const holder = document.createElement('span');
-      holder.innerHTML = tokenharborInlineHtml(x);
-      const node = holder.firstElementChild;
-      if (!node) return;
-      // До распорки: кнопки «Снять паузу»/«Удалить» остаются у правого края.
-      row.insertBefore(node, row.querySelector('.gw-spacer') || null);
-      placed += 1;
+      // Разметку отдаёт tokenharborInlineHtml — вставляем сам узел плашки.
+      if (setInlineQuota(row, tokenharborInlineHtml(x))) placed += 1;
     });
   }
   startThTicker();
@@ -1033,8 +1129,7 @@ async function runTokenHarborCheck(id) {
     const row = rowFor(uid);
     if (!row) return;
     clearSpin(row);
-    const stale = row.querySelector('.gw-th-inline');
-    if (stale) stale.remove();
+    setInlineQuota(row, '');
     const holder = document.createElement('span');
     holder.innerHTML = `<span class="gw-th-spinbox"><span class="gw-th-spin" aria-hidden="true"></span>` +
       `<span class="gw-th-note">${esc(label)}</span></span>`;
@@ -1104,12 +1199,7 @@ async function runTokenHarborCheck(id) {
           clearSpin(row);
           byUid.set(ev.result.uid, ev.result);
           mergeCache();
-          if (row) {
-            const holder = document.createElement('span');
-            holder.innerHTML = tokenharborInlineHtml(ev.result);
-            const node = holder.firstElementChild;
-            if (node) row.insertBefore(node, row.querySelector('.gw-spacer') || null);
-          }
+          setInlineQuota(row, tokenharborInlineHtml(ev.result));
           startThTicker();
           break;
         }
@@ -1175,40 +1265,37 @@ async function runTokenHarborCheck(id) {
 // Плашка ставится ПРЯМО В СТРОКУ КЛЮЧА, как у TokenHarbor; отсчёт тикает от
 // серверного среза (`reset_at − server_now`).
 
-/** Инлайн-плашка одного ключа SandBase: полоса used/limit + остаток + отсчёт. */
+/** Инлайн-плашка одного ключа SandBase: батарея остатка/лимит + остаток + отсчёт. */
 function sandbaseInlineHtml(x) {
   const q = x.sandbase_quota;
   if (!q) {
     const why = x.detail ? `: ${esc(x.detail)}` : '';
-    return `<span class="gw-sb-inline">` + checkBadge(x.verdict) +
+    return `<span class="gw-quota-inline">` + checkBadge(x.verdict) +
       `<span class="gw-th-note">остаток не прочитан${why}</span></span>`;
   }
   const limit = Math.max(0, Number(q.limit) || 0);
   const used = Math.max(0, Number(q.used) || 0);
-  const pct = limit > 0 ? Math.min(100, Math.round((used * 100) / limit)) : 0;
-  const resetMs = q.reset_at ? Date.parse(q.reset_at) : NaN;
-  const nowMs = q.server_now ? Date.parse(q.server_now) : NaN;
-  const left = (Number.isFinite(resetMs) && Number.isFinite(nowMs))
-    ? { deadline: Date.now() + Math.max(0, resetMs - nowMs) }
-    : null;
-  const countdown = left
-    ? `<span class="gw-th-countdown${q.exhausted ? ' gw-th-exhausted' : ''}"` +
-      ` data-deadline="${left.deadline}">до сброса ${esc(fmtTimeLeft(left.deadline - Date.now()))}</span>`
-    : `<span class="gw-th-countdown gw-th-idle">время сброса неизвестно</span>`;
+  const known = !!q.limit_known;
+  const remaining = known ? Math.max(0, Number(q.remaining) || 0) : 0;
   // limit_known=false — использовано больше 200: тир выше Bronze, точный
-  // лимит API не отдаёт. Не выдумываем остаток, показываем факт использования.
-  const fact = q.limit_known
-    ? `осталось ${esc(String(q.remaining))} из ${esc(String(limit))}`
-    : `использовано ${esc(String(used))}, лимит выше ${esc(String(limit))}`;
-  const title = `Бесплатные запросы SandBase за сегодня (UTC): использовано ${used}`
-    + (q.limit_known ? ` из ${limit} (лимит Bronze), осталось ${q.remaining}` : `, лимит выше ${limit}`)
-    + (q.exhausted ? '. Квота исчерпана — free-модель откажет до 00:00 UTC' : '');
-  return `<span class="gw-sb-inline" title="${esc(title)}">` +
-    `<span class="gw-th-bar"><span class="gw-th-fill${q.exhausted ? ' gw-th-fill--err' : ''}"` +
-    ` style="width:${pct}%"></span></span>` +
-    `<span class="gw-th-pct${q.exhausted ? ' gw-th-pct--err' : ''}">${fact}</span>` +
-    countdown +
-    `</span>`;
+  // лимит API не отдаёт. Не выдумываем остаток, но подпись всё равно
+  // начинается со слова «осталось».
+  const label = known
+    ? `осталось ${remaining} из ${limit}`
+    : `осталось неизвестно (лимит выше ${limit}, использовано ${used})`;
+  const title = `Бесплатные запросы SandBase за сегодня (UTC): ` +
+    (known
+      ? `осталось ${remaining} из ${limit} (лимит Bronze), использовано ${used}`
+      : `остаток неизвестен — лимит выше ${limit}, использовано ${used}`) +
+    (q.exhausted ? '. Квота исчерпана — free-модель откажет до 00:00 UTC' : '');
+  return quotaMeterHtml({
+    remaining,
+    limit,
+    label,
+    title,
+    exhausted: !!q.exhausted,
+    countdownHtml: quotaCountdownHtml(q.reset_at, q.server_now, !!q.exhausted),
+  });
 }
 
 /** Нарисовать результат проверки SandBase — свежий или из кэша. */
@@ -1219,18 +1306,10 @@ function applySandBaseResult(id, r, at) {
   let placed = 0;
   if (card) {
     card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
-      const stale = row.querySelector('.gw-sb-inline');
-      if (stale) stale.remove();
       const x = byUid.get(row.dataset.uid);
       if (!x) return;
       shiftSnapshot(x, at);
-      // Как у TokenHarbor: вставляем сам узел плашки, а не пустую обёртку.
-      const holder = document.createElement('span');
-      holder.innerHTML = sandbaseInlineHtml(x);
-      const node = holder.firstElementChild;
-      if (!node) return;
-      row.insertBefore(node, row.querySelector('.gw-spacer') || null);
-      placed += 1;
+      if (setInlineQuota(row, sandbaseInlineHtml(x))) placed += 1;
     });
   }
   startThTicker();
@@ -1296,37 +1375,31 @@ async function runSandBaseCheck(id) {
 // подписывает оценку «через шлюз». Баланс < $5 — красный: :free-модели
 // недоступны, но вердикт ключа остаётся валиден (Q3 спеца).
 
-/** Инлайн-плашка одного ключа Infron: баланс + полоса оценки + отсчёт. */
+/** Инлайн-плашка одного ключа Infron: баланс + батарея остатка + отсчёт. */
 function infronInlineHtml(x) {
   const q = x.infron_quota;
   if (!q) {
     const why = x.detail ? `: ${esc(x.detail)}` : '';
-    return `<span class="gw-inf-inline">` + checkBadge(x.verdict) +
+    return `<span class="gw-quota-inline">` + checkBadge(x.verdict) +
       `<span class="gw-th-note">баланс не прочитан${why}</span></span>`;
   }
   const limit = Math.max(0, Number(q.limit) || 0);
   const used = Math.max(0, Number(q.used) || 0);
-  const pct = limit > 0 ? Math.min(100, Math.round((used * 100) / limit)) : 0;
-  const resetMs = q.reset_at ? Date.parse(q.reset_at) : NaN;
-  const nowMs = q.server_now ? Date.parse(q.server_now) : NaN;
-  const left = (Number.isFinite(resetMs) && Number.isFinite(nowMs))
-    ? { deadline: Date.now() + Math.max(0, resetMs - nowMs) }
-    : null;
-  const exhausted = q.limit_known && q.remaining === 0;
-  const countdown = left
-    ? `<span class="gw-th-countdown${exhausted ? ' gw-th-exhausted' : ''}"` +
-      ` data-deadline="${left.deadline}">до сброса ${esc(fmtTimeLeft(left.deadline - Date.now()))}</span>`
-    : `<span class="gw-th-countdown gw-th-idle">время сброса неизвестно</span>`;
+  const known = !!q.limit_known;
+  const remaining = known ? Math.max(0, Number(q.remaining) || 0) : 0;
+  const exhausted = known && remaining === 0;
   const balanceText = q.credit_balance == null
     ? 'баланс неизвестен'
     : `баланс $${Number(q.credit_balance).toFixed(2)}` +
       (q.balance_ok ? '' : ' (< $5 — :free недоступны)');
-  const fact = q.limit_known
-    ? `через шлюз: ≈ ост. ${esc(String(q.remaining))} из ${esc(String(limit))}`
-    : `через шлюз: ${esc(String(used))} (выше ${esc(String(limit))})`;
+  const label = known
+    ? `осталось ≈ ${remaining} из ${limit}`
+    : `осталось неизвестно (лимит выше ${limit}, через шлюз ${used})`;
   const tip = [
-    `День пула :free Infron (UTC): использовано через шлюз ${used}`
-      + (q.limit_known ? ` из ${limit}` : ` — выше лимита ${limit}, остаток не оцениваем`)
+    `День пула :free Infron (UTC): `
+      + (known
+        ? `осталось ≈ ${remaining} из ${limit} (использовано через шлюз ${used})`
+        : `остаток неизвестен — использовано через шлюз ${used}, выше лимита ${limit}`)
       + (Number(q.account_keys) > 1
         ? `, сумма по ${q.account_keys} ключам этого аккаунта` : ''),
     q.credit_balance == null
@@ -1341,13 +1414,15 @@ function infronInlineHtml(x) {
   ].join('. ');
   const gateBad = q.credit_balance != null && !q.balance_ok;
   const balanceCls = gateBad || exhausted ? ' gw-inf-bal--err' : '';
-  return `<span class="gw-inf-inline" title="${esc(tip)}">` +
-    `<span class="gw-inf-bal${balanceCls}">${esc(balanceText)}</span>` +
-    `<span class="gw-th-bar"><span class="gw-th-fill${exhausted ? ' gw-th-fill--err' : ''}"` +
-    ` style="width:${pct}%"></span></span>` +
-    `<span class="gw-th-pct${exhausted ? ' gw-th-pct--err' : ''}">${fact}</span>` +
-    countdown +
-    `</span>`;
+  return quotaMeterHtml({
+    remaining,
+    limit,
+    label,
+    title: tip,
+    exhausted,
+    prefixHtml: `<span class="gw-inf-bal${balanceCls}">${esc(balanceText)}</span>`,
+    countdownHtml: quotaCountdownHtml(q.reset_at, q.server_now, exhausted),
+  });
 }
 
 /** Нарисовать результат проверки Infron — свежий или из кэша. */
@@ -1358,17 +1433,10 @@ function applyInfronResult(id, r, at) {
   let placed = 0;
   if (card) {
     card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
-      const stale = row.querySelector('.gw-inf-inline');
-      if (stale) stale.remove();
       const x = byUid.get(row.dataset.uid);
       if (!x) return;
       shiftSnapshot(x, at);
-      const holder = document.createElement('span');
-      holder.innerHTML = infronInlineHtml(x);
-      const node = holder.firstElementChild;
-      if (!node) return;
-      row.insertBefore(node, row.querySelector('.gw-spacer') || null);
-      placed += 1;
+      if (setInlineQuota(row, infronInlineHtml(x))) placed += 1;
     });
   }
   startThTicker();
@@ -1443,6 +1511,8 @@ function restoreQuotaChecks() {
       applySandBaseResult(p.id, c.data, c.at);
     } else if (c.kind === 'infron' && btn.dataset.kind === 'infron') {
       applyInfronResult(p.id, c.data, c.at);
+    } else if (c.kind === 'openrouter' && btn.dataset.kind === 'openrouter') {
+      applyOpenRouterResult(p.id, c.data, c.at);
     }
   }
 }

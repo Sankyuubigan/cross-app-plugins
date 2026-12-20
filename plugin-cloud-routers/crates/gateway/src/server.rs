@@ -468,6 +468,70 @@ mod tests {
         );
     }
 
+    /// SSOT плашек остатка квоты (запрос владельца 21.12.2026): все четыре
+    /// провайдера (TokenHarbor, SandBase, Infron, OpenRouter) обязаны строить
+    /// инлайн-плашку ТОЛЬКО через `quotaMeterHtml`, а ширина «батареи» —
+    /// только `remaining/limit` внутри этого хелпера. Подпись начинается со
+    /// слова «осталось» — пользователь читает остаток, а не «сколько ушло».
+    /// Регрессия-инвариант (§00.2): копипаст-плашка у нового провайдера с
+    /// шириной от `used` не пройдёт тест — отказ невозможен конструктивно.
+    #[test]
+    fn dashboard_quota_plates_render_remaining_through_singleton_helper() {
+        // Один рендерер батареи; ширина считается только от остатка.
+        assert!(
+            DASHBOARD_PROVIDERS_JS.contains("function quotaMeterHtml(opts) {"),
+            "в providers.js обязан быть единственный рендерер плашки квоты quotaMeterHtml"
+        );
+        assert!(
+            DASHBOARD_PROVIDERS_JS
+                .contains("const pct = lim > 0 ? Math.round((rem * 100) / lim) : 0;"),
+            "ширина батареи квоты обязана считаться от remaining/limit внутри quotaMeterHtml"
+        );
+        assert!(
+            DASHBOARD_PROVIDERS_JS.contains("`осталось ${rem} из ${lim}`"),
+            "дефолтная подпись батареи квоты обязана начинаться со слова «осталось»"
+        );
+        // Все четыре провайдера идут через SSOT-хелпер.
+        for builder in [
+            "tokenharborInlineHtml",
+            "sandbaseInlineHtml",
+            "infronInlineHtml",
+            "openrouterInlineHtml",
+        ] {
+            let needle = format!("return quotaMeterHtml({{");
+            let start = DASHBOARD_PROVIDERS_JS
+                .find(&format!("function {builder}("))
+                .unwrap_or_else(|| panic!("в providers.js нет {builder}"));
+            let body = &DASHBOARD_PROVIDERS_JS[start..];
+            let end = body.find("}\n\n").unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(
+                body.contains(&needle),
+                "{builder} обязан возвращать разметку через quotaMeterHtml (SSOT батарей остатка)"
+            );
+        }
+        // Тикер отсчёта знает только новые классы.
+        assert!(
+            DASHBOARD_PROVIDERS_JS.contains("'.gw-quota-countdown[data-deadline]'"),
+            "тикер отсчёта обязан слушать единый класс gw-quota-countdown[data-deadline]"
+        );
+        // Легаси-плашки (полоса от used) удалены из JS и CSS без остатка.
+        for legacy in [
+            "gw-th-inline",
+            "gw-sb-inline",
+            "gw-inf-inline",
+            "gw-th-bar",
+            "gw-th-fill",
+            "gw-th-pct",
+            "gw-th-countdown",
+        ] {
+            assert!(
+                !DASHBOARD_PROVIDERS_JS.contains(legacy) && !DASHBOARD_CSS.contains(legacy),
+                "легаси-класс плашки квоты `{legacy}` обязан быть удалён (SSOT gw-quota-*)"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn v1_models_uses_owned_by_combo_for_host_compatibility() {
         let dir = tmp("models");

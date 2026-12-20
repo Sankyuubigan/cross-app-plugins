@@ -309,13 +309,11 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   word-break: break-word;
 }
 
-/* ── Остаток бесплатной квоты TokenHarbor (в строке ключа) ────────────────
- * Плашка стоит ПРЯМО В СТРОКЕ КЛЮЧА, справа от имени/маски: полоса
- * использованной квоты, остаток % и отсчёт до сброса окна. Отсчёт — главное
- * для пользователя, поэтому он подписан явно («до сброса»), а исчерпанная
- * квота (`exhausted`) красится красным: :free-модели откажут до сброса. */
-.gw-th-inline,
-.gw-sb-inline {
+/* ── Остаток бесплатной квоты (в строке ключа, SSOT для всех провайдеров) ─
+ * Батарея заряда: ширина заливки = остаток/лимит (не использовано!),
+ * подпись всегда начинается со слова «осталось». Строит всё один хелпер
+ * `quotaMeterHtml` (providers.js); исчерпанная квота красится красным. */
+.gw-quota-inline {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -323,7 +321,7 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
-.gw-th-bar {
+.gw-quota-bar {
   display: inline-block;
   width: 96px;
   height: 8px;
@@ -332,18 +330,19 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   border: 1px solid var(--border);
   overflow: hidden;
 }
-.gw-th-fill {
+.gw-quota-bar--err { border-color: var(--gw-danger); }
+.gw-quota-fill {
   display: block;
   height: 100%;
   background: var(--gw-success);
   transition: width .3s ease;
 }
-.gw-th-fill.gw-th-fill--err { background: var(--gw-danger); }
-.gw-th-pct { color: var(--muted); }
-.gw-th-pct.gw-th-pct--err { color: var(--gw-danger); }
-.gw-th-countdown { color: var(--text); font-weight: 600; }
-.gw-th-countdown.gw-th-exhausted { color: var(--gw-danger); }
-.gw-th-countdown.gw-th-idle { font-weight: 400; color: var(--muted); }
+.gw-quota-fill--err { background: var(--gw-danger); }
+.gw-quota-text { color: var(--muted); }
+.gw-quota-text--err { color: var(--gw-danger); }
+.gw-quota-countdown { color: var(--text); font-weight: 600; }
+.gw-quota-countdown--err { color: var(--gw-danger); }
+.gw-quota-countdown--idle { font-weight: 400; color: var(--muted); }
 .gw-th-note { color: var(--muted); }
 /* Спиннер проверяемого ключа (стрим NDJSON): стоит СПРАВА в строке ключа,
  * заменяется плашкой при key_done. Вращение крутится только пока ключ в
@@ -368,17 +367,9 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   to { transform: rotate(360deg); }
 }
 
-/* ── Баланс Infron (в строке ключа) ────────────────────────────────────
- * Баланс — истина платформы; красная плашка баланса (< $5) означает, что
- * :free-модели недоступны, хотя сам ключ валиден (см. infronInlineHtml). */
-.gw-inf-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
+/* ── Баланс Infron (префикс внутри общей плашки остатка) ────────────────
+ * Баланс — истина платформы; красный баланс (< $5) означает, что :free-модели
+ * недоступны, хотя сам ключ валиден (см. infronInlineHtml). */
 .gw-inf-bal { color: var(--text); font-weight: 600; }
 .gw-inf-bal--err { color: var(--gw-danger); }
 
