@@ -25,7 +25,7 @@ const {
     gitFetchTagsForce,
     getBranch,
     releaseCommittedFiles,
-    assertNotAlreadyPartiallyPublished,
+    assertNotAlreadyPartiallyPublishedAsync,
 } = require('./github.cjs');
 const { printReleaseState } = require('./release-state.cjs');
 
@@ -50,7 +50,10 @@ async function run(cfg) {
     // запушен) НЕ должен пройти дальше prep(): prep() бампает версию -> повтор
     // незаметно переехал бы на следующий тег и оставил незапушенный manifest.
     // Бросок ДО prep() = до траты минут на пересборку.
-    assertNotAlreadyPartiallyPublished(cfg);
+    await assertNotAlreadyPartiallyPublishedAsync(cfg);
+    // Auth-check до prep()/многоминутной сборки: сетевые ошибки pre-check уже
+    // отретраены, а просроченный gh-токен должен падать сразу.
+    checkGhAuth(cfg);
 
     await prep(cfg);
 

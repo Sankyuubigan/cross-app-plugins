@@ -5,7 +5,13 @@ const fs = require('fs');
 const path = require('path');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { withNetworkRetry, assertNotAlreadyPartiallyPublished } = require('./github.cjs');
+const {
+    withNetworkRetry,
+    assertNotAlreadyPartiallyPublished,
+    assertNotAlreadyPartiallyPublishedAsync,
+    checkTagExistsWithRetry,
+    isTransientNetworkError,
+} = require('./github.cjs');
 
 test('withNetworkRetry: успех на второй попытке, всего 2 вызова', async () => {
     let calls = 0;
@@ -148,6 +154,118 @@ test('гард: тег есть, но HEAD не release-коммит — НЕ б
             ...INCIDENT_PROBES,
             headSubject: () => 'рабочий коммит',
         });
+    } finally {
+        rmFixture(cfg);
+    }
+});
+
+// ── pre-check: сетевой ретрай vs auth fail-fast (20.12.26) ──
+
+test('checkTagExistsWithRetry: release not found — без ретрая, { exists:false }', async () => {
+    let calls = 0;
+    const res = await checkTagExistsWithRetry(
+        { repo: 'o/r' },
+        'v1',
+        {
+            tagExists: () => {
+                calls++;
+                return { exists: false, assets: [] };
+            },
+            retry: { attempts: 3, delaysMs: [0, 0, 0] },
+        }
+    );
+    assert.deepStrictEqual(res, { exists: false, assets: [] });
+    assert.strictEqual(calls, 1);
+});
+
+test('checkTagExistsWithRetry: временная сетевая ошибка — ретраит и возвращает успех', async () => {
+    let calls = 0;
+    const res = await checkTagExistsWithRetry(
+        { repo: 'o/r' },
+        'v1',
+        {
+            tagExists: () => {
+                calls++;
+                if (calls < 3) throw new Error('error connecting to api.github.com');
+                return { exists: true, assets: ['a.exe'] };
+            },
+            retry: { attempts: 3, delaysMs: [0, 0, 0] },
+        }
+    );
+    assert.deepStrictEqual(res, { exists: true, assets: ['a.exe'] });
+    assert.strictEqual(calls, 3);
+});
+
+test('checkTagExistsWithRetry: сеть не поднялась — понятное сообщение + исходная причина', async () => {
+    let calls = 0;
+    await assert.rejects(
+        checkTagExistsWithRetry(
+            { repo: 'o/r' },
+            'v1',
+            {
+                tagExists: () => {
+                    calls++;
+                    throw new Error('error connecting to api.github.com');
+                },
+                retry: { attempts: 3, delaysMs: [0, 0, 0] },
+            }
+        ),
+        (e) => {
+            assert.match(e.message, /GitHub API недоступен/);
+            assert.match(e.message, /прокси-канал/);
+            assert.match(e.message, /error connecting to api\.github\.com/);
+            return true;
+        }
+    );
+    assert.strictEqual(calls, 3);
+});
+
+test('checkTagExistsWithRetry: auth/401 fail-fast без ретрая', async () => {
+    let calls = 0;
+    await assert.rejects(
+        checkTagExistsWithRetry(
+            { repo: 'o/r' },
+            'v1',
+            {
+                tagExists: () => {
+                    calls++;
+                    throw new Error('HTTP 401: Bad credentials');
+                },
+                retry: { attempts: 3, delaysMs: [0, 0, 0] },
+            }
+        ),
+        /HTTP 401: Bad credentials/
+    );
+    assert.strictEqual(calls, 1);
+});
+
+test('isTransientNetworkError: сеть да, auth/403 нет', () => {
+    assert.strictEqual(isTransientNetworkError('error connecting to api.github.com'), true);
+    assert.strictEqual(isTransientNetworkError('Could not resolve host: api.github.com'), true);
+    assert.strictEqual(isTransientNetworkError('HTTP 502: Bad Gateway'), true);
+    assert.strictEqual(isTransientNetworkError('HTTP 401: Bad credentials'), false);
+    assert.strictEqual(isTransientNetworkError('HTTP 403: Forbidden'), false);
+});
+
+test('assertNotAlreadyPartiallyPublishedAsync: тега нет — НЕ бросает', async () => {
+    const cfg = makeIncidentCfg();
+    try {
+        await assertNotAlreadyPartiallyPublishedAsync(cfg, {
+            ...INCIDENT_PROBES,
+            tagExists: async () => ({ exists: false, assets: [] }),
+        });
+    } finally {
+        rmFixture(cfg);
+    }
+});
+
+test('assertNotAlreadyPartiallyPublishedAsync: частичное состояние — Recovery', async () => {
+    const cfg = makeIncidentCfg();
+    try {
+        await assert.rejects(
+            assertNotAlreadyPartiallyPublishedAsync(cfg, INCIDENT_PROBES),
+            /\[PARTIAL STATE\] Release v26\.10\.9/
+        );
     } finally {
         rmFixture(cfg);
     }

@@ -126,6 +126,9 @@ async function withNetworkRetry(execFn, opts = {}) {
             return await execFn(attempt, attempts);
         } catch (e) {
             lastErr = e;
+            if (typeof opts.shouldRetry === 'function' && !opts.shouldRetry(e)) {
+                throw e;
+            }
             const delay = delaysMs[attempt - 1] > 0 ? delaysMs[attempt - 1] : 0;
             if (attempt < attempts && delay > 0) {
                 console.log(
@@ -141,6 +144,15 @@ async function withNetworkRetry(execFn, opts = {}) {
 
 const PUSH_RETRY = { attempts: 3, delaysMs: [15000, 45000, 90000] };
 const FETCH_TAGS_RETRY = { attempts: 2, delaysMs: [15000, 45000] };
+const CHECK_TAG_RETRY = { attempts: 3, delaysMs: [5000, 15000, 30000] };
+
+// Временные сетевые ошибки gh/git (инцидент 20.12.26: error connecting to
+// api.github.com). Auth/401/403 сюда НЕ входят — их нельзя ретраить.
+function isTransientNetworkError(text) {
+    return /error connecting to|could not resolve host|timed?\s*out|econnreset|network is unreachable|bad gateway|service unavailable|\b50[234]\b/i.test(
+        String(text || '')
+    );
+}
 
 async function gitPush(cfg, branch, opts = {}) {
     const b = branch || getBranch(cfg);
@@ -209,6 +221,31 @@ function checkTagExists(cfg, tag) {
     );
 }
 
+// Pre-check тега с ретраем ТОЛЬКО временных сетевых ошибок. Auth/401/403 и
+// прочие не-сетевые ошибки падают сразу. opts.tagExists/retry — для тестов.
+async function checkTagExistsWithRetry(cfg, tag, opts = {}) {
+    const tagExists =
+        opts.tagExists || ((t, c) => checkTagExists(c || cfg, t));
+    const retry = {
+        ...CHECK_TAG_RETRY,
+        ...(opts.retry || {}),
+        shouldRetry: (e) => isTransientNetworkError(e && e.message),
+    };
+    try {
+        return await withNetworkRetry(async () => tagExists(tag, cfg), retry);
+    } catch (e) {
+        if (!isTransientNetworkError(e && e.message)) {
+            throw e;
+        }
+        const wrapped = new Error(
+            `GitHub API недоступен — проверь интернет или включи прокси-канал и повтори релиз.\n` +
+            `${e.message}`
+        );
+        wrapped.cause = e;
+        throw wrapped;
+    }
+}
+
 // Сколько коммитов ветка опережает origin/<branch> (null — если неизвестно).
 function getBranchAhead(cfg, branch) {
     const out = tryRun(cfg, 'git', ['-C', cfg.projectRoot, 'rev-list', '--count', `origin/${branch}..${branch}`]);
@@ -242,6 +279,23 @@ function assertNotAlreadyPartiallyPublished(cfg, probes = {}) {
     const version = readVersion(cfg);
     const tag = `v${version}`;
     const info = tagExists(tag);
+    return assertPartialStateFromInfo(cfg, probes, tag, version, info, branchAhead, headSubject);
+}
+
+// Async-вариант для release.cjs: pre-check с сетевым ретраем (без блокировки
+// event loop). Контракт и сообщение Recovery идентичны синхронной версии.
+async function assertNotAlreadyPartiallyPublishedAsync(cfg, probes = {}) {
+    const tagExists = probes.tagExists || ((t) => checkTagExistsWithRetry(cfg, t));
+    const branchAhead = probes.branchAhead || (() => getBranchAhead(cfg, getBranch(cfg)));
+    const headSubject = probes.headSubject || (() => String(getHeadCommitSubject(cfg) || '').trim());
+
+    const version = readVersion(cfg);
+    const tag = `v${version}`;
+    const info = await tagExists(tag);
+    return assertPartialStateFromInfo(cfg, probes, tag, version, info, branchAhead, headSubject);
+}
+
+function assertPartialStateFromInfo(cfg, probes, tag, version, info, branchAhead, headSubject) {
     if (!info.exists) return;
     const ahead = branchAhead();
     const subject = headSubject();
@@ -256,7 +310,7 @@ function assertNotAlreadyPartiallyPublished(cfg, probes = {}) {
         `  HEAD        : "${subject}"\n` +
         `The updater manifest (latest.json) is already committed locally but NOT pushed;\n` +
         `clients will not see ${version} until the push reaches the remote.\n\n` +
-        `Recovery: git push origin main\n` +
+        `Recovery: git push origin ${branch}\n` +
         `(Do NOT re-run release.bat for this version and do NOT delete the tag.)\n`
     );
 }
@@ -276,8 +330,11 @@ module.exports = {
     gitFetchTagsForce,
     commitAndPush,
     withNetworkRetry,
+    isTransientNetworkError,
     checkTagExists,
+    checkTagExistsWithRetry,
     getBranchAhead,
     getHeadCommitSubject,
     assertNotAlreadyPartiallyPublished,
+    assertNotAlreadyPartiallyPublishedAsync,
 };
