@@ -87,7 +87,7 @@ function keyLine(p, k, cd, u) {
     usage +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost gw-btn-key-reset" data-provider="${esc(p.id)}" data-key="${esc(k.uid)}"` +
-    `${k.is_active && cd ? '' : ' hidden'}>Снять паузу</button>` +
+    `${k.is_active && !cd ? ' hidden' : ''}>${k.is_active ? 'Снять паузу' : 'Включить'}</button>` +
     `<button class="gw-danger gw-btn-key-del" data-provider="${esc(p.id)}" data-key="${esc(k.uid)}">Удалить</button>` +
     `</div>`
   );
@@ -1541,10 +1541,10 @@ async function resetKey(btn) {
   try {
     await api(`/api/providers/${encodeURIComponent(provider)}/keys/${encodeURIComponent(key)}/reset`,
       { method: 'POST' });
-    toast('Пауза снята, ключ включён');
+    toast('Ключ включён, пауза снята');
     await refreshAll();
     notifyHost('key-reset');
-  } catch (e) { fail('Не удалось снять паузу', e); }
+  } catch (e) { fail('Не удалось включить ключ', e); }
   finally { busy(btn, false); }
 }
 

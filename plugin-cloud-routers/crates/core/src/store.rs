@@ -108,26 +108,41 @@ pub fn save_oauth_sessions(
 /// должен увидеть пустой список провайдеров и добавить их заново, а не
 /// получить падение шлюза на старте из-за одного лишнего пробела в JSON.
 pub fn load(data_dir: &Path) -> GatewayConfig {
+    load_migrated(data_dir).0
+}
+
+/// Прочитать конфигурацию и сообщить, применились ли миграции формата.
+///
+/// `true` во втором элементе — файл на диске в старом формате, миграции
+/// применены только в памяти. **Владелец файла (шлюз) обязан записать
+/// результат** через [`save`]: иначе следующая загрузка выполнит миграции
+/// заново, и выданные `uid` ключей будут другими. Живой случай 20.12.2026:
+/// `migrate_key_identities` выдавал новый uid на каждой загрузке (десятки раз
+/// за сессию) — идентичность ключей не была стабильной, потому что миграцию
+/// никто не персистил. Читатели (хост) зовут [`load`] и файл не пишут.
+pub fn load_migrated(data_dir: &Path) -> (GatewayConfig, bool) {
     let path = config_path(data_dir);
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return GatewayConfig::default();
+        return (GatewayConfig::default(), false);
     };
     match serde_json::from_str::<GatewayConfig>(&raw) {
         Ok(mut cfg) => {
+            let mut changed = cfg.extra.contains_key("presets_sync_url");
             migrate_legacy_presets_sync_url(&mut cfg, &path);
             // 23.10.2026: vercel_relay_url/vercel_relay_token → слоты релея
-            // (`relays` + `active_relay`). В памяти, идемпотентно: файл будет
-            // переписан в новом формате при следующем сохранении.
+            // (`relays` + `active_relay`). В памяти, идемпотентно: файл
+            // переписывает владелец при старте (`load_migrated` → `save`).
             if cfg.migrate_relay_slots() {
+                changed = true;
                 log::info!(
                     "cloud-routers: {}: релей перенесён из vercel_relay_* в слоты (relays)",
                     path.display()
                 );
             }
             // 27.10.2026: булев use_relay каждого провайдера → relay_id (слот).
-            // В памяти, идемпотентно: файл будет переписан в новом формате при
-            // следующем сохранении.
+            // В памяти, идемпотентно: файл переписывает владелец при старте.
             if cfg.migrate_provider_relay_ids() {
+                changed = true;
                 log::info!(
                     "cloud-routers: {}: булев use_relay перенесён в relay_id провайдеров",
                     path.display()
@@ -138,6 +153,7 @@ pub fn load(data_dir: &Path) -> GatewayConfig {
             // (каталог пуст, hidden жив) дозасеивается в refresh_models.
             for p in &mut cfg.providers {
                 if p.migrate_hidden_to_visible() {
+                    changed = true;
                     log::info!(
                         "cloud-routers: {}: hidden_models провайдера «{}» перенесён в visible_models",
                         path.display(),
@@ -148,15 +164,16 @@ pub fn load(data_dir: &Path) -> GatewayConfig {
             // 12.11.2026: идентичность ключей. Ключам без `uid` выдаётся uid,
             // дубли `id` внутри провайдера переименовываются (`k4` + `k4` →
             // `k4` + `k5`). Без этого старый конфиг продолжал бы сливать ключи
-            // при удалении/включении. В памяти, идемпотентно: файл перепишется
-            // при следующем сохранении.
+            // при удалении/включении. В памяти, идемпотентно: файл переписывает
+            // владелец при старте — иначе uid менялся бы на каждой загрузке.
             if cfg.migrate_key_identities() {
+                changed = true;
                 log::info!(
                     "cloud-routers: {}: идентичность ключей мигрирована (uid выдан, дубли id переименованы)",
                     path.display()
                 );
             }
-            cfg
+            (cfg, changed)
         }
         Err(e) => {
             log::warn!(
@@ -164,7 +181,7 @@ pub fn load(data_dir: &Path) -> GatewayConfig {
                 path.display(),
                 e
             );
-            GatewayConfig::default()
+            (GatewayConfig::default(), false)
         }
     }
 }
@@ -369,8 +386,41 @@ mod tests {
     }
 
     #[test]
-    fn save_then_load_roundtrip() {
-        let d = tmp_dir("roundtrip");
+    fn load_migrated_reports_migration_and_owner_persists_key_identity() {
+        let d = tmp_dir("migrated_uid");
+        let mut cfg = sample();
+        cfg.providers[0].keys[0].uid = String::new();
+        // Старый конфиг: `save` такой не пропустит (uid обязателен), поэтому
+        // пишем файл напрямую — ровно так выглядит gateway.json до 12.11.2026.
+        std::fs::write(
+            config_path(&d),
+            serde_json::to_string_pretty(&cfg).expect("json"),
+        )
+        .expect("write");
+
+        // Читатель без записи: каждая загрузка выдаёт НОВЫЙ uid — дефект
+        // 20.12.2026 (десятки миграций за сессию, идентичность нестабильна).
+        let (first, changed) = load_migrated(&d);
+        assert!(changed, "миграция обязана быть видна владельцу файла");
+        let uid = first.providers[0].keys[0].uid.clone();
+        assert!(!uid.is_empty());
+        let (second, changed_again) = load_migrated(&d);
+        assert!(changed_again);
+        assert_ne!(
+            second.providers[0].keys[0].uid, uid,
+            "без записи uid нестабилен — именно это чинит владелец"
+        );
+
+        // Владелец записал миграцию — дальше загрузка стабильна и без миграций.
+        save(&d, &first).expect("save migrated");
+        let (stable, changed_stable) = load_migrated(&d);
+        assert!(!changed_stable, "после записи миграций быть не должно");
+        assert_eq!(stable.providers[0].keys[0].uid, uid);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_then_load_roundtrip() {        let d = tmp_dir("roundtrip");
         let cfg = sample();
         save(&d, &cfg).expect("save");
         let back = load(&d);

@@ -815,22 +815,59 @@ pub fn is_cdn_block_page(status: u16, body: &str) -> bool {
 /// «воркер релея не стартовал», а не квоту/баланс ключа.
 pub const RELAY_DOWN_MARKERS: &[&str] = &["deployment_disabled"];
 
-/// Тело — отказ самой платформы релея (Vercel `DEPLOYMENT_DISABLED`)?
+/// Request id края Vercel: `fra1::1797746848-…`, `arn1::wvftb-…` — регион
+/// (3 строчные латинские буквы + цифры) и `::`. Такой id ставит только край
+/// Vercel; ни OpenRouter, ни другие провайдеры его не выдают.
+fn is_vercel_edge_id(id: &str) -> bool {
+    let Some((region, rest)) = id.split_once("::") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let bytes = region.as_bytes();
+    let letters = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
+    letters == 3 && bytes.len() > 3 && bytes[3..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// JSON-отказ края Vercel: `{"error":{"code":"403","message":"Forbidden",
+/// "id":"fra1::…"}}`. Живой случай 20.12.2026: deployment protection
+/// отвечает так ДО запуска воркера — провайдер не вызывался, ключ не
+/// проверялся, а классификатор 403 → KeyDead выключал живой ключ навсегда.
+fn is_vercel_edge_json_failure(trimmed: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    value
+        .get("error")
+        .and_then(|e| e.get("id"))
+        .and_then(|id| id.as_str())
+        .is_some_and(is_vercel_edge_id)
+}
+
+/// Тело — отказ самой платформы релея (Vercel `DEPLOYMENT_DISABLED` или
+/// JSON-403 края)?
 ///
-/// Признаки: статус ошибки (4xx/5xx), тело НЕ JSON (провайдеры отвечают
-/// JSON; plain-text приходит от платформы) и содержит маркер отключённого
-/// деплоя. Такой ответ означает, что запрос не дошёл до провайдера —
-/// ключ не проверялся, и наказывать его нельзя.
+/// Признаки: статус ошибки (4xx/5xx) и одно из двух:
+/// - plain-text с маркером отключённого деплоя (`DEPLOYMENT_DISABLED`);
+/// - JSON с `error.id` вида `fra1::…` — request id края Vercel.
+///
+/// Оба означают, что запрос не дошёл до провайдера — ключ не проверялся,
+/// и наказывать его нельзя.
 ///
 /// Узкий детект намеренно: настоящий `402` с балансом у провайдера —
-/// JSON с кодом, и он сюда не попадает (проверено тестом).
+/// JSON с кодом и без Vercel-id, и он сюда не попадает (проверено тестом).
 pub fn is_relay_platform_failure(status: u16, body: &str) -> bool {
     if !(400..600).contains(&status) {
         return false;
     }
     let trimmed = body.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('<') {
-        // JSON провайдера или HTML (CDN) — не plain-text платформы релея.
+    if trimmed.starts_with('{') {
+        // JSON провайдера — только если это формат края Vercel.
+        return is_vercel_edge_json_failure(trimmed);
+    }
+    if trimmed.starts_with('<') {
+        // HTML (CDN) — не plain-text платформы релея.
         return false;
     }
     // Смотрим только начало тела, как в `is_cdn_block_page`: маркер стоит
@@ -2392,6 +2429,33 @@ mod tests {
             k.cooldown(Some(Duration::from_secs(9999))) <= Duration::from_secs(600),
             "потолок RelayDown-кулдауна — 600 с"
         );
+    }
+
+    #[test]
+    fn vercel_edge_json_403_is_relay_down_not_key_dead() {
+        // Живой случай 20.12.2026: релей на Vercel (deployment protection)
+        // отвечает JSON 403 с request id края `fra1::…` ДО запуска воркера.
+        // Раньше это уходило в KeyDead → ключ выключался навсегда
+        // (`deactivate_key`), хотя провайдер его не видел.
+        let body = r#"{"error":{"code":"403","message":"Forbidden","id":"fra1::1797746848-H6NCurTMUyqusXve8zr02PDuekxPfkja"}}"#;
+        assert!(is_relay_platform_failure(403, body));
+        assert_eq!(
+            classify_failure_with_body(403, body, &[], &[]),
+            Some(FailureKind::RelayDown)
+        );
+        assert!(!FailureKind::RelayDown.deactivates_key());
+        // JSON провайдера с обычным id — по-прежнему KeyDead:
+        let provider_403 = r#"{"error":{"code":403,"message":"invalid api key","id":"req-123"}}"#;
+        assert!(!is_relay_platform_failure(403, provider_403));
+        assert_eq!(
+            classify_failure_with_body(403, provider_403, &[], &[]),
+            Some(FailureKind::KeyDead)
+        );
+        // Похожий, но не Vercel id (регион не «3 буквы + цифры») — не релей:
+        let lookalike = r#"{"error":{"code":"403","message":"Forbidden","id":"fra::123"}}"#;
+        assert!(!is_relay_platform_failure(403, lookalike));
+        // 200 с Vercel-id — не отказ вовсе:
+        assert!(!is_relay_platform_failure(200, body));
     }
 
     #[test]

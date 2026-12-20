@@ -193,7 +193,24 @@ impl AppState {
                 e
             )
         })?;
-        let config = core_store::load(data_dir);
+        let (config, migrated) = core_store::load_migrated(data_dir);
+        if migrated {
+            // Шлюз — владелец файла: миграции формата обязаны попасть на диск.
+            // Иначе следующая загрузка выполнит их заново, и выданные uid
+            // ключей будут другими (живой случай 20.12.2026: новый uid на
+            // каждой загрузке, десятки раз за сессию). Ошибка записи не валит
+            // старт: работаем на памяти, как и раньше, но говорим прямо.
+            match core_store::save(data_dir, &config) {
+                Ok(()) => log::info!(
+                    "cloud-routers-gateway: миграции конфига записаны на диск ({})",
+                    core_store::config_path(data_dir).display()
+                ),
+                Err(e) => log::warn!(
+                    "cloud-routers-gateway: миграции конфига не записаны ({}), работаем на памяти",
+                    e
+                ),
+            }
+        }
         let problems = config.validate();
         if !problems.is_empty() {
             // Не падаем: пользователь должен иметь chance починить конфиг в UI.
@@ -603,7 +620,17 @@ impl AppState {
             .write_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let fresh = core_store::load(&self.inner.data_dir);
+        let (fresh, migrated) = core_store::load_migrated(&self.inner.data_dir);
+        if migrated {
+            // Ручная правка могла вернуть старый формат: миграции снова
+            // обязаны попасть на диск, иначе uid ключей нестабилен.
+            if let Err(e) = core_store::save(&self.inner.data_dir, &fresh) {
+                log::warn!(
+                    "cloud-routers-gateway: миграции конфига не записаны ({}), работаем на памяти",
+                    e
+                );
+            }
+        }
         *self.inner.config.write().unwrap_or_else(|p| p.into_inner()) = fresh;
         Ok(())
     }
@@ -946,8 +973,43 @@ mod tests {
     }
 
     #[test]
-    fn new_creates_data_dir_and_loads_config() {
-        let d = tmp_dir("new");
+    fn new_persists_migrations_so_key_uid_is_stable() {
+        // Живой случай 20.12.2026: конфиг без uid мигрировался в памяти на
+        // каждой загрузке, uid менялся десятки раз за сессию. Шлюз — владелец
+        // файла: старт обязан записать миграцию, иначе идентичность ключей
+        // нестабильна.
+        let d = tmp_dir("migrate_uid");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "groq".into(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+            keys: vec![AccountKey {
+                uid: String::new(),
+                id: "k1".into(),
+                key: "gsk-1".into(),
+                is_active: true,
+                name: None,
+            }],
+            ..Default::default()
+        });
+        std::fs::write(
+            core_store::config_path(&d),
+            serde_json::to_string_pretty(&cfg).expect("json"),
+        )
+        .expect("write");
+
+        let st = AppState::new(&d).expect("state");
+        let uid = st.config().providers[0].keys[0].uid.clone();
+        assert!(!uid.is_empty(), "uid обязан быть выдан при загрузке");
+        let (fresh, changed) = core_store::load_migrated(&d);
+        assert!(!changed, "миграции обязаны быть записаны на диск при старте");
+        assert_eq!(fresh.providers[0].keys[0].uid, uid);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_creates_data_dir_and_loads_config() {        let d = tmp_dir("new");
         assert!(!d.exists());
         let st = AppState::new(&d).expect("state");
         assert!(d.exists(), "каталог данных должен быть создан");
