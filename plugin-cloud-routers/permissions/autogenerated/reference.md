@@ -10,6 +10,7 @@ Default permissions for the cloud-routers plugin.
 - `allow-stop`
 - `allow-set-router-dir`
 - `allow-set-start-on-launch`
+- `allow-set-auto-update`
 - `allow-get-combos`
 - `allow-set-api-key`
 - `allow-open-dashboard`
@@ -291,6 +292,32 @@ Denies the set_api_key command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-cloud-routers:allow-set-auto-update`
+
+</td>
+<td>
+
+Enables the set_auto_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:deny-set-auto-update`
+
+</td>
+<td>
+
+Denies the set_auto_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-cloud-routers:allow-set-router-dir`
 
 </td>
@@ -440,6 +467,19 @@ Allow overriding the cloud router install directory and re-checking whether the 
 <td>
 
 Allow toggling whether the router starts automatically when the host application launches.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-cloud-routers:allow-set-auto-update`
+
+</td>
+<td>
+
+Allow toggling whether the native gateway updates itself on the fly when the host application launches.
 
 </td>
 </tr>

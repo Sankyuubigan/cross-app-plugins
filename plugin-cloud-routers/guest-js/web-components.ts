@@ -11,6 +11,7 @@ import {
   rollbackGateway,
   setApiKey,
   setRouterDir,
+  setAutoUpdate,
   setStartOnLaunch,
   stop,
   type ComboInfo,
@@ -968,6 +969,27 @@ export class CloudRoutersPanel extends HTMLElement {
     this.render()
   }
 
+  /**
+   * Переключатель «Автообновление при старте» (только нативный шлюз).
+   *
+   * Семантика та же, что у автозапуска: намерение сохраняется в конфиг плагина,
+   * состояние читается только из статуса. Ошибка записи обязана быть видна —
+   * иначе чекбокс показывал бы намерение, которого нет в конфиге.
+   */
+  private async onAutoUpdateToggle(enabled: boolean) {
+    const router = this.router
+    const box = this.root.querySelector<HTMLInputElement>('.auto-update-box')
+    if (box) box.disabled = true
+    try {
+      this.setStatus(router, await setAutoUpdate(router, enabled))
+    } catch (e) {
+      const msg = `Ошибка сохранения автообновления: ${String(e)}`
+      logPlugin(`[cloud-routers] ${msg}`)
+      toast(msg, 'error')
+    }
+    this.render()
+  }
+
   private async onSetDir() {
     const router = this.router
     this.setBtnBusy('.setdir', true)
@@ -1432,6 +1454,20 @@ export class CloudRoutersPanel extends HTMLElement {
           : 'Доступно после установки.'}</span>
           </span>
         </label>
+        ${native ? `
+        <!-- Автообновление шлюза при старте приложения: состояние — ТОЛЬКО из
+             RouterStatus.auto_update (один источник правды, §0.7).
+             Недоступно, пока шлюз не установлен: обновлять нечего. -->
+        <label class="start-on-launch ${installed ? '' : 'disabled'}" title="${installed ? 'Проверять обновление шлюза и обновлять его на ходу при каждом запуске приложения' : 'Сначала установите шлюз'}">
+          <input type="checkbox" class="auto-update-box" ${s?.auto_update ? 'checked' : ''} ${installed ? '' : 'disabled'}>
+          <span class="start-on-launch-text">
+            <span class="start-on-launch-title">Автообновление при старте</span>
+            <span class="start-on-launch-hint">${installed
+          ? 'При запуске приложения проверит новую версию шлюза и обновит его на ходу: начатые запросы дождутся ответа, шлюз перезапустится.'
+          : 'Доступно после установки шлюза.'}</span>
+          </span>
+        </label>
+        ` : ''}
       ` : ''}
 
       ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ''}
@@ -1489,6 +1525,10 @@ export class CloudRoutersPanel extends HTMLElement {
     this.root.querySelector('.start-on-launch-box')?.addEventListener('change', (ev) => {
       const box = ev.currentTarget as HTMLInputElement
       void this.onStartOnLaunchToggle(box.checked)
+    })
+    this.root.querySelector('.auto-update-box')?.addEventListener('change', (ev) => {
+      const box = ev.currentTarget as HTMLInputElement
+      void this.onAutoUpdateToggle(box.checked)
     })
     this.root.querySelector('.open')?.addEventListener('click', () => void this.onOpen())
     this.root.querySelector('.setdir')?.addEventListener('click', () => void this.onSetDir())

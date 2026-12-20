@@ -415,6 +415,18 @@
           "markdownDescription": "Denies the set_api_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_auto_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-auto-update",
+          "markdownDescription": "Enables the set_auto_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_auto_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-auto-update",
+          "markdownDescription": "Denies the set_auto_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_router_dir command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-router-dir",
@@ -451,10 +463,10 @@
           "markdownDescription": "Denies the stop command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-chat-completion-content`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`",
+          "description": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-set-auto-update`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-chat-completion-content`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-chat-completion-content`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`"
+          "markdownDescription": "Default permissions for the cloud-routers plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-install-or-update`\n- `allow-ensure-started`\n- `allow-stop`\n- `allow-set-router-dir`\n- `allow-set-start-on-launch`\n- `allow-set-auto-update`\n- `allow-get-combos`\n- `allow-set-api-key`\n- `allow-open-dashboard`\n- `allow-chat-completion`\n- `allow-chat-completion-content`\n- `allow-check-router-update`\n- `allow-list-gateway-versions`\n- `allow-rollback-gateway`"
         },
         {
           "description": "Allow reading the cloud router gateway status (installed/running/version/port).",
@@ -491,6 +503,12 @@
           "type": "string",
           "const": "allow-set-start-on-launch",
           "markdownDescription": "Allow toggling whether the router starts automatically when the host application launches."
+        },
+        {
+          "description": "Allow toggling whether the native gateway updates itself on the fly when the host application launches.",
+          "type": "string",
+          "const": "allow-set-auto-update",
+          "markdownDescription": "Allow toggling whether the native gateway updates itself on the fly when the host application launches."
         },
         {
           "description": "Allow listing cloud router LLM combos for the chat model picker.",

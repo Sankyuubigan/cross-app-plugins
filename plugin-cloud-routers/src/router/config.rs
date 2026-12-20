@@ -157,6 +157,14 @@ pub struct RouterConfig {
     /// должен сам занимать порт и память без явного согласия владельца.
     #[serde(default)]
     pub start_on_launch: bool,
+    /// Автообновление нативного шлюза при старте приложения-хоста: в стартовом
+    /// потоке плагина проверяется бинарь рядом с хостом, и если он новее
+    /// установленного — шлюз обновляется «на ходу» (`gateway_installer::install`:
+    /// drain приёма → swap бинаря → рестарт, если шлюз работал → автооткат при
+    /// отказе старта). По умолчанию включено: обновление приложения приносит
+    /// новый шлюз, и он должен примениться сам. Чекбокс в панели выключает.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     /// API-ключ роутера (для `/v1/chat/completions`). Опционально.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -353,8 +361,14 @@ fn load_root(app: &AppHandle) -> serde_json::Value {
 pub fn load_config(app: &AppHandle, router_id: RouterId) -> RouterConfig {
     let root = load_root(app);
     let cloud = root.get("cloud_routers").cloned().unwrap_or_default();
-    serde_json::from_value(cloud.get(router_id.as_str()).cloned().unwrap_or_default())
-        .unwrap_or_default()
+    // Нет секции роутера → пустой объект, а не Null: Null не десериализуется
+    // в RouterConfig, и serde-дефолты полей (`auto_start`, `auto_update` = true)
+    // терялись бы — у свежего конфига автообновление молча оказывалось выключено.
+    let section = cloud
+        .get(router_id.as_str())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    serde_json::from_value(section).unwrap_or_default()
 }
 
 /// Сохраняет секцию `cloud_routers.<id>` в `app_config.json` field-preserving merge:
@@ -1165,5 +1179,19 @@ mod tests {
         assert_eq!(rec.pid, 7);
         assert_eq!(rec.version, None);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_update_defaults_to_true_and_roundtrips_false() {
+        // Старый/пустой конфиг без поля auto_update: автообновление включено —
+        // обновление приложения приносит новый шлюз, он должен примениться сам.
+        let legacy: RouterConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(legacy.auto_update);
+        // Явное выключение чекбоксом сохраняется и читается обратно.
+        let mut cfg = legacy.clone();
+        cfg.auto_update = false;
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let back: RouterConfig = serde_json::from_str(&raw).unwrap();
+        assert!(!back.auto_update);
     }
 }

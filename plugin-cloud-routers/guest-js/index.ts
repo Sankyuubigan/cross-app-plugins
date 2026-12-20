@@ -86,6 +86,12 @@ export interface RouterStatus {
    * при каждом запуске приложения». Источник правды один: это поле статуса.
    */
   start_on_launch: boolean
+  /**
+   * Автообновление нативного шлюза при старте приложения-хоста (чекбокс в
+   * панели): «мягкое» обновление на ходу — drain, подмена бинаря, рестарт,
+   * если шлюз работал. Источник правды один: это поле статуса.
+   */
+  auto_update: boolean
 }
 
 /** Исход последней попытки обновления. */
@@ -200,6 +206,16 @@ export function setRouterDir(router: RouterId, path: string): Promise<RouterStat
  */
 export function setStartOnLaunch(router: RouterId, enabled: boolean): Promise<RouterStatus> {
   return invoke<RouterStatus>('plugin:cloud-routers|set_start_on_launch', { router, enabled })
+}
+
+/**
+ * Включить/выключить автообновление нативного шлюза при старте приложения.
+ *
+ * Только для нативного шлюза: node-роутер обновляется из npm явным действием
+ * пользователя. Возвращает обновлённый статус (флаг прочитан из конфига).
+ */
+export function setAutoUpdate(router: RouterId, enabled: boolean): Promise<RouterStatus> {
+  return invoke<RouterStatus>('plugin:cloud-routers|set_auto_update', { router, enabled })
 }
 
 /** Список LLM-комбо (лениво стартует сервер, если нужно). */

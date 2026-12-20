@@ -60,6 +60,9 @@ pub struct RouterStatus {
     /// конфига, что и остальные настройки: у UI один контракт состояния —
     /// этот статус, отдельного геттера нет (§0.7).
     pub start_on_launch: bool,
+    /// Автообновление нативного шлюза при старте хоста (чекбокс в панели).
+    /// Источник правды — конфиг плагина, как у `start_on_launch`.
+    pub auto_update: bool,
 }
 
 fn kind_str(router_id: RouterId) -> &'static str {
@@ -118,6 +121,7 @@ fn build_status_mobile(app: &AppHandle, router_id: RouterId) -> RouterStatus {
             has_npm_runtime: false,
             failed_update: None,
             start_on_launch: cfg.start_on_launch,
+            auto_update: cfg.auto_update,
         };
     }
 
@@ -151,6 +155,7 @@ fn build_status_mobile(app: &AppHandle, router_id: RouterId) -> RouterStatus {
         has_npm_runtime: false,
         failed_update: None,
         start_on_launch: cfg.start_on_launch,
+        auto_update: cfg.auto_update,
     }
 }
 
@@ -324,6 +329,7 @@ fn build_status_desktop(app: &AppHandle, router_id: RouterId) -> RouterStatus {
         has_npm_runtime: router_id.is_node_bundle(),
         failed_update: cfg.failed_update.clone(),
         start_on_launch: cfg.start_on_launch,
+        auto_update: cfg.auto_update,
     }
 }
 
@@ -489,7 +495,7 @@ fn start_server_for(
 
 /// Синхронный старт роутера из потока, НЕ принадлежащего Tauri-runtime.
 ///
-/// Единая точка для автозапуска при старте хоста (`lib.rs::spawn_start_on_launch`):
+/// Единая точка для автозапуска при старте хоста (`lib.rs::spawn_startup_tasks`):
 /// команда `ensure_started` асинхронная и требует runtime, а `setup()` живёт в
 /// другом контексте — здесь повторён её отказ/старт без async-обвязки, чтобы не
 /// строить второй механизм запуска (§0.7). Возвращает `Ok`, если шлюз работает
@@ -1399,8 +1405,8 @@ pub fn set_api_key(
 /// Включить/выключить автозапуск роутера при старте приложения-хоста.
 ///
 /// Отдельно от `auto_start` (ленивый подъём при выборе комбо): см. комментарий
-/// к `RouterConfig::start_on_launch`. Сам старт выполняет `lib.rs` в setup() —
-/// команда только сохраняет намерение. Ошибка записи возвращается наружу:
+/// к `RouterConfig::start_on_launch`. Сам старт выполняет `lib.rs` в стартовом
+/// потоке — команда только сохраняет намерение. Ошибка записи возвращается наружу:
 /// молчаливое «сохранено», которого нет в файле, — ложь (§2.2).
 #[tauri::command]
 pub fn set_start_on_launch(
@@ -1422,6 +1428,48 @@ pub fn set_start_on_launch(
         }
     );
     Ok(build_status(&app, router_id))
+}
+
+/// Включить/выключить автообновление нативного шлюза при старте приложения.
+///
+/// См. комментарий к `RouterConfig::auto_update`. Само обновление выполняет
+/// стартовый поток `lib.rs` — команда только сохраняет намерение. Ошибка записи
+/// возвращается наружу (§2.2).
+#[tauri::command]
+pub fn set_auto_update(
+    app: AppHandle,
+    router: String,
+    enabled: bool,
+) -> Result<RouterStatus, String> {
+    let router_id = router.parse::<RouterId>()?;
+    if !router_id.is_native_gateway() {
+        return Err(format!(
+            "{}: автообновление при старте доступно только нативному шлюзу",
+            router_id
+        ));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, enabled);
+        Err("Встроенный шлюз обновляется вместе с приложением: автообновление при старте недоступно."
+            .to_string())
+    }
+    #[cfg(not(mobile))]
+    {
+        let mut cfg = config::load_config(&app, router_id);
+        cfg.auto_update = enabled;
+        config::save_config(&app, router_id, &cfg)?;
+        log::info!(
+            "{}: автообновление при старте приложения {}",
+            router_id,
+            if enabled {
+                "включено"
+            } else {
+                "выключено"
+            }
+        );
+        Ok(build_status(&app, router_id))
+    }
 }
 
 #[cfg(test)]

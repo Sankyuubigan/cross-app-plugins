@@ -939,6 +939,26 @@
       }
       this.render();
     }
+    /**
+     * Переключатель «Автообновление при старте» (только нативный шлюз).
+     *
+     * Семантика та же, что у автозапуска: намерение сохраняется в конфиг плагина,
+     * состояние читается только из статуса. Ошибка записи обязана быть видна —
+     * иначе чекбокс показывал бы намерение, которого нет в конфиге.
+     */
+    async onAutoUpdateToggle(enabled) {
+      const router = this.router;
+      const box = this.root.querySelector(".auto-update-box");
+      if (box) box.disabled = true;
+      try {
+        this.setStatus(router, await setAutoUpdate(router, enabled));
+      } catch (e) {
+        const msg = `\u041E\u0448\u0438\u0431\u043A\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F \u0430\u0432\u0442\u043E\u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F: ${String(e)}`;
+        logPlugin(`[cloud-routers] ${msg}`);
+        toast(msg, "error");
+      }
+      this.render();
+    }
     async onSetDir() {
       const router = this.router;
       this.setBtnBusy(".setdir", true);
@@ -1346,6 +1366,18 @@
             <span class="start-on-launch-hint">${installed ? running ? "\u0423\u0436\u0435 \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u0441\u0435\u0439\u0447\u0430\u0441; \u043F\u0440\u0438 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043D\u0438\u043C\u0435\u0442\u0441\u044F \u0441\u0430\u043C." : "\u0417\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043F\u0440\u0438 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F." : "\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043F\u043E\u0441\u043B\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438."}</span>
           </span>
         </label>
+        ${native ? `
+        <!-- \u0410\u0432\u0442\u043E\u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0448\u043B\u044E\u0437\u0430 \u043F\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F: \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u2014 \u0422\u041E\u041B\u042C\u041A\u041E \u0438\u0437
+             RouterStatus.auto_update (\u043E\u0434\u0438\u043D \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u043F\u0440\u0430\u0432\u0434\u044B, \xA70.7).
+             \u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E, \u043F\u043E\u043A\u0430 \u0448\u043B\u044E\u0437 \u043D\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D: \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E. -->
+        <label class="start-on-launch ${installed ? "" : "disabled"}" title="${installed ? "\u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0442\u044C \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0448\u043B\u044E\u0437\u0430 \u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0442\u044C \u0435\u0433\u043E \u043D\u0430 \u0445\u043E\u0434\u0443 \u043F\u0440\u0438 \u043A\u0430\u0436\u0434\u043E\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F" : "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u0448\u043B\u044E\u0437"}">
+          <input type="checkbox" class="auto-update-box" ${s?.auto_update ? "checked" : ""} ${installed ? "" : "disabled"}>
+          <span class="start-on-launch-text">
+            <span class="start-on-launch-title">\u0410\u0432\u0442\u043E\u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043F\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435</span>
+            <span class="start-on-launch-hint">${installed ? "\u041F\u0440\u0438 \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442 \u043D\u043E\u0432\u0443\u044E \u0432\u0435\u0440\u0441\u0438\u044E \u0448\u043B\u044E\u0437\u0430 \u0438 \u043E\u0431\u043D\u043E\u0432\u0438\u0442 \u0435\u0433\u043E \u043D\u0430 \u0445\u043E\u0434\u0443: \u043D\u0430\u0447\u0430\u0442\u044B\u0435 \u0437\u0430\u043F\u0440\u043E\u0441\u044B \u0434\u043E\u0436\u0434\u0443\u0442\u0441\u044F \u043E\u0442\u0432\u0435\u0442\u0430, \u0448\u043B\u044E\u0437 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u0441\u044F." : "\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043F\u043E\u0441\u043B\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 \u0448\u043B\u044E\u0437\u0430."}</span>
+          </span>
+        </label>
+        ` : ""}
       ` : ""}
 
       ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ""}
@@ -1399,6 +1431,10 @@
       this.root.querySelector(".start-on-launch-box")?.addEventListener("change", (ev) => {
         const box = ev.currentTarget;
         void this.onStartOnLaunchToggle(box.checked);
+      });
+      this.root.querySelector(".auto-update-box")?.addEventListener("change", (ev) => {
+        const box = ev.currentTarget;
+        void this.onAutoUpdateToggle(box.checked);
       });
       this.root.querySelector(".open")?.addEventListener("click", () => void this.onOpen());
       this.root.querySelector(".setdir")?.addEventListener("click", () => void this.onSetDir());
@@ -1460,6 +1496,9 @@
   }
   function setStartOnLaunch(router, enabled) {
     return invoke("plugin:cloud-routers|set_start_on_launch", { router, enabled });
+  }
+  function setAutoUpdate(router, enabled) {
+    return invoke("plugin:cloud-routers|set_auto_update", { router, enabled });
   }
   function getCombos(router) {
     return invoke("plugin:cloud-routers|get_combos", { router });

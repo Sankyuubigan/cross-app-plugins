@@ -71,6 +71,15 @@ export function setRouterDir(router, path) {
 export function setStartOnLaunch(router, enabled) {
     return invoke('plugin:cloud-routers|set_start_on_launch', { router, enabled });
 }
+/**
+ * Включить/выключить автообновление нативного шлюза при старте приложения.
+ *
+ * Только для нативного шлюза: node-роутер обновляется из npm явным действием
+ * пользователя. Возвращает обновлённый статус (флаг прочитан из конфига).
+ */
+export function setAutoUpdate(router, enabled) {
+    return invoke('plugin:cloud-routers|set_auto_update', { router, enabled });
+}
 /** Список LLM-комбо (лениво стартует сервер, если нужно). */
 export function getCombos(router) {
     return invoke('plugin:cloud-routers|get_combos', { router });

@@ -119,24 +119,35 @@ impl StartupLatch {
 /// Защёлка [`StartupLatch`] процесса — стартовая работа уже запущена.
 static STARTUP: StartupLatch = StartupLatch::new();
 
-/// Запуск роутеров, у которых включён «автозапуск при старте приложения».
+/// Стартовые задачи роутеров: автообновление шлюза и автозапуск при старте.
 ///
-/// Вызывается из `setup()` последним: сеть, конфиг и каталоги данных к этому
-/// моменту уже готовы. Сам подъём идёт в ФОНОВОМ потоке — ожидание порта и
-/// спавн процесса занимают секунды, а окно хоста не должно ждать шлюз.
+/// Вызывается из `on_event(RunEvent::Ready)`: сеть, конфиг и каталоги данных к
+/// этому моменту уже готовы. Сама работа идёт в ФОНОВОМ потоке — проверка
+/// обновления, drain и спавн процесса занимают секунды, а окно хоста не должно
+/// ждать шлюз.
 ///
 /// Один поток на роутер, а не общий цикл: `install_guard` — мьютекс на роутер,
 /// поэтому роутеры друг друга не блокируют, а общий поток ждал бы их по очереди.
-fn spawn_start_on_launch(app: &tauri::AppHandle) {
+fn spawn_startup_tasks(app: &tauri::AppHandle) {
     for router_id in spec::RouterId::ALL.iter().copied() {
         let cfg = router::config::load_config(app, router_id);
-        if !cfg.start_on_launch {
+        // Автообновление — только у нативного шлюза: у node-роутера обновление
+        // тянется из npm и является явным действием пользователя.
+        let do_update = cfg.auto_update && router_id.is_native_gateway();
+        if !cfg.start_on_launch && !do_update {
             continue;
         }
         let handle = app.clone();
         let spawned = std::thread::Builder::new()
-            .name(format!("start-on-launch-{}", router_id.as_str()))
+            .name(format!("startup-{}", router_id.as_str()))
             .spawn(move || {
+                if do_update {
+                    #[cfg(not(mobile))]
+                    auto_update_gateway_at_startup(&handle, router_id);
+                }
+                if !cfg.start_on_launch {
+                    return;
+                }
                 // Уже работает — автозапуск ничего не делает (идемпотентность
                 // важнее скорости: повторный старт занял бы занятый порт).
                 if commands::build_status(&handle, router_id).running {
@@ -156,8 +167,44 @@ fn spawn_start_on_launch(app: &tauri::AppHandle) {
                 }
             });
         if let Err(e) = spawned {
-            log::warn!("{}: поток автозапуска не создан: {}", router_id, e);
+            log::warn!("{}: стартовый поток не создан: {}", router_id, e);
         }
+    }
+}
+
+/// Автообновление установленного нативного шлюза при старте хоста.
+///
+/// Только «мягкое» обновление на ходу: `install(force=false)` сам решает по
+/// версиям (`decide_update`), актуальный бинарь не трогает, а при обновлении
+/// закрывает приём новых запросов, дожидается начатых, подменяет бинарь и
+/// перезапускает шлюз, если он работал; отказ старта новой версии откатывается
+/// (`restore_last_good`). Не установленный шлюз не ставим — установка с нуля
+/// остаётся явным действием пользователя.
+#[cfg(not(mobile))]
+fn auto_update_gateway_at_startup(app: &tauri::AppHandle, router_id: spec::RouterId) {
+    if !commands::build_status(app, router_id).installed {
+        log::info!(
+            "{}: автообновление при старте — шлюз не установлен, пропускаю",
+            router_id
+        );
+        return;
+    }
+    log::info!("{}: автообновление при старте — проверяю обновление…", router_id);
+    // Та же блокировка, что у установки из UI: сервер не должен подняться
+    // поверх подменяемого файла.
+    let _guard = router::installer::install_guard(router_id);
+    let progress: router::installer::ProgressFn = Box::new(|_, _, _, _| {});
+    match router::installer::install_or_update(app, router_id, false, progress) {
+        Ok(info) => log::info!(
+            "{}: автообновление при старте завершено — шлюз v{}",
+            router_id,
+            info.version
+        ),
+        Err(e) => log::warn!(
+            "{}: автообновление при старте не выполнено: {}",
+            router_id,
+            e
+        ),
     }
 }
 
@@ -238,7 +285,7 @@ pub fn init() -> TauriPlugin<Wry, Config> {
                 return;
             }
             router::config::migrate_legacy_config(app);
-            spawn_start_on_launch(app);
+            spawn_startup_tasks(app);
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
@@ -248,6 +295,7 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             commands::stop,
             commands::set_router_dir,
             commands::set_start_on_launch,
+            commands::set_auto_update,
             commands::get_combos,
             commands::set_api_key,
             commands::open_dashboard,
