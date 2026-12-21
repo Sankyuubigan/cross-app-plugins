@@ -30,8 +30,9 @@ pub enum ConsultSub {
     #[command(
         about = ABOUT,
         long_about = "Отправляет отчёт рабочего агента умной модели через локальный \
-OpenAI-совместимый шлюз 9Router. Каждый вызов тратит лимит: при его исчерпании запрос \
-не выполняется, инструмент печатает директиву остановки и завершает процесс с кодом 1."
+OpenAI-совместимый шлюз cloud-routers (gateway, 127.0.0.1:20131, combo consult). Каждый \
+вызов тратит лимит: при его исчерпании запрос не выполняется, инструмент печатает \
+директиву остановки и завершает процесс с кодом 1."
     )]
     Consult(ConsultArgs),
 }
@@ -42,11 +43,11 @@ pub struct ConsultArgs {
     #[arg(value_name = "REPORT")]
     pub report: Option<String>,
 
-    /// Базовый адрес шлюза 9Router (перекрывает ROUTER_BASE_URL).
+    /// Базовый адрес шлюза cloud-routers/gateway (перекрывает ROUTER_BASE_URL).
     #[arg(long, value_name = "URL")]
     pub base_url: Option<String>,
 
-    /// Имя умной модели/combo (перекрывает SMART_MODEL_NAME).
+    /// Имя умной модели/combo (перекрывает SMART_MODEL_NAME; по умолчанию consult).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
 
@@ -121,7 +122,7 @@ impl ConsultArgs {
 }
 
 /// Справка по инструменту (используется в тексте ошибок ввода).
-pub const ABOUT: &str = "Отправить отчёт рабочего агента умной модели через шлюз 9Router";
+pub const ABOUT: &str = "Отправить отчёт рабочего агента умной модели через шлюз cloud-routers (gateway)";
 
 /// Имя файла состояния для текстов, где путь уже подставлен.
 pub fn default_state_name() -> &'static str {
@@ -196,14 +197,14 @@ mod tests {
             "--model",
             "google-low-tier",
             "--base-url",
-            "http://127.0.0.1:20128/v1",
+            "http://127.0.0.1:20131/v1",
             "--state-file",
             "state.json",
         ])
         .expect("разбор перекрытий");
 
         assert_eq!(args.model.as_deref(), Some("google-low-tier"));
-        assert_eq!(args.base_url.as_deref(), Some("http://127.0.0.1:20128/v1"));
+        assert_eq!(args.base_url.as_deref(), Some("http://127.0.0.1:20131/v1"));
         assert_eq!(args.state_path(), std::path::PathBuf::from("state.json"));
     }
 

@@ -1,8 +1,10 @@
-//! HTTP-клиент к OpenAI-совместимому шлюзу 9Router (`POST /v1/chat/completions`).
+//! HTTP-клиент к OpenAI-совместимому шлюзу cloud-routers — gateway
+//! (`POST /v1/chat/completions`), loopback `127.0.0.1:20131` без авторизации.
 //!
 //! Настройки берутся из аргументов, затем из окружения, затем из дефолтов:
-//! `ROUTER_BASE_URL` → `http://localhost:20128/v1`, `ROUTER_API_KEY` →
-//! `9router-key`, `SMART_MODEL_NAME` → `smart-expert`.
+//! `ROUTER_BASE_URL` → `http://127.0.0.1:20131/v1`, `ROUTER_API_KEY` → пусто
+//! (gateway не требует ключа; пустой ключ = без заголовка Authorization),
+//! `SMART_MODEL_NAME` → combo `consult`.
 //!
 //! Клиент блокирующий (`reqwest::blocking`): инструмент работает как процесс
 //! «спросил — получил ответ — вышел», асинхронный рантайм здесь не нужен.
@@ -17,13 +19,14 @@ use serde::{Deserialize, Serialize};
 pub const TIMEOUT_SECS: u64 = 300;
 
 /// Дефолтный адрес шлюза (OpenAI-совместимый префикс `/v1`).
-pub const DEFAULT_BASE_URL: &str = "http://localhost:20128/v1";
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:20131/v1";
 
-/// Дефолтный ключ шлюза.
-pub const DEFAULT_API_KEY: &str = "9router-key";
+/// Дефолтный ключ шлюза. Gateway (cloud-routers) слушает loopback без
+/// авторизации — пустая строка = заголовок Authorization не отправляется.
+pub const DEFAULT_API_KEY: &str = "";
 
-/// Дефолтное имя умной модели (combo в 9Router).
-pub const DEFAULT_MODEL: &str = "smart-expert";
+/// Дефолтное имя умной модели (combo `consult` в gateway).
+pub const DEFAULT_MODEL: &str = "consult";
 
 /// Ошибка обращения к шлюзу — сетевая/-API (exit 3).
 #[derive(Debug, thiserror::Error)]
@@ -235,36 +238,36 @@ mod tests {
     #[test]
     fn base_with_v1_gets_only_chat_completions() {
         let config = RouterConfig {
-            base_url: "http://localhost:20128/v1".to_string(),
+            base_url: "http://127.0.0.1:20131/v1".to_string(),
             ..RouterConfig::default()
         };
         assert_eq!(
             config.chat_url(),
-            "http://localhost:20128/v1/chat/completions"
+            "http://127.0.0.1:20131/v1/chat/completions"
         );
     }
 
     #[test]
     fn base_without_v1_gets_v1_prefix() {
         let config = RouterConfig {
-            base_url: "http://localhost:20128".to_string(),
+            base_url: "http://127.0.0.1:20131".to_string(),
             ..RouterConfig::default()
         };
         assert_eq!(
             config.chat_url(),
-            "http://localhost:20128/v1/chat/completions"
+            "http://127.0.0.1:20131/v1/chat/completions"
         );
     }
 
     #[test]
     fn base_with_trailing_slash_is_normalized() {
         let config = RouterConfig {
-            base_url: "http://localhost:20128/v1/".to_string(),
+            base_url: "http://127.0.0.1:20131/v1/".to_string(),
             ..RouterConfig::default()
         };
         assert_eq!(
             config.chat_url(),
-            "http://localhost:20128/v1/chat/completions"
+            "http://127.0.0.1:20131/v1/chat/completions"
         );
     }
 
@@ -276,7 +279,7 @@ mod tests {
         };
         assert_eq!(
             config.chat_url(),
-            "http://localhost:20128/v1/chat/completions"
+            "http://127.0.0.1:20131/v1/chat/completions"
         );
     }
 

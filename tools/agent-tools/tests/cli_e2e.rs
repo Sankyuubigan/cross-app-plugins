@@ -6,11 +6,11 @@
 //! но и «запрос НЕ уходил» (лимит исчерпан / ошибка ввода) — такой тест на живом
 //! шлюзе поставить невозможно.
 //!
-//! Модель в тестах — `google-low-tier`: реально существующее combo локального
-//! 9Router. Стаб отвечает на любое имя, но проверяется именно то, которое
+//! Модель в тестах — `consult`: дефолтное combo локального
+//! cloud-routers (gateway). Стаб отвечает на любое имя, но проверяется именно то, которое
 //! используется в бою.
 //!
-//! Один тест помечен `#[ignore]` — живой вызов шлюза (нужен запущенный 9Router,
+//! Один тест помечен `#[ignore]` — живой вызов шлюза (нужен запущенный gateway cloud-routers,
 //! он тратит лимит и токены). Запуск: `cargo test -p agent-tools -- --ignored`.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,8 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_tools::tools::consult::DEFAULT_PROMPT;
+
 /// Combo, на котором проверяется инструмент в бою.
-const TEST_MODEL: &str = "google-low-tier";
+const TEST_MODEL: &str = "consult";
 
 /// Ключ, который инструмент обязан положить в `Authorization`.
 const TEST_API_KEY: &str = "test-key";
@@ -389,7 +391,12 @@ fn request_goes_to_chat_completions_with_right_auth_model_and_messages() {
         "системный промпт эксперта обязателен"
     );
     assert_eq!(body["messages"][1]["role"], "user");
-    assert_eq!(body["messages"][1]["content"], "Отчёт рабочего агента");
+    assert_eq!(
+        body["messages"][1]["content"],
+        format!("{DEFAULT_PROMPT}
+
+Отчёт рабочего агента")
+    );
 }
 
 #[test]
@@ -419,7 +426,7 @@ fn model_can_come_from_environment() {
     let run = cli.run(&["consult", &report.display().to_string()]);
     run.assert_code(0);
 
-    // SMART_MODEL_NAME=google-low-tier выставлен в окружении запуска.
+    // SMART_MODEL_NAME=consult выставлен в окружении запуска.
     assert_eq!(stub.requests()[0].json()["model"], TEST_MODEL);
 }
 
@@ -437,7 +444,9 @@ fn report_can_be_piped_through_stdin() {
     assert!(run.stdout.contains("Использовано вызовов: 1/5"));
     assert_eq!(
         stub.requests()[0].json()["messages"][1]["content"],
-        "Отчёт со stdin: цикл не сходится."
+        format!("{DEFAULT_PROMPT}
+
+Отчёт со stdin: цикл не сходится.")
     );
 }
 
@@ -451,7 +460,9 @@ fn dash_means_stdin() {
     run.assert_code(0);
     assert_eq!(
         stub.requests()[0].json()["messages"][1]["content"],
-        "Отчёт через дефис"
+        format!("{DEFAULT_PROMPT}
+
+Отчёт через дефис")
     );
 }
 
@@ -894,13 +905,13 @@ fn codemap_index_with_no_cache_rejects_with_honest_message() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Боевая проверка: настоящий 9Router на `http://localhost:20128/v1` и настоящее
-/// combo `google-low-tier`. Требует запущенного шлюза и тратит один вызов.
+/// Боевая проверка: настоящий gateway cloud-routers на `http://127.0.0.1:20131/v1` и combo
+/// `consult`. Требует запущенного шлюза и тратит один вызов.
 ///
 /// Запуск: `cargo test -p agent-tools --test cli_e2e -- --ignored --nocapture`
 #[test]
-#[ignore = "живой вызов 9Router: нужен запущенный шлюз, тратит лимит и токены"]
-fn live_router_answers_on_google_low_tier() {
+#[ignore = "живой вызов gateway: нужен запущенный шлюз, тратит лимит и токены"]
+fn live_router_answers_on_consult_combo() {
     let dir = tmp_dir("live");
     let state = dir.join("consult_live.json");
     let report = dir.join("report.md");
