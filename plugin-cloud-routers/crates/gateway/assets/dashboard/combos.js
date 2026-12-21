@@ -456,9 +456,9 @@ function openComboModal(name = null) {
   $('#combo-modal-title').textContent = combo ? `Изменить связку «${name}»` : 'Новая связка';
   const nameInput = $('#combo-name');
   nameInput.value = combo ? combo.name : '';
-  // При редактировании имя — часть идентичности связки (PUT по имени):
-  // блокируем, чтобы правкой поля не создать дубликат вместо переименования.
-  nameInput.disabled = !!combo;
+  // Имя можно менять и при редактировании: бэкенд переименует связку одним
+  // PUT (поле `rename_from`), а не создаст дубликат.
+  nameInput.disabled = false;
   $('#combo-name-hint').hidden = !combo;
 
   // Из карточек приходят полные id участников (provider/model) — разбираем
@@ -943,12 +943,19 @@ async function saveCombo() {
   }
   const btn = $('#btn-combo-save');
   const name = $('#combo-name').value.trim();
-  const body = JSON.stringify({ members: membersSnapshot() });
+  const oldName = editingName;
+  const renaming = !!oldName && oldName !== name;
+  const body = JSON.stringify({
+    members: membersSnapshot(),
+    ...(renaming ? { rename_from: oldName } : {}),
+  });
   busy(btn, true);
   try {
     await api(`/api/combos/config/${encodeURIComponent(name)}`, { method: 'PUT', body });
     hideComboModal();
-    toast(`Связка «${name}» сохранена`);
+    toast(renaming
+      ? `Связка «${oldName}» переименована в «${name}»`
+      : `Связка «${name}» сохранена`);
     await refreshAll();
     notifyHost('combos-changed');
   } catch (e) {

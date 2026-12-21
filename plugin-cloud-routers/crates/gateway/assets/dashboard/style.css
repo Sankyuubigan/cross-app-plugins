@@ -654,7 +654,6 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   max-width: 320px;
   margin: 0;
 }
-.gw-combo-name-row input:disabled { opacity: .65; cursor: not-allowed; }
 .gw-combo-name-row .gw-hint { margin: 0; }
 .gw-combo-modal-body {
   flex: 1 1 auto;

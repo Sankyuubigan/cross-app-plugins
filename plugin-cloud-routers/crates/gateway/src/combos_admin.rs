@@ -60,10 +60,13 @@ fn combo_problems(config: &GatewayConfig, combo: &ComboConfig) -> String {
 }
 
 /// Тело `PUT /api/combos/config/:name` — участники новой/заменяемой связки.
+/// `rename_from` (необязательно) — старое имя при переименовании: бэкенд
+/// удаляет его и сохраняет связку под именем из пути в одной транзакции.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ComboBody {
     members: Vec<ComboMember>,
+    rename_from: Option<String>,
 }
 
 /// Список пользовательских связок в порядке конфига (он же порядок в списке
@@ -86,8 +89,13 @@ async fn put_combo(
     Path(name): Path<String>,
     Json(body): Json<ComboBody>,
 ) -> Result<Response, Response> {
+    let name = name.trim().to_string();
+    let rename_from = body
+        .rename_from
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != &name);
     let combo = ComboConfig {
-        name: name.trim().to_string(),
+        name: name.clone(),
         members: body.members,
     };
     // Быстрая проверка по снимку (ранний 400 без записи) — НО решающая проверка
@@ -101,7 +109,16 @@ async fn put_combo(
     let saved_combo = combo.clone();
     state
         .update_config(|c| {
-            c.combos.retain(|x| x.name != combo.name);
+            if let Some(old) = &rename_from {
+                if !c.combos.iter().any(|x| &x.name == old) {
+                    return Err(format!("combo:Связка «{old}» не найдена"));
+                }
+                if c.combos.iter().any(|x| x.name == combo.name) {
+                    return Err(format!("combo:Связка «{}» уже есть", combo.name));
+                }
+            }
+            c.combos
+                .retain(|x| x.name != combo.name && rename_from.as_ref() != Some(&x.name));
             c.combos.push(combo.clone());
             let problems = combo_problems(c, &combo);
             if !problems.is_empty() {
@@ -125,11 +142,18 @@ async fn put_combo(
             }
         })?;
     let combo = saved_combo;
-    state.events().host_info(format!(
-        "сохранена комбо-связка «{}» (участников: {})",
-        combo.name,
-        combo.members.len()
-    ));
+    match &rename_from {
+        Some(old) => state.events().host_info(format!(
+            "связка «{old}» переименована в «{}» (участников: {})",
+            combo.name,
+            combo.members.len()
+        )),
+        None => state.events().host_info(format!(
+            "сохранена комбо-связка «{}» (участников: {})",
+            combo.name,
+            combo.members.len()
+        )),
+    };
     notify_host(&state, "combo-saved");
     Ok(Json(combo).into_response())
 }
@@ -333,6 +357,105 @@ mod tests {
             cfg.combos
         );
         assert_eq!(cfg.combos[0].members[0].provider_id, "deep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn put_renames_combo_atomically() {
+        let dir = tmp("rename");
+        let _ = state_with(&dir);
+        let a = app(&dir);
+        let (s1, _) = call(
+            a.clone(),
+            "PUT",
+            "/api/combos/config/fast",
+            Some(serde_json::json!({
+                "members": [{"provider_id": "groq", "model_id": "m1"}]
+            })),
+        )
+        .await;
+        assert_eq!(s1, axum::http::StatusCode::OK);
+        let (s2, v2) = call(
+            a,
+            "PUT",
+            "/api/combos/config/slow",
+            Some(serde_json::json!({
+                "members": [{"provider_id": "deep", "model_id": "d1"}],
+                "rename_from": "fast"
+            })),
+        )
+        .await;
+        assert_eq!(s2, axum::http::StatusCode::OK, "{v2}");
+        assert_eq!(v2["name"], "slow");
+        let cfg = cloud_routers_core::load_config(&dir);
+        assert_eq!(
+            cfg.combos
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["slow"],
+            "старое имя должно исчезнуть, новое — появиться"
+        );
+        assert_eq!(cfg.combos[0].members[0].provider_id, "deep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_taken_target_and_missing_source() {
+        let dir = tmp("rename_reject");
+        let _ = state_with(&dir);
+        let a = app(&dir);
+        for name in ["fast", "slow"] {
+            let (status, v) = call(
+                a.clone(),
+                "PUT",
+                &format!("/api/combos/config/{name}"),
+                Some(serde_json::json!({
+                    "members": [{"provider_id": "groq", "model_id": "m1"}]
+                })),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{v}");
+        }
+        let (status, v) = call(
+            a.clone(),
+            "PUT",
+            "/api/combos/config/slow",
+            Some(serde_json::json!({
+                "members": [{"provider_id": "groq", "model_id": "m1"}],
+                "rename_from": "fast"
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("уже есть"),
+            "{v}"
+        );
+        let (status, v) = call(
+            a,
+            "PUT",
+            "/api/combos/config/new",
+            Some(serde_json::json!({
+                "members": [{"provider_id": "groq", "model_id": "m1"}],
+                "rename_from": "ghost"
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("не найдена"),
+            "{v}"
+        );
+        let cfg = cloud_routers_core::load_config(&dir);
+        assert_eq!(
+            cfg.combos
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fast", "slow"],
+            "неудачные переименования не должны менять конфиг"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
