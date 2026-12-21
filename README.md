@@ -26,14 +26,31 @@
   идентификаторов/каталогов данных хоста, bench-пути тестов) — это дизайн API, не проза;
   вынос в параметры — отдельное решение.
 
-## Плагины
+## Плагины и модули
 
-| Плагин | Идентификатор | Назначение | Web Component |
-|--------|---------------|------------|---------------|
+| Плагин / модуль | Идентификатор | Назначение | Web Component |
+|-----------------|---------------|------------|---------------|
 | `plugin-log-collector` | `logs` | Единый `log::Log`: файл лога + `test/last_logs.txt` + UI-вкладка + опц. аналитика | `<logs-panel>` |
 | `plugin-about-updates` | `about-updates` | Версия, проверка обновлений, история релизов GitHub, откат | `<about-updates-panel>` |
 | `plugin-tauri-window-icon` | `window-icon` | Обход пробела tauri/tao: ICON_SMALL+ICON_BIG из ресурсов exe на окно до показа — кнопка панели задач без фолбэка на протухший кэш Explorer. Первый таури-специфичный плагин репы (GPUI-хосту не нужен — у GPUI бага нет) | — |
-| `plugin-speech-gen-engine` | `speech` | TTS/STT (движок CrispASR, голоса, модели) | да |
+| `plugin-speech-gen-engine` | `speech` | TTS/STT на движке CrispASR (CosyVoice3 + Parakeet): prebuilt `crispasr.exe`, модели, клонирование голосов, синтез и распознавание | да |
+| `plugin-llama-engine` | `llama-engine` | Движок llama.cpp: установка/обновление `llama-server.exe`, каталог GGUF, выбор модели, параметры сэмплинга, предупреждения о VRAM | да |
+| `plugin-media-gen-engine` | `image-engine` | Движок stable-diffusion.cpp: установка/обновление `sd-server.exe`, наборы моделей изображений, VRAM-preflight, генерация/редактирование по HTTP | да |
+| `plugin-audio-gen-engine` | `audio-gen` | Локальная генерация SFX и музыки через audio.cpp (SA3 / MOSS / ACE-Step) | да |
+| `plugin-mesh-engine` | `mesh-engine` | Локальная 3D-генерация «изображение → текстурированная GLB-модель» через trellis.cpp (TRELLIS.2 / Pixal3D) | да |
+| `plugin-downloader` | `downloader` | Единый движок скачивания файлов (reqwest multi-chunk + curl + process-fallback) с событиями прогресса/скорости/ETA | да |
+| `plugin-ytdlp-wrapper` | `ytdlp` | Движок yt-dlp: установка/обновление бинарника, скачивание видео YouTube с прогрессом | да |
+| `plugin-ffmpeg-wrapper` | `ffmpeg` | Движок FFmpeg: автоскачивание официальной сборки, запуск `ffmpeg`/`ffprobe` подпроцессом (без shell) | — |
+| `plugin-cloud-routers` | `cloud-routers` | Локальный OpenAI-совместимый LLM-шлюз: portable `node.exe` + npm-tgz, ленивый старт фонового процесса, комбо-модели, веб-дашборд | да |
+| `tauri-plugin-system1` | `system1` | Рантайм быстрых решений System-1: жизненный цикл ONNX-сессии, провижининг моделей, типизированный инференс с permutation averaging | да |
+| `json-store` | — | Атомарные записи JSON (tmp → sync → rename) + `update_json` под sidecar-блокировкой | — |
+| `platform-contract` | — | L1-контракт платформенного слоя: `Capability` / `ReasonCode` / `MemoryBudget` / `PathLayout`, без тяжёлых зависимостей | — |
+| `engine-proc-util` | — | Общий жизненный цикл дочерних процессов движков: PID-реестр, kill-tree, Windows kill-job | — |
+| `profile-transfer-core` | — | L1-ядро переноса профиля ПК↔Android: Argon2id + ChaCha20Poly1305, одноразовая выдача по QR/LAN | — |
+| `updater-cli` | — | Тонкий CLI-сайдкар обновлений (`--check` / `--apply`) поверх about-updates-core для не-Tauri хостов | — |
+| `gpui-kit` | — | SSOT GPUI-UI владельца: 4-слойная тема, `AppShell`, `AppCard`, доменные панели. Отдельный workspace (свой `Cargo.lock`), не член корневого | — |
+| `tools/agent-tools` | — | Rust CLI/MCP-набор для ИИ-агентов кодеров: `codemap`, `code`, `consult`, `websearch`, `vision`, `anim`, `pack`, `tokens` | — |
+| `tools/code-tools` | — | SSOT-ядро кодо-тулов: чтение/запись/правка файлов, `grep`/`glob`, `bash`/`run_tests` | — |
 
 `rust-build-toolkit/` — отдельный Node-CLI пакет для сборки/препа/релиза хост-проектов
 (не плагин; дока — `rust-build-toolkit/docs/README.md`).
