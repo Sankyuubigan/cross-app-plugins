@@ -6,7 +6,7 @@ name = "plugin-cloud-routers"
 version = "0.1.9"
 edition = "2021"
 links = "tauri-plugin-cloud-routers"
-description = "Reusable cloud router gateway: self-contained install (portable node.exe + npm tgz), lazy start with persistent background process, combos list, web dashboard and OpenAI-compatible chat completion (SSOT for King Orch and other hosts)"
+description = "Reusable cloud router gateway: self-contained native gateway install, lazy start with persistent background process, combos list, web dashboard and OpenAI-compatible chat completion (SSOT for King Orch and other hosts)"
 license = "MIT"
 readme = "docs/README.md"
 
@@ -23,14 +23,14 @@ tar = "0.4"
 # Доменный слой собственного шлюза (конфиг, ротация ключей, каталог пресетов).
 # НЕ тянет axum/reqwest: иначе они попали бы в бинарь хоста через path-зависимость.
 cloud-routers-core = { path = "crates/core" }
-# Единый движок скачивания (SSOT): Node.js zip + npm tgz + бинарь шлюза + фоллбэки без окон.
+# Единый движок скачивания (SSOT): zip бинаря шлюза + фоллбэки без окон.
 plugin-downloader = { path = "../plugin-downloader" }
 
 # Декод консольного вывода Windows-утилит (taskkill/powershell): OEM-CP866 ->
 # UTF-8. Уже в дереве Cargo.lock (reqwest), новых пакетов не добавляет.
 encoding_rs = "0.8"
 
-# Перечисление процессов node.exe по пути exe (PRP 261128_0153 A3.3): замена
+# Перечисление процессов по пути exe (PRP 261128_0153 A3.3): замена
 # спавна PowerShell Get-CimInstance на in-process sysinfo — быстрее и без
 # зависимости от локали Windows. Версия та же, что у llama-engine-core (0.30).
 sysinfo = "0.30.0"

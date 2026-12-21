@@ -1,5 +1,5 @@
-import { ensureStarted, getCombos, getStatus, installOrUpdate, listGatewayVersions, onProgress, onStatusChange, openDashboard, reinstall, rollbackGateway, setRouterDir, setAutoUpdate, setStartOnLaunch, stop, } from './index';
-import { NATIVE_GATEWAY, parseRouterAllowlist } from './router-allowlist';
+import { ensureStarted, getCombos, getStatus, installOrUpdate, listGatewayVersions, onProgress, onStatusChange, openDashboard, rollbackGateway, setRouterDir, setAutoUpdate, setStartOnLaunch, stop, } from './index';
+import { parseRouterAllowlist } from './router-allowlist';
 import { checkUpdate, getUpdateState, onUpdateState, setUpdateState } from './updates';
 import { onLoginState } from './login_events';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -527,12 +527,10 @@ function logPlugin(msg) {
     void invoke('plugin:logs|log_frontend_event', { level: 'FE', msg }).catch(() => { });
 }
 const ROUTER_LABELS = {
-    '9router': '9Router',
     gateway: 'Gateway',
 };
-const isNativeGateway = (r) => r === NATIVE_GATEWAY;
 /**
- * 9Router требует node.exe — на Android его нет (G5 PRP Android-gateway).
+ * На Android внешнего бинаря шлюза нет: он встроен в приложение.
  * Хост ставит `body.platform-mobile` до первого рендера; плагин не должен
  * знать про хостовые capability-снимки, поэтому маркер — единый SSOT.
  */
@@ -564,21 +562,17 @@ export class CloudRoutersPanel extends HTMLElement {
         /**
          * Роутеры, для которых установка/переустановка ВЫПОЛНЯЕТСЯ прямо сейчас.
          * Почему нельзя полагаться на backend-статус: во время установки статусы
-         * честно сообщают «неполная установка» (node.exe уже есть, tgz ещё качается),
-         * и каждые 15 секунд refresh рисовал бы предупреждение о поломке, хотя
-         * установка в разгаре.
+         * честно сообщают «не установлен» (бинарь ещё качается), и каждые 15 секунд
+         * refresh рисовал бы предупреждение о поломке, хотя установка в разгаре.
          */
         this.installing = new Set();
         /**
          * Последний прогресс установки по роутерам. Хранится в state, потому что
          * periodic render() пересоздаёт DOM, а `onProgress` мутирует DOM императивно —
-         * без этого долгие стадии без событий (распаковка, npm, postinstall)
+         * без этого долгие стадии без событий (скачивание, распаковка)
          * «сбрасывали» бы полосу прогресса между событиями. `total < 0` — ошибка.
          */
         this.progressByRouter = new Map();
-        /** Роутер, у которого «Переустановить» ожидает второй клик-подтверждения. */
-        this.reinstallArm = null;
-        this.reinstallArmTimer = null;
         /** Роутер, для которого открыт inline-выбор версии отката. */
         this.rollbackOpen = null;
         /** Список версий для отката, полученный по клику (не при каждом рендере). */
@@ -720,7 +714,7 @@ export class CloudRoutersPanel extends HTMLElement {
     }
     async refresh(target = this.router) {
         // Скрытый фильтром роутер не опрашиваем: его вкладки нет, статус никому не
-        // нужен, а лишний IPC-вызов на мобильном ещё и будил бы node-роутер.
+        // не нужен.
         if (!this.visibleRouterIds.includes(target))
             return;
         if (!this.states.has(target)) {
@@ -1074,70 +1068,6 @@ export class CloudRoutersPanel extends HTMLElement {
             });
         }
     }
-    /**
-     * Снять «armed»-состояние кнопки «Переустановить» (таймер отката).
-     * Вызывается при втором клике, смене вкладки и истечении окна подтверждения.
-     */
-    disarmReinstallArm() {
-        if (this.reinstallArmTimer !== null) {
-            window.clearTimeout(this.reinstallArmTimer);
-            this.reinstallArmTimer = null;
-        }
-        this.reinstallArm = null;
-    }
-    /**
-     * Кнопка «Переустановить»: остановить сервер, снести установку и данные
-     * (настройки дашборда, включая пароль; комбо) и поставить последнюю версию
-     * заново. Двойное подтверждение вместо `confirm()`: первый клик поднимает
-     * предупреждение с 6-секундным окном, второй клик в этом окне — запуск.
-     */
-    async onReinstall() {
-        const router = this.router;
-        if (this.installing.has(router))
-            return;
-        // Первый клик: предупреждение вместо немедленного уничтожения данных.
-        // Нажать «Переустановить» второй раз сокрее случайно нельзя — окно всего
-        // 6 секунд, и первый клик обязан увидеть предупреждение.
-        if (this.reinstallArm !== router) {
-            this.reinstallArm = router;
-            const label = this.root.querySelector('.progress-status');
-            const box = this.root.querySelector('.progress-container');
-            if (box)
-                box.classList.add('on');
-            if (label) {
-                label.innerHTML = `<span>Переустановка удалит установку и данные роутера (настройки и пароль дашборда, комбо). Нажмите <b>«Переустановить»</b> ещё раз в течение 6 секунд.</span><span></span>`;
-            }
-            if (this.reinstallArmTimer !== null)
-                window.clearTimeout(this.reinstallArmTimer);
-            this.reinstallArmTimer = window.setTimeout(() => {
-                this.disarmReinstallArm();
-                this.render();
-            }, 6000);
-            return;
-        }
-        this.disarmReinstallArm();
-        this.installing.add(router);
-        this.setBtnBusy('.reinstall', true);
-        try {
-            this.setStatus(router, await reinstall(router));
-            this.setCombos(router, await getCombos(router).catch(() => []));
-            this.progressByRouter.delete(router);
-        }
-        catch (e) {
-            this.reportInstallError(router, 'переустановки', String(e));
-            // Статус перечитываем и при ошибке: он честно показывает, чем всё
-            // кончилось (например, «не установлен» после сноса папок).
-            const fresh = await getStatus(router).catch(() => null);
-            if (fresh)
-                this.setStatus(router, fresh);
-        }
-        finally {
-            this.installing.delete(router);
-            this.setBtnBusy('.reinstall', false);
-        }
-        this.notifyCombosChanged(router);
-        this.render();
-    }
     disarmRollbackArm() {
         if (this.rollbackArmTimer !== null) {
             window.clearTimeout(this.rollbackArmTimer);
@@ -1255,7 +1185,6 @@ export class CloudRoutersPanel extends HTMLElement {
             return;
         if (router === this.router)
             return;
-        this.disarmReinstallArm();
         this.disarmRollbackArm();
         this.rollbackOpen = null;
         this.router = router;
@@ -1268,7 +1197,6 @@ export class CloudRoutersPanel extends HTMLElement {
         const s = this.status;
         const installed = s?.installed ?? false;
         const running = s?.running ?? false;
-        const native = isNativeGateway(this.router);
         // Pill UI статуса
         let statusPill = `<span class="status-pill offline"><span class="pulse-dot"></span> Остановлен</span>`;
         if (!known) {
@@ -1305,7 +1233,6 @@ export class CloudRoutersPanel extends HTMLElement {
             : '';
         const version = s?.version ? `v${s.version}` : '—';
         const port = s?.port ? `${s.port}` : '—';
-        const dbStatus = s?.has_npm_runtime ? (s?.db_present ? 'Подключена' : 'Не найдена') : 'N/A';
         // Генерация кнопок действий
         const actions = known
             ? `
@@ -1343,14 +1270,7 @@ export class CloudRoutersPanel extends HTMLElement {
           Путь
         </button>
 
-        ${!native && installed ? `
-          <button class="reinstall" ${this.installing.has(this.router) ? 'disabled' : ''} title="Снести установку и данные роутера (настройки и пароль дашборда, комбо) и поставить заново">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            Переустановить
-          </button>
-        ` : ''}
-
-        ${native && installed ? `
+        ${installed ? `
           <button class="rollback-open" title="Вернуть предыдущую версию шлюза (архив установок или версия комплекта)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
             Откатить…
@@ -1399,16 +1319,6 @@ export class CloudRoutersPanel extends HTMLElement {
             </span>
           </div>
         ` : ''}
-        ${s?.has_npm_runtime ? `
-          <div class="spec-item">
-            <span class="spec-label">Runtime</span>
-            <span class="spec-value">${s?.node_version ? `Node ${s.node_version}` : '—'}</span>
-          </div>
-          <div class="spec-item">
-            <span class="spec-label">База данных</span>
-            <span class="spec-value" style="color:${s?.db_present ? 'var(--success)' : 'var(--warning)'};">${dbStatus}</span>
-          </div>
-        ` : ''}
         <div class="spec-item" style="grid-column: span 2;">
           <span class="spec-label">Каталог данных</span>
           <span class="spec-value" title="${s?.data_dir ?? ''}">${s?.data_dir ? esc(s.data_dir) : 'Не задан'}</span>
@@ -1433,7 +1343,6 @@ export class CloudRoutersPanel extends HTMLElement {
             : 'Доступно после установки.'}</span>
           </span>
         </label>
-        ${native ? `
         <!-- Автообновление шлюза при старте приложения: состояние — ТОЛЬКО из
              RouterStatus.auto_update (один источник правды, §0.7).
              Недоступно, пока шлюз не установлен: обновлять нечего. -->
@@ -1446,7 +1355,6 @@ export class CloudRoutersPanel extends HTMLElement {
             : 'Доступно после установки шлюза.'}</span>
           </span>
         </label>
-        ` : ''}
       ` : ''}
 
       ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ''}
@@ -1454,26 +1362,14 @@ export class CloudRoutersPanel extends HTMLElement {
       <!-- Уведомления/Баннеры -->
       ${failedBanner}
 
-      ${native ? `
-        <div class="banner banner-info">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          <div>
-            Шлюз настраивается в своём UI. Жми <b>«Web UI»</b> — дашборд откроется вкладкой прямо в приложении.
-          </div>
+      <div class="banner banner-info">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div>
+          Шлюз настраивается в своём UI. Жми <b>«Web UI»</b> — дашборд откроется вкладкой прямо в приложении.
         </div>
-      ` : ''}
+      </div>
 
-      ${!installed && !native && (s?.node_present || s?.server_present) && !this.installing.has(this.router) ? `
-        <!-- Плашка показывается ТОЛЬКО когда установка не идёт: во время
-             установки статус честно «не установлен» (node есть, tgz ещё
-             качается), и предупреждение о поломке здесь ложь. -->
-        <div class="banner banner-warn">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <div>Неполная установка: отсутствуют компоненты пакета. Нажмите <b>«Установить»</b>, чтобы восстановить целостность.</div>
-        </div>
-      ` : ''}
-
-      <!-- Прогресс установки / загрузки -->
+      <!-- Прогресс установки / загрузки -->      <!-- Прогресс установки / загрузки -->
       <div class="progress-container">
         <div class="progress-status"><span>Подготовка...</span><span>0%</span></div>
         <div class="progress-track"><div class="progress-bar"></div></div>
@@ -1510,7 +1406,6 @@ export class CloudRoutersPanel extends HTMLElement {
         });
         this.root.querySelector('.open')?.addEventListener('click', () => void this.onOpen());
         this.root.querySelector('.setdir')?.addEventListener('click', () => void this.onSetDir());
-        this.root.querySelector('.reinstall')?.addEventListener('click', () => void this.onReinstall());
         this.root.querySelector('.rollback-open')?.addEventListener('click', () => void this.onRollbackOpen());
         this.root.querySelector('.rollback-go')?.addEventListener('click', () => void this.onRollbackGo());
         this.root.querySelector('.rollback-cancel')?.addEventListener('click', () => {

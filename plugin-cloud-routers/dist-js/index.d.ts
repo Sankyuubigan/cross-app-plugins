@@ -22,15 +22,15 @@ export { LOGIN_STATE_EVENT, onLoginState } from './login_events';
 export type { LoginStatePayload } from './login_events';
 export { ROUTER_IDS } from './router-allowlist';
 export type { RouterId } from './router-allowlist';
-/** Вид роутера: node-бандл из npm либо наш собственный бинарь шлюза. */
-export type RouterKind = 'node-bundle' | 'native-gateway';
+/** Вид роутера. Единственный вид — наш собственный бинарь шлюза. */
+export type RouterKind = 'native-gateway';
 export interface RouterStatus {
     /** Роутер установлен (для шлюза — наличие бинаря). */
     installed: boolean;
     /** Порт отвечает (сервер жив). */
     running: boolean;
     version: string | null;
-    /** Версия портативного Node.js. У шлюза — `null`: у него нет Node. */
+    /** Deprecated: у шлюза нет Node, всегда `null`. Поле оставлено в контракте. */
     node_version: string | null;
     port: number;
     base_url: string;
@@ -43,16 +43,13 @@ export interface RouterStatus {
     /** Человеко-читаемое сообщение для UI. */
     message: string;
     /**
-     * Вид роутера.
-     *
-     * UI обязан смотреть на это поле, а не угадывать вид по наличию
-     * `node_present`: у шлюза Node нет, и «Node —» выглядит как у node-роутера с
-     * не установленным Node, хотя кнопки у них разные.
+     * Вид роутера. Всегда `'native-gateway'`: node-роутеры выпилены 21.12.2026.
+     * Поле оставлено, чтобы UI не угадывал вид по наличию остальных полей.
      */
     kind: RouterKind;
     /** Нужна ли кнопка установки. */
     can_install: boolean;
-    /** Есть ли смысл в проверке обновления (только у npm-роутеров). */
+    /** Есть ли смысл в проверке обновления шлюза. */
     can_check_update: boolean;
     /** Показывать ли строки Node и БД. */
     has_npm_runtime: boolean;
@@ -87,14 +84,6 @@ export interface FailedUpdateInfo {
     /** Короткая причина сбоя (с хвостом вывода npm/postinstall). */
     reason: string;
 }
-/**
- * Историческое имя интерфейса статуса.
- *
- * Переименовано в `RouterStatus` вместе с добавлением шлюза: у роутеров больше
- * одного вида, и имя про один из них вводило в заблуждение. Экспорт оставлен
- * для совместимости с существующим кодом хоста.
- */
-export type NineRouterStatus = RouterStatus;
 /** Комбо роутера (LLM-набор провайдеров с авто-fallback). */
 export interface ComboInfo {
     name: string;
@@ -134,16 +123,6 @@ export declare function getStatus(router: RouterId): Promise<RouterStatus>;
  * @param force переустановить даже при совпадающей версии
  */
 export declare function installOrUpdate(router: RouterId, force?: boolean): Promise<RouterStatus>;
-/**
- * Переустановить роутер «с нуля»: остановить сервер, снести установку и
- * каталог данных (настройки дашборда, включая пароль; сохранённые комбо),
- * поставить последнюю версию заново. Первый старт после переустановки
- * выключает экран логина.
- *
- * Операция НЕОБРАТИМО удаляет данные роутера — UI обязан предупредить
- * пользователя до вызова (панель делает это двойным подтверждением).
- */
-export declare function reinstall(router: RouterId): Promise<RouterStatus>;
 /** Ленивый автозапуск по требованию (no-op, если сервер уже жив). */
 export declare function ensureStarted(router: RouterId): Promise<RouterStatus>;
 /** Остановить сервер. */
@@ -165,8 +144,7 @@ export declare function setStartOnLaunch(router: RouterId, enabled: boolean): Pr
 /**
  * Включить/выключить автообновление нативного шлюза при старте приложения.
  *
- * Только для нативного шлюза: node-роутер обновляется из npm явным действием
- * пользователя. Возвращает обновлённый статус (флаг прочитан из конфига).
+ * Возвращает обновлённый статус (флаг прочитан из конфига).
  */
 export declare function setAutoUpdate(router: RouterId, enabled: boolean): Promise<RouterStatus>;
 /** Список LLM-комбо (лениво стартует сервер, если нужно). */

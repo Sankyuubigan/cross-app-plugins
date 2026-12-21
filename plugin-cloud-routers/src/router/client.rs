@@ -1,4 +1,4 @@
-//! HTTP-API 9router (localhost) — боевой чат `/v1/chat/completions`.
+//! HTTP-API роутера (localhost) — боевой чат `/v1/chat/completions`.
 //!
 //! Служебные GET (models/combos/health) — в `combos.rs` (блокирующие, 4-10 с).
 //!
@@ -159,7 +159,7 @@ fn map_send_result(
             phase: "headers",
         }),
         Err(e) => Err(CloudStreamError::Http {
-            message: format!("9router /v1/chat/completions: {e}"),
+            message: format!("роутер /v1/chat/completions: {e}"),
         }),
     }
 }
@@ -247,7 +247,7 @@ async fn stream_engine(
             Err(e) => {
                 return Err(CloudStreamError::Http {
                     message: format!(
-                        "9router /v1/chat/completions ({}): {e}",
+                        "роутер /v1/chat/completions ({}): {e}",
                         super::client_error::STREAM_INTERRUPTED_PHRASE
                     ),
                 });
@@ -463,7 +463,7 @@ async fn async_engine_nonstream(
             }
             Err(e) => {
                 return Err(CloudStreamError::Http {
-                    message: format!("9router /v1/chat/completions (ответ не дочитан): {e}"),
+                    message: format!("роутер /v1/chat/completions (ответ не дочитан): {e}"),
                 });
             }
         }
@@ -496,7 +496,7 @@ async fn async_engine_nonstream(
         .and_then(|c| c.as_str())
         .map(str::to_string)
         .ok_or_else(|| CloudStreamError::Http {
-            message: "Ответ 9router не содержит choices[0].message.content".into(),
+            message: "Ответ роутера не содержит choices[0].message.content".into(),
         })
 }
 

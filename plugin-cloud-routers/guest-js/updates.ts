@@ -3,9 +3,9 @@ import { checkRouterUpdate, ROUTER_IDS, type RouterId, type RouterUpdateInfo } f
 export interface PluginUpdateState extends RouterUpdateInfo {}
 
 /**
- * Состояние апдейта — keyed по роутеру: апдейт 9Router не должен светиться
- * на вкладках ExtremeRouter/OmniRoute. Агрегат (без аргумента) нужен хосту,
- * который рисует одну точку «у плагина есть обновление».
+ * Состояние апдейта — keyed по роутеру (сейчас роутер один — `gateway`).
+ * Агрегат (без аргумента) нужен хосту, который рисует одну точку «у плагина
+ * есть обновление».
  */
 const states = new Map<RouterId, PluginUpdateState>()
 const subs = new Set<(s: PluginUpdateState) => void>()

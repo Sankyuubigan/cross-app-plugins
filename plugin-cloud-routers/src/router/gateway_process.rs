@@ -1,13 +1,9 @@
 //! Управление процессом собственного шлюза (`cloud-routers-gateway`).
 //!
-//! ## Отличие от `router::process` (node-роутеры)
+//! ## Что запускается
 //!
-//! | | node-роутер | наш шлюз |
-//! |---|---|---|
-//! | Что запускается | `node.exe` + JS-файл | один бинарь |
-//! | Путь | `<dir>/runtime/node.exe`, `<dir>/dist/…` | `<dir>/cloud-routers-gateway.exe` |
-//! | Логи | `server.log` рядом с роутером | `<data_dir>/gateway.log` |
-//! | Как найти «свой» процесс | сверка exe с `node.exe` | сверка exe с бинарём шлюза |
+//! Один бинарь `<dir>/cloud-routers-gateway.exe`; логи — `<data_dir>/gateway.log`.
+//! «Свой» процесс определяется сверкой exe слушателя порта с бинарём шлюза.
 //!
 //! ## Безопасность остановки
 //!
@@ -271,15 +267,8 @@ pub fn router_dir(app: &AppHandle, router_id: RouterId) -> PathBuf {
 
 /// Путь к бинарю шлюза (`<dir>/cloud-routers-gateway.exe`).
 pub fn gateway_exe(dir: &Path) -> PathBuf {
-    let name = match crate::spec::RouterId::ALL
-        .iter()
-        .find(|r| r.is_native_gateway())
-        .and_then(|r| r.gateway_exe_file())
-    {
-        Some(n) => n,
-        None => "cloud-routers-gateway",
-    };
-    dir.join(format!("{}.exe", name))
+    // Имя бинаря — из таблицы роутеров (SSOT), без копии строки здесь.
+    dir.join(format!("{}.exe", crate::spec::RouterId::Gateway.exe_file()))
 }
 
 /// Прочитать запись о процессе шлюза (pid/порт/версия).
@@ -586,8 +575,7 @@ pub fn gateway_state(port: u16, install_dir: &Path, data_dir: &Path) -> GatewayS
         // При self-restart старый шлюз мог стереть запись уже слушающего
         // преемника (инцидент 14.12.2026). Восстанавливаем её по ФАКТИЧЕСКОМУ
         // владельцу порта, а не подменяем статус «порт открыт = наш шлюз»:
-        // exe обязан совпадать с нашей установленной копией. Тот же паттерн
-        // recovery уже применяется к node-роутерам в process::start_server.
+        // exe обязан совпадать с нашей установленной копией.
         if gateway_exe(install_dir).exists()
             && pid_alive(pid)
             && crate::router::process::process_exe_matches(pid, &gateway_exe(install_dir))
@@ -606,9 +594,9 @@ pub fn gateway_state(port: u16, install_dir: &Path, data_dir: &Path) -> GatewayS
 
 /// Разбор комбо нашего шлюза **из конфига**, без запуска сервера.
 ///
-/// Хост вызывает `get_combos` для каждого роутера при открытии настроек.
-/// У node-роутеров это требует живого сервера, у шлюза достаточно прочитать
-/// `gateway.json`: тот же список вернула бы его `/api/combos`. Источник тот
+/// Хост вызывает `get_combos` при открытии настроек. Живой сервер для
+/// этого не нужен: достаточно прочитать `gateway.json` — тот же список
+/// вернула бы его `/api/combos`. Источник тот
 /// же (`cloud-routers-core`), поэтому расхождение между тем, что показали
 /// настройки, и тем, что отдаёт сервер, невозможно по построению.
 pub fn read_combos_from_config(
@@ -637,7 +625,7 @@ pub fn read_combos_from_config(
 
 /// Привести состояние шлюза к актуальному на старте хоста.
 ///
-/// В отличие от node-роутеров, шлюз здесь **не убивается**: он переживает
+/// Шлюз здесь **не убивается**: он переживает
 /// закрытие приложения, и это его raison d'être. Вместо этого проверяем версию:
 /// если работает бинарь из прошлой сборки, пользователь узнаёт об этом
 /// прямо, а не обнаружит странности в поведении.
@@ -726,9 +714,7 @@ mod tests {
     fn gateway_exe_name_comes_from_spec_not_hardcoded() {
         // Имя бинаря живёт в таблице роутеров. Здесь проверяем, что функция
         // реально читает оттуда, а не содержит своей копии строки.
-        let spec_exe = crate::spec::RouterId::Gateway
-            .gateway_exe_file()
-            .expect("exe_file");
+        let spec_exe = crate::spec::RouterId::Gateway.exe_file();
         assert!(gateway_exe(Path::new("D"))
             .to_string_lossy()
             .contains(spec_exe));

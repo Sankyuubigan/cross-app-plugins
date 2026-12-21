@@ -111,7 +111,7 @@ pub struct FailedUpdate {
     /// Unix-время попытки.
     #[serde(default)]
     pub at_unix: u64,
-    /// Короткая причина (с хвостом вывода npm/postinstall).
+    /// Короткая причина (с хвостом вывода установщика).
     #[serde(default)]
     pub reason: String,
 }
@@ -139,12 +139,9 @@ pub struct RouterConfig {
     /// Переопределение папки установки (по умолчанию `APPDATA/cloud-routers/<id>`).
     #[serde(default)]
     pub dir: Option<String>,
-    /// Последняя установленная версия роутера (тег из npm).
+    /// Последняя установленная версия бинаря шлюза.
     #[serde(default)]
     pub installed_version: Option<String>,
-    /// Версия портативного Node.js (vX.Y.Z), на котором работает шлюз.
-    #[serde(default)]
-    pub node_version: Option<String>,
     /// Последняя неудачная попытка обновления. `None` — либо обновлений не
     /// было, либо последнее прошло успешно (тогда запись затирается).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,8 +175,8 @@ pub struct RouterConfig {
     /// Ставился только когда установленной версии не было (`was_fresh`) и не
     /// покрывал реальные пути пользователей (удалил каталог → «Установить»,
     /// обновление, достройка поверх) — экран логина переживал переустановку.
-    /// Заменено проверкой состояния сервера (`no_login.rs`, state-check по
-    /// публичному статусу). Поле больше никогда не пишется в `true` и в
+    /// Заменено проверкой состояния сервера (модуль `no_login` выпилен вместе с
+    /// 9Router 21.12.2026). Поле больше никогда не пишется в `true` и в
     /// решениях не участвует; остаётся для конфигов старых версий.
     #[serde(default)]
     pub pending_no_login: bool,
@@ -195,7 +192,6 @@ impl Default for RouterConfig {
             port: None,
             dir: None,
             installed_version: None,
-            node_version: None,
             failed_update: None,
             // Те же значения, что у `#[serde(default = "default_true")]`: иначе
             // `RouterConfig::default()` расходился бы с пустым JSON и код,
@@ -547,7 +543,7 @@ pub fn set_default_install_root(app: &AppHandle, root: &Path) -> Result<bool, St
 ///    хранилище KingOrchData, и дефолт ложится в него).
 /// 3. `APPDATA/cloud-routers/<id>` — каталог самого плагина, фоллбэк для
 ///    хостов, которые корень не передали. Один на все проекты: бинарь шлюза
-///    и node-роутеры лежат в общем месте, а не внутри папки каждого
+///    лежит в общем месте, а не внутри папки каждого
 ///    приложения. Привязка к хосту (`<exe>/cloud_routers`, назначение пути
 ///    из per-app конфига хоста) убрана намеренно — см. [`APP_DATA_DIR_NAME`].
 ///
@@ -671,26 +667,6 @@ pub fn default_router_dir_from(
     }
 }
 
-/// Папка с распакованным standalone-билдом роутера.
-pub fn dist_dir(router_dir: &std::path::Path) -> PathBuf {
-    router_dir.join("dist")
-}
-
-/// Путь к портативному node.exe.
-pub fn node_exe(router_dir: &std::path::Path) -> PathBuf {
-    router_dir.join("runtime").join("node.exe")
-}
-
-/// Путь к серверу standalone: `dist/app/custom-server.js` (prefer) или `server.js`.
-///
-/// Шлюз сюда не попадает: у него нет ни `dist`, ни серверного скрипта. Функция
-/// для него вернёт пустой относительный путь, поэтому вызывать её для шлюза
-/// нельзя — в `commands::build_status` ветвление по виду роутера идёт раньше.
-pub fn server_script(dist: &std::path::Path, router_id: RouterId) -> PathBuf {
-    let rel = router_id.server_script_relative().unwrap_or_default();
-    dist.join(rel)
-}
-
 // ────────────────────────────── Каталог данных ──────────────────────────────
 
 /// Чистое разрешение каталога данных роутера: `Some(root)` — песочница,
@@ -794,30 +770,6 @@ pub fn clear_server_record(data_dir: &std::path::Path) {
     }
 }
 
-/// Миграция старой секции `nine_router` в `cloud_routers.9router`.
-pub fn migrate_legacy_config(app: &AppHandle) {
-    let path = get_config_path(app);
-    let root: serde_json::Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|d| serde_json::from_str(&d).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if root.get("nine_router").is_some() && root.get("cloud_routers").is_none() {
-        let nine = root.get("nine_router").cloned().unwrap_or_default();
-        let _ = json_store::update_json(&path, move |root: &mut serde_json::Value| {
-            if let serde_json::Value::Object(root_map) = root {
-                let cloud = root_map
-                    .entry("cloud_routers".to_string())
-                    .or_insert_with(|| serde_json::json!({}));
-                if let serde_json::Value::Object(cloud_map) = cloud {
-                    cloud_map.insert("9router".to_string(), nine.clone());
-                }
-                root_map.remove("nine_router");
-            }
-        });
-        log::info!("cloud-routers: миграция nine_router → cloud_routers.9router завершена");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,10 +807,6 @@ mod tests {
 
     #[test]
     fn router_dir_override_wins_over_plugin_default() {
-        assert_eq!(
-            choose_router_dir_from(None, Some(r"D:\custom\9router"), None, RouterId::NineRouter),
-            PathBuf::from(r"D:\custom\9router")
-        );
         assert_eq!(
             choose_router_dir_from(None, Some(r"D:\custom\gateway"), None, RouterId::Gateway),
             PathBuf::from(r"D:\custom\gateway")
@@ -1080,7 +1028,7 @@ mod tests {
         let with_version = FailedUpdate {
             target_version: "3.8.51".to_string(),
             at_unix: 1_700_000_000,
-            reason: "npm install не завершился (код 1)".to_string(),
+            reason: "установщик не завершился (код 1)".to_string(),
         };
         let text = with_version.describe();
         assert!(text.contains("3.8.51"), "названа целевая версия: {}", text);
@@ -1090,7 +1038,7 @@ mod tests {
             text
         );
         assert!(
-            text.contains("npm install"),
+            text.contains("установщик"),
             "причина дошла до текста: {}",
             text
         );
@@ -1123,7 +1071,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        save_config_file(&path, RouterId::NineRouter, &cfg).expect("сохранить");
+        save_config_file(&path, RouterId::Gateway, &cfg).expect("сохранить");
         let raw = fs::read_to_string(&path).unwrap();
         assert!(
             raw.contains("failed_update"),
@@ -1141,8 +1089,8 @@ mod tests {
         let root: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let section = root
             .get("cloud_routers")
-            .and_then(|c| c.get(RouterId::NineRouter.as_str()))
-            .expect("секция 9router")
+            .and_then(|c| c.get(RouterId::Gateway.as_str()))
+            .expect("секция gateway")
             .clone();
         let back: RouterConfig = serde_json::from_value(section).unwrap();
         assert_eq!(back.installed_version.as_deref(), Some("3.8.50"));
@@ -1153,26 +1101,7 @@ mod tests {
 
     #[test]
     fn default_ports() {
-        assert_eq!(RouterId::NineRouter.default_port(), 20128);
         assert_eq!(RouterId::Gateway.default_port(), 20131);
-    }
-
-    #[test]
-    fn test_npm_packages() {
-        // npm-пакет есть только у node-роутеров. У шлюза его нет by design, и
-        // `None` здесь защищает `check_router_update` от похода по
-        // несуществующему адресу.
-        assert_eq!(RouterId::NineRouter.npm_package(), Some("9router"));
-        assert_eq!(RouterId::Gateway.npm_package(), None);
-    }
-
-    #[test]
-    fn test_server_script_paths() {
-        let dist = PathBuf::from("D:\\test\\dist");
-        assert_eq!(
-            server_script(&dist, RouterId::NineRouter),
-            dist.join("app/custom-server.js")
-        );
     }
 
     #[test]
@@ -1181,10 +1110,10 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        write_server_record(&tmp, 1234, 20128, Some("0.1.0".to_string()));
+        write_server_record(&tmp, 1234, 20131, Some("0.1.0".to_string()));
         let rec = read_server_record(&tmp).unwrap();
         assert_eq!(rec.pid, 1234);
-        assert_eq!(rec.port, 20128);
+        assert_eq!(rec.port, 20131);
         assert_eq!(rec.version.as_deref(), Some("0.1.0"));
         clear_server_record(&tmp);
         assert!(read_server_record(&tmp).is_none());
@@ -1208,7 +1137,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        fs::write(server_record_path(&tmp), r#"{"pid":7,"port":20128}"#).unwrap();
+        fs::write(server_record_path(&tmp), r#"{"pid":7,"port":20131}"#).unwrap();
         // Диагностика в сообщении: без неё «не разобралось» не отличить от
         // «файла нет», а это разные баги.
         let path = server_record_path(&tmp);

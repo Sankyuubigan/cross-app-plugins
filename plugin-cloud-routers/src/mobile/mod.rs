@@ -3,8 +3,7 @@
 //! ## Зачем отдельный модуль
 //!
 //! На мобильных ОС плагин не устанавливает и не запускает внешние процессы:
-//! отдельного бинаря шлюза там нет и скачать его неоткуда, а Node.js-роутер
-//! (9Router) на телефоне не нужен вовсе (решение владельца). Единственный
+//! отдельного бинаря шлюза там нет и скачать его неоткуда. Единственный
 //! рабочий роутер — встроенный шлюз.
 //!
 //! Держать платформенные ветки в одном месте, а не распылять `cfg(mobile)` по
@@ -37,21 +36,4 @@ pub fn gateway_endpoint(app: &tauri::AppHandle) -> Result<(String, Option<String
     let (base_url, _port) = in_process::ensure_started(&data_dir)?;
     let config = crate::router::config::load_config(app, router_id);
     Ok((base_url, config.api_key))
-}
-
-/// Проверка, что роутер поддерживается на мобильных (для хоста).
-pub fn router_supported(router_id: RouterId) -> bool {
-    router_id.is_native_gateway()
-}
-
-/// Честный отказ для роутеров, которых на мобильных нет.
-///
-/// Текст называет причину, а не «недоступно»: пользователь должен понимать,
-/// что дело не в сбое, а в том, что Node.js-роутер не имеет смысла на телефоне.
-pub fn unavailable_router_message(router_id: crate::spec::RouterId) -> String {
-    format!(
-        "{} недоступен на Android: это отдельный процесс Node.js, которого нет на телефоне. \
-         Используйте встроенный Gateway.",
-        router_id
-    )
 }

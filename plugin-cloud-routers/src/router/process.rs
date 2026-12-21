@@ -1,25 +1,13 @@
-//! Управление процессом сервера облачных роутеров.
+//! Процессный тулкит шлюза: порты, pid-ы, остановка дерева процессов.
 //!
-//! - **Ленивый запуск по требованию**: порт пингуется TCP-коннектом; если сервер
-//!   уже живёт — ничего не делаем, иначе стартуем `node.exe <dist>/custom-server.js`.
-//! - **Долгоживущий сервер**: процесс переживает закрытие приложения и работает
-//!   в фоновом режиме, обслуживая и dev, и релизные сборки.
-//! - **Headless**: сервер запускается напрямую (без интерактивного меню/трея CLI),
-//!   по аналогии с `llama-server.exe`.
+//! Node-часть (запуск `node.exe`, `server.json`, зеркало `server.log`) выпилена
+//! вместе с 9Router 21.12.2026. Здесь осталось только то, чем пользуется
+//! нативный шлюз (`gateway_process`, `gateway_supervisor`): проверка порта,
+//! ожидание закрытия, сверка exe по pid и `taskkill` дерева.
 
-use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-use tauri::AppHandle;
-
-use crate::commands::RouterId;
-use crate::router::config::{
-    clear_server_record, node_exe, read_server_record, router_data_dir, server_script,
-    write_server_record, RouterConfig,
-};
 
 /// Бюджет верификации остановки: тот же, что был у сильного пути (`stop_and_wait`
 /// в `installer.rs`). Единый для кнопки и установки — два разных таймаута на одно
@@ -38,36 +26,10 @@ pub struct KillReport {
     pub detail: String,
 }
 
-/// Живые пиды серверов — отдельно на каждый роутер.
-///
-/// Общий список с глобальным `clear()` приводил к тому, что `stop(9router)` стирал
-/// учёт extremerouter/omniroute. Индексация — по `RouterId::index()`, как мьютексы
-/// установки в `installer.rs`: размер берётся из таблицы роутеров, а не из литерала.
-static ACTIVE_SERVER_PIDS: OnceLock<Vec<Mutex<Vec<u32>>>> = OnceLock::new();
 
-fn active_pids() -> &'static Vec<Mutex<Vec<u32>>> {
-    ACTIVE_SERVER_PIDS.get_or_init(|| {
-        (0..RouterId::ALL.len())
-            .map(|_| Mutex::new(Vec::new()))
-            .collect()
-    })
-}
 
-pub fn register_server_pid(router_id: RouterId, pid: u32) {
-    active_pids()[router_id.index()].lock().unwrap().push(pid);
-}
 
-pub fn unregister_server_pid(router_id: RouterId, pid: u32) {
-    let mut g = active_pids()[router_id.index()].lock().unwrap();
-    if let Some(pos) = g.iter().position(|&p| p == pid) {
-        g.remove(pos);
-    }
-}
 
-#[cfg(test)]
-pub fn test_active_snapshot(router_id: RouterId) -> Vec<u32> {
-    active_pids()[router_id.index()].lock().unwrap().clone()
-}
 
 fn truncate_detail(s: &str, max_chars: usize) -> String {
     let t = s.trim();
@@ -212,50 +174,6 @@ pub enum GatewayState {
     ForeignOccupant(u32),
 }
 
-pub fn gateway_state(
-    router_id: RouterId,
-    port: u16,
-    router_dir: &Path,
-    data_dir: &Path,
-) -> GatewayState {
-    if !port_open(port, Duration::from_millis(400)) {
-        return GatewayState::NotListening;
-    }
-
-    if let Some(rec) = read_server_record(data_dir) {
-        if pid_alive(rec.pid) {
-            return GatewayState::OursRunning;
-        }
-    }
-
-    if let Some(pid) = listener_pid(port) {
-        if pid != 0 {
-            if active_pids()[router_id.index()]
-                .lock()
-                .unwrap()
-                .contains(&pid)
-            {
-                return GatewayState::OursRunning;
-            }
-            if process_exe_matches(pid, &node_exe(router_dir)) {
-                return GatewayState::OursRunning;
-            }
-            if let Some(exe) = port_owner_exe_path(pid) {
-                let exe_lower = exe.to_lowercase();
-                if exe_lower.ends_with("node.exe") || exe_lower.ends_with("node") {
-                    return GatewayState::OursRunning;
-                }
-            }
-            return GatewayState::ForeignOccupant(pid);
-        }
-    }
-
-    if !active_pids()[router_id.index()].lock().unwrap().is_empty() {
-        GatewayState::OursRunning
-    } else {
-        GatewayState::ForeignOccupant(0)
-    }
-}
 
 #[cfg(windows)]
 pub(crate) fn listener_pid(port: u16) -> Option<u32> {
@@ -264,16 +182,6 @@ pub(crate) fn listener_pid(port: u16) -> Option<u32> {
 
 #[cfg(not(windows))]
 pub(crate) fn listener_pid(_port: u16) -> Option<u32> {
-    None
-}
-
-#[cfg(windows)]
-fn port_owner_exe_path(pid: u32) -> Option<String> {
-    port_owner::exe_path(pid)
-}
-
-#[cfg(not(windows))]
-fn port_owner_exe_path(_pid: u32) -> Option<String> {
     None
 }
 
@@ -302,77 +210,8 @@ pub fn wait_port(port: u16, timeout: Duration) -> bool {
     false
 }
 
-/// Дождаться, пока процессы с данным node.exe перестанут существовать.
-///
-/// `kill_node_processes` и `taskkill` возвращаются сразу, а Windows ещё
-/// несколько миллисекунд держит открытые файлы. Вызывающий код сразу после
-/// этого удаляет папку с этими файлами — и получает отказ «занято», который
-/// выглядит как ошибка удаления, хотя это ошибка слишком раннего удаления.
-pub fn wait_node_gone(target: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if node_pids(target).is_empty() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
 
-/// PID процессов node.exe по точному пути исполняемого файла.
-///
-/// Единственный источник правды о «кто ещё держит наш node»: `kill_node_processes`
-/// ходит сюда же, поэтому «убили» и «действительно умерли» всегда про одно и то
-/// же множество процессов.
-///
-/// PRP 261128_0153 A3.3: прежний спавн `powershell Get-CimInstance` заменён на
-/// in-process `sysinfo` — перечисление перестало зависеть от локали Windows
-/// (кракозябры OEM-CP866 в консольном выводе) и от старта powershell.exe на
-/// каждую проверку. Сравнение путей регистронезависимое — паритет `-eq`
-/// PowerShell.
-fn node_pids(target: &Path) -> Vec<u32> {
-    #[cfg(windows)]
-    {
-        use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
-        let target_str = target.to_string_lossy().to_lowercase();
-        let sys = System::new_with_specifics(
-            RefreshKind::new()
-                .with_processes(ProcessRefreshKind::new().with_exe(UpdateKind::Always)),
-        );
-        sys.processes()
-            .values()
-            .filter_map(|p| {
-                let exe = p.exe()?.to_string_lossy().to_lowercase();
-                (exe == target_str).then(|| p.pid().as_u32())
-            })
-            .collect()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = target;
-        Vec::new()
-    }
-}
-
-/// Хвост `server.log` для сообщения об ошибке запуска.
-pub fn server_log_tail(dir: &Path, max_chars: usize) -> String {
-    let path = dir.join("server.log");
-    let Ok(data) = std::fs::read(&path) else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(&data);
-    if text.chars().count() <= max_chars {
-        return text.trim().to_string();
-    }
-    let skip = text.chars().count() - max_chars;
-    format!(
-        "…{}",
-        text.chars().skip(skip).collect::<String>().trim_start()
-    )
-}
 
 pub fn wait_port_closed(port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
@@ -385,401 +224,11 @@ pub fn wait_port_closed(port: u16, timeout: Duration) -> bool {
     false
 }
 
-pub fn start_server(
-    app: &AppHandle,
-    router_id: RouterId,
-    cfg: &RouterConfig,
-) -> Result<u32, String> {
-    let port = cfg.port_or_default(router_id);
-    let dir = crate::router::config::router_dir(app, router_id);
-    let data_dir = router_data_dir(app, router_id);
 
-    match gateway_state(router_id, port, &dir, &data_dir) {
-        GatewayState::OursRunning => {
-            log::info!(
-                "🟢 {} уже запущен на порту {} (наш сервер)",
-                router_id,
-                port
-            );
-            if read_server_record(&data_dir).is_none() {
-                if let Some(pid) = listener_pid(port) {
-                    write_server_record(&data_dir, pid, port, None);
-                }
-            }
-            // Проверка экрана логина идёт по состоянию живого сервера, а не по
-            // конфиг-флагу: ensure_started при работающем сервере больше ничего
-            // не делает, и без этой точки проверка замёрзла бы до следующего
-            // рестарта вручную. Дедуп по pid сервера — внутри no_login.rs.
-            let record_pid = read_server_record(&data_dir).map(|r| r.pid).unwrap_or(0);
-            crate::router::no_login::enforce_login_state(app, router_id, port, record_pid);
-            return Ok(0);
-        }
-        GatewayState::ForeignOccupant(pid) => {
-            let who = if pid != 0 {
-                format!("чужим процессом (pid {})", pid)
-            } else {
-                "чужим процессом".to_string()
-            };
-            return Err(format!(
-                "Порт {} занят {}, не нашим {}. Остановите внешний роутер или смените порт.",
-                port, who, router_id
-            ));
-        }
-        GatewayState::NotListening => {}
-    }
 
-    let node = node_exe(&dir);
-    if !node.exists() {
-        return Err(format!(
-            "Установите {} (портативный Node.js отсутствует).",
-            router_id
-        ));
-    }
 
-    let dist = crate::router::config::dist_dir(&dir);
-    let server = server_script(&dist, router_id);
-    if !server.exists() {
-        return Err(format!(
-            "Установка {} повреждена: не найден {}",
-            router_id,
-            server.display()
-        ));
-    }
 
-    let server_parent = server.parent().unwrap_or(&dist).to_path_buf();
-    let mut cmd = std::process::Command::new(&node);
-    cmd.args(["--dns-result-order=ipv4first", "--max-old-space-size=6144"])
-        .arg(&server)
-        .arg("--port")
-        .arg(port.to_string())
-        .current_dir(&server_parent)
-        .env("PORT", port.to_string())
-        .env("HOSTNAME", "127.0.0.1")
-        .env("DATA_DIR", &data_dir)
-        .env("NODE_PATH", bundled_node_modules(&server_parent, &data_dir));
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    let log_path = dir.join("server.log");
-    if let Ok(f) = std::fs::File::create(&log_path) {
-        cmd.stdout(std::process::Stdio::from(f.try_clone().unwrap()));
-        cmd.stderr(std::process::Stdio::from(f));
-    } else {
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
-    }
-
-    log::info!(
-        "🚀 Запуск {}: {} {} (DATA_DIR={})",
-        router_id,
-        node.display(),
-        server.display(),
-        data_dir.display()
-    );
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить {}: {}", router_id, e))?;
-    let pid = child.id();
-    register_server_pid(router_id, pid);
-    write_server_record(&data_dir, pid, port, None);
-
-    if !wait_port(port, Duration::from_secs(20)) {
-        // Раньше здесь стоял только warning, а функция возвращала Ok(pid).
-        // Для вызывающих (ensure_started / get_combos / chat_completion /
-        // open_dashboard) это был ложный успех: UI показывал «запущено»,
-        // а порт не отвечал, и следующий запрос падал уже как чужую ошибку.
-        // Теперь это честный отказ, причина — из server.log, а не «где-то в логе».
-        let tail = server_log_tail(&dir, 1200);
-        log::error!(
-            "❌ {} не ответил на порту {} за 20 сек (pid {})\n--- server.log ---\n{}",
-            router_id,
-            port,
-            pid,
-            tail
-        );
-        kill_pid_tree(pid);
-        unregister_server_pid(router_id, pid);
-        clear_server_record(&data_dir);
-        return Err(match tail.is_empty() {
-            false => format!(
-                "{} не ответил на порту {} за 20 сек и был остановлен.\nПоследние строки server.log:\n{}",
-                router_id, port, tail
-            ),
-            true => format!(
-                "{} не ответил на порту {} за 20 сек и был остановлен. \
-                 server.log пуст — сервер умер до первой строки вывода (проверьте node.exe и порт).",
-                router_id, port
-            ),
-        });
-    }
-
-    // Проверка экрана логина — state-check (no_login.rs): публичный статус и
-    // однократная попытка на процесс сервера. Порт уже реально слушает, поэтому
-    // запросы не уходят в недоступность. Отказ шага ошибкой запуска не
-    // считается: только warn в лог.
-    crate::router::no_login::enforce_login_state(app, router_id, port, pid);
-
-    Ok(pid)
-}
-
-fn bundled_node_modules(server_parent: &Path, data_dir: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let bundled = server_parent.join("node_modules");
-    if bundled.exists() {
-        parts.push(bundled.to_string_lossy().to_string());
-    }
-    if let Some(parent) = server_parent.parent() {
-        let parent_modules = parent.join("node_modules");
-        if parent_modules.exists() {
-            parts.push(parent_modules.to_string_lossy().to_string());
-        }
-    }
-    let runtime = data_dir.join("runtime").join("node_modules");
-    if runtime.exists() {
-        parts.push(runtime.to_string_lossy().to_string());
-    }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    parts.join(sep)
-}
-
-/// Остановить node-роутер с проверкой результата.
-///
-/// Контракт (единый для кнопки «Остановить» и установки):
-/// - убиваются ТОЛЬКО свои процессы (сверка exe с нашим `node.exe`, как у шлюза);
-///   чужой `node.exe` на порту не трогается — возвращается `Err`;
-/// - успех подтверждается закрытием порта и уходом процессов (`STOP_WAIT`);
-/// - при неудаче запись `server.json` НЕ стирается и возвращается `Err` с причиной:
-///   ложный успех («остановлен», хотя порт открыт) невозможен конструктивно;
-/// - учёт `ACTIVE` ведётся только своего роутера — соседние роутеры не затрагиваются.
-///
-/// Sweep `kill_node_processes` входит сюда же: раньше он был только у пути установки
-/// (`stop_and_wait`), и кнопка убивала слабее, чем установка, для того же действия.
-pub fn stop_server(
-    router_id: RouterId,
-    router_dir: &Path,
-    port: u16,
-    data_dir: &Path,
-) -> Result<(), String> {
-    let node = node_exe(router_dir);
-    let mut targets: Vec<u32> = Vec::new();
-    let mut foreign: Option<u32> = None;
-    let mut record_pid: Option<u32> = None;
-
-    // 1. Запись о процессе: живой свой pid — кандидат; живой чужой — отказ с
-    // сохранением записи (как у шлюза); мёртвый — мусор, убираем сразу.
-    if let Some(rec) = read_server_record(data_dir) {
-        if rec.pid == 0 || !pid_alive(rec.pid) {
-            clear_server_record(data_dir);
-        } else if process_exe_matches(rec.pid, &node) {
-            record_pid = Some(rec.pid);
-            targets.push(rec.pid);
-        } else {
-            log::warn!(
-                "🚫 {}: pid {} из записи — не наш node.exe ({}). Остановка пропущена, запись оставлена.",
-                router_id,
-                rec.pid,
-                node.display()
-            );
-            return Err(format!(
-                "Порт {} держит чужой процесс (pid {}), не {}. Остановите его или смените порт.",
-                port, rec.pid, router_id
-            ));
-        }
-    }
-
-    // 2. Учёт текущей сессии: мёртвые чистим, живых чужих (переиспользованный ОС
-    // pid) вычёркиваем без kill, своих — в кандидаты.
-    {
-        let mut active = active_pids()[router_id.index()].lock().unwrap();
-        active.retain(|pid| {
-            if record_pid == Some(*pid) || targets.contains(pid) {
-                return true;
-            }
-            if !pid_alive(*pid) {
-                return false;
-            }
-            if process_exe_matches(*pid, &node) {
-                targets.push(*pid);
-                true
-            } else {
-                if foreign.is_none() {
-                    foreign = Some(*pid);
-                }
-                false
-            }
-        });
-    }
-
-    // 3. Владелец порта: свой node.exe — кандидат; чужой процесс — не убивать.
-    if let Some(pid) = listener_pid(port) {
-        if pid != 0 && !targets.contains(&pid) {
-            if process_exe_matches(pid, &node) {
-                targets.push(pid);
-            } else if foreign.is_none() {
-                foreign = Some(pid);
-            }
-        }
-    }
-
-    if targets.is_empty() {
-        // Протухший учёт (чужой живой pid в ACTIVE) к этому месту уже вычищен.
-        // Вердикт — по порту, а не по учёту: порт закрыт — останавливать нечего
-        // (это Ok, а не «чужой держит порт»); порт открыт — он чужой, не убиваем.
-        if port_open(port, Duration::from_millis(400)) {
-            if let Some(pid) = foreign {
-                if pid != 0 {
-                    return Err(format!(
-                        "Порт {} держит чужой процесс (pid {}), не {}. Остановите его или смените порт.",
-                        port, pid, router_id
-                    ));
-                }
-            }
-            return Err(format!(
-                "Порт {} открыт, но {} на нём не отвечает. Возможно, порт занят другим сервисом — смените порт в настройках.",
-                port, router_id
-            ));
-        }
-        log::info!("{}: нечего останавливать (порт {} закрыт)", router_id, port);
-        return Ok(());
-    }
-
-    // 4. Kill своих + sweep остатков того же node.exe, затем верификация.
-    let mut reports: Vec<KillReport> = Vec::new();
-    for pid in &targets {
-        log::info!("🛑 {}: остановка роутера (pid {})", router_id, pid);
-        reports.push(kill_pid_tree(*pid));
-    }
-    kill_node_processes(&node);
-
-    let port_closed = wait_port_closed(port, STOP_WAIT);
-    let node_gone = wait_node_gone(&node, STOP_WAIT);
-
-    // 5. Учёт: мёртвых вычёркиваем, живых оставляем на повтор.
-    {
-        let mut active = active_pids()[router_id.index()].lock().unwrap();
-        active.retain(|pid| pid_alive(*pid));
-    }
-
-    if port_closed && node_gone {
-        // Запись снимаем только если её pid мёртв: чужую живую запись мы выше
-        // уже отвергли отказом и сюда не доходим.
-        if let Some(rec) = read_server_record(data_dir) {
-            if !pid_alive(rec.pid) {
-                clear_server_record(&data_dir);
-            }
-        }
-        log::info!("✅ {} остановлен (порт {} закрыт)", router_id, port);
-        Ok(())
-    } else {
-        let alive: Vec<u32> = targets.iter().copied().filter(|p| pid_alive(*p)).collect();
-        let rep = reports
-            .iter()
-            .map(|r| {
-                format!(
-                    "pid {}: {} ({})",
-                    r.pid,
-                    if r.succeeded { "ok" } else { "отказ" },
-                    r.detail
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        log::warn!(
-            "⚠️ {}: порт {} не закрылся за {} сек (порт закрыт: {}, node ушёл: {}). Живы: {:?}. taskkill: {}",
-            router_id,
-            port,
-            STOP_WAIT.as_secs(),
-            port_closed,
-            node_gone,
-            alive,
-            rep
-        );
-        Err(format!(
-            "{} не остановился за {} сек: порт {} {}. Живые pid: {:?}. Причина kill: {}. Повторите остановку или убейте процесс вручную.",
-            router_id,
-            STOP_WAIT.as_secs(),
-            port,
-            if port_closed { "закрыт, но процессы node.exe живы" } else { "остался открыт" },
-            alive,
-            if rep.is_empty() { "—".to_string() } else { rep }
-        ))
-    }
-}
-
-pub fn reconcile_server_state(app: &AppHandle, router_id: RouterId) {
-    let cfg = crate::router::config::load_config(app, router_id);
-    let port = cfg.port_or_default(router_id);
-    let dir = crate::router::config::router_dir(app, router_id);
-    let data_dir = router_data_dir(app, router_id);
-
-    if let Some(rec) = read_server_record(&data_dir) {
-        if pid_alive(rec.pid) {
-            log::info!(
-                "cloud-routers: обнаружен работающий наш сервер (pid {})",
-                rec.pid
-            );
-            return;
-        } else {
-            clear_server_record(&data_dir);
-        }
-    }
-
-    match gateway_state(router_id, port, &dir, &data_dir) {
-        GatewayState::ForeignOccupant(pid) if pid != 0 => {
-            if process_exe_matches(pid, &node_exe(&dir)) {
-                log::warn!("cloud-routers: обнаружен старый бесхозный инстанс node.exe на порту {} (pid {}), останавливаем...", port, pid);
-                if let Err(e) = stop_server(router_id, &dir, port, &data_dir) {
-                    log::warn!("cloud-routers: бесхозный инстанс не остановился: {}", e);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Остановить все node.exe с данным путём исполняемого файла.
-///
-/// PRP 261128_0153 A3.3: перечисление — через [`node_pids`] (sysinfo, тот же
-/// запрос, что и у ожидания смерти), убой — [`kill_pid_tree`] (дерево сильнее
-/// прежнего `Stop-Process`, отказы пишет он сам).
-pub fn kill_node_processes(target: &Path) {
-    #[cfg(windows)]
-    {
-        let pids = node_pids(target);
-        if pids.is_empty() {
-            return;
-        }
-        log::info!(
-            "sweep node.exe ({}): найдено процессов {}",
-            target.display(),
-            pids.len()
-        );
-        for pid in pids {
-            kill_pid_tree(pid);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("pkill")
-            .args(["-f", &target.to_string_lossy()])
-            .output();
-    }
-}
-
-pub fn append_log(dir: &Path, line: &str) {
-    let log_path = dir.join("server.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        let _ = writeln!(f, "{}", line);
-    }
-}
 
 #[cfg(windows)]
 mod port_owner {
@@ -815,6 +264,10 @@ mod port_owner {
         table: [MibTcpRowOwnerPid; 1],
     }
 
+    // GetExtendedTcpTable живёт в iphlpapi.dll. Без явного #[link] крейт
+    // линковался только случайно (через windows-sys в хосте), а тестовый
+    // бинарь падал с LNK2019.
+    #[link(name = "iphlpapi")]
     extern "system" {
         fn GetExtendedTcpTable(
             p_tcp_table: *mut c_void,
@@ -901,7 +354,6 @@ mod port_owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::RouterId;
 
     #[test]
     fn windows_local_port_decodes_network_byte_order() {
@@ -928,24 +380,7 @@ mod tests {
         }
     }
 
-    /// Свободный порт для тестов: занимаем эфемерный, отпускаем, проверяем что закрыт.
-    fn free_test_port() -> u16 {
-        for _ in 0..20 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let port = listener.local_addr().expect("addr").port();
-            drop(listener);
-            if !port_open(port, Duration::from_millis(200)) {
-                return port;
-            }
-        }
-        panic!("не нашлось свободного порта для теста");
-    }
 
-    fn unique_scratch(tag: &str) -> std::path::PathBuf {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        crate::router::test_scratch::scratch_dir(&format!("cr_proc_{}_{}", tag, seq))
-    }
 
     #[test]
     fn kill_pid_tree_reports_failure_for_bogus_pid() {
@@ -961,79 +396,7 @@ mod tests {
         assert!(!rep.detail.is_empty(), "у отказа обязана быть причина");
     }
 
-    #[test]
-    fn stop_without_record_is_ok_on_closed_port() {
-        let data_dir = unique_scratch("norecord_data");
-        let router_dir = unique_scratch("norecord_inst");
-        let port = free_test_port();
-        stop_server(RouterId::NineRouter, &router_dir, port, &data_dir)
-            .expect("нечего останавливать — Ok");
-        assert!(
-            !crate::router::config::server_record_path(&data_dir).exists(),
-            "записи не было — появляться ей неоткуда"
-        );
-    }
 
-    #[test]
-    fn stop_clears_stale_record() {
-        let data_dir = unique_scratch("stale_data");
-        let router_dir = unique_scratch("stale_inst");
-        std::fs::create_dir_all(&data_dir).expect("mkdir");
-        crate::router::config::write_server_record(&data_dir, 0, 59997, None);
-        let port = free_test_port();
-        stop_server(RouterId::NineRouter, &router_dir, port, &data_dir)
-            .expect("протухшая запись — Ok");
-        assert!(
-            !crate::router::config::server_record_path(&data_dir).exists(),
-            "запись о мёртвом процессе обязана быть убрана"
-        );
-    }
 
-    #[test]
-    fn stop_refuses_foreign_exe_and_keeps_record() {
-        // Ключевая гарантия безопасности (симметрично шлюзу): pid из записи,
-        // чей exe — не наш node.exe, убивать нельзя. Здесь pid — сам тестовый
-        // процесс, то есть заведомо чужой: остановка обязана отказать Err,
-        // запись — пережить отказ, а процесс — остаться живым (иначе прогон бы оборвался).
-        let data_dir = unique_scratch("foreign_data");
-        let router_dir = unique_scratch("foreign_inst");
-        std::fs::create_dir_all(&data_dir).expect("mkdir");
-        let my_pid = std::process::id();
-        crate::router::config::write_server_record(&data_dir, my_pid, 59996, None);
-        let port = free_test_port();
-        let err = stop_server(RouterId::NineRouter, &router_dir, port, &data_dir)
-            .expect_err("чужой pid убивать нельзя");
-        assert!(
-            err.contains("чужой"),
-            "ошибка обязана называть причину: {}",
-            err
-        );
-        let rec = crate::router::config::read_server_record(&data_dir).expect("запись цела");
-        assert_eq!(
-            rec.pid, my_pid,
-            "запись о живом процессе обязана пережить отказ"
-        );
-        assert!(
-            pid_alive(my_pid),
-            "тестовый процесс обязан быть жив — его не убили"
-        );
-    }
 
-    #[test]
-    fn stop_one_router_keeps_other_router_pids() {
-        // Глобальный clear() стирал учёт соседних роутеров. Теперь учёт
-        // per-router: stop(NineRouter) не трогает ACTIVE[Gateway].
-        let bogus = u32::MAX - 13;
-        register_server_pid(RouterId::Gateway, bogus);
-        let data_dir = unique_scratch("isol_data");
-        let router_dir = unique_scratch("isol_inst");
-        let port = free_test_port();
-        stop_server(RouterId::NineRouter, &router_dir, port, &data_dir)
-            .expect("нечего останавливать — Ok");
-        assert!(
-            test_active_snapshot(RouterId::Gateway).contains(&bogus),
-            "учёт соседнего роутера обязан пережить чужую остановку"
-        );
-        unregister_server_pid(RouterId::Gateway, bogus);
-    }
 }

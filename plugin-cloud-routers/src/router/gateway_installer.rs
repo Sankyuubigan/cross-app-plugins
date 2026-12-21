@@ -1,14 +1,12 @@
-//! Установка собственного бинаря шлюза (`RouterKind::NativeGateway`).
+//! Установка собственного бинаря шлюза (`cloud-routers-gateway`).
 //!
-//! ## Почему это отдельный модуль, а не флаг в `installer.rs`
+//! ## Почему это отдельный модуль
 //!
-//! `installer.rs` обслуживает node-роутеров: версия берётся из npm registry,
-//! дистрибутив — из tgz, рядом кладётся портативный `node.exe`. Шлюзу всё это
-//! неприменимо: он не публикуется в npm, у него нет версии на сервере и нет
-//! распаковки. Общая точка входа — [`crate::router::installer::install_or_update`],
-//! которая по виду роутера уходит сюда. Флаг внутри npm-логики заставил бы
-//! каждое её место таскать `Option` и вспоминать про `None` (ровно то, чего
-//! [`RouterKind`] и был создан, чтобы не допустить).
+//! `installer.rs` — общий владелец гардов и точки входа
+//! [`crate::router::installer::install_or_update`]: он делегирует сюда
+//! скачивание релиза бинаря шлюза, проверку и раскладку в папку роутера.
+//!
+//! ([`RouterKind`] и node-роутеры выпилены 21.12.2026.)
 //!
 //! ## Что значит «установка» здесь
 //!
@@ -962,9 +960,7 @@ pub fn install(
     force: bool,
     progress: ProgressFn,
 ) -> Result<InstalledInfo, String> {
-    let exe_file = router_id
-        .gateway_exe_file()
-        .ok_or_else(|| format!("{} не является нативным роутером", router_id))?;
+    let exe_file = router_id.exe_file();
     let dir = config::router_dir(app, router_id);
     let dest = dir.join(gateway_binary_name(exe_file));
 
@@ -1196,9 +1192,7 @@ pub fn list_versions(
     app: &AppHandle,
     router_id: RouterId,
 ) -> Result<Vec<GatewayVersionInfo>, String> {
-    let exe_file = router_id
-        .gateway_exe_file()
-        .ok_or_else(|| format!("{} не является нативным роутером", router_id))?;
+    let exe_file = router_id.exe_file();
     let file_name = gateway_binary_name(exe_file);
     let dest = config::router_dir(app, router_id).join(&file_name);
     let data_dir = config::router_data_dir(app, router_id);
@@ -1274,9 +1268,7 @@ pub fn rollback(
     requested_content: &str,
     progress: ProgressFn,
 ) -> Result<InstalledInfo, String> {
-    let exe_file = router_id
-        .gateway_exe_file()
-        .ok_or_else(|| format!("{} не является нативным роутером", router_id))?;
+    let exe_file = router_id.exe_file();
     let file_name = gateway_binary_name(exe_file);
     let dir = config::router_dir(app, router_id);
     let dest = dir.join(&file_name);
@@ -1514,7 +1506,7 @@ mod tests {
 
     #[test]
     fn binary_name_comes_from_spec() {
-        let exe_file = RouterId::Gateway.gateway_exe_file().expect("exe_file");
+        let exe_file = RouterId::Gateway.exe_file();
         assert_eq!(gateway_binary_name(exe_file), "cloud-routers-gateway.exe");
     }
 

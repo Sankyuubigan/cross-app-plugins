@@ -29,7 +29,7 @@
   }
 
   // guest-js/router-allowlist.ts
-  var ROUTER_IDS = ["9router", "gateway"];
+  var ROUTER_IDS = ["gateway"];
   var NATIVE_GATEWAY = "gateway";
   function parseRouterAllowlist(attr, mobile) {
     const known = ROUTER_IDS.filter((id) => !(mobile && id !== NATIVE_GATEWAY));
@@ -604,10 +604,8 @@
     });
   }
   var ROUTER_LABELS = {
-    "9router": "9Router",
     gateway: "Gateway"
   };
-  var isNativeGateway = (r) => r === NATIVE_GATEWAY;
   function isMobilePlatform() {
     return typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
   }
@@ -634,21 +632,17 @@
       /**
        * Роутеры, для которых установка/переустановка ВЫПОЛНЯЕТСЯ прямо сейчас.
        * Почему нельзя полагаться на backend-статус: во время установки статусы
-       * честно сообщают «неполная установка» (node.exe уже есть, tgz ещё качается),
-       * и каждые 15 секунд refresh рисовал бы предупреждение о поломке, хотя
-       * установка в разгаре.
+       * честно сообщают «не установлен» (бинарь ещё качается), и каждые 15 секунд
+       * refresh рисовал бы предупреждение о поломке, хотя установка в разгаре.
        */
       this.installing = /* @__PURE__ */ new Set();
       /**
        * Последний прогресс установки по роутерам. Хранится в state, потому что
        * periodic render() пересоздаёт DOM, а `onProgress` мутирует DOM императивно —
-       * без этого долгие стадии без событий (распаковка, npm, postinstall)
+       * без этого долгие стадии без событий (скачивание, распаковка)
        * «сбрасывали» бы полосу прогресса между событиями. `total < 0` — ошибка.
        */
       this.progressByRouter = /* @__PURE__ */ new Map();
-      /** Роутер, у которого «Переустановить» ожидает второй клик-подтверждения. */
-      this.reinstallArm = null;
-      this.reinstallArmTimer = null;
       /** Роутер, для которого открыт inline-выбор версии отката. */
       this.rollbackOpen = null;
       /** Список версий для отката, полученный по клику (не при каждом рендере). */
@@ -1052,59 +1046,6 @@
         });
       }
     }
-    /**
-     * Снять «armed»-состояние кнопки «Переустановить» (таймер отката).
-     * Вызывается при втором клике, смене вкладки и истечении окна подтверждения.
-     */
-    disarmReinstallArm() {
-      if (this.reinstallArmTimer !== null) {
-        window.clearTimeout(this.reinstallArmTimer);
-        this.reinstallArmTimer = null;
-      }
-      this.reinstallArm = null;
-    }
-    /**
-     * Кнопка «Переустановить»: остановить сервер, снести установку и данные
-     * (настройки дашборда, включая пароль; комбо) и поставить последнюю версию
-     * заново. Двойное подтверждение вместо `confirm()`: первый клик поднимает
-     * предупреждение с 6-секундным окном, второй клик в этом окне — запуск.
-     */
-    async onReinstall() {
-      const router = this.router;
-      if (this.installing.has(router)) return;
-      if (this.reinstallArm !== router) {
-        this.reinstallArm = router;
-        const label = this.root.querySelector(".progress-status");
-        const box = this.root.querySelector(".progress-container");
-        if (box) box.classList.add("on");
-        if (label) {
-          label.innerHTML = `<span>\u041F\u0435\u0440\u0435\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u0443\u0434\u0430\u043B\u0438\u0442 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0443 \u0438 \u0434\u0430\u043D\u043D\u044B\u0435 \u0440\u043E\u0443\u0442\u0435\u0440\u0430 (\u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0438 \u043F\u0430\u0440\u043E\u043B\u044C \u0434\u0430\u0448\u0431\u043E\u0440\u0434\u0430, \u043A\u043E\u043C\u0431\u043E). \u041D\u0430\u0436\u043C\u0438\u0442\u0435 <b>\xAB\u041F\u0435\u0440\u0435\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C\xBB</b> \u0435\u0449\u0451 \u0440\u0430\u0437 \u0432 \u0442\u0435\u0447\u0435\u043D\u0438\u0435 6 \u0441\u0435\u043A\u0443\u043D\u0434.</span><span></span>`;
-        }
-        if (this.reinstallArmTimer !== null) window.clearTimeout(this.reinstallArmTimer);
-        this.reinstallArmTimer = window.setTimeout(() => {
-          this.disarmReinstallArm();
-          this.render();
-        }, 6e3);
-        return;
-      }
-      this.disarmReinstallArm();
-      this.installing.add(router);
-      this.setBtnBusy(".reinstall", true);
-      try {
-        this.setStatus(router, await reinstall(router));
-        this.setCombos(router, await getCombos(router).catch(() => []));
-        this.progressByRouter.delete(router);
-      } catch (e) {
-        this.reportInstallError(router, "\u043F\u0435\u0440\u0435\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438", String(e));
-        const fresh = await getStatus(router).catch(() => null);
-        if (fresh) this.setStatus(router, fresh);
-      } finally {
-        this.installing.delete(router);
-        this.setBtnBusy(".reinstall", false);
-      }
-      this.notifyCombosChanged(router);
-      this.render();
-    }
     disarmRollbackArm() {
       if (this.rollbackArmTimer !== null) {
         window.clearTimeout(this.rollbackArmTimer);
@@ -1205,7 +1146,6 @@
     switchRouter(router) {
       if (!this.visibleRouterIds.includes(router)) return;
       if (router === this.router) return;
-      this.disarmReinstallArm();
       this.disarmRollbackArm();
       this.rollbackOpen = null;
       this.router = router;
@@ -1218,7 +1158,6 @@
       const s = this.status;
       const installed = s?.installed ?? false;
       const running = s?.running ?? false;
-      const native = isNativeGateway(this.router);
       let statusPill = `<span class="status-pill offline"><span class="pulse-dot"></span> \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D</span>`;
       if (!known) {
         statusPill = `<span class="status-pill"><span class="spinner"></span> \u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430</span>`;
@@ -1241,7 +1180,6 @@
         </div>` : "";
       const version = s?.version ? `v${s.version}` : "\u2014";
       const port = s?.port ? `${s.port}` : "\u2014";
-      const dbStatus = s?.has_npm_runtime ? s?.db_present ? "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0430" : "\u041D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430" : "N/A";
       const actions = known ? `
         ${s?.can_install ? `<button class="primary install" style="${installed ? "display:none;" : ""}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -1277,14 +1215,7 @@
           \u041F\u0443\u0442\u044C
         </button>
 
-        ${!native && installed ? `
-          <button class="reinstall" ${this.installing.has(this.router) ? "disabled" : ""} title="\u0421\u043D\u0435\u0441\u0442\u0438 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0443 \u0438 \u0434\u0430\u043D\u043D\u044B\u0435 \u0440\u043E\u0443\u0442\u0435\u0440\u0430 (\u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0438 \u043F\u0430\u0440\u043E\u043B\u044C \u0434\u0430\u0448\u0431\u043E\u0440\u0434\u0430, \u043A\u043E\u043C\u0431\u043E) \u0438 \u043F\u043E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u0437\u0430\u043D\u043E\u0432\u043E">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            \u041F\u0435\u0440\u0435\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C
-          </button>
-        ` : ""}
-
-        ${native && installed ? `
+        ${installed ? `
           <button class="rollback-open" title="\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u043F\u0440\u0435\u0434\u044B\u0434\u0443\u0449\u0443\u044E \u0432\u0435\u0440\u0441\u0438\u044E \u0448\u043B\u044E\u0437\u0430 (\u0430\u0440\u0445\u0438\u0432 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043E\u043A \u0438\u043B\u0438 \u0432\u0435\u0440\u0441\u0438\u044F \u043A\u043E\u043C\u043F\u043B\u0435\u043A\u0442\u0430)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
             \u041E\u0442\u043A\u0430\u0442\u0438\u0442\u044C\u2026
@@ -1334,16 +1265,6 @@
             </span>
           </div>
         ` : ""}
-        ${s?.has_npm_runtime ? `
-          <div class="spec-item">
-            <span class="spec-label">Runtime</span>
-            <span class="spec-value">${s?.node_version ? `Node ${s.node_version}` : "\u2014"}</span>
-          </div>
-          <div class="spec-item">
-            <span class="spec-label">\u0411\u0430\u0437\u0430 \u0434\u0430\u043D\u043D\u044B\u0445</span>
-            <span class="spec-value" style="color:${s?.db_present ? "var(--success)" : "var(--warning)"};">${dbStatus}</span>
-          </div>
-        ` : ""}
         <div class="spec-item" style="grid-column: span 2;">
           <span class="spec-label">\u041A\u0430\u0442\u0430\u043B\u043E\u0433 \u0434\u0430\u043D\u043D\u044B\u0445</span>
           <span class="spec-value" title="${s?.data_dir ?? ""}">${s?.data_dir ? esc(s.data_dir) : "\u041D\u0435 \u0437\u0430\u0434\u0430\u043D"}</span>
@@ -1366,7 +1287,6 @@
             <span class="start-on-launch-hint">${installed ? running ? "\u0423\u0436\u0435 \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u0441\u0435\u0439\u0447\u0430\u0441; \u043F\u0440\u0438 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043D\u0438\u043C\u0435\u0442\u0441\u044F \u0441\u0430\u043C." : "\u0417\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043F\u0440\u0438 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F." : "\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043F\u043E\u0441\u043B\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438."}</span>
           </span>
         </label>
-        ${native ? `
         <!-- \u0410\u0432\u0442\u043E\u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0448\u043B\u044E\u0437\u0430 \u043F\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F: \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u2014 \u0422\u041E\u041B\u042C\u041A\u041E \u0438\u0437
              RouterStatus.auto_update (\u043E\u0434\u0438\u043D \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u043F\u0440\u0430\u0432\u0434\u044B, \xA70.7).
              \u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E, \u043F\u043E\u043A\u0430 \u0448\u043B\u044E\u0437 \u043D\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D: \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E. -->
@@ -1377,7 +1297,6 @@
             <span class="start-on-launch-hint">${installed ? "\u041F\u0440\u0438 \u0437\u0430\u043F\u0443\u0441\u043A\u0435 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442 \u043D\u043E\u0432\u0443\u044E \u0432\u0435\u0440\u0441\u0438\u044E \u0448\u043B\u044E\u0437\u0430 \u0438 \u043E\u0431\u043D\u043E\u0432\u0438\u0442 \u0435\u0433\u043E \u043D\u0430 \u0445\u043E\u0434\u0443: \u043D\u0430\u0447\u0430\u0442\u044B\u0435 \u0437\u0430\u043F\u0440\u043E\u0441\u044B \u0434\u043E\u0436\u0434\u0443\u0442\u0441\u044F \u043E\u0442\u0432\u0435\u0442\u0430, \u0448\u043B\u044E\u0437 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u0441\u044F." : "\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043F\u043E\u0441\u043B\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 \u0448\u043B\u044E\u0437\u0430."}</span>
           </span>
         </label>
-        ` : ""}
       ` : ""}
 
       ${this.rollbackOpen === this.router ? this.renderRollbackPanel() : ""}
@@ -1385,26 +1304,14 @@
       <!-- \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F/\u0411\u0430\u043D\u043D\u0435\u0440\u044B -->
       ${failedBanner}
 
-      ${native ? `
-        <div class="banner banner-info">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          <div>
-            \u0428\u043B\u044E\u0437 \u043D\u0430\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0435\u0442\u0441\u044F \u0432 \u0441\u0432\u043E\u0451\u043C UI. \u0416\u043C\u0438 <b>\xABWeb UI\xBB</b> \u2014 \u0434\u0430\u0448\u0431\u043E\u0440\u0434 \u043E\u0442\u043A\u0440\u043E\u0435\u0442\u0441\u044F \u0432\u043A\u043B\u0430\u0434\u043A\u043E\u0439 \u043F\u0440\u044F\u043C\u043E \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438.
-          </div>
+      <div class="banner banner-info">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div>
+          \u0428\u043B\u044E\u0437 \u043D\u0430\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0435\u0442\u0441\u044F \u0432 \u0441\u0432\u043E\u0451\u043C UI. \u0416\u043C\u0438 <b>\xABWeb UI\xBB</b> \u2014 \u0434\u0430\u0448\u0431\u043E\u0440\u0434 \u043E\u0442\u043A\u0440\u043E\u0435\u0442\u0441\u044F \u0432\u043A\u043B\u0430\u0434\u043A\u043E\u0439 \u043F\u0440\u044F\u043C\u043E \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438.
         </div>
-      ` : ""}
+      </div>
 
-      ${!installed && !native && (s?.node_present || s?.server_present) && !this.installing.has(this.router) ? `
-        <!-- \u041F\u043B\u0430\u0448\u043A\u0430 \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u0422\u041E\u041B\u042C\u041A\u041E \u043A\u043E\u0433\u0434\u0430 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u043D\u0435 \u0438\u0434\u0451\u0442: \u0432\u043E \u0432\u0440\u0435\u043C\u044F
-             \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 \u0441\u0442\u0430\u0442\u0443\u0441 \u0447\u0435\u0441\u0442\u043D\u043E \xAB\u043D\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\xBB (node \u0435\u0441\u0442\u044C, tgz \u0435\u0449\u0451
-             \u043A\u0430\u0447\u0430\u0435\u0442\u0441\u044F), \u0438 \u043F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0436\u0434\u0435\u043D\u0438\u0435 \u043E \u043F\u043E\u043B\u043E\u043C\u043A\u0435 \u0437\u0434\u0435\u0441\u044C \u043B\u043E\u0436\u044C. -->
-        <div class="banner banner-warn">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <div>\u041D\u0435\u043F\u043E\u043B\u043D\u0430\u044F \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430: \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u044E\u0442 \u043A\u043E\u043C\u043F\u043E\u043D\u0435\u043D\u0442\u044B \u043F\u0430\u043A\u0435\u0442\u0430. \u041D\u0430\u0436\u043C\u0438\u0442\u0435 <b>\xAB\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C\xBB</b>, \u0447\u0442\u043E\u0431\u044B \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0446\u0435\u043B\u043E\u0441\u0442\u043D\u043E\u0441\u0442\u044C.</div>
-        </div>
-      ` : ""}
-
-      <!-- \u041F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 / \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 -->
+      <!-- \u041F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 / \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 -->      <!-- \u041F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 / \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 -->
       <div class="progress-container">
         <div class="progress-status"><span>\u041F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u043A\u0430...</span><span>0%</span></div>
         <div class="progress-track"><div class="progress-bar"></div></div>
@@ -1438,7 +1345,6 @@
       });
       this.root.querySelector(".open")?.addEventListener("click", () => void this.onOpen());
       this.root.querySelector(".setdir")?.addEventListener("click", () => void this.onSetDir());
-      this.root.querySelector(".reinstall")?.addEventListener("click", () => void this.onReinstall());
       this.root.querySelector(".rollback-open")?.addEventListener("click", () => void this.onRollbackOpen());
       this.root.querySelector(".rollback-go")?.addEventListener("click", () => void this.onRollbackGo());
       this.root.querySelector(".rollback-cancel")?.addEventListener("click", () => {
@@ -1481,9 +1387,6 @@
   }
   function installOrUpdate(router, force = false) {
     return invoke("plugin:cloud-routers|install_or_update", { router, force });
-  }
-  function reinstall(router) {
-    return invoke("plugin:cloud-routers|reinstall", { router });
   }
   function ensureStarted(router) {
     return invoke("plugin:cloud-routers|ensure_started", { router });

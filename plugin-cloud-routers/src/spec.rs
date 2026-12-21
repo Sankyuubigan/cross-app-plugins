@@ -1,120 +1,50 @@
-//! Дескрипторы роутеров: единственный источник правды о том, чем роутер является.
+//! Дескриптор роутера: единственный источник правды.
 //!
-//! ## Почему таблица, а не семь методов `match`
+//! В плагине остался **один** роутер — наш нативный шлюз Gateway
+//! (`cloud-routers-gateway`). Node-роутер 9Router выпилен 21.12.2026 (решение
+//! владельца: единственный роутер — наш гейтвей).
 //!
-//! Изначально «роутер» был полемless-вариантом enum, а всё различие между
-//! роутерами размазано по семи методам (`as_str`, `default_port`,
-//! `npm_package`, `dir_name`, `needs_npm_deps`, `lock_index`,
-//! `server_script_relative`). Добавление четвёртого роутера требовало правки
-//! **семи** мест, и любое забытое место выдавало не ошибку компиляции, а
-//! панику в рантайме — например `INSTALL_LOCKS[index]` при индексе 3 в массиве
-//! из трёх мьютексов (см. `installer.rs`).
-//!
-//! Теперь всё описание роутера лежит в одной строке [`ROUTERS`], а
-//! [`RouterId`] — просто индекс в неё. Пропустить роутер невозможно
-//! конструктивно: тест `router_table_is_consistent` сверяет таблицу с
-//! перечислением вариантов и с числом мьютексов установки.
-//!
-//! ## Роутеры бывают двух видов
-//!
-//! | Вид | Что запускается | Устанавливается |
-//! |---|---|---|
-//! | [`RouterKind::NodeBundle`] | `node.exe` + standalone-бандл из npm | плагином, из сети |
-//! | [`RouterKind::NativeGateway`] | наш собственный бинарь шлюза | плагином, из сети |
-//!
-//! Различие видно во всех операциях: у node-роутера есть версии, npm-пакет и
-//! каталог установки, у шлюза — своя папка, своя версия и своя точка входа.
+//! Таблица [`ROUTERS`] сохранена как SSOT: id роутера — ключ конфига, IPC и
+//! префикса модели (`gateway:`), поэтому добавление второго роутера снова
+//! начнётся с одной строки здесь, а не с правок в семи `match`.
 
 use serde::{Deserialize, Serialize};
-
-/// Вид роутера: чем он является по своей природе.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouterKind {
-    /// Node.js-бандл, ставящийся из npm (портативный node.exe + tgz роутера).
-    NodeBundle {
-        /// Пакет в npm registry.
-        npm_package: &'static str,
-        /// Нужен ли `npm install` поверх распакованного tgz.
-        ///
-        /// Все текущие node-роутеры — standalone: зависимости вшиты в tgz.
-        /// Поле — задел под будущие node-роутеры с зависимостями (исторический
-        /// кейс — OmniRoute, Next.js-приложение: `server.js` делал
-        /// `require('next')`, поэтому зависимости обязаны были быть в
-        /// `dist/node_modules`; роутер выключен 28.11.2026).
-        needs_npm_deps: bool,
-        /// Точка входа относительно `dist/`.
-        server_script: &'static str,
-    },
-    /// Наш собственный бинарь шлюза: OpenAI-прокси с ротацией ключей.
-    ///
-    /// Это **не** node-бандл и **не** npm-пакет: у него нет ни того, ни другого,
-    /// и всё, что знает про npm (`latest_npm_version`, `deps_present`,
-    /// `install_is_complete`), к нему неприменимо. Отсюда и разделение видов,
-    /// а не ещё один флаг: иначе каждый вызов npm-логики таскал бы `Option`
-    /// и забывал бы его обработать.
-    NativeGateway {
-        /// Имя исполняемого файла (без `.exe`).
-        exe_file: &'static str,
-    },
-}
 
 /// Полное описание одного роутера.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterSpec {
-    /// Идентификатор для IPC, конфига и префикса модели (`9router:`, …).
+    /// Идентификатор для IPC, конфига и префикса модели (`gateway:`).
     pub id: &'static str,
-    /// Подпись вкладки в UI.
+    /// Подпись в UI.
     pub label: &'static str,
     /// Имя папки установки и каталога данных.
     pub dir_name: &'static str,
     /// Порт HTTP-шлюза по умолчанию.
     pub default_port: u16,
-    /// Чем этот роутер является.
-    pub kind: RouterKind,
+    /// Имя исполняемого файла шлюза (без `.exe`).
+    pub exe_file: &'static str,
 }
 
 /// Таблица всех роутеров. Единственный источник правды.
-///
-/// ExtremeRouter и OmniRoute выключены 28.11.2026 (решение владельца: хватает
-/// Gateway как основного и 9Router как запасного). Их префиксы
-/// (`extremerouter:`, `omniroute:`) больше не распознаются —
-/// [`RouterId::from_model_path`] честно возвращает `None`, хост отвечает
-/// ошибкой и сбрасывает сохранённый выбор такой модели.
-pub const ROUTERS: &[RouterSpec] = &[
-    RouterSpec {
-        id: "9router",
-        label: "9Router",
-        dir_name: "9router",
-        default_port: 20128,
-        kind: RouterKind::NodeBundle {
-            npm_package: "9router",
-            needs_npm_deps: false,
-            server_script: "app/custom-server.js",
-        },
-    },
-    RouterSpec {
-        id: "gateway",
-        label: "Gateway",
-        dir_name: "gateway",
-        default_port: 20131,
-        kind: RouterKind::NativeGateway {
-            exe_file: "cloud-routers-gateway",
-        },
-    },
-];
+pub const ROUTERS: &[RouterSpec] = &[RouterSpec {
+    id: "gateway",
+    label: "Gateway",
+    dir_name: "gateway",
+    default_port: 20131,
+    exe_file: "cloud-routers-gateway",
+}];
 
 /// Идентификатор роутера. Значение соответствует [`RouterSpec::id`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouterId {
-    NineRouter,
     /// Наш собственный шлюз (`cloud-routers-gateway`).
     Gateway,
 }
 
 impl RouterId {
     /// Все роутеры. Порядок совпадает с [`ROUTERS`].
-    pub const ALL: &'static [RouterId] = &[RouterId::NineRouter, RouterId::Gateway];
+    pub const ALL: &'static [RouterId] = &[RouterId::Gateway];
 
     /// Дескриптор роутера.
     pub fn spec(self) -> &'static RouterSpec {
@@ -129,8 +59,7 @@ impl RouterId {
     /// поэтому новый вариант без строки в таблице не соберётся.
     pub fn index(self) -> usize {
         match self {
-            RouterId::NineRouter => 0,
-            RouterId::Gateway => 1,
+            RouterId::Gateway => 0,
         }
     }
 
@@ -150,66 +79,28 @@ impl RouterId {
         self.spec().dir_name
     }
 
-    pub fn kind(self) -> RouterKind {
-        self.spec().kind
+    /// Имя исполняемого файла шлюза (без `.exe`).
+    pub fn exe_file(self) -> &'static str {
+        self.spec().exe_file
     }
 
-    /// Роутер — node-бандл? (всё, что ставится через npm)
-    pub fn is_node_bundle(self) -> bool {
-        matches!(self.kind(), RouterKind::NodeBundle { .. })
-    }
-
-    /// Роутер — наш бинарь шлюза?
-    pub fn is_native_gateway(self) -> bool {
-        matches!(self.kind(), RouterKind::NativeGateway { .. })
-    }
-
-    /// npm-пакет роутера. Для нашего шлюза `None`: он не в npm, и выдумывать
-    /// пакет означало бы проверять обновления по несуществующему адресу.
-    pub fn npm_package(self) -> Option<&'static str> {
-        match self.kind() {
-            RouterKind::NodeBundle { npm_package, .. } => Some(npm_package),
-            RouterKind::NativeGateway { .. } => None,
-        }
-    }
-
-    /// Нужен ли `npm install` поверх распакованного tgz.
-    pub fn needs_npm_deps(self) -> bool {
-        match self.kind() {
-            RouterKind::NodeBundle { needs_npm_deps, .. } => needs_npm_deps,
-            RouterKind::NativeGateway { .. } => false,
-        }
-    }
-
-    /// Точка входа относительно `dist/`. Для шлюза `None`: он не распаковывается.
-    pub fn server_script_relative(self) -> Option<&'static str> {
-        match self.kind() {
-            RouterKind::NodeBundle { server_script, .. } => Some(server_script),
-            RouterKind::NativeGateway { .. } => None,
-        }
-    }
-
-    /// Имя исполняемого файла шлюза (без `.exe`). Для node-роутеров `None`.
-    pub fn gateway_exe_file(self) -> Option<&'static str> {
-        match self.kind() {
-            RouterKind::NativeGateway { exe_file } => Some(exe_file),
-            RouterKind::NodeBundle { .. } => None,
-        }
-    }
-
-    /// Разобрать модель хоста вида `"9router:my-combo"` в роутер и имя комбо.
+    /// Разобрать модель хоста вида `"gateway:my-combo"` в роутер и имя комбо.
     ///
     /// Единственный разбор префиксов в проекте. Раньше он был продублирован в
     /// двух местах хоста (`api/chat.rs` и `orchestrator/mod.rs`) цепочками
     /// `starts_with`, и добавление роутера означало править оба — с риском
     /// разъехаться (один узнаёт роутер, другой — нет).
+    ///
+    /// Выпиленные роутеры (`9router:`, `extremerouter:`, `omniroute:`) больше
+    /// не распознаются: хост обязан ответить честной ошибкой и сбросить
+    /// сохранённый выбор такой модели.
     pub fn from_model_path(model_path: &str) -> Option<(RouterId, &str)> {
         let (id, rest) = model_path.split_once(':')?;
         let router: RouterId = id.parse().ok()?;
         Some((router, rest))
     }
 
-    /// Префикс модели роутера (`"9router:"`). Роутеры без префикса не бывают:
+    /// Префикс модели роутера (`"gateway:"`). Роутеры без префикса не бывают:
     /// локальные gguf-модели отличаются отсутствием двоеточия.
     pub fn model_prefix(self) -> String {
         format!("{}:", self.as_str())
@@ -290,58 +181,22 @@ mod tests {
     }
 
     #[test]
-    fn gateway_is_the_only_native_router() {
-        // Ровно один собственный роутер — и он последний в таблице, поэтому
-        // добавление новых node-роутеров не сдвинет его индекс.
-        let natives: Vec<RouterId> = RouterId::ALL
-            .iter()
-            .copied()
-            .filter(|r| r.is_native_gateway())
-            .collect();
-        assert_eq!(natives, vec![RouterId::Gateway]);
-        assert_eq!(natives[0].index(), ROUTERS.len() - 1);
+    fn gateway_is_the_only_router() {
+        // 9Router выпилен 21.12.2026: в плагине остался единственный роутер.
+        assert_eq!(RouterId::ALL, &[RouterId::Gateway]);
+        assert_eq!(ROUTERS.len(), 1);
     }
 
     #[test]
-    fn node_routers_keep_their_npm_metadata() {
-        for router in RouterId::ALL.iter().copied().filter(|r| r.is_node_bundle()) {
-            assert!(
-                router.npm_package().is_some(),
-                "у {} нет npm-пакета",
-                router
-            );
-            assert!(
-                router.server_script_relative().is_some(),
-                "у {} нет точки входа",
-                router
-            );
-            assert!(router.gateway_exe_file().is_none());
-        }
+    fn gateway_has_its_exe_file() {
+        assert_eq!(RouterId::Gateway.exe_file(), "cloud-routers-gateway");
     }
 
     #[test]
-    fn gateway_has_no_npm_metadata() {
-        // Проверка «на каждый роутер есть npm-пакет» на шлюзе упала бы — и
-        // правильно: шлюз не в npm. `None` здесь защищает `check_router_update`
-        // от похода по несуществующему адресу.
-        assert_eq!(RouterId::Gateway.npm_package(), None);
-        assert_eq!(RouterId::Gateway.server_script_relative(), None);
-        assert_eq!(
-            RouterId::Gateway.gateway_exe_file(),
-            Some("cloud-routers-gateway")
-        );
-        assert!(!RouterId::Gateway.needs_npm_deps());
-    }
-
-    #[test]
-    fn ports_do_not_collide_with_existing_routers() {
-        // Шлюз обязан занять свободный порт, иначе он не поднимется рядом с
-        // остальными роутерами. Проверка на конкретных значениях, а не «уникально
-        // в таблице»: таблица уникальна всегда, а совпадение с чужим сервисом
-        // на машине пользователя — не. Порты 20129/20130 освободились вместе с
-        // ExtremeRouter/OmniRoute (выключены 28.11.2026): переиспользовать их
-        // под новые роутеры можно, но осознанно.
-        assert_eq!(RouterId::NineRouter.default_port(), 20128);
+    fn gateway_port_does_not_collide_with_legacy_routers() {
+        // Шлюз обязан занять свободный порт. 20128 принадлежал 9Router,
+        // 20129/20130 — ExtremeRouter/OmniRoute (выпилены): переиспользовать
+        // их под новые роутеры можно, но осознанно.
         assert_eq!(RouterId::Gateway.default_port(), 20131);
     }
 
@@ -387,8 +242,9 @@ mod tests {
         assert!(RouterId::from_model_path(r"D:\models\qwen3.gguf").is_none());
         assert!(RouterId::from_model_path("qwen3.gguf").is_none());
         assert!(RouterId::from_model_path("неизвестный:combo").is_none());
-        // Выключенные роутеры (28.11.2026): префикс больше не узнаётся —
-        // хост обязан отреагировать честной ошибкой, а не фоллбэком.
+        // Выпиленные роутеры: префикс больше не узнаётся — хост обязан
+        // отреагировать честной ошибкой, а не фоллбэком.
+        assert!(RouterId::from_model_path("9router:combo").is_none());
         assert!(RouterId::from_model_path("extremerouter:combo").is_none());
         assert!(RouterId::from_model_path("omniroute:combo").is_none());
         // Без двоеточия — это не облачная модель.

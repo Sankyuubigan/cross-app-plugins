@@ -1,14 +1,12 @@
 //! plugin-cloud-routers — переиспользуемый шлюз облачных LLM.
 //!
-//! Поддерживает два облачных роутера (9Router + Gateway) через единый
-//! интерфейс: 9Router — локальный node-роутер (Next.js standalone на Node.js),
-//! Gateway — наш нативный бинарь шлюза. Соединяет AI-инструменты с
-//! провайдерами и моделями с авто-fallback.
+//! Единственный роутер плагина — наш нативный Gateway (`cloud-routers-gateway`):
+//! отдельный бинарь, который соединяет AI-инструменты с провайдерами и моделями
+//! с авто-fallback. Node-роутер 9Router выпилен 21.12.2026.
 //!
 //! Плагин владеет:
-//! - **Установкой без системных зависимостей**: портативный `node.exe`
-//!   (официальный zip с nodejs.org) + готовый standalone-билд роутера
-//!   (тарболл с registry.npmjs.org). Юзеру не нужен ни Node.js, ни терминал.
+//! - **Установкой без системных зависимостей**: бинарь шлюза скачивается из
+//!   релизов и кладётся в папку плагина. Юзеру не нужен ни Node.js, ни терминал.
 //! - **Ленивый автозапуск по требованию**: сервер стартует только когда хост
 //!   реально использует выбор (комбо роутера в чате), и продолжает работать
 //!   после закрытия приложения (управляется через `server.json` и порты).
@@ -47,7 +45,7 @@ pub mod update_gate;
 
 pub use commands::RouterId;
 pub use router::config::{set_app_data_dir_name, set_default_install_root, set_sandbox_root};
-pub use spec::{RouterKind, RouterSpec, ROUTERS};
+pub use spec::{RouterSpec, ROUTERS};
 
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,9 +129,9 @@ static STARTUP: StartupLatch = StartupLatch::new();
 fn spawn_startup_tasks(app: &tauri::AppHandle) {
     for router_id in spec::RouterId::ALL.iter().copied() {
         let cfg = router::config::load_config(app, router_id);
-        // Автообновление — только у нативного шлюза: у node-роутера обновление
-        // тянется из npm и является явным действием пользователя.
-        let do_update = cfg!(not(mobile)) && cfg.auto_update && router_id.is_native_gateway();
+        // Автообновление — только на desktop: на телефоне шлюз встроен в
+        // приложение и обновляется вместе с ним.
+        let do_update = cfg!(not(mobile)) && cfg.auto_update;
         if !cfg.start_on_launch && !do_update {
             continue;
         }
@@ -221,28 +219,18 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             // мобильном их нет, и переменная была бы неиспользуемой.
             #[cfg(not(mobile))]
             let handle = app.clone();
-            // На мобильных ОС внешних процессов нет: ни node-роутера, ни
-            // отдельного бинаря шлюза. Сверка состояния процессов там
-            // бессмысленна (проверять нечего), а супервизор/зеркала читали бы
-            // `server.json`, который embedded-режим намеренно не пишет, — то
-            // есть вечно сообщали бы «шлюз мёртв». Поэтому платформенные
+            // На мобильных ОС внешнего бинаря шлюза нет. Сверка состояния
+            // процессов там бессмысленна (проверять нечего), а супервизор/зеркала
+            // читали бы `server.json`, который embedded-режим намеренно не пишет,
+            // — то есть вечно сообщали бы «шлюз мёртв». Поэтому платформенные
             // наблюдатели поднимаются только на desktop.
             #[cfg(not(mobile))]
             {
                 for router_id in spec::RouterId::ALL.iter().copied() {
-                    match router_id.kind() {
-                        // Node-роутер: бесхозный инстанс останавливаем, чтобы не
-                        // держать на порту процесс из прошлой сессии.
-                        spec::RouterKind::NodeBundle { .. } => {
-                            router::process::reconcile_server_state(&handle, router_id)
-                        }
-                        // Свой шлюз переживает закрытие хоста — значит, в новой
-                        // сессии он закономерно остаётся живым, и его нужно принять,
-                        // а не убить.
-                        spec::RouterKind::NativeGateway { .. } => {
-                            router::gateway_process::reconcile(&handle, router_id)
-                        }
-                    }
+                    // Свой шлюз переживает закрытие хоста — значит, в новой
+                    // сессии он закономерно остаётся живым, и его нужно принять,
+                    // а не убить.
+                    router::gateway_process::reconcile(&handle, router_id);
                 }
             }
             // Зеркала журналов и супервизор читают файлы процессов и
@@ -253,10 +241,6 @@ pub fn init() -> TauriPlugin<Wry, Config> {
                 // отказы и проверки ключей из процесса шлюза видны во вкладке
                 // «Логи», а не только в gateway.log и дашборде.
                 router::gateway_events::spawn_mirror(&handle);
-                // Зеркало server.log node-роутеров (инцидент 25.10.2026):
-                // обрывы стримов и фолбэки провайдера видны в логе приложения —
-                // без отдельной выгрузки консоли 9router у юзера.
-                router::server_log_mirror::spawn_mirror(&handle);
                 // Супервизор жизни шлюза: смерть/воскресение становятся событиями
                 // (лог хоста + `cloud-routers-status`), а не тишиной, которую
                 // замечают через 15-секундный опрос или страницу ошибки в iframe
@@ -296,7 +280,6 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             let spawned = std::thread::Builder::new()
                 .name("cloud-routers-startup".to_string())
                 .spawn(move || {
-                    router::config::migrate_legacy_config(&handle);
                     spawn_startup_tasks(&handle);
                 });
             if let Err(e) = spawned {
@@ -306,7 +289,6 @@ pub fn init() -> TauriPlugin<Wry, Config> {
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::install_or_update,
-            commands::reinstall,
             commands::ensure_started,
             commands::stop,
             commands::set_router_dir,

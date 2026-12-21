@@ -11,21 +11,21 @@ pub use crate::router::config::FailedUpdate;
 use crate::router::{
     client::{self, ChatMessage, ChatRequest},
     combos,
-    config::{self, dist_dir, node_exe, router_dir, server_script},
+    config::{self, router_dir},
     gateway_process, installer, process,
 };
-pub use crate::spec::{RouterId, RouterKind, RouterSpec, ROUTERS};
+pub use crate::spec::{RouterId, RouterSpec, ROUTERS};
 
 /// Состояние шлюза для UI (индикатор + кнопки).
 #[derive(Serialize, Clone)]
 pub struct RouterStatus {
-    /// Роутер установлен (для node-роутера: node.exe + бандл; для шлюза: бинарь).
+    /// Роутер установлен (бинарь шлюза на месте).
     pub installed: bool,
     /// Порт отвечает (сервер жив).
     pub running: bool,
     /// Версия роутера.
     pub version: Option<String>,
-    /// Версия портативного Node.js. Для шлюза — `None`: у него нет Node.
+    /// Deprecated: у шлюза нет Node, всегда `None` (оставлено для контракта UI).
     pub node_version: Option<String>,
     pub port: u16,
     pub base_url: String,
@@ -33,24 +33,21 @@ pub struct RouterStatus {
     pub path: String,
     /// Каталог данных (DATA_DIR).
     pub data_dir: String,
-    /// Наличие файла базы данных (только для node-роутеров).
+    /// Устарело: у шлюза нет отдельной БД, всегда `false` (контракт UI).
     pub db_present: bool,
-    /// Наличие портативного Node.js (только для node-роутеров).
+    /// Устарело: у шлюза нет Node, всегда `false` (контракт UI).
     pub node_present: bool,
     /// Наличие серверного скрипта / бинаря шлюза.
     pub server_present: bool,
     /// Человеко-читаемое сообщение для UI.
     pub message: String,
-    /// Вид роутера: `node-bundle` | `native-gateway`.
-    ///
-    /// UI обязан знать вид роутера, а не угадывать его по наличию полей:
-    /// «Node —» и «нет ключей» выглядят одинаково, а кнопки у них разные.
+    /// Вид роутера: всегда `native-gateway` (node-роутеры выпилены 21.12.2026).
     pub kind: &'static str,
     /// Нужна ли кнопка установки (у нашего шлюза — да: бинарь качается из сети).
     pub can_install: bool,
-    /// Есть ли смысл в проверке обновления (только у npm-роутеров).
+    /// Есть ли смысл в проверке обновления шлюза.
     pub can_check_update: bool,
-    /// Есть ли смысл показывать строку Node и БД.
+    /// Устарело: всегда `false` (строки Node и БД шлюзу не нужны).
     pub has_npm_runtime: bool,
     /// Последняя неудачная попытка обновления. `None` — обновление не
     /// проваливалось. Панель показывает её отдельной плашкой: иначе после
@@ -65,11 +62,9 @@ pub struct RouterStatus {
     pub auto_update: bool,
 }
 
-fn kind_str(router_id: RouterId) -> &'static str {
-    match router_id.kind() {
-        RouterKind::NodeBundle { .. } => "node-bundle",
-        RouterKind::NativeGateway { .. } => "native-gateway",
-    }
+fn kind_str(_router_id: RouterId) -> &'static str {
+    // Единственный роутер — нативный шлюз. Поле оставлено в контракте UI.
+    "native-gateway"
 }
 
 /// Текущий статус роутера (сборка по виду роутера и платформе).
@@ -98,32 +93,6 @@ fn build_status_mobile(app: &AppHandle, router_id: RouterId) -> RouterStatus {
     let cfg = config::load_config(app, router_id);
     let dir = router_dir(app, router_id);
     let data_dir = config::router_data_dir(app, router_id);
-
-    // Node-роутер на телефоне отсутствует по решению владельца: отдельный
-    // процесс Node.js там не нужен и не устанавливается.
-    if !router_id.is_native_gateway() {
-        return RouterStatus {
-            installed: false,
-            running: false,
-            version: None,
-            node_version: None,
-            port: router_id.default_port(),
-            base_url: cfg.base_url(router_id),
-            path: dir.to_string_lossy().to_string(),
-            data_dir: data_dir.to_string_lossy().to_string(),
-            db_present: false,
-            node_present: false,
-            server_present: false,
-            message: crate::mobile::unavailable_router_message(router_id),
-            kind: kind_str(router_id),
-            can_install: false,
-            can_check_update: false,
-            has_npm_runtime: false,
-            failed_update: None,
-            start_on_launch: cfg.start_on_launch,
-            auto_update: cfg.auto_update,
-        };
-    }
 
     let live = crate::mobile::in_process::endpoint();
     let running = live.is_some();
@@ -166,167 +135,92 @@ fn build_status_desktop(app: &AppHandle, router_id: RouterId) -> RouterStatus {
     let dir = router_dir(app, router_id);
     let data_dir = config::router_data_dir(app, router_id);
     let port = cfg.port_or_default(router_id);
-    // Проверка состояния — по виду роутера. У node-роутера «наш процесс»
-    // определяется по `node.exe`, у шлюза — по его собственному бинарю
+    // «Наш процесс» определяется по собственному бинарю шлюза
     // (`gateway_process::gateway_state`). Раньше здесь звалась node-версия для
-    // всех: сверка шла с `node_exe()`, и шлюз, запущенный другим проектом,
+    // всех: сверка шла с `node.exe`, и шлюз, запущенный другим проектом,
     // отдавался панели как «порт занят посторонним процессом», а его бинарь —
     // как файл чужой установки.
-    let gw = match router_id.kind() {
-        RouterKind::NativeGateway { .. } => gateway_process::gateway_state(port, &dir, &data_dir),
-        RouterKind::NodeBundle { .. } => process::gateway_state(router_id, port, &dir, &data_dir),
-    };
+    let gw = gateway_process::gateway_state(port, &dir, &data_dir);
 
-    // Критерий «установлен» и текст статуса зависят от вида роутера: у node-роутера
-    // это наличие node.exe + бандла + зависимостей, у шлюза — наличие бинаря.
-    // Раньше критерий был один и общий, из-за чего шлюз навсегда оставался бы
+    // Критерий «установлен» и текст статуса — наличие бинаря шлюза. Раньше
+    // критерий был общий с node-роутером, из-за чего шлюз навсегда оставался бы
     // «не установлен».
-    let (installed, running, version, node_present, server_present, message) = match router_id
-        .kind()
-    {
-        RouterKind::NativeGateway { .. } => {
-            let exe_present = gateway_process::gateway_exe(&dir).exists();
-            let running = exe_present && gw == process::GatewayState::OursRunning;
-            let rec = gateway_process::read_record(&data_dir);
-            // Версия для показа: живая (server_record) приоритетнее запомненной
-            // при установке — при остановке `clear_server_record` затирает рекорд,
-            // и панель без fallback показывала бы пустоту (баг 23.10.2026).
-            let mut version = gateway_process::display_version(
-                rec.as_ref().and_then(|r| r.version.clone()),
-                cfg.installed_version.clone(),
-            );
-            if version.is_none() && exe_present && !running {
-                // Конфиги до 23.10.2026 могли не иметь `installed_version`:
-                // один раз спрашиваем сам бинарь и кэшируем ответ в конфиге —
-                // build_status опрашивается панелью постоянно, повторять спавн
-                // `--version` на каждом запросе нельзя.
-                if let Ok(v) = crate::router::gateway_installer::probe_info_cached(
-                    &gateway_process::gateway_exe(&dir),
-                ) {
-                    cfg.installed_version = Some(v.version.clone());
-                    config::save_config(app, router_id, &cfg).ok();
-                    version = Some(v.version);
-                }
+    let (installed, running, version, node_present, server_present, message) = {
+        let exe_present = gateway_process::gateway_exe(&dir).exists();
+        let running = exe_present && gw == process::GatewayState::OursRunning;
+        let rec = gateway_process::read_record(&data_dir);
+        // Версия для показа: живая (server_record) приоритетнее запомненной
+        // при установке — при остановке `clear_server_record` затирает рекорд,
+        // и панель без fallback показывала бы пустоту (баг 23.10.2026).
+        let mut version = gateway_process::display_version(
+            rec.as_ref().and_then(|r| r.version.clone()),
+            cfg.installed_version.clone(),
+        );
+        if version.is_none() && exe_present && !running {
+            // Конфиги до 23.10.2026 могли не иметь `installed_version`:
+            // один раз спрашиваем сам бинарь и кэшируем ответ в конфиге —
+            // build_status опрашивается панелью постоянно, повторять спавн
+            // `--version` на каждом запросе нельзя.
+            if let Ok(v) = crate::router::gateway_installer::probe_info_cached(
+                &gateway_process::gateway_exe(&dir),
+            ) {
+                cfg.installed_version = Some(v.version.clone());
+                config::save_config(app, router_id, &cfg).ok();
+                version = Some(v.version);
             }
-            let message = if !exe_present {
-                format!("{} не установлен. Нажмите «Установить».", router_id)
-            } else if running {
-                format!(
-                    "Активен на порту {}{}",
-                    port,
-                    version
-                        .as_deref()
-                        .map(|v| format!(" (v{})", v))
-                        .unwrap_or_default()
-                )
-            } else if let process::GatewayState::ForeignOccupant(pid) = gw {
-                if pid == 0 {
-                    format!(
-                        "Порт {} открыт, но шлюз не отвечает. Смените порт в настройках шлюза.",
-                        port
-                    )
-                } else {
-                    format!(
-                        "Порт {} занят посторонним процессом (pid {}). Остановите его или смените порт.",
-                        port, pid
-                    )
-                }
-            } else {
-                format!(
-                    "Установлен, не запущен{}",
-                    version
-                        .as_deref()
-                        .map(|v| format!(" (v{v})"))
-                        .unwrap_or_default()
-                )
-            };
-            (exe_present, running, version, false, exe_present, message)
         }
-        RouterKind::NodeBundle { .. } => {
-            let node_present = node_exe(&dir).exists();
-            let server_present = server_script(&dist_dir(&dir), router_id).exists();
-            // node.exe + server.js НЕ означают «установлено»: у OmniRoute
-            // зависимости ставятся отдельным `npm install`, и прерванная
-            // установка оставляет server.js без `next`. Без этой проверки UI
-            // врал бы «установлено», а get_combos поднимал бы заведомо падающий
-            // сервер.
-            let deps_ok = installer::deps_present(&dir, router_id);
-            let installed = node_present && server_present && deps_ok;
-            let running = installed && gw == process::GatewayState::OursRunning;
-
-            let message = if !installed {
-                if node_present && server_present && !deps_ok {
-                    // Не «не установлен», а «установка неполная» — разные действия
-                    // пользователя, значит и сообщение должно быть разным (§2.2 «no lies»).
-                    format!(
-                        "{}: установка неполная — зависимости не установлены. Нажмите «Установить» заново.",
-                        router_id
-                    )
-                } else {
-                    format!("{} не установлен. Нажмите «Установить».", router_id)
-                }
-            } else if running {
-                format!(
-                    "Активен на порту {}{}",
-                    port,
-                    cfg.installed_version
-                        .as_deref()
-                        .map(|v| format!(" (v{})", v))
-                        .unwrap_or_default()
-                )
-            } else if let process::GatewayState::ForeignOccupant(pid) = gw {
-                if pid != 0 {
-                    if process::process_exe_matches(pid, &node_exe(&dir)) {
-                        format!(
-                            "Порт {} держит {}, запущенный не из этого каталога данных (тот же node.exe). Нажмите «Остановить», чтобы поднять свой.",
-                            port, router_id
-                        )
-                    } else {
-                        format!(
-                            "Порт {} занят чужим процессом (pid {}). Остановите внешний роутер или смените порт.",
-                            port, pid
-                        )
-                    }
-                } else {
-                    format!(
-                        "Порт {} открыт, но {} не отвечает. Возможно, порт занят другим сервисом — смените порт в настройках.",
-                        port, router_id
-                    )
-                }
-            } else {
-                "Установлен, не запущен".to_string()
-            };
-            (
-                installed,
-                running,
-                cfg.installed_version.clone(),
-                node_present,
-                server_present,
-                message,
+        let message = if !exe_present {
+            format!("{} не установлен. Нажмите «Установить».", router_id)
+        } else if running {
+            format!(
+                "Активен на порту {}{}",
+                port,
+                version
+                    .as_deref()
+                    .map(|v| format!(" (v{})", v))
+                    .unwrap_or_default()
             )
-        }
+        } else if let process::GatewayState::ForeignOccupant(pid) = gw {
+            if pid == 0 {
+                format!(
+                    "Порт {} открыт, но шлюз не отвечает. Смените порт в настройках шлюза.",
+                    port
+                )
+            } else {
+                format!(
+                    "Порт {} занят посторонним процессом (pid {}). Остановите его или смените порт.",
+                    port, pid
+                )
+            }
+        } else {
+            format!(
+                "Установлен, не запущен{}",
+                version
+                    .as_deref()
+                    .map(|v| format!(" (v{v})"))
+                    .unwrap_or_default()
+            )
+        };
+        (exe_present, running, version, false, exe_present, message)
     };
 
     RouterStatus {
         installed,
         running,
         version,
-        node_version: cfg.node_version.clone(),
+        node_version: None,
         port,
         base_url: cfg.base_url(router_id),
         path: dir.to_string_lossy().to_string(),
         data_dir: data_dir.to_string_lossy().to_string(),
-        db_present: !router_id.is_native_gateway()
-            && (data_dir.join("db").join("data.sqlite").exists()
-                || data_dir.join("storage.sqlite").exists()
-                || data_dir.join("omniroute.db").exists()),
+        db_present: false,
         node_present,
         server_present,
         message,
         kind: kind_str(router_id),
         can_install: true,
         can_check_update: true,
-        has_npm_runtime: router_id.is_node_bundle(),
+        has_npm_runtime: false,
         failed_update: cfg.failed_update.clone(),
         start_on_launch: cfg.start_on_launch,
         auto_update: cfg.auto_update,
@@ -353,13 +247,10 @@ pub async fn install_or_update(
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        // Устанавливать нечего: шлюз встроен в приложение, Node.js-роутера нет.
+        // Устанавливать нечего: шлюз встроен в приложение.
         // Отказ, а не тихий «успех»: иначе UI показал бы ложное «установлено».
         let _ = force;
-        if router_id.is_native_gateway() {
-            return Err("Встроенный шлюз не требует установки: он уже в приложении.".to_string());
-        }
-        return Err(crate::mobile::unavailable_router_message(router_id));
+        return Err("Встроенный шлюз не требует установки: он уже в приложении.".to_string());
     }
     #[cfg(not(mobile))]
     {
@@ -392,48 +283,6 @@ fn progress_emitter(app_evt: AppHandle, router_id: RouterId) -> installer::Progr
     })
 }
 
-/// Переустановить роутер «с нуля»: остановить сервер, снести папку установки и
-/// каталог данных (настройки дашборда, включая пароль; комбо), поставить
-/// последнюю версию заново. Возвращает статус после установки.
-///
-/// ВАЖНО: операция уничтожает данные роутера — фронт обязан предупредить
-/// пользователя до вызова (панель делает это двойным подтверждением).
-#[tauri::command]
-pub async fn reinstall(app: AppHandle, router: String) -> Result<RouterStatus, String> {
-    let router_id = router.parse::<RouterId>()?;
-    #[cfg(mobile)]
-    {
-        // Переустановка стирает каталог данных роутера и ставит бинарь заново.
-        // На телефоне ни того, ни другого нет; стирание конфига встроенного
-        // шлюза — отдельное осознанное действие, а не побочный эффект кнопки,
-        // которой в мобильном UI не будет.
-        if router_id.is_native_gateway() {
-            return Err(
-                "Встроенный шлюз не переустанавливается: удалите его данные через настройки приложения."
-                    .to_string(),
-            );
-        }
-        return Err(crate::mobile::unavailable_router_message(router_id));
-    }
-    #[cfg(not(mobile))]
-    {
-        let app_evt = app.clone();
-        let app_work = app.clone();
-        let router_id_for_closure = router_id;
-        tauri::async_runtime::spawn_blocking(move || {
-            // Единая блокировка: параллельная установка, запуск сервера или второй
-            // проход переустановки не должны сойтись на полуснесённых папках.
-            let _guard = installer::install_guard(router_id);
-            let progress = progress_emitter(app_evt, router_id_for_closure);
-            crate::router::reinstall::reinstall(&app_work, router_id, progress)
-        })
-        .await
-        .map_err(|e| format!("reinstall task join error: {}", e))??;
-
-        Ok(build_status(&app, router_id))
-    }
-}
-
 /// Ленивый автозапуск по требованию: если сервер не запущен и установлен —
 /// поднять; если уже жив — no-op. Ошибка, если не установлен.
 #[tauri::command]
@@ -441,10 +290,6 @@ pub async fn ensure_started(app: AppHandle, router: String) -> Result<RouterStat
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        // Node-роутера на телефоне нет: честный отказ, а не «не установлен».
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
         let data_dir = config::router_data_dir(&app, router_id);
         let app_work = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -487,10 +332,7 @@ fn start_server_for(
     router_id: RouterId,
     cfg: &config::RouterConfig,
 ) -> Result<u32, String> {
-    match router_id.kind() {
-        RouterKind::NodeBundle { .. } => process::start_server(app, router_id, cfg),
-        RouterKind::NativeGateway { .. } => gateway_process::start_server(app, router_id, cfg),
-    }
+    gateway_process::start_server(app, router_id, cfg)
 }
 
 /// Синхронный старт роутера из потока, НЕ принадлежащего Tauri-runtime.
@@ -503,9 +345,6 @@ fn start_server_for(
 pub(crate) fn start_for_host(app: &AppHandle, router_id: RouterId) -> Result<(), String> {
     #[cfg(mobile)]
     {
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
         let data_dir = config::router_data_dir(app, router_id);
         crate::mobile::in_process::ensure_started(&data_dir)?;
         Ok(())
@@ -542,9 +381,6 @@ pub fn stop(app: AppHandle, router: String) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
         // Остановка идемпотентна: кнопка обязана работать и когда сервер уже
         // погашен (иначе UI залипает в «активен»).
         crate::mobile::in_process::stop();
@@ -569,21 +405,11 @@ pub fn stop(app: AppHandle, router: String) -> Result<RouterStatus, String> {
 /// выбранной папке (`<папка>/cloud-routers-gateway.exe`), и добавление подпапки
 /// означало бы, что пользователь указал папку с бинарником, а шлюз искал бы его
 /// во вложенной и не нашёл.
-fn normalize_router_dir(path: &str, router_id: RouterId) -> Result<PathBuf, String> {
+fn normalize_router_dir(path: &str, _router_id: RouterId) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
         return Err("Путь установки не может быть пустым".to_string());
     }
-    let mut buf = PathBuf::from(path);
-    if !router_id.is_native_gateway() {
-        let needs_subdir = buf
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| !n.eq_ignore_ascii_case(router_id.dir_name()))
-            .unwrap_or(true);
-        if needs_subdir {
-            buf.push(router_id.dir_name());
-        }
-    }
+    let buf = PathBuf::from(path);
     fs::create_dir_all(&buf).map_err(|e| format!("Не удалось создать папку установки: {}", e))?;
     Ok(buf)
 }
@@ -597,16 +423,8 @@ pub(crate) fn stop_server_for(
     port: u16,
     data_dir: &std::path::Path,
 ) -> Result<(), String> {
-    match router_id.kind() {
-        RouterKind::NodeBundle { .. } => {
-            let dir = router_dir(app, router_id);
-            process::stop_server(router_id, &dir, port, data_dir)
-        }
-        RouterKind::NativeGateway { .. } => {
-            let dir = router_dir(app, router_id);
-            gateway_process::stop_server(&dir, port, data_dir)
-        }
-    }
+    let dir = router_dir(app, router_id);
+    gateway_process::stop_server(&dir, port, data_dir)
 }
 
 /// Сменить папку установки роутера.
@@ -622,13 +440,10 @@ pub fn set_router_dir(
         // Папка установки — понятие desktop: на телефоне нет ни внешнего
         // бинаря, ни выбираемой пользователем папки (песочница приложения).
         let _ = path;
-        if router_id.is_native_gateway() {
-            return Err(
-                "Встроенный шлюз работает в папке приложения: папку установки менять не нужно."
-                    .to_string(),
-            );
-        }
-        return Err(crate::mobile::unavailable_router_message(router_id));
+        return Err(
+            "Встроенный шлюз работает в папке приложения: папку установки менять не нужно."
+                .to_string(),
+        );
     }
     #[cfg(not(mobile))]
     {
@@ -660,9 +475,6 @@ pub async fn get_combos(app: AppHandle, router: String) -> Result<Vec<combos::Co
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
         // У встроенного шлюза комбо читаются из его конфига (общая
         // desktop-ветка ниже): сервер поднимать ради списка не нужно.
         let combos = gateway_process::read_combos_from_config(&app, router_id)?;
@@ -683,61 +495,17 @@ pub async fn get_combos(app: AppHandle, router: String) -> Result<Vec<combos::Co
 
         // Свой шлюз отвечает на `/api/combos` из КОНФИГА, без HTTP-запроса.
         //
-        // Причина: хост дёргает `get_combos` для каждого роутера при открытии
-        // настроек. У node-роутеров это означает поднять сервер — там без него
-        // не получить список. У нашего шлюза конфиг лежит на диске, поэтому
-        // поднимать процесс ради чтения списка незачем: это замедляло бы открытие
-        // настроек на время ожидания порта и поднимало бы сервер даже у того, кто
-        // шлюзом не пользуется.
-        if router_id.is_native_gateway() {
-            let combos = gateway_process::read_combos_from_config(&app, router_id)?;
-            log::info!(
-                "get_combos: {} отдал {} комбо из конфига (без старта сервера)",
-                router_id,
-                combos.len()
-            );
-            return Ok(combos);
-        }
-
-        let cfg = config::load_config(&app, router_id);
-        if !status.running {
-            if !cfg.auto_start {
-                log::warn!("get_combos: {} остановлен и автозапуск выключен", router_id);
-                return Err(format!("{} остановлен и автозапуск выключен.", router_id));
-            }
-            log::info!("get_combos: {} не запущен, автозапуск...", router_id);
-            let app_work = app.clone();
-            let cfg_work = cfg.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _guard = installer::install_guard(router_id);
-                start_server_for(&app_work, router_id, &cfg_work)
-            })
-            .await
-            .map_err(|e| format!("start task join error: {}", e))??;
-        }
-
-        let base = cfg.base_url(router_id);
-        let api_key = cfg.api_key.clone();
-        log::info!("get_combos: запрос к {} ...", base);
-        let base_clone = base.clone();
-        match tauri::async_runtime::spawn_blocking(move || {
-            combos::get_combos(&base_clone, api_key.as_deref())
-        })
-        .await
-        {
-            Ok(Ok(combos)) => {
-                log::info!("get_combos: получено {} комбо от {}", combos.len(), base);
-                Ok(combos)
-            }
-            Ok(Err(e)) => {
-                log::error!("get_combos: ошибка получения комбо от {}: {}", base, e);
-                Err(e)
-            }
-            Err(e) => {
-                log::error!("get_combos: ошибка задачи: {}", e);
-                Err(format!("combos task join error: {}", e))
-            }
-        }
+        // Причина: хост дёргает `get_combos` при открытии настроек. Поднимать
+        // процесс ради чтения списка незачем: это замедляло бы открытие
+        // настроек на время ожидания порта и поднимало бы сервер даже у того,
+        // кто шлюзом не пользуется.
+        let combos = gateway_process::read_combos_from_config(&app, router_id)?;
+        log::info!(
+            "get_combos: {} отдал {} комбо из конфига (без старта сервера)",
+            router_id,
+            combos.len()
+        );
+        Ok(combos)
     }
 }
 
@@ -759,9 +527,6 @@ pub async fn open_dashboard(app: AppHandle, router: String) -> Result<(), String
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
         // На телефоне дашборд шлюза открывается тем же событием, но адрес —
         // из реестра встроенного сервера (эферный порт, а не конфиг), и
         // сервер при необходимости поднимается здесь же.
@@ -896,11 +661,9 @@ pub struct RouterUpdateInfo {
     pub available_built_at: Option<u64>,
 }
 
-/// Проверить наличие обновления роутера.
+/// Проверить наличие обновления шлюза.
 ///
-/// Только для npm-роутеров: у нашего шлюза нет npm-пакета, и поход в registry
-/// по выдуманному имени молча проверял бы несуществующий адрес. Для шлюза
-/// обновление проверяется сравнением версии исходника (`find_source` +
+/// Обновление проверяется сравнением версии исходника (`find_source` +
 /// `probe_version`) с записанной при установке, без mtime/размера.
 #[tauri::command]
 pub async fn check_router_update(
@@ -910,18 +673,11 @@ pub async fn check_router_update(
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        // Обновлений нет ни у кого: шлюз встроен в приложение и обновляется
-        // вместе с ним, а Node.js-роутера на телефоне нет вовсе. Честный
-        // ответ «обновлений нет», а не отказ: UI просто не покажет бейдж.
+        // Обновлений нет: шлюз встроен в приложение и обновляется вместе с
+        // ним. Честный ответ «обновлений нет», а не отказ: UI просто не
+        // покажет бейдж.
         let _ = &app;
-        let installed = if router_id.is_native_gateway() {
-            Some(cloud_routers_core::VERSION.to_string())
-        } else {
-            None
-        };
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
+        let installed = Some(cloud_routers_core::VERSION.to_string());
         return Ok(RouterUpdateInfo {
             has_update: false,
             installed,
@@ -934,142 +690,80 @@ pub async fn check_router_update(
     }
     #[cfg(not(mobile))]
     {
-        if router_id.is_native_gateway() {
-            return tauri::async_runtime::spawn_blocking(move || {
-                use crate::router::gateway_installer::{
-                    decide_update, find_best_source, gateway_binary_name, probe_info, UpdateKind,
-                };
-                let exe_file = router_id
-                    .gateway_exe_file()
-                    .ok_or_else(|| "not native".to_string())?;
-                // Источник — самый свежий release (debug не предлагается).
-                let (_source_path, source_info) = find_best_source(exe_file)?;
-                let cfg = config::load_config(&app, router_id);
-
-                let dir = config::router_dir(&app, router_id);
-                let dest = dir.join(gateway_binary_name(exe_file));
-                // SSOT установленной версии — бинарь на диске, а не запись в конфиге.
-                let installed_info = if dest.exists() {
-                    match probe_info(&dest) {
-                        Ok(info) => Some(info),
-                        Err(e) => {
-                            log::warn!(
-                                "check_router_update: установленный бинарь не отвечает: {}",
-                                e
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let kind = decide_update(&source_info, installed_info.as_ref());
-                let has_update = kind == UpdateKind::Update;
-                let installed = installed_info
-                    .as_ref()
-                    .map(|i| i.version.clone())
-                    .or_else(|| cfg.installed_version.clone());
-
-                let reason = match kind {
-                    UpdateKind::Update if installed_info.is_none() => {
-                        format!(
-                            "Шлюз не установлен: доступна версия {}",
-                            source_info.version
-                        )
-                    }
-                    UpdateKind::Update => format!(
-                        "Код шлюза изменился: установлено {}, доступно {}",
-                        installed.as_deref().unwrap_or("?"),
-                        source_info.version
-                    ),
-                    UpdateKind::Downgrade => format!(
-                        "Установлена более новая версия {} (найдена {}). Понижение через \
-                     «Обновить» запрещено — используйте «Откатить…».",
-                        installed.as_deref().unwrap_or("?"),
-                        source_info.version
-                    ),
-                    UpdateKind::Unknown => format!(
-                        "Порядок версий {} и {} не определён (нет метки времени сборки). \
-                     Обновление не предлагается.",
-                        installed.as_deref().unwrap_or("?"),
-                        source_info.version
-                    ),
-                    UpdateKind::None => format!(
-                        "Установленная версия {} совпадает с исходником",
-                        installed.as_deref().unwrap_or("?")
-                    ),
-                };
-
-                Ok(RouterUpdateInfo {
-                    has_update,
-                    installed,
-                    available: match kind {
-                        UpdateKind::None => None,
-                        _ => Some(source_info.version.clone()),
-                    },
-                    reason,
-                    kind,
-                    installed_built_at: installed_info.as_ref().and_then(|i| i.built_at_unix),
-                    available_built_at: source_info.built_at_unix,
-                })
-            })
-            .await
-            .map_err(|e| format!("check update task error: {}", e))?;
-        }
-
-        let Some(_npm_package) = router_id.npm_package() else {
-            log::debug!(
-                "check_router_update: {} не в npm, обновление не проверяем",
-                router_id
-            );
-            return Ok(RouterUpdateInfo {
-                has_update: false,
-                installed: config::load_config(&app, router_id).installed_version,
-                available: None,
-                reason: "Для этого роутера нет источника обновлений".to_string(),
-                kind: crate::router::gateway_installer::UpdateKind::None,
-                installed_built_at: None,
-                available_built_at: None,
-            });
-        };
         tauri::async_runtime::spawn_blocking(move || {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .map_err(|e| format!("HTTP client: {}", e))?;
-            let latest = installer::latest_npm_version(&client, router_id)?;
+            use crate::router::gateway_installer::{
+                decide_update, find_best_source, gateway_binary_name, probe_info, UpdateKind,
+            };
+            let exe_file = router_id.exe_file();
+            // Источник — самый свежий release (debug не предлагается).
+            let (_source_path, source_info) = find_best_source(exe_file)?;
             let cfg = config::load_config(&app, router_id);
-            let installed = cfg.installed_version.clone();
-            let has_update = installed.as_deref() != Some(&latest);
-            let reason = if has_update {
-                match &installed {
-                    Some(v) => format!(
-                        "npm registry предлагает {} вместо установленной {}",
-                        latest, v
-                    ),
-                    None => format!(
-                        "Установленная версия неизвестна: npm registry предлагает {}",
-                        latest
-                    ),
+
+            let dir = config::router_dir(&app, router_id);
+            let dest = dir.join(gateway_binary_name(exe_file));
+            // SSOT установленной версии — бинарь на диске, а не запись в конфиге.
+            let installed_info = if dest.exists() {
+                match probe_info(&dest) {
+                    Ok(info) => Some(info),
+                    Err(e) => {
+                        log::warn!(
+                            "check_router_update: установленный бинарь не отвечает: {}",
+                            e
+                        );
+                        None
+                    }
                 }
             } else {
-                format!(
-                    "Установленная версия {} совпадает с версией в npm registry",
-                    latest
-                )
+                None
             };
+            let kind = decide_update(&source_info, installed_info.as_ref());
+            let has_update = kind == UpdateKind::Update;
+            let installed = installed_info
+                .as_ref()
+                .map(|i| i.version.clone())
+                .or_else(|| cfg.installed_version.clone());
+
+            let reason = match kind {
+                UpdateKind::Update if installed_info.is_none() => {
+                    format!(
+                        "Шлюз не установлен: доступна версия {}",
+                        source_info.version
+                    )
+                }
+                UpdateKind::Update => format!(
+                    "Код шлюза изменился: установлено {}, доступно {}",
+                    installed.as_deref().unwrap_or("?"),
+                    source_info.version
+                ),
+                UpdateKind::Downgrade => format!(
+                    "Установлена более новая версия {} (найдена {}). Понижение через \
+                 «Обновить» запрещено — используйте «Откатить…».",
+                    installed.as_deref().unwrap_or("?"),
+                    source_info.version
+                ),
+                UpdateKind::Unknown => format!(
+                    "Порядок версий {} и {} не определён (нет метки времени сборки). \
+                 Обновление не предлагается.",
+                    installed.as_deref().unwrap_or("?"),
+                    source_info.version
+                ),
+                UpdateKind::None => format!(
+                    "Установленная версия {} совпадает с исходником",
+                    installed.as_deref().unwrap_or("?")
+                ),
+            };
+
             Ok(RouterUpdateInfo {
                 has_update,
                 installed,
-                available: has_update.then_some(latest),
-                reason,
-                kind: if has_update {
-                    crate::router::gateway_installer::UpdateKind::Update
-                } else {
-                    crate::router::gateway_installer::UpdateKind::None
+                available: match kind {
+                    UpdateKind::None => None,
+                    _ => Some(source_info.version.clone()),
                 },
-                installed_built_at: None,
-                available_built_at: None,
+                reason,
+                kind,
+                installed_built_at: installed_info.as_ref().and_then(|i| i.built_at_unix),
+                available_built_at: source_info.built_at_unix,
             })
         })
         .await
@@ -1088,12 +782,6 @@ pub async fn list_gateway_versions(
     router: String,
 ) -> Result<Vec<crate::router::gateway_installer::GatewayVersionInfo>, String> {
     let router_id = router.parse::<RouterId>()?;
-    if !router_id.is_native_gateway() {
-        return Err(format!(
-            "{} не является нативным шлюзом: откат доступен только ему",
-            router_id
-        ));
-    }
     #[cfg(mobile)]
     {
         let _ = app;
@@ -1120,12 +808,6 @@ pub async fn rollback_gateway(
     content_id: String,
 ) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    if !router_id.is_native_gateway() {
-        return Err(format!(
-            "{} не является нативным шлюзом: откат доступен только ему",
-            router_id
-        ));
-    }
     #[cfg(mobile)]
     {
         let _ = (app, content_id);
@@ -1180,10 +862,7 @@ pub async fn chat_completion(
     let router_id = router.parse::<RouterId>()?;
     #[cfg(mobile)]
     {
-        // На телефоне есть только встроенный шлюз; Node-роутера нет.
-        if !router_id.is_native_gateway() {
-            return Err(crate::mobile::unavailable_router_message(router_id));
-        }
+        // На телефоне есть только встроенный шлюз.
         let data_dir = config::router_data_dir(&app, router_id);
         let (base_url, port) = tauri::async_runtime::spawn_blocking(move || {
             crate::mobile::in_process::ensure_started(&data_dir)
@@ -1302,9 +981,6 @@ pub async fn chat_completion_content(
     let result = async move {
         #[cfg(mobile)]
         {
-            if !router_id.is_native_gateway() {
-                return Err(crate::mobile::unavailable_router_message(router_id));
-            }
             let data_dir = config::router_data_dir(&app, router_id);
             let (base_url, _port) = tauri::async_runtime::spawn_blocking(move || {
                 crate::mobile::in_process::ensure_started(&data_dir)
@@ -1383,23 +1059,11 @@ pub fn set_api_key(
     key: Option<String>,
 ) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    if router_id.is_native_gateway() {
-        return Err(format!(
-            "{} не использует общий API-ключ роутера: ключи провайдеров задаются в его собственном дашборде (кнопка «Открыть Web UI»).",
-            router_id
-        ));
-    }
-    let mut cfg = config::load_config(&app, router_id);
-    cfg.api_key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-    if let Err(e) = config::save_config(&app, router_id, &cfg) {
-        log::error!("{}: ошибка сохранения API-ключа: {}", router_id, e);
-    }
-    if cfg.api_key.is_some() {
-        log::info!("{}: API-ключ сохранён", router_id);
-    } else {
-        log::info!("{}: API-ключ очищен", router_id);
-    }
-    Ok(build_status(&app, router_id))
+    let _ = (app, key);
+    Err(format!(
+        "{} не использует общий API-ключ роутера: ключи провайдеров задаются в его собственном дашборде (кнопка «Открыть Web UI»).",
+        router_id
+    ))
 }
 
 /// Включить/выключить автозапуск роутера при старте приложения-хоста.
@@ -1442,12 +1106,6 @@ pub fn set_auto_update(
     enabled: bool,
 ) -> Result<RouterStatus, String> {
     let router_id = router.parse::<RouterId>()?;
-    if !router_id.is_native_gateway() {
-        return Err(format!(
-            "{}: автообновление при старте доступно только нативному шлюзу",
-            router_id
-        ));
-    }
     #[cfg(mobile)]
     {
         let _ = (app, enabled);
@@ -1500,51 +1158,20 @@ mod tests {
     }
 
     #[test]
-    fn normalize_router_dir_appends_subdir_for_parent_path() {
-        let tmp = crate::router::test_scratch::scratch_dir("cr_test_parent");
+    fn normalize_router_dir_keeps_path_as_is() {
+        // У нативного шлюза подпапка не добавляется: бинарь лежит прямо в
+        // выбранной папке.
+        let tmp = crate::router::test_scratch::scratch_dir("cr_test_gateway");
         let _ = fs::remove_dir_all(&tmp);
-        let result = normalize_router_dir(tmp.to_str().unwrap(), RouterId::NineRouter).unwrap();
-        assert_eq!(result, tmp.join("9router"));
+        let result = normalize_router_dir(tmp.to_str().unwrap(), RouterId::Gateway).unwrap();
+        assert_eq!(result, tmp);
         assert!(result.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn normalize_router_dir_keeps_correct_subdir() {
-        let tmp = crate::router::test_scratch::scratch_dir("cr_test_correct");
-        let _ = fs::remove_dir_all(&tmp);
-        let target = tmp.join("9router");
-        fs::create_dir_all(&target).unwrap();
-        let result = normalize_router_dir(target.to_str().unwrap(), RouterId::NineRouter).unwrap();
-        assert_eq!(result, target);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn normalize_router_dir_case_insensitive() {
-        let tmp = crate::router::test_scratch::scratch_dir("cr_test_case");
-        let _ = fs::remove_dir_all(&tmp);
-        let target = tmp.join("9ROUTER");
-        fs::create_dir_all(&target).unwrap();
-        let result = normalize_router_dir(target.to_str().unwrap(), RouterId::NineRouter).unwrap();
-        assert_eq!(result, target);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
     fn normalize_router_dir_empty_path_errors() {
-        assert!(normalize_router_dir("", RouterId::NineRouter).is_err());
-        assert!(normalize_router_dir("   ", RouterId::NineRouter).is_err());
-    }
-
-    #[test]
-    fn server_script_relative_paths() {
-        // 9router — единственный оставшийся node-роутер; у шлюза точки входа
-        // относительно dist/ нет by design (он не распаковывается).
-        assert_eq!(
-            RouterId::NineRouter.server_script_relative(),
-            Some("app/custom-server.js")
-        );
-        assert_eq!(RouterId::Gateway.server_script_relative(), None);
+        assert!(normalize_router_dir("", RouterId::Gateway).is_err());
+        assert!(normalize_router_dir("   ", RouterId::Gateway).is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! Служебные GET-запросы к 9router (localhost): модели, комбо, health.
+//! Служебные GET-запросы к шлюзу (localhost): модели, комбо, health.
 //!
 //! Эти операции короткие (штатный роутер отвечает за мс) и остаются на
 //! блокирующем клиенте с жёсткими лимитами 4-10 с. Боевой чат — асинхронный
@@ -16,7 +16,7 @@ pub struct ComboInfo {
     pub models: Vec<String>,
 }
 
-/// Комбо — LLM (у 9router kind=llm по умолчанию; для чата нужны только такие).
+/// Комбо — LLM (kind=llm по умолчанию; для чата нужны только такие).
 impl ComboInfo {
     pub fn is_llm(&self) -> bool {
         match &self.kind {
@@ -34,7 +34,7 @@ fn client() -> Result<reqwest::blocking::Client, String> {
 }
 
 /// Жив ли шлюз (GET /v1/models). 401/403 = сервер жив, требует авторизацию —
-/// считаем здоровым (иначе ForeignOccupant(0) на внешнем 9Router с API-ключом).
+/// считаем здоровым (иначе ForeignOccupant(0) на внешнем роутере с API-ключом).
 pub fn is_healthy(base_url: &str) -> bool {
     let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
     let Ok(c) = client() else { return false };
@@ -50,8 +50,8 @@ pub fn is_healthy(base_url: &str) -> bool {
 }
 
 /// Список комбо с Retry-петлёй (3 попытки с задержкой 600мс) для ленивого
-/// старта сервера: после открытия TCP-порта Next.js/9Router ещё 1-2 секунды
-/// инициализирует внутренние роуты и SQLite, и первый запрос может упасть
+/// старта сервера: после открытия TCP-порта шлюз ещё 1-2 секунды
+/// инициализирует внутренние роуты, и первый запрос может упасть
 /// с 503/таймаутом.
 pub fn get_combos(base_url: &str, api_key: Option<&str>) -> Result<Vec<ComboInfo>, String> {
     let mut last_err = String::new();
@@ -83,7 +83,7 @@ fn get_combos_once(base_url: &str, api_key: Option<&str>) -> Result<Vec<ComboInf
     }
     let resp = req
         .send()
-        .map_err(|e| format!("Не удалось получить комбо 9router: {}", e))?;
+        .map_err(|e| format!("Не удалось получить комбо шлюза: {}", e))?;
     if resp.status().is_success() {
         let v: serde_json::Value = resp.json().ok().unwrap_or_default();
         let combos: Vec<ComboInfo> = v
@@ -103,7 +103,7 @@ fn get_combos_once(base_url: &str, api_key: Option<&str>) -> Result<Vec<ComboInf
 fn get_combos_from_models(base_url: &str) -> Result<Vec<ComboInfo>, String> {
     let ids = get_models(base_url)?;
     if ids.is_empty() {
-        return Err("9router не отдал комбо (добавьте их в дашборде 9Router).".to_string());
+        return Err("Шлюз не отдал комбо (добавьте их в дашборде шлюза).".to_string());
     }
     Ok(ids
         .into_iter()
@@ -122,7 +122,7 @@ pub fn get_models(base_url: &str) -> Result<Vec<String>, String> {
         .get(&url)
         .timeout(Duration::from_secs(8))
         .send()
-        .map_err(|e| format!("Не удалось получить модели 9router: {}", e))?;
+        .map_err(|e| format!("Не удалось получить модели шлюза: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("/v1/models: HTTP {}", resp.status()));
     }

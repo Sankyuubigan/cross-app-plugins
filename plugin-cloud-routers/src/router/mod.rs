@@ -1,6 +1,5 @@
 //! Ядро плагина `plugin-cloud-routers`: конфиг, установка, процесс, HTTP-клиент.
 
-pub mod child_env;
 pub mod client;
 pub mod client_error;
 pub mod combos;
@@ -11,12 +10,7 @@ pub mod gateway_process;
 pub mod gateway_supervisor;
 pub mod gateway_versions;
 pub mod installer;
-pub mod no_login;
-pub mod postinstall_contract;
-
 pub mod process;
-pub mod reinstall;
-pub mod server_log_mirror;
 pub mod sse;
 #[cfg(test)]
 pub mod test_scratch;
