@@ -414,41 +414,119 @@ function comboCard(c) {
 }
 
 // ───────────────────────────── редактор связки ─────────────────────────────
+//
+// Двухколоночное окно: слева — фиксированный пикер (провайдер → модели
+// пачкой, поиск вшит в список, ключи свёрнуты), справа — компактная цепочка
+// (порядок = приоритет, drag/стрелки, popover замены модели). Формат
+// сохранения прежний: [{provider_id, model_id, key_ids}]; `key_ids: null` —
+// все активные ключи, непустой массив — выбранные в порядке отметок.
 
-/** Черновик участников модалки: [{provider_id, model_id, key_ids, filter}].
- *  `filter` — поиск по моделям участника (в конфиг не сохраняется). */
+/** Черновик участников: [{provider_id, model_id, key_ids, keysOpen}].
+ *  `keysOpen` — только состояние UI, в конфиг не сохраняется. */
 let draftMembers = [];
 /** Имя редактируемой связки (null — создание новой). */
 let editingName = null;
+/** Снимок черновика на момент открытия — для подтверждения закрытия. */
+let initialSnapshot = '';
+
+/** Состояние левого пикера (в конфиг не попадает). */
+const picker = {
+  providerId: '',
+  search: '',
+  visionOnly: false,
+  selected: new Set(), // id моделей в порядке отметок
+  keyIds: [],          // выбранные ключи в порядке кликов
+  keysOpen: false,
+};
+
+/** Открытый popover замены модели: { idx, search } | null. */
+let popoverState = null;
+
+function findProvider(id) {
+  return state.config.providers.find(p => p.id === id) || null;
+}
+
+function pickerProvider() {
+  return findProvider(picker.providerId);
+}
 
 function openComboModal(name = null) {
   editingName = name;
   const combo = name ? state.userCombos.find(c => c.name === name) : null;
   $('#combo-modal-title').textContent = combo ? `Изменить связку «${name}»` : 'Новая связка';
-  $('#combo-name').value = combo ? combo.name : '';
+  const nameInput = $('#combo-name');
+  nameInput.value = combo ? combo.name : '';
+  // При редактировании имя — часть идентичности связки (PUT по имени):
+  // блокируем, чтобы правкой поля не создать дубликат вместо переименования.
+  nameInput.disabled = !!combo;
+  $('#combo-name-hint').hidden = !combo;
+
   // Из карточек приходят полные id участников (provider/model) — разбираем
-  // обратно в черновик. Слэша в id провайдера не бывает (валидация конфига).
+  // обратно в черновик. Пустой строки-заглушки при создании больше нет:
+  // участники добавляются только из пикера.
   draftMembers = combo
     ? combo.members.map(m => ({
         provider_id: m.provider_id,
         model_id: m.model_id,
         key_ids: m.key_ids ? [...m.key_ids] : null,
-        filter: '',
+        keysOpen: false,
       }))
     : [];
-  if (!draftMembers.length) draftMembers.push(blankMember());
+
+  // Пикер открывается на провайдере первого участника (при редактировании)
+  // или на первом провайдере с моделями — меньше лишних кликов.
+  const first = draftMembers[0];
+  const firstProv = first ? findProvider(first.provider_id) : null;
+  picker.providerId = (firstProv && firstProv.id) ||
+    (state.config.providers.find(p => p.models.length) || state.config.providers[0] || {}).id || '';
+  picker.search = '';
+  picker.visionOnly = false;
+  picker.selected = new Set();
+  picker.keyIds = [];
+  picker.keysOpen = false;
+  $('#combo-picker-search').value = '';
+  closeModelPopover();
+
   $('#combo-modal').hidden = false;
-  renderDraft();
+  renderModal();
+  initialSnapshot = snapshot();
 }
 
-function blankMember() {
-  return { provider_id: '', model_id: '', key_ids: null, filter: '' };
-}
-
-function closeComboModal() {
+function hideComboModal() {
   $('#combo-modal').hidden = true;
+  closeModelPopover();
   draftMembers = [];
   editingName = null;
+  initialSnapshot = '';
+}
+
+function isDirty() {
+  return snapshot() !== initialSnapshot;
+}
+
+/** Закрытие с подтверждением, если черновик разошёлся со снимком. */
+async function requestCloseComboModal() {
+  if (isDirty()) {
+    const ok = await confirmAction({
+      title: 'Закрыть без сохранения?',
+      body: 'Изменения в связке не сохранены. Окно закроется, правки пропадут.',
+      confirmText: 'Закрыть',
+    });
+    if (!ok) return;
+  }
+  hideComboModal();
+}
+
+function membersSnapshot() {
+  return draftMembers.map(m => ({
+    provider_id: m.provider_id,
+    model_id: m.model_id,
+    key_ids: m.key_ids ? [...m.key_ids] : null,
+  }));
+}
+
+function snapshot() {
+  return JSON.stringify({ name: $('#combo-name').value, members: membersSnapshot() });
 }
 
 /** Токены поиска модели: AND, как в фильтре вкладки «Модели». */
@@ -456,185 +534,399 @@ function modelFilterTokens(filter) {
   return String(filter || '').toLowerCase().split(/\s+/).filter(Boolean);
 }
 
-/**
- * `<option>` провайдеров для участника.
- *
- * Провайдер участника, которого уже нет в конфиге, остаётся помеченной
- * записью: без неё селект показывал бы «— выберите —» при выбранном в черновике
- * значении, и участник выглядел бы незаполненным.
- */
-function providerOptionsHtml(m) {
-  const known = state.config.providers.some(p => p.id === m.provider_id);
-  const ghost = m.provider_id && !known
-    ? `<option value="${esc(m.provider_id)}" selected>${esc(m.provider_id)} (удалён)</option>`
-    : '';
-  return ghost + state.config.providers
-    .map(p => `<option value="${esc(p.id)}"${p.id === m.provider_id ? ' selected' : ''}>` +
-      `${esc(p.name)} (${esc(p.id)})</option>`)
-    .join('');
+function renderModal() {
+  renderChain();
+  renderPicker();
 }
 
-/**
- * `<option>` для модели участника с учётом поиска.
- *
- * Текущая выбранная модель остаётся в списке ВСЕГДА, даже если не совпала с
- * фильтром: иначе `<select>` потерял бы выбор, а черновик разошёлся бы с UI.
- *
- * Исчезнувшая у провайдера модель держится так же — помеченной записью в
- * начале списка (`sel` пуст — удалён сам провайдер). Такой участник
- * сохраняется свободно: шлюз отказывает только НОВЫМ повисшим ссылкам.
- */
-function modelOptionsHtml(sel, m) {
-  const known = !!sel && sel.models.includes(m.model_id);
-  const ghost = m.model_id && !known
-    ? `<option value="${esc(m.model_id)}" selected>${esc(m.model_id)}` +
-      `${sel ? ' (исчезла у провайдера)' : ' (провайдер удалён)'}</option>`
-    : '';
-  if (!sel) return ghost;
-  const tokens = modelFilterTokens(m.filter);
-  return ghost + sel.models
-    .filter(mid => {
-      if (mid === m.model_id) return true;
-      if (!tokens.length) return true;
-      const low = String(mid).toLowerCase();
-      return tokens.every(t => low.includes(t));
-    })
-    .map(mid => `<option value="${esc(mid)}"${mid === m.model_id ? ' selected' : ''}>${esc(mid)}</option>`)
-    .join('');
+// ── левый пикер: провайдер → модели пачкой ───────────────────────────────
+
+/** Модели провайдера после поиска и фильтра «только vision». */
+function pickerModels(prov) {
+  const tokens = modelFilterTokens(picker.search);
+  const visionMap = prov.model_supports_images || {};
+  return prov.models.filter(mid => {
+    if (picker.visionOnly && visionMap[mid] !== true) return false;
+    if (!tokens.length) return true;
+    const low = String(mid).toLowerCase();
+    return tokens.every(t => low.includes(t));
+  });
 }
 
-/** Перерисовать участников в модалке из черновика. */
-function renderDraft() {
-  const box = $('#combo-members');
-  box.innerHTML = draftMembers.map((m, i) => {
-    const provs = providerOptionsHtml(m);
-    const sel = state.config.providers.find(p => p.id === m.provider_id);
-    const models = modelOptionsHtml(sel, m);
-    // Повисший участник виден с объяснением: он сохранится как есть. Строка
-    // черновика, где провайдер или модель ещё не выбраны, — не повисшая.
-    const note = m.provider_id && m.model_id ? goneNote(m, memberStatus(m)) : null;
-    const keys = sel
-      ? sel.keys.map(k => {
-          const checked = m.key_ids ? m.key_ids.includes(k.id) : false;
-          const label = k.name ? `${esc(k.name)} — ${esc(k.masked)}` : esc(k.masked);
-          const off = k.is_active ? '' : ' gw-hint';
-          return `<label class="gw-inline${off}">` +
-            `<input type="checkbox" class="gw-combo-key" data-idx="${i}" value="${esc(k.id)}"` +
-            `${checked ? ' checked' : ''}${k.is_active ? '' : ' disabled'}> ${label}` +
-            `${k.is_active ? '' : ' (выключен)'}</label>`;
-        }).join('')
-      : '';
-    const keysState = m.key_ids === null
-      ? '<div class="gw-hint gw-combo-keys-note">все активные ключи</div>'
-      : '<div class="gw-hint gw-combo-keys-note">только отмеченные (порядок отметок = порядок попыток)</div>';
-    return (
-      `<div class="gw-card gw-combo-member">` +
-      `<div class="gw-row">` +
-      `<span class="gw-combo-num">${i + 1}</span>` +
-      // Ручка перетаскивания (10.12.2026): тянется вся карточка, стрелки
-      // ↑/↓ оставлены как запасной путь.
-      `<span class="gw-combo-drag" data-drag="${i}" role="button" tabindex="0"` +
-      ` title="Тащите, чтобы изменить порядок участника">⠿</span>` +
-      `<label class="gw-inline">провайдер ` +
-      `<select class="gw-combo-prov" data-idx="${i}">` +
-      `<option value=""${m.provider_id ? '' : ' selected'}>— выберите —</option>${provs}</select></label>` +
-      `<label class="gw-inline">модель ` +
-      `<select class="gw-combo-model" data-idx="${i}"${sel ? '' : ' disabled'}>` +
-      `<option value=""${m.model_id ? '' : ' selected'}>— выберите —</option>${models}</select></label>` +
-      `<input type="text" class="gw-combo-model-search" data-idx="${i}" placeholder="поиск модели"` +
-      ` value="${esc(m.filter || '')}"${sel ? '' : ' disabled'}>` +
-      `<span class="gw-spacer"></span>` +
-      `<button class="gw-ghost" data-move-up="${i}"${i === 0 ? ' disabled' : ''}>↑</button>` +
-      `<button class="gw-ghost" data-move-down="${i}"${i === draftMembers.length - 1 ? ' disabled' : ''}>↓</button>` +
-      `<button class="gw-danger" data-remove="${i}">✕</button>` +
-      `</div>` +
-      `<div class="gw-combo-keys">${keys || '<div class="gw-hint">У провайдера нет ключей.</div>'}</div>` +
-      keysState +
-      (note ? `<div class="gw-hint gw-combo-gone-note">${esc(note)}</div>` : '') +
-      `</div>`
-    );
+function renderPicker() {
+  const sel = $('#combo-picker-provider');
+  sel.innerHTML = '<option value="">— выберите —</option>' +
+    state.config.providers.map(p =>
+      `<option value="${esc(p.id)}"${p.id === picker.providerId ? ' selected' : ''}>` +
+      `${esc(p.name)} (${esc(p.id)})</option>`).join('');
+  sel.value = picker.providerId || '';
+
+  const prov = pickerProvider();
+  const visionMap = prov && prov.model_supports_images ? prov.model_supports_images : null;
+  const hasVision = !!visionMap &&
+    Object.keys(visionMap).some(id => visionMap[id] === true);
+  $('#combo-picker-vision-wrap').hidden = !hasVision;
+  if (!hasVision) picker.visionOnly = false;
+
+  renderPickerList();
+  renderPickerKeys();
+}
+
+/** Перерисовать только список моделей: поиск сохраняет фокус в поле. */
+function renderPickerList() {
+  const box = $('#combo-picker-list');
+  const prov = pickerProvider();
+  if (!prov) {
+    box.innerHTML = '<div class="gw-combo-picker-empty">Выберите провайдера</div>';
+    renderPickerControls();
+    return;
+  }
+  const visionMap = prov.model_supports_images || {};
+  const models = pickerModels(prov);
+  box.innerHTML = models.length
+    ? models.map(mid => {
+        const checked = picker.selected.has(mid);
+        const count = draftMembers.filter(m =>
+          m.provider_id === prov.id && m.model_id === mid).length;
+        const vision = visionMap[mid] === true
+          ? '<span class="gw-combo-vision-mark" title="Модель понимает картинки — по данным GET /models">vis</span>'
+          : '';
+        const inDraft = count
+          ? `<span class="gw-combo-in-draft">в связке ×${count}</span>`
+          : '';
+        return '<label class="gw-combo-picker-item">' +
+          `<input type="checkbox" class="gw-combo-picker-model" value="${esc(mid)}"` +
+          `${checked ? ' checked' : ''}>` +
+          `<span class="gw-combo-picker-item-name" title="${esc(mid)}">${esc(mid)}</span>` +
+          vision + inDraft +
+          '</label>';
+      }).join('')
+    : '<div class="gw-combo-picker-empty">Ничего не найдено</div>';
+  renderPickerControls();
+}
+
+function renderPickerControls() {
+  const prov = pickerProvider();
+  const n = picker.selected.size;
+  $('#combo-picker-count').textContent = `Выбрано: ${n}`;
+  const add = $('#btn-combo-picker-add');
+  add.disabled = !n;
+  add.textContent = n ? `Добавить в связку (${n})` : 'Добавить в связку';
+  $('#btn-combo-picker-search-clear').hidden = !picker.search;
+  $('#btn-combo-picker-clear').disabled = !n;
+  $('#combo-picker-vision').checked = picker.visionOnly;
+
+  const total = prov ? prov.keys.length : 0;
+  const keysBtn = $('#btn-combo-picker-keys');
+  keysBtn.disabled = !prov || !total;
+  keysBtn.textContent = !prov || !total
+    ? 'ключи: нет'
+    : picker.keyIds.length
+      ? `ключи: ${picker.keyIds.length} из ${total}`
+      : `ключи: все (${total})`;
+  $('#combo-picker-keys').hidden = !picker.keysOpen || !prov || !total;
+}
+
+/** Чек-лист ключей пикера: отмеченные — первыми, в порядке кликов. */
+function renderPickerKeys() {
+  const box = $('#combo-picker-keys');
+  const prov = pickerProvider();
+  if (!picker.keysOpen || !prov || !prov.keys.length) {
+    box.innerHTML = '';
+    box.hidden = true;
+    return;
+  }
+  const byId = new Map(prov.keys.map(k => [k.id, k]));
+  const ordered = picker.keyIds.map(id => byId.get(id)).filter(Boolean);
+  const rest = prov.keys.filter(k => !picker.keyIds.includes(k.id));
+  box.innerHTML = [...ordered, ...rest].map(k => {
+    const pos = picker.keyIds.indexOf(k.id);
+    const label = k.name ? `${esc(k.name)} — ${esc(k.masked)}` : esc(k.masked);
+    const off = k.is_active ? '' : ' gw-hint';
+    const num = pos >= 0 ? `<span class="gw-combo-key-order">${pos + 1}.</span> ` : '';
+    return `<label class="gw-inline${off}">` +
+      `<input type="checkbox" class="gw-combo-picker-key" value="${esc(k.id)}"` +
+      `${pos >= 0 ? ' checked' : ''}${k.is_active ? '' : ' disabled'}> ` +
+      `${num}${label}${k.is_active ? '' : ' (выключен)'}</label>`;
   }).join('');
-  bindDraft();
+  box.hidden = false;
 }
 
-/**
- * Перестроить options ОДНОГО select модели по фильтру участника.
- *
- * Не вызываем `renderDraft()`: полная перерисовка уничтожила бы `<input>`
- * поиска и сбросила фокус на каждый символ.
- */
-function rebuildModelOptions(idx) {
-  const el = $(`#combo-members .gw-combo-model[data-idx="${idx}"]`);
-  if (!el) return;
-  const m = draftMembers[idx];
-  const sel = state.config.providers.find(p => p.id === m.provider_id);
-  el.innerHTML = `<option value=""${m.model_id ? '' : ' selected'}>— выберите —</option>` +
-    modelOptionsHtml(sel, m);
-  // Выбор сохраняем: modelOptionsHtml всегда держит текущую модель в списке —
-  // живую и исчезнувшую.
-  el.value = m.model_id || '';
+/** «+ новые»: отметить все отфильтрованные модели, которых ещё нет в связке. */
+function selectPickerNew() {
+  const prov = pickerProvider();
+  if (!prov) return;
+  for (const mid of pickerModels(prov)) {
+    const exists = draftMembers.some(m =>
+      m.provider_id === prov.id && m.model_id === mid);
+    if (!exists) picker.selected.add(mid);
+  }
+  renderPickerList();
 }
 
-function bindDraft() {
-  $$('#combo-members .gw-combo-prov').forEach(el => el.addEventListener('change', () => {
-    const m = draftMembers[Number(el.dataset.idx)];
-    m.provider_id = el.value;
-    m.model_id = '';
-    m.key_ids = null;
-    m.filter = '';
-    renderDraft();
-  }));
-  $$('#combo-members .gw-combo-model').forEach(el => el.addEventListener('change', () => {
-    draftMembers[Number(el.dataset.idx)].model_id = el.value;
-  }));
-  // Поиск по моделям участника: перестраиваем options на каждый ввод, фокус
-  // остаётся в поле (renderDraft не вызывается).
-  $$('#combo-members .gw-combo-model-search').forEach(el => el.addEventListener('input', () => {
-    const i = Number(el.dataset.idx);
-    draftMembers[i].filter = el.value;
-    rebuildModelOptions(i);
-  }));
-  $$('#combo-members .gw-combo-key').forEach(el => el.addEventListener('change', () => {
-    const i = Number(el.dataset.idx);
-    const m = draftMembers[i];
-    // Снятие последней отметки возвращает «все активные» (key_ids = null) —
-    // иначе участник с пустым списком структурно отклонялся бы бэкендом.
-    const checked = $$('#combo-members .gw-combo-key').filter(x => Number(x.dataset.idx) === i && x.checked);
-    m.key_ids = checked.length ? checked.map(x => x.value) : null;
-    renderDraft();
-  }));
-  $$('#combo-members [data-move-up]').forEach(el => el.addEventListener('click', () => {
-    const i = Number(el.dataset.moveUp);
-    [draftMembers[i - 1], draftMembers[i]] = [draftMembers[i], draftMembers[i - 1]];
-    renderDraft();
-  }));
-  $$('#combo-members [data-move-down]').forEach(el => el.addEventListener('click', () => {
-    const i = Number(el.dataset.moveDown);
-    [draftMembers[i], draftMembers[i + 1]] = [draftMembers[i + 1], draftMembers[i]];
-    renderDraft();
-  }));
-  $$('#combo-members [data-remove]').forEach(el => el.addEventListener('click', () => {
-    draftMembers.splice(Number(el.dataset.remove), 1);
-    if (!draftMembers.length) draftMembers.push(blankMember());
-    renderDraft();
-  }));
-  // Перетаскивание участника мышью (заявка владельца 10.12.2026): общий
-  // механизм bindListDrag (utils.js), тот же pointer-drag с RAF-автоскроллом,
-  // что у комбо релеев.
+/** Пакетное добавление отмеченных моделей — в порядке отметок. */
+function addPickerSelection() {
+  const prov = pickerProvider();
+  if (!prov || !picker.selected.size) return;
+  const keyIds = picker.keyIds.length ? [...picker.keyIds] : null;
+  let added = 0;
+  for (const mid of picker.selected) {
+    // Точный дубль (пара + тот же набор ключей в том же порядке) не плодим;
+    // та же модель с ДРУГИМИ ключами — законный второй участник.
+    const dup = draftMembers.some(m =>
+      m.provider_id === prov.id && m.model_id === mid && sameKeys(m.key_ids, keyIds));
+    if (dup) continue;
+    draftMembers.push({
+      provider_id: prov.id,
+      model_id: mid,
+      key_ids: keyIds ? [...keyIds] : null,
+      keysOpen: false,
+    });
+    added++;
+  }
+  picker.selected.clear();
+  picker.keyIds = [];
+  picker.keysOpen = false;
+  renderChain();
+  renderPicker();
+}
+
+function sameKeys(a, b) {
+  if (a === null || b === null) return a === b;
+  if (a.length !== b.length) return false;
+  return a.every((x, i) => x === b[i]);
+}
+
+// ── правая колонка: компактная цепочка ───────────────────────────────────
+
+function renderChain() {
+  const box = $('#combo-members');
+  const top = box.scrollTop;
+  box.innerHTML = draftMembers.length
+    ? draftMembers.map(memberCardHtml).join('')
+    : '<div class="gw-combo-chain-empty">Связка пуста — выберите модели в панели ' +
+      'слева и нажмите «Добавить в связку».</div>';
+  $('#combo-chain-count').textContent = String(draftMembers.length);
+  box.scrollTop = top;
+  // Тот же pointer-drag, что у комбо релеев; скроллер — `.gw-combo-chain-scroll`
+  // (utils.js ищет ближайший реально прокручиваемый предок).
   bindListDrag('#combo-members', '.gw-combo-member', '[data-drag]', (from, target) => {
     const [moved] = draftMembers.splice(from, 1);
     draftMembers.splice(target, 0, moved);
-    renderDraft();
+    renderChain();
   });
 }
+
+function memberCardHtml(m, i) {
+  const prov = findProvider(m.provider_id);
+  const st = memberStatus(m);
+  const pName = prov ? prov.name : m.provider_id;
+  const modelHtml = prov
+    ? `<button type="button" class="gw-combo-model-btn" data-model-btn="${i}"` +
+      ` title="Сменить модель">${esc(m.model_id)}</button>`
+    : `<span class="gw-combo-gone">${esc(m.model_id)}</span>`;
+  const note = goneNote(m, st);
+  const total = prov ? prov.keys.length : 0;
+  const keysLabel = !prov || !total
+    ? 'ключи: нет'
+    : m.key_ids === null
+      ? `ключи: все (${total})`
+      : `ключи: ${m.key_ids.length} из ${total}`;
+  return '<div class="gw-combo-member">' +
+    '<div class="gw-combo-member-head">' +
+    `<span class="gw-combo-drag" data-drag="${i}" role="button" tabindex="0"` +
+    ` title="Тащите, чтобы изменить порядок участника">⠿</span>` +
+    `<span class="gw-combo-member-index">${i + 1}</span>` +
+    '<span class="gw-combo-member-target">' +
+    `<span class="gw-combo-member-provider">${esc(pName)}</span>` +
+    modelHtml +
+    (st.gone ? '' : visionBadgeHtml(m, st)) +
+    goneBadgeHtml(m, st) +
+    '</span>' +
+    '<span class="gw-combo-member-actions">' +
+    `<button type="button" data-move-up="${i}" title="Выше"${i === 0 ? ' disabled' : ''}>↑</button>` +
+    `<button type="button" data-move-down="${i}" title="Ниже"` +
+    `${i === draftMembers.length - 1 ? ' disabled' : ''}>↓</button>` +
+    `<button type="button" data-remove="${i}" title="Убрать из связки">✕</button>` +
+    '</span></div>' +
+    (note ? `<div class="gw-hint gw-combo-gone-note">${esc(note)}</div>` : '') +
+    `<button type="button" class="gw-combo-keys-toggle" data-keys-toggle="${i}"` +
+    `${!prov || !total ? ' disabled' : ''}>${esc(keysLabel)}</button>` +
+    (m.keysOpen ? `<div class="gw-combo-keys">${memberKeysHtml(m, prov, i)}</div>` : '') +
+    '</div>';
+}
+
+/** Чек-лист ключей участника: отмеченные — первыми, в порядке кликов. */
+function memberKeysHtml(m, prov, idx) {
+  if (!prov || !prov.keys.length) {
+    return '<div class="gw-hint">У провайдера нет ключей.</div>';
+  }
+  const ids = m.key_ids || [];
+  const byId = new Map(prov.keys.map(k => [k.id, k]));
+  const ordered = ids.map(id => byId.get(id)).filter(Boolean);
+  const rest = prov.keys.filter(k => !ids.includes(k.id));
+  return [...ordered, ...rest].map(k => {
+    const pos = ids.indexOf(k.id);
+    const label = k.name ? `${esc(k.name)} — ${esc(k.masked)}` : esc(k.masked);
+    const off = k.is_active ? '' : ' gw-hint';
+    const num = pos >= 0 ? `<span class="gw-combo-key-order">${pos + 1}.</span> ` : '';
+    return `<label class="gw-inline${off}">` +
+      `<input type="checkbox" class="gw-combo-member-key" data-idx="${idx}"` +
+      ` value="${esc(k.id)}"${pos >= 0 ? ' checked' : ''}` +
+      `${k.is_active ? '' : ' disabled'}> ${num}${label}` +
+      `${k.is_active ? '' : ' (выключен)'}</label>`;
+  }).join('');
+}
+
+function onChainClick(e) {
+  const modelBtn = e.target.closest('[data-model-btn]');
+  if (modelBtn) {
+    openModelPopover(Number(modelBtn.dataset.modelBtn), modelBtn);
+    return;
+  }
+  const up = e.target.closest('[data-move-up]');
+  if (up) {
+    const i = Number(up.dataset.moveUp);
+    [draftMembers[i - 1], draftMembers[i]] = [draftMembers[i], draftMembers[i - 1]];
+    renderChain();
+    return;
+  }
+  const down = e.target.closest('[data-move-down]');
+  if (down) {
+    const i = Number(down.dataset.moveDown);
+    [draftMembers[i], draftMembers[i + 1]] = [draftMembers[i + 1], draftMembers[i]];
+    renderChain();
+    return;
+  }
+  const remove = e.target.closest('[data-remove]');
+  if (remove) {
+    draftMembers.splice(Number(remove.dataset.remove), 1);
+    renderChain();
+    renderPickerList();
+    return;
+  }
+  const keys = e.target.closest('[data-keys-toggle]');
+  if (keys) {
+    const m = draftMembers[Number(keys.dataset.keysToggle)];
+    if (!m) return;
+    m.keysOpen = !m.keysOpen;
+    renderChain();
+  }
+}
+
+function onChainKeyChange(e) {
+  const el = e.target.closest('.gw-combo-member-key');
+  if (!el) return;
+  const i = Number(el.dataset.idx);
+  const m = draftMembers[i];
+  if (!m) return;
+  // Порядок отметок = порядок попыток ключей; снятие последней отметки
+  // возвращает «все активные» (null), пустой массив бэкенд не принимает.
+  let ids = m.key_ids ? [...m.key_ids] : [];
+  if (el.checked) {
+    if (!ids.includes(el.value)) ids.push(el.value);
+  } else {
+    ids = ids.filter(x => x !== el.value);
+  }
+  m.key_ids = ids.length ? ids : null;
+  renderChain();
+}
+
+// ── popover замены модели: поиск вшит в меню ──────────────────────────────
+
+function openModelPopover(idx, anchorEl) {
+  const m = draftMembers[idx];
+  const prov = m && findProvider(m.provider_id);
+  if (!prov) return;
+  popoverState = { idx, search: '' };
+  $('#combo-popover-search').value = '';
+  $('#combo-model-popover').hidden = false;
+  renderPopoverList();
+  positionPopover(anchorEl);
+  const input = $('#combo-popover-search');
+  requestAnimationFrame(() => input.focus({ preventScroll: true }));
+}
+
+function closeModelPopover() {
+  popoverState = null;
+  const pop = $('#combo-model-popover');
+  if (pop) pop.hidden = true;
+}
+
+function renderPopoverList() {
+  if (!popoverState) return;
+  const list = $('#combo-popover-list');
+  const m = draftMembers[popoverState.idx];
+  const prov = m ? findProvider(m.provider_id) : null;
+  if (!prov) {
+    list.innerHTML = '<div class="gw-combo-picker-empty">Провайдер удалён</div>';
+    return;
+  }
+  const tokens = modelFilterTokens(popoverState.search);
+  const visionMap = prov.model_supports_images || {};
+  const models = prov.models.filter(mid => {
+    if (!tokens.length) return true;
+    const low = String(mid).toLowerCase();
+    return tokens.every(t => low.includes(t));
+  });
+  list.innerHTML = models.length
+    ? models.map(mid => {
+        const vision = visionMap[mid] === true
+          ? '<span class="gw-combo-vision-mark">vis</span>'
+          : '';
+        const current = mid === m.model_id
+          ? '<span class="gw-combo-popover-current">текущая</span>'
+          : '';
+        return `<button type="button" class="gw-combo-popover-item"` +
+          ` data-pick-model="${esc(mid)}">` +
+          `<span class="gw-combo-popover-item-name">${esc(mid)}</span>` +
+          vision + current + '</button>';
+      }).join('')
+    : '<div class="gw-combo-picker-empty">Ничего не найдено</div>';
+}
+
+/** Меню кнопки: вниз, если под ней есть место, иначе вверх. */
+function positionPopover(anchorEl) {
+  const pop = $('#combo-model-popover');
+  const r = anchorEl.getBoundingClientRect();
+  const margin = 8;
+  const width = 300;
+  const left = Math.max(margin, Math.min(r.left, window.innerWidth - width - margin));
+  const below = window.innerHeight - r.bottom - margin;
+  const above = r.top - margin;
+  pop.style.left = `${left}px`;
+  if (below < 260 && above > below) {
+    pop.style.top = 'auto';
+    pop.style.bottom = `${window.innerHeight - r.top + 4}px`;
+  } else {
+    pop.style.bottom = 'auto';
+    pop.style.top = `${r.bottom + 4}px`;
+  }
+}
+
+function pickModel(mid) {
+  if (!popoverState) return;
+  const m = draftMembers[popoverState.idx];
+  if (!m) {
+    closeModelPopover();
+    return;
+  }
+  m.model_id = mid;
+  closeModelPopover();
+  renderChain();
+  renderPickerList();
+}
+
 /** Клиентская валидация = зеркальная копия Rust-валидации конфига: не пустое
- * имя, без «/», уникальное, у каждого участника выбраны провайдер и модель. */
+ * имя, без «/», уникальное, хотя бы один участник, у каждого выбраны
+ * провайдер и модель. */
 function validateDraft() {
   const name = $('#combo-name').value.trim();
   if (!name) return 'Введите имя связки';
   if (name.includes('/')) return 'Имя не должно содержать «/»';
   const sameName = state.userCombos.find(c => c.name === name);
   if (sameName && sameName.name !== editingName) return `Связка «${name}» уже есть`;
+  if (!draftMembers.length) return 'Добавьте хотя бы одну модель в связку';
   for (let i = 0; i < draftMembers.length; i++) {
     const m = draftMembers[i];
     if (!m.provider_id) return `Участник ${i + 1}: выберите провайдера`;
@@ -651,17 +943,11 @@ async function saveCombo() {
   }
   const btn = $('#btn-combo-save');
   const name = $('#combo-name').value.trim();
-  const body = JSON.stringify({
-    members: draftMembers.map(m => ({
-      provider_id: m.provider_id,
-      model_id: m.model_id,
-      key_ids: m.key_ids,
-    })),
-  });
+  const body = JSON.stringify({ members: membersSnapshot() });
   busy(btn, true);
   try {
     await api(`/api/combos/config/${encodeURIComponent(name)}`, { method: 'PUT', body });
-    closeComboModal();
+    hideComboModal();
     toast(`Связка «${name}» сохранена`);
     await refreshAll();
     notifyHost('combos-changed');
@@ -688,11 +974,107 @@ async function deleteCombo(name, btn) {
 /** Вызывается один раз из init() app.js: статические кнопки домена связок. */
 export function bindComboExtras() {
   $('#btn-add-combo').addEventListener('click', () => openComboModal(null));
-  $('#btn-combo-add-member').addEventListener('click', () => {
-    draftMembers.push(blankMember());
-    renderDraft();
-  });
-  $('#btn-combo-cancel').addEventListener('click', closeComboModal);
+  $('#btn-combo-close-x').addEventListener('click', () => void requestCloseComboModal());
+  $('#btn-combo-cancel').addEventListener('click', () => void requestCloseComboModal());
   $('#btn-combo-save').addEventListener('click', () => void saveCombo());
-  $('#combo-modal').addEventListener('click', (e) => { if (e.target.id === 'combo-modal') closeComboModal(); });
+  $('#combo-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'combo-modal') void requestCloseComboModal();
+  });
+
+  // Пикер: провайдер и поиск. Поиск перерисовывает только список — фокус в
+  // поле не теряется; смена провайдера сбрасывает отметки, ключи и фильтры.
+  $('#combo-picker-provider').addEventListener('change', (e) => {
+    picker.providerId = e.target.value;
+    picker.search = '';
+    picker.visionOnly = false;
+    picker.selected.clear();
+    picker.keyIds = [];
+    picker.keysOpen = false;
+    $('#combo-picker-search').value = '';
+    renderPicker();
+  });
+  $('#combo-picker-search').addEventListener('input', (e) => {
+    picker.search = e.target.value;
+    renderPickerList();
+  });
+  $('#btn-combo-picker-search-clear').addEventListener('click', () => {
+    picker.search = '';
+    $('#combo-picker-search').value = '';
+    renderPickerList();
+    $('#combo-picker-search').focus();
+  });
+  $('#combo-picker-vision').addEventListener('change', (e) => {
+    picker.visionOnly = e.target.checked;
+    renderPickerList();
+  });
+  $('#btn-combo-picker-select-new').addEventListener('click', selectPickerNew);
+  $('#btn-combo-picker-clear').addEventListener('click', () => {
+    picker.selected.clear();
+    renderPickerList();
+  });
+  $('#combo-picker-list').addEventListener('change', (e) => {
+    const el = e.target.closest('.gw-combo-picker-model');
+    if (!el) return;
+    if (el.checked) picker.selected.add(el.value);
+    else picker.selected.delete(el.value);
+    renderPickerControls();
+  });
+  $('#btn-combo-picker-keys').addEventListener('click', () => {
+    picker.keysOpen = !picker.keysOpen;
+    renderPickerKeys();
+    renderPickerControls();
+  });
+  $('#combo-picker-keys').addEventListener('change', (e) => {
+    const el = e.target.closest('.gw-combo-picker-key');
+    if (!el) return;
+    let ids = [...picker.keyIds];
+    if (el.checked) {
+      if (!ids.includes(el.value)) ids.push(el.value);
+    } else {
+      ids = ids.filter(x => x !== el.value);
+    }
+    picker.keyIds = ids;
+    renderPickerKeys();
+    renderPickerControls();
+  });
+  $('#btn-combo-picker-add').addEventListener('click', addPickerSelection);
+
+  // Цепочка: делегирование — карточки перерисовываются, слушатели не копятся.
+  $('#combo-members').addEventListener('click', onChainClick);
+  $('#combo-members').addEventListener('change', onChainKeyChange);
+
+  // Popover замены модели: поиск внутри меню и выбор строки.
+  $('#combo-popover-search').addEventListener('input', (e) => {
+    if (!popoverState) return;
+    popoverState.search = e.target.value;
+    renderPopoverList();
+  });
+  $('#combo-popover-list').addEventListener('click', (e) => {
+    const el = e.target.closest('[data-pick-model]');
+    if (el) pickModel(el.dataset.pickModel);
+  });
+  document.addEventListener('keydown', (e) => {
+    // Escape сначала закрывает popover, окно остаётся открытым.
+    if (e.key === 'Escape' && popoverState) {
+      e.preventDefault();
+      closeModelPopover();
+    }
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!popoverState) return;
+    const pop = $('#combo-model-popover');
+    if (pop.contains(e.target) || e.target.closest('[data-model-btn]')) return;
+    closeModelPopover();
+  });
+  // Позиция popover привязана к viewport: прокрутка/ресайз его отрывают —
+  // закрываем, чтобы меню не висело в стороне от кнопки.
+  document.addEventListener('scroll', (e) => {
+    if (!popoverState) return;
+    const pop = $('#combo-model-popover');
+    if (pop.contains(e.target)) return;
+    closeModelPopover();
+  }, true);
+  window.addEventListener('resize', () => {
+    if (popoverState) closeModelPopover();
+  });
 }

@@ -607,8 +607,8 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   min-width: 16px;
 }
 
-/* Редактор в модалке: участники — карточки один в одном, порядковые кнопки
- * в шапке участника; блок ключей — переносимый чек-лист. */
+/* Контейнер участников в модалке комбо-релея (relay_combos.js); редактор
+ * связки использует свой `.gw-combo-chain-scroll`. */
 .gw-combo-members { display: flex; flex-direction: column; gap: 10px; }
 .gw-combo-members-head {
   margin: 12px 0 6px;
@@ -617,17 +617,343 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   border-bottom: 1px solid var(--bg-hover);
   padding-bottom: 3px;
 }
-.gw-combo-member { padding: 10px 12px; }
-/* Перетаскивание участника (combos.js, pointer-drag): ручка «⠿» в шапке
-   карточки, тащимая карточка следует за курсором (transition на время drag
-   снимает JS), соседи плавно раздвигаются. z-index — над соседями, тень
-   отделяет её от списка. */
+
+/* ── Редактор связки: широкое окно, пикер слева, цепочка справа ─────────
+ * Шапка (имя) и футер (отмена/сохранить) закреплены; скроллы — только внутри
+ * пикера и цепочки. `min-height: 0` на каждом flex/grid-узле обязателен:
+ * без него внутренние списки не сжимаются и выталкивают футер за край. */
+/* Селектор с двумя классами: `.gw-modal` объявлен НИЖЕ в файле и иначе
+ * перебивал бы padding/overflow/max-height равной специфичностью. */
+.gw-modal.gw-combo-modal {
+  max-width: 1120px;
+  max-height: none;
+  height: min(88vh, 780px);
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.gw-combo-modal-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.gw-combo-modal-head h3 { margin: 0; }
+.gw-combo-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.gw-combo-name-row input {
+  flex: 1 1 auto;
+  max-width: 320px;
+  margin: 0;
+}
+.gw-combo-name-row input:disabled { opacity: .65; cursor: not-allowed; }
+.gw-combo-name-row .gw-hint { margin: 0; }
+.gw-combo-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 370px minmax(0, 1fr);
+  overflow: hidden;
+}
+.gw-combo-modal-foot {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--border);
+}
+.gw-combo-pane-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+
+/* Левая колонка: провайдер → модели. Плашка не скроллится целиком — только
+ * список моделей и блок ключей, поэтому выбор провайдера и кнопка «Добавить»
+ * всегда на месте. */
+.gw-combo-picker {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+}
+.gw-combo-picker-provider {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.gw-combo-picker-provider select { width: 100%; margin: 0; }
+.gw-combo-picker-box {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+/* Поиск вшит в список: строка над моделями, не отдельное поле над окном. */
+.gw-combo-picker-search-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border-bottom: 1px solid var(--bg-hover);
+}
+.gw-combo-picker-search-row input {
+  flex: 1 1 auto;
+  width: 100%;
+  margin: 0;
+}
+.gw-combo-picker-search-row button { padding: 2px 7px; line-height: 1; }
+.gw-combo-picker-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--bg-hover);
+    font-size: 11px;
+}
+.gw-combo-picker-bar .gw-hint { margin: 0; }
+.gw-combo-picker-vision { font-size: 11px; white-space: nowrap; }
+.gw-combo-picker-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.gw-combo-picker-item,
+.gw-combo-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--text);
+  font: 12px var(--font);
+  text-align: left;
+  cursor: pointer;
+  line-height: 1.3;
+}
+.gw-combo-picker-item:hover,
+.gw-combo-popover-item:hover { background: var(--bg-hover); }
+.gw-combo-key-order { color: var(--gw-primary); font-family: var(--mono); }
+.gw-combo-picker-item input { flex: none; width: auto; margin: 0; }
+.gw-combo-picker-item-name,
+.gw-combo-popover-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.gw-combo-in-draft {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.gw-combo-vision-mark {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--gw-primary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.gw-combo-popover-current { color: var(--gw-primary); font-size: 10.5px; flex: none; }
+.gw-combo-picker-empty {
+  padding: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+/* Ключи пикера: свёрнуты в чип, раскрываются чек-листом над кнопкой. */
+.gw-combo-keys-toggle {
+  flex: none;
+  align-self: flex-start;
+  text-align: left;
+  background: transparent;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: 11px var(--font);
+  color: var(--muted);
+  cursor: pointer;
+}
+.gw-combo-keys-toggle:hover { color: var(--text); border-color: var(--gw-primary); }
+.gw-combo-keys-toggle:disabled { opacity: .55; cursor: not-allowed; }
+.gw-combo-picker-keys {
+  flex: none;
+  max-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 2px;
+}
+.gw-combo-picker-keys label.gw-inline {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.gw-combo-picker-keys input { width: auto; margin: 0; }
+.gw-combo-picker-add { flex: none; }
+
+/* Правая колонка: компактная цепочка. Карточка — одна строка целиком,
+ * ключи свёрнуты; drag за «⠿» переставляет приоритет. */
+.gw-combo-chain-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.gw-combo-chain-head {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 12px 16px 8px;
+  border-bottom: 1px solid var(--bg-hover);
+}
+.gw-combo-chain-head .gw-hint { margin: 0 0 0 auto; font-size: 11px; }
+.gw-combo-chain-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gw-combo-chain-empty {
+  color: var(--muted);
+  padding: 24px 8px;
+  text-align: center;
+  font-size: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+.gw-combo-member {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.gw-combo-member-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.gw-combo-member-index {
+  flex: none;
+  min-width: 15px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.gw-combo-member-target {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+}
+.gw-combo-member-provider {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+/* Модель — кнопка: открывает popover со списком моделей этого провайдера и
+ * вшитым поиском. Выглядит как текст с пунктиром, а не как поле формы. */
+.gw-combo-model-btn {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  border-bottom: 1px dashed var(--border);
+  border-radius: 0;
+  padding: 0;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.gw-combo-model-btn:hover { color: var(--gw-primary); border-bottom-color: var(--gw-primary); }
+.gw-combo-member-actions { flex: none; display: flex; gap: 1px; }
+.gw-combo-member-actions button {
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  cursor: pointer;
+}
+.gw-combo-member-actions button:hover { color: var(--text); border-color: var(--border); }
+.gw-combo-member .gw-combo-keys-toggle { align-self: flex-start; font-size: 10.5px; padding: 2px 6px; }
+.gw-combo-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 4px 2px 2px;
+  border-top: 1px solid var(--bg-hover);
+}
+.gw-combo-keys label.gw-inline {
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.gw-combo-keys input { width: auto; margin: 0; }
+/* Строка-объяснение повисшего участника: тон предупреждения, как бейдж. */
+.gw-combo-gone-note { font-size: 11px; color: var(--gw-warning); }
+/* Перетаскивание: ручка «⠿» в шапке, тащимая карточка следует за курсором,
+ * соседи плавно раздвигаются. */
 .gw-combo-drag {
   cursor: grab;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1;
-  padding: 2px 4px;
+  padding: 1px 3px;
   user-select: none;
   touch-action: none;
 }
@@ -640,31 +966,78 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   border-color: var(--gw-primary);
   cursor: grabbing;
 }
-.gw-combo-member .gw-row { margin: 0; }
-.gw-combo-member label.gw-inline { align-items: flex-start; }
-.gw-combo-member select { width: auto; min-width: 180px; margin-top: 2px; }
-/* Поиск моделей участника: узкий, рядом с select, не растягивает карточку. */
-.gw-combo-model-search {
-  width: 150px;
-  margin-top: 2px;
-  align-self: flex-end;
-}
-.gw-combo-keys {
-  margin-top: 8px;
+
+/* Popover замены модели: position: fixed (скорректирован JS от кнопки),
+ * поиск — первая строка внутри меню. Может открыться вверх. */
+.gw-combo-popover {
+  position: fixed;
+  z-index: 60;
+  width: 300px;
+  max-height: 260px;
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
+  padding: 6px;
+  overflow: hidden;
 }
-.gw-combo-keys label.gw-inline {
-  font-family: var(--mono);
-  font-size: 11px;
+.gw-combo-popover input {
+  flex: none;
+  width: 100%;
+  margin: 0 0 4px;
 }
-.gw-combo-keys input { width: auto; margin: 0; }
-.gw-combo-keys-note { margin-top: 4px; }
-/* Строка-объяснение повисшего участника в редакторе: тот же тон
- * предупреждения, что бейдж в карточке, чтобы связка «карточка → редактор»
- * читалась без слов. */
-.gw-combo-gone-note { margin-top: 4px; color: var(--gw-warning); }
+.gw-combo-popover-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* Тонкие тёмные скроллбары во всех внутренних списках редактора. */
+.gw-combo-picker-list,
+.gw-combo-chain-scroll,
+.gw-combo-picker-keys,
+.gw-combo-keys,
+.gw-combo-popover-list {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.gw-combo-picker-list::-webkit-scrollbar,
+.gw-combo-chain-scroll::-webkit-scrollbar,
+.gw-combo-picker-keys::-webkit-scrollbar,
+.gw-combo-keys::-webkit-scrollbar,
+.gw-combo-popover-list::-webkit-scrollbar { width: 8px; }
+.gw-combo-picker-list::-webkit-scrollbar-thumb,
+.gw-combo-chain-scroll::-webkit-scrollbar-thumb,
+.gw-combo-picker-keys::-webkit-scrollbar-thumb,
+.gw-combo-keys::-webkit-scrollbar-thumb,
+.gw-combo-popover-list::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+/* Узкий экран: одна колонка, пикер сверху (список моделей ограничен по
+ * высоте), цепочка занимает остаток окна. */
+@media (max-width: 780px) {
+  .gw-combo-modal { height: 92vh; }
+  .gw-combo-modal-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .gw-combo-picker {
+    max-height: 46vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 10px 12px;
+  }
+  .gw-combo-picker-list { max-height: 220px; }
+  .gw-combo-chain-scroll { padding: 8px 10px 12px; }
+  .gw-combo-chain-head { padding: 10px 12px 6px; }
+}
 
 /* ── Релеи и комбо релеев ─────────────────────────────────────────────── */
 

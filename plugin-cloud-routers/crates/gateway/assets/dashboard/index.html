@@ -411,24 +411,72 @@
 </div>
 
 <!-- ───────────────────── Модалка комбо-связки ───────────────────── -->
-<!-- Редактор: имя + участники (провайдер → модель из обнаруженных), у каждого
-     участника чек-лист ключей (ничего не отмечено = все активные). Порядок
-     участников — кнопками вверх/вниз: он же приоритет fallback. -->
+<!-- Редактор: слева фиксированный пикер (провайдер → модели пачкой, поиск
+     вшит в список, ключи свёрнуты), справа компактная цепочка с порядком
+     приоритета. Порядок участников — drag/стрелки; ключи участника
+     раскрываются кнопкой-чипом. Бэкенд и формат gateway.json не менялись. -->
 <div class="gw-modal-backdrop" id="combo-modal" hidden>
-  <div class="gw-modal">
-    <h3 id="combo-modal-title">Новая связка</h3>
-    <div class="gw-hint">Имя — идентификатор в чате: не пустое, без «/», уникальное.</div>
-    <label>Имя связки
-      <input id="combo-name" type="text" placeholder="fast" autocomplete="off">
-    </label>
-    <div class="gw-combo-members-head">Участники (порядок = приоритет)</div>
-    <div id="combo-members" class="gw-combo-members"></div>
-    <div class="gw-row">
-      <button id="btn-combo-add-member" class="gw-ghost">+ участник</button>
+  <div class="gw-modal gw-modal-wide gw-combo-modal">
+    <div class="gw-combo-modal-head">
+      <div class="gw-row">
+        <h3 id="combo-modal-title">Новая связка</h3>
+        <span class="gw-spacer"></span>
+        <button id="btn-combo-close-x" class="gw-ghost" type="button" title="Закрыть">✕</button>
+      </div>
+      <label class="gw-combo-name-row">Имя связки
+        <input id="combo-name" type="text" placeholder="fast" autocomplete="off">
+        <span class="gw-hint" id="combo-name-hint" hidden>имя зафиксировано при
+          редактировании, чтобы не создать дубликат</span>
+      </label>
     </div>
-    <div class="gw-row gw-modal-actions">
-      <button id="btn-combo-cancel" class="gw-ghost">Отмена</button>
-      <button id="btn-combo-save" class="gw-primary">Сохранить</button>
+    <div class="gw-combo-modal-body">
+      <aside class="gw-combo-picker" id="combo-picker">
+        <div class="gw-combo-pane-title">＋ Добавить модели</div>
+        <label class="gw-combo-picker-provider">Провайдер
+          <select id="combo-picker-provider"></select>
+        </label>
+        <div class="gw-combo-picker-box">
+          <div class="gw-combo-picker-search-row">
+            <input id="combo-picker-search" type="search" placeholder="поиск модели..."
+              autocomplete="off">
+            <button id="btn-combo-picker-search-clear" class="gw-ghost" type="button"
+              title="Очистить поиск">×</button>
+          </div>
+          <div class="gw-combo-picker-bar">
+            <span class="gw-hint" id="combo-picker-count">Выбрано: 0</span>
+            <label class="gw-inline gw-combo-picker-vision" id="combo-picker-vision-wrap">
+              <input type="checkbox" id="combo-picker-vision"> только vision</label>
+            <span class="gw-spacer"></span>
+            <button id="btn-combo-picker-select-new" class="gw-ghost" type="button">+ новые</button>
+            <button id="btn-combo-picker-clear" class="gw-ghost" type="button">снять</button>
+          </div>
+          <div id="combo-picker-list" class="gw-combo-picker-list"></div>
+        </div>
+        <button id="btn-combo-picker-keys" class="gw-combo-keys-toggle" type="button">ключи:
+          все</button>
+        <div id="combo-picker-keys" class="gw-combo-picker-keys" hidden></div>
+        <button id="btn-combo-picker-add" class="gw-primary" type="button" disabled>Добавить
+          в связку</button>
+      </aside>
+      <section class="gw-combo-chain-pane">
+        <div class="gw-combo-chain-head">
+          <span class="gw-combo-pane-title">Цепочка связки (<span
+            id="combo-chain-count">0</span>)</span>
+          <span class="gw-hint">порядок = приоритет, тяните за ⠿</span>
+        </div>
+        <div class="gw-combo-chain-scroll" id="combo-members"></div>
+      </section>
+    </div>
+    <div class="gw-combo-modal-foot">
+      <button id="btn-combo-cancel" class="gw-ghost" type="button">Отмена</button>
+      <button id="btn-combo-save" class="gw-primary" type="button">Сохранить</button>
+    </div>
+    <!-- Popover замены модели: поле поиска — первая строка внутри меню,
+         позиционируется fixed от кнопки (может открыться вверх). -->
+    <div id="combo-model-popover" class="gw-combo-popover" hidden>
+      <input id="combo-popover-search" type="search" placeholder="поиск модели..."
+        autocomplete="off">
+      <div id="combo-popover-list" class="gw-combo-popover-list"></div>
     </div>
   </div>
 </div>

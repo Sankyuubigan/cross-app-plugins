@@ -344,16 +344,17 @@ export function bindListDrag(box, itemSelector, handleSelector, onReorder) {
         return r.top + r.height / 2;
       });
       // Автоскролл у краёв (11.12.2026, жалоба владельца «приходится тянуть
-      // много раз мелкими шагами»): модалка прокручивается сама, пока курсор
+      // много раз мелкими шагами»): список прокручивается сам, пока курсор
       // удерживается в верхней/нижней зоне, иначе за один захват недостижимы
-      // первый/последний элемент длинного списка. Скроллер — `.gw-modal`
-      // (overflow:auto); запасной путь — ближайший предок со скроллом.
-      let scroller = card.closest('.gw-modal');
-      if (!scroller) {
-        for (let p = card.parentElement; p; p = p.parentElement) {
-          if (p.scrollHeight > p.clientHeight) { scroller = p; break; }
-        }
+      // первый/последний элемент длинного списка. Скроллер — ближайший предок,
+      // который РЕАЛЬНО прокручивается (у редактора связки это
+      // `.gw-combo-chain-scroll`); `.gw-modal` — только запасной путь для
+      // старых модалок, где прокручивается всё окно.
+      let scroller = null;
+      for (let p = card.parentElement; p; p = p.parentElement) {
+        if (p.scrollHeight > p.clientHeight + 1) { scroller = p; break; }
       }
+      if (!scroller) scroller = card.closest('.gw-modal');
       const startScroll = scroller ? scroller.scrollTop : 0;
       let target = from;
       let lastY = e.clientY;
