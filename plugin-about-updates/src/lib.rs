@@ -32,7 +32,10 @@
 
 pub mod commands;
 pub mod install_report;
+#[cfg(not(target_os = "android"))]
 pub mod installer;
+#[cfg(target_os = "android")]
+pub mod installer_android;
 pub mod models;
 mod updater_rollback;
 
@@ -41,9 +44,21 @@ pub use models::ReleaseInfo;
 /// (SSOT: хост не держит копию этого кода у себя).
 pub use updater_rollback::backup_before_rollback;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Runtime};
+
+/// Чем закончился запуск установки.
+///
+/// `Restart` — приложение закрывается, NSIS перезапустит его сам (`/R`).
+/// `InstallerOpened` — Android: системный установщик открыт, приложение живёт;
+/// факт установки станет известен на следующем старте по `install_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallOutcome {
+    Restart,
+    InstallerOpened,
+}
 
 /// Конфиг плагина. Задаётся в `tauri.conf.json` хоста:
 /// ```json
@@ -64,6 +79,19 @@ pub struct Config {
     /// проверяет подпись скачанного установщика перед запуском.
     #[serde(default)]
     pub pubkey: Option<String>,
+    /// Минимальная versionName, которую Android разрешает ставить поверх
+    /// текущей. Релизы ниже неё собраны со старым (меньшим) versionCode и будут
+    /// отклонены системой — в истории отката их быть не должно.
+    #[serde(default)]
+    pub android_rollback_min_version: Option<String>,
+    /// URL latest.json (Primary-канал проверки обновлений). Если не задан —
+    /// берётся из `plugins.updater.endpoints[0]` хоста.
+    #[serde(default)]
+    pub latest_json_url: Option<String>,
+    /// Список данных для бэкапа перед откатом. `None` — дефолт ядра
+    /// (`app_config.json`, `sessions`).
+    #[serde(default)]
+    pub backup_items: Option<Vec<String>>,
 }
 
 /// Состояние плагина, доступное командам во время выполнения.
@@ -71,9 +99,15 @@ pub(crate) struct PluginState {
     pub repo: String,
     pub support_url: Option<String>,
     pub pubkey: Option<String>,
+    pub android_rollback_min_version: Option<String>,
+    pub latest_json_url: Option<String>,
+    pub backup_items: Option<Vec<String>>,
 }
 
 /// Инициализация плагина. Вызывается из хоста: `.plugin(plugin_about_updates::init())`.
+///
+/// Регистрируется на ВСЕХ платформах: Android-ветка команд — APK через
+/// системный установщик, десктопная — NSIS. Хост не держит второй адаптер.
 pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
     Builder::<R, Config>::new("about-updates")
         .setup(|app, api| {
@@ -82,16 +116,16 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
                 repo: cfg.repo,
                 support_url: cfg.support_url,
                 pubkey: cfg.pubkey,
+                android_rollback_min_version: cfg.android_rollback_min_version,
+                latest_json_url: cfg.latest_json_url,
+                backup_items: cfg.backup_items,
             });
 
             // Вердикт по прошлой установке («откат состоялся / не состоялся»).
-            // Именно в фоновой задаче, а не прямо здесь: глобальный логгер хоста
-            // поднимается в setup'е плагина логов, который регистрируется позже,
-            // и сообщение из setup этого плагина ушло бы в никуда.
-            let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                install_report::resolve_pending(&handle);
-            });
+            // Вызываем напрямую: хост обязан регистрировать лог-плагин ДО этого
+            // (King Orch: log-collector раньше about-updates), иначе сообщение
+            // уйдёт в никуда. Фоновая задача здесь создавала гонку с logger'ом.
+            install_report::resolve_pending(app);
 
             Ok(())
         })
@@ -100,7 +134,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
             commands::install_release,
             commands::get_install_report,
             commands::get_app_version,
-            commands::get_support_url
+            commands::get_support_url,
+            commands::check_update,
+            commands::install_update
         ])
         .build()
 }

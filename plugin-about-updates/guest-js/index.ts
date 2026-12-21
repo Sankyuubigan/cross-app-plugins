@@ -5,9 +5,15 @@ import {
   androidUpdateHandle,
   isMobilePlatform,
   type AppUpdate,
+  type InstallOutcome,
 } from './platform'
 
-export { isMobilePlatform, type AppUpdate, type AndroidUpdateInfo } from './platform'
+export {
+  isMobilePlatform,
+  type AppUpdate,
+  type AndroidUpdateInfo,
+  type InstallOutcome,
+} from './platform'
 
 export interface ReleaseInfo {
   version: string
@@ -23,6 +29,9 @@ export type InstallKind = 'rollback' | 'update'
 /** Состояние последней установки. */
 export type InstallState = 'pending' | 'done' | 'failed'
 
+/** Чем запускалась установка (зеркало Rust `InstallMechanism`). */
+export type InstallMechanism = 'nsis' | 'androidPackageInstaller'
+
 /** Отчёт о последней установке: вердикт по фактически установленной версии. */
 export interface InstallReport {
   kind: InstallKind
@@ -30,12 +39,15 @@ export interface InstallReport {
   previousVersion: string
   installer: string
   installerBytes: number
-  nsisArgs: string
+  /** Аргументы запуска: NSIS `/P /UPDATE /R` либо ACTION_VIEW + MIME + URI. */
+  launchArgs: string
   startedAt: string
   state: InstallState
   finishedAt?: string | null
   currentVersion?: string | null
   detail?: string | null
+  /** Механизм установки; старые отчёты (до Android-отката) — `nsis`. */
+  mechanism: InstallMechanism
 }
 
 /** История релизов GitHub (для отката). Репозиторий задан в tauri.conf.json плагина. */
@@ -49,9 +61,15 @@ export async function getReleaseHistory(): Promise<ReleaseInfo[]> {
  * `version` обязателен: бэкенд пишет отчёт об установке и на следующем старте
  * сверяет его с фактически установленной версией — без запрошенной версии
  * «откат сработал / не сработал» нечем подтвердить.
+ *
+ * Возвращает `restart` (десктоп: приложение закрывается) либо
+ * `installer-opened` (Android: системный установщик открыт, приложение живёт).
  */
-export async function installRelease(downloadUrl: string, version: string): Promise<void> {
-  return invoke('plugin:about-updates|install_release', { downloadUrl, version })
+export async function installRelease(
+  downloadUrl: string,
+  version: string,
+): Promise<InstallOutcome> {
+  return invoke<InstallOutcome>('plugin:about-updates|install_release', { downloadUrl, version })
 }
 
 /** Отчёт о последней установке (откат/обновление) с вердиктом, либо null. */
@@ -59,18 +77,9 @@ export async function getInstallReport(): Promise<InstallReport | null> {
   return invoke<InstallReport | null>('plugin:about-updates|get_install_report')
 }
 
-/** Версия хост-приложения.
- *
- * M2 (PRP Android-gateway): плагин на Android не регистрируется — его команда
- * падает. Фолбэк — хост-команда `get_app_version` (тот же package_info.version,
- * второй правды версии нет).
- */
+/** Версия хост-приложения (SSOT — package_info хоста, плагин на всех платформах). */
 export async function getAppVersion(): Promise<string> {
-  try {
-    return await invoke<string>('plugin:about-updates|get_app_version')
-  } catch {
-    return invoke<string>('get_app_version')
-  }
+  return invoke<string>('plugin:about-updates|get_app_version')
 }
 
 /** Настроенная ссылка «Поддержать автора» (или null, если не задана). */
@@ -81,7 +90,7 @@ export async function getSupportUrl(): Promise<string | null> {
 /**
  * Проверка обновления.
  *
- * Android-ветка идёт через хост-команду `android_check_update`, которая зовёт
+ * Android-ветка идёт через команду плагина `check_update`, которая зовёт
  * `about_updates_core::check_for_update` — ту же цепочку каналов, что десктоп.
  * Ключ платформы в latest.json — `android-aarch64` (SSOT ядра `latest::platform_key`).
  */
@@ -94,7 +103,11 @@ export async function checkForUpdate(): Promise<AppUpdate | null> {
   if (!found) return null
   return {
     version: found.version,
-    downloadAndInstall: (onEvent?: (e: DownloadEvent) => void) => found.downloadAndInstall(onEvent),
+    downloadAndInstall: async (onEvent?: (e: DownloadEvent) => void) => {
+      await found.downloadAndInstall(onEvent)
+      // Десктоп: NSIS запущен, приложение сейчас закроется и перезапустится.
+      return 'restart' as const
+    },
   }
 }
 
@@ -108,8 +121,8 @@ export async function checkForUpdate(): Promise<AppUpdate | null> {
 export async function downloadAndInstallUpdate(
   update: AppUpdate,
   onEvent?: (progress: DownloadEvent) => void,
-): Promise<void> {
-  await update.downloadAndInstall(onEvent)
+): Promise<InstallOutcome> {
+  return update.downloadAndInstall(onEvent)
 }
 
 // Модульный стор обновлений — SSOT состояния обновления/отката для хостов:

@@ -29,18 +29,16 @@
     return typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
   }
   async function androidCheckForUpdate() {
-    return invoke("android_check_update");
+    return invoke("plugin:about-updates|check_update");
   }
   async function androidInstallUpdate(url, version) {
-    return invoke("android_install_update", { url, version });
+    return invoke("plugin:about-updates|install_update", { url, version });
   }
   function androidUpdateHandle(info) {
     return {
       version: info.version,
       androidUrl: info.url,
-      downloadAndInstall: async () => {
-        await androidInstallUpdate(info.url, info.version);
-      }
+      downloadAndInstall: async () => androidInstallUpdate(info.url, info.version)
     };
   }
 
@@ -498,8 +496,8 @@
      * startUpdate() по явному действию юзера — правило хостов: auto-install запрещён.
      */
     async checkForUpdates() {
-      if (state.status === "checking" || state.status === "downloading") return;
-      set({ status: "checking", errorMsg: "" });
+      if (state.status === "checking" || state.status === "downloading" || state.rollbackBusy) return;
+      set({ status: "checking", errorMsg: "", rollbackMsg: "" });
       logStage("\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0439 \u043D\u0430\u0447\u0430\u0442\u0430");
       try {
         const found = await checkForUpdate();
@@ -517,16 +515,23 @@
     },
     /** Скачивание и установка найденного обновления (по явному действию юзера). */
     async startUpdate() {
-      if (state.status === "checking" || state.status === "downloading") return;
+      if (state.status === "checking" || state.status === "downloading" || state.rollbackBusy) return;
       const update = state.update;
       if (!update) return;
-      set({ status: "downloading", progress: 0, downloadedBytes: 0, totalBytes: null, errorMsg: "" });
+      set({
+        status: "downloading",
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        errorMsg: "",
+        rollbackMsg: ""
+      });
       logStage(`\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F ${update.version} \u043D\u0430\u0447\u0430\u0442\u0430`);
       try {
         if (hooks.onBeforeInstall) await hooks.onBeforeInstall();
         let downloaded = 0;
         let total = null;
-        await downloadAndInstallUpdate(update, (e) => {
+        const outcome = await downloadAndInstallUpdate(update, (e) => {
           if (e.event === "Started") {
             total = e.data.contentLength ?? null;
             set({ totalBytes: total });
@@ -538,14 +543,15 @@
               progress: total ? Math.min(100, Math.round(downloaded / total * 100)) : 0
             });
           } else if (e.event === "Finished") {
-            logStage("\u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u043E, \u0437\u0430\u043F\u0443\u0441\u043A \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 (NSIS)");
+            logStage("\u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u043E, \u0437\u0430\u043F\u0443\u0441\u043A \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438");
           }
         });
-        set({ status: update.androidUrl ? "installer-opened" : "installed" });
-        if (update.androidUrl) {
+        if (outcome === "installer-opened") {
+          set({ status: "installer-opened" });
           logStage("APK \u043F\u0435\u0440\u0435\u0434\u0430\u043D \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u043E\u043C\u0443 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0449\u0438\u043A\u0443");
           return;
         }
+        set({ status: "installed" });
         logStage("\u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430, \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u2026");
         if (hooks.onInstalled) hooks.onInstalled();
       } catch (e) {
@@ -555,19 +561,24 @@
     },
     /** Откат на конкретный релиз по URL установщика (по явному действию юзера). */
     async startRollback(target) {
-      if (state.rollbackBusy) return;
+      if (state.rollbackBusy || state.status === "checking" || state.status === "downloading") return;
       set({
         rollbackBusy: true,
-        rollbackMsg: `\u041E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version}: \u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0449\u0438\u043A\u0430...`
+        rollbackMsg: `\u041E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version}: \u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u043F\u0430\u043A\u0435\u0442\u0430...`
       });
-      logStage(`\u043E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version}: \u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0449\u0438\u043A\u0430`);
+      logStage(`\u043E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version}: \u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u0435 \u043F\u0430\u043A\u0435\u0442\u0430`);
       try {
         if (hooks.onBeforeInstall) await hooks.onBeforeInstall();
-        await installRelease(target.downloadUrl, target.version);
+        const outcome = await installRelease(target.downloadUrl, target.version);
+        if (outcome === "installer-opened") {
+          set({ rollbackBusy: false, rollbackMsg: "", status: "installer-opened" });
+          logStage(`\u043E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version}: APK \u043F\u0435\u0440\u0435\u0434\u0430\u043D \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u043E\u043C\u0443 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u0449\u0438\u043A\u0443`);
+          return;
+        }
         set({ rollbackMsg: `\u041E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version} \u0437\u0430\u043F\u0443\u0449\u0435\u043D, \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0435 \u0431\u0443\u0434\u0435\u0442 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0449\u0435\u043D\u043E.` });
         logStage(`\u043E\u0442\u043A\u0430\u0442 \u043D\u0430 ${target.version} \u0437\u0430\u043F\u0443\u0449\u0435\u043D`);
       } catch (e) {
-        set({ rollbackBusy: false, rollbackMsg: errorText(e) });
+        set({ rollbackBusy: false, rollbackMsg: "", status: "error", errorMsg: errorText(e) });
         logStageError(`\u043E\u0448\u0438\u0431\u043A\u0430 \u043E\u0442\u043A\u0430\u0442\u0430: ${errorText(e)}`);
       }
     },
@@ -620,9 +631,24 @@
       const el = this.root.getElementById("status");
       if (el) el.textContent = s;
     }
+    /**
+     * Выбранный пункт списка отката.
+     *
+     * Через `options[selectedIndex]`, а не `selectedOptions`: последний в jsdom
+     * возвращает устаревший набор (placeholder с `selected = true`), из-за чего
+     * кнопка «Откатить» оставалась заблокированной при выбранной версии.
+     */
+    selectedOption() {
+      const sel = this.rollbackSelect;
+      if (!sel || sel.selectedIndex < 0) return null;
+      return sel.options[sel.selectedIndex] ?? null;
+    }
     async render() {
       if (!this.root) return;
-      const mobile = typeof document !== "undefined" && document.body.classList.contains("platform-mobile");
+      this.historyLoaded = false;
+      this.historyOpen = false;
+      this.rollbackSelect = null;
+      this.rollbackBtn = null;
       this.root.innerHTML = `
       <style>
         :host { display: block; color: var(--text, #333); font-family: var(--font, system-ui, sans-serif); }
@@ -643,7 +669,7 @@
         <div class="row" id="actions">
           <button id="check">\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F</button>
           <button id="install" class="primary" hidden>\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C</button>
-          <button id="rollback" ${mobile ? "hidden" : ""}>\u0418\u0441\u0442\u043E\u0440\u0438\u044F / \u043E\u0442\u043A\u0430\u0442</button>
+          <button id="rollback">\u0418\u0441\u0442\u043E\u0440\u0438\u044F / \u043E\u0442\u043A\u0430\u0442</button>
         </div>
         <div id="status" class="muted" style="margin-top:8px"></div>
         <progress id="install-progress" max="100" hidden></progress>
@@ -689,11 +715,13 @@
         }
       }
       if (this.rollbackBtn) {
-        const hasUrl = Boolean(this.rollbackSelect?.selectedOptions[0]?.dataset.url);
-        this.rollbackBtn.disabled = st.rollbackBusy || !hasUrl;
+        const hasUrl = Boolean(this.selectedOption()?.dataset.url);
+        this.rollbackBtn.disabled = st.rollbackBusy || st.status === "downloading" || !hasUrl;
       }
       if (st.rollbackBusy) {
         this.setStatus(st.rollbackMsg || "\u041E\u0442\u043A\u0430\u0442\u2026");
+      } else if (st.rollbackMsg) {
+        this.setStatus(st.rollbackMsg);
       } else {
         switch (st.status) {
           case "idle":
@@ -734,10 +762,10 @@
       this.historyOpen = !this.historyOpen;
       box.hidden = !this.historyOpen;
       if (!this.historyOpen || this.historyLoaded) return;
-      this.historyLoaded = true;
       this.setStatus("\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0441\u0442\u043E\u0440\u0438\u0438 \u0440\u0435\u043B\u0438\u0437\u043E\u0432\u2026");
       try {
         const history = await getReleaseHistory();
+        this.historyLoaded = true;
         box.innerHTML = "";
         const title = document.createElement("div");
         title.className = "muted";
@@ -768,7 +796,7 @@
         rollbackBtn.disabled = true;
         this.rollbackBtn = rollbackBtn;
         rollbackBtn.addEventListener("click", () => {
-          const selected = this.rollbackSelect?.selectedOptions[0];
+          const selected = this.selectedOption();
           const url = selected?.dataset.url;
           const version = selected?.value;
           if (!url || !version) return;
@@ -781,11 +809,14 @@
           const none = document.createElement("div");
           none.className = "muted";
           none.style.marginTop = "8px";
-          none.textContent = "\u0420\u0435\u0435\u0441\u0442\u0440 \u0431\u043E\u043B\u0435\u0435 \u0441\u0442\u0430\u0440\u044B\u0445 \u0432\u0435\u0440\u0441\u0438\u0439 \u043F\u0443\u0441\u0442.";
+          none.textContent = "\u041D\u0435\u0442 \u0432\u0435\u0440\u0441\u0438\u0439, \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0445 \u0434\u043B\u044F \u043E\u0442\u043A\u0430\u0442\u0430.";
           box.appendChild(none);
         }
         this.syncState();
       } catch (e) {
+        this.historyLoaded = false;
+        this.historyOpen = false;
+        box.hidden = true;
         logStageError(`\u043E\u0448\u0438\u0431\u043A\u0430 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u0438\u0441\u0442\u043E\u0440\u0438\u0438: ${errorText(e)}`);
         this.setStatus("\u041E\u0448\u0438\u0431\u043A\u0430: " + errorText(e));
       }
@@ -803,11 +834,7 @@
     return invoke("plugin:about-updates|install_release", { downloadUrl, version });
   }
   async function getAppVersion() {
-    try {
-      return await invoke("plugin:about-updates|get_app_version");
-    } catch {
-      return invoke("get_app_version");
-    }
+    return invoke("plugin:about-updates|get_app_version");
   }
   async function getSupportUrl() {
     return invoke("plugin:about-updates|get_support_url");
@@ -821,11 +848,14 @@
     if (!found) return null;
     return {
       version: found.version,
-      downloadAndInstall: (onEvent) => found.downloadAndInstall(onEvent)
+      downloadAndInstall: async (onEvent) => {
+        await found.downloadAndInstall(onEvent);
+        return "restart";
+      }
     };
   }
   async function downloadAndInstallUpdate(update, onEvent) {
-    await update.downloadAndInstall(onEvent);
+    return update.downloadAndInstall(onEvent);
   }
 
   // guest-js/iife-entry.ts

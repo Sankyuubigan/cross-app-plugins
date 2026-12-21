@@ -1,7 +1,15 @@
 import type { DownloadEvent } from '@tauri-apps/plugin-updater';
 /** Платформа считается мобильной по тому же признаку, что и весь хост. */
 export declare function isMobilePlatform(): boolean;
-/** Информация об Android-обновлении с хоста (`api/updater_android.rs`). */
+/**
+ * Чем закончился запуск установки (зеркало Rust `InstallOutcome`).
+ *
+ * `restart` — десктоп: приложение закрывается, NSIS перезапустит его сам.
+ * `installer-opened` — Android: системный установщик открыт, приложение живёт;
+ * факт установки станет известен на следующем старте по `install_report`.
+ */
+export type InstallOutcome = 'restart' | 'installer-opened';
+/** Информация об Android-обновлении (ответ `plugin:about-updates|check_update`). */
 export interface AndroidUpdateInfo {
     version: string;
     url: string;
@@ -18,12 +26,12 @@ export interface AppUpdate {
     /** Android: URL APK из latest.json (десктопу не нужен). */
     androidUrl?: string;
     /** Скачивание + запуск установки. `onEvent` — только десктопный прогресс. */
-    downloadAndInstall: (onEvent?: (e: DownloadEvent) => void) => Promise<void>;
+    downloadAndInstall: (onEvent?: (e: DownloadEvent) => void) => Promise<InstallOutcome>;
 }
 /**
  * Проверить обновление для Android.
  *
- * Хост зовёт `about_updates_core::check_for_update` — ту же цепочку
+ * Плагин зовёт `about_updates_core::check_for_update` — ту же цепочку
  * latest.json → GitHub → «нет обновлений», что и десктоп. `signature` для APK
  * не проверяется: подпись APK валидирует ОС при установке.
  */
@@ -36,6 +44,6 @@ export declare function androidCheckForUpdate(): Promise<AndroidUpdateInfo | nul
  * процентов внутри системного установщика приложению не видно, и рисовать
  * «100%» на нашей стороне было бы выдумкой.
  */
-export declare function androidInstallUpdate(url: string, version: string): Promise<string>;
+export declare function androidInstallUpdate(url: string, version: string): Promise<InstallOutcome>;
 /** Update-объект для Android-обновления (контракт тот же, что у desktop). */
 export declare function androidUpdateHandle(info: AndroidUpdateInfo): AppUpdate;

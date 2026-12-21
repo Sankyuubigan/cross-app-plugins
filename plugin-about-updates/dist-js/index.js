@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { check } from '@tauri-apps/plugin-updater';
 import { androidCheckForUpdate, androidUpdateHandle, isMobilePlatform, } from './platform';
-export { isMobilePlatform } from './platform';
+export { isMobilePlatform, } from './platform';
 /** История релизов GitHub (для отката). Репозиторий задан в tauri.conf.json плагина. */
 export async function getReleaseHistory() {
     return invoke('plugin:about-updates|get_release_history');
@@ -12,6 +12,9 @@ export async function getReleaseHistory() {
  * `version` обязателен: бэкенд пишет отчёт об установке и на следующем старте
  * сверяет его с фактически установленной версией — без запрошенной версии
  * «откат сработал / не сработал» нечем подтвердить.
+ *
+ * Возвращает `restart` (десктоп: приложение закрывается) либо
+ * `installer-opened` (Android: системный установщик открыт, приложение живёт).
  */
 export async function installRelease(downloadUrl, version) {
     return invoke('plugin:about-updates|install_release', { downloadUrl, version });
@@ -20,19 +23,9 @@ export async function installRelease(downloadUrl, version) {
 export async function getInstallReport() {
     return invoke('plugin:about-updates|get_install_report');
 }
-/** Версия хост-приложения.
- *
- * M2 (PRP Android-gateway): плагин на Android не регистрируется — его команда
- * падает. Фолбэк — хост-команда `get_app_version` (тот же package_info.version,
- * второй правды версии нет).
- */
+/** Версия хост-приложения (SSOT — package_info хоста, плагин на всех платформах). */
 export async function getAppVersion() {
-    try {
-        return await invoke('plugin:about-updates|get_app_version');
-    }
-    catch {
-        return invoke('get_app_version');
-    }
+    return invoke('plugin:about-updates|get_app_version');
 }
 /** Настроенная ссылка «Поддержать автора» (или null, если не задана). */
 export async function getSupportUrl() {
@@ -41,7 +34,7 @@ export async function getSupportUrl() {
 /**
  * Проверка обновления.
  *
- * Android-ветка идёт через хост-команду `android_check_update`, которая зовёт
+ * Android-ветка идёт через команду плагина `check_update`, которая зовёт
  * `about_updates_core::check_for_update` — ту же цепочку каналов, что десктоп.
  * Ключ платформы в latest.json — `android-aarch64` (SSOT ядра `latest::platform_key`).
  */
@@ -55,7 +48,11 @@ export async function checkForUpdate() {
         return null;
     return {
         version: found.version,
-        downloadAndInstall: (onEvent) => found.downloadAndInstall(onEvent),
+        downloadAndInstall: async (onEvent) => {
+            await found.downloadAndInstall(onEvent);
+            // Десктоп: NSIS запущен, приложение сейчас закроется и перезапустится.
+            return 'restart';
+        },
     };
 }
 /**
@@ -66,7 +63,7 @@ export async function checkForUpdate() {
  * установку ведёт системный установщик — там прогресс не эмитится вовсе.
  */
 export async function downloadAndInstallUpdate(update, onEvent) {
-    await update.downloadAndInstall(onEvent);
+    return update.downloadAndInstall(onEvent);
 }
 // Модульный стор обновлений — SSOT состояния обновления/отката для хостов:
 // unmount UI не убивает стейт, гварды гонок внутри (см. update-store.ts).

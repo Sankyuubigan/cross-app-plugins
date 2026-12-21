@@ -9,6 +9,8 @@ Default permissions for the about-updates plugin.
 - `allow-get-install-report`
 - `allow-get-app-version`
 - `allow-get-support-url`
+- `allow-check-update`
+- `allow-install-update`
 
 ## Permission Table
 
@@ -18,6 +20,32 @@ Default permissions for the about-updates plugin.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`plugin-about-updates:allow-check-update`
+
+</td>
+<td>
+
+Enables the check_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-about-updates:deny-check-update`
+
+</td>
+<td>
+
+Denies the check_update command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -152,6 +180,32 @@ Denies the install_release command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-about-updates:allow-install-update`
+
+</td>
+<td>
+
+Enables the install_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-about-updates:deny-install-update`
+
+</td>
+<td>
+
+Denies the install_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-about-updates:allow-get-release-history`
 
 </td>
@@ -210,6 +264,32 @@ Allow reading the host application version.
 <td>
 
 Allow reading the configured 'support the author' URL.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-about-updates:allow-check-update`
+
+</td>
+<td>
+
+Allow checking for a newer release (latest.json → GitHub).
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-about-updates:allow-install-update`
+
+</td>
+<td>
+
+Allow downloading an update APK and opening the system installer (Android).
 
 </td>
 </tr>

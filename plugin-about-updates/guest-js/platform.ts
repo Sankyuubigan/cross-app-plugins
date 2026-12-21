@@ -6,6 +6,9 @@
  * существует, а обновление — это APK, который система ставит сама через
  * ACTION_VIEW. Поэтому здесь тонкий адаптер: тот же контракт, разная механика
  * под капотом. Второй набор панелей не строим (§0.7): UI один.
+ *
+ * Команды Android — команды ПЛАГИНА (`plugin:about-updates|…`), а не хоста:
+ * адаптер живёт в `plugin-about-updates`, хост не держит второй контур.
  */
 import { invoke } from '@tauri-apps/api/core'
 import type { DownloadEvent } from '@tauri-apps/plugin-updater'
@@ -15,7 +18,16 @@ export function isMobilePlatform(): boolean {
   return typeof document !== 'undefined' && document.body.classList.contains('platform-mobile')
 }
 
-/** Информация об Android-обновлении с хоста (`api/updater_android.rs`). */
+/**
+ * Чем закончился запуск установки (зеркало Rust `InstallOutcome`).
+ *
+ * `restart` — десктоп: приложение закрывается, NSIS перезапустит его сам.
+ * `installer-opened` — Android: системный установщик открыт, приложение живёт;
+ * факт установки станет известен на следующем старте по `install_report`.
+ */
+export type InstallOutcome = 'restart' | 'installer-opened'
+
+/** Информация об Android-обновлении (ответ `plugin:about-updates|check_update`). */
 export interface AndroidUpdateInfo {
   version: string
   url: string
@@ -33,18 +45,18 @@ export interface AppUpdate {
   /** Android: URL APK из latest.json (десктопу не нужен). */
   androidUrl?: string
   /** Скачивание + запуск установки. `onEvent` — только десктопный прогресс. */
-  downloadAndInstall: (onEvent?: (e: DownloadEvent) => void) => Promise<void>
+  downloadAndInstall: (onEvent?: (e: DownloadEvent) => void) => Promise<InstallOutcome>
 }
 
 /**
  * Проверить обновление для Android.
  *
- * Хост зовёт `about_updates_core::check_for_update` — ту же цепочку
+ * Плагин зовёт `about_updates_core::check_for_update` — ту же цепочку
  * latest.json → GitHub → «нет обновлений», что и десктоп. `signature` для APK
  * не проверяется: подпись APK валидирует ОС при установке.
  */
 export async function androidCheckForUpdate(): Promise<AndroidUpdateInfo | null> {
-  return invoke<AndroidUpdateInfo | null>('android_check_update')
+  return invoke<AndroidUpdateInfo | null>('plugin:about-updates|check_update')
 }
 
 /**
@@ -55,8 +67,8 @@ export async function androidCheckForUpdate(): Promise<AndroidUpdateInfo | null>
  * процентов внутри системного установщика приложению не видно, и рисовать
  * «100%» на нашей стороне было бы выдумкой.
  */
-export async function androidInstallUpdate(url: string, version: string): Promise<string> {
-  return invoke<string>('android_install_update', { url, version })
+export async function androidInstallUpdate(url: string, version: string): Promise<InstallOutcome> {
+  return invoke<InstallOutcome>('plugin:about-updates|install_update', { url, version })
 }
 
 /** Update-объект для Android-обновления (контракт тот же, что у desktop). */
@@ -64,8 +76,6 @@ export function androidUpdateHandle(info: AndroidUpdateInfo): AppUpdate {
   return {
     version: info.version,
     androidUrl: info.url,
-    downloadAndInstall: async () => {
-      await androidInstallUpdate(info.url, info.version)
-    },
+    downloadAndInstall: async () => androidInstallUpdate(info.url, info.version),
   }
 }

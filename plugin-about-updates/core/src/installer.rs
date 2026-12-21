@@ -49,14 +49,25 @@ use crate::minisign;
 pub const NSIS_ARGS: [&str; 3] = ["/P", "/UPDATE", "/R"];
 
 /// Имя файла установщика из URL ассета GitHub Releases.
-/// Пустой путь и завершающий слэш считаются некорректным URL.
+///
+/// Query/fragment (`?download=1`, `#frag`) отбрасываются: иначе имя файла
+/// содержало бы `?`/`#`, а на Windows такие имена запрещены. Пустой путь,
+/// завершающий слэш и `..` считаются некорректным URL — имя файла не должно
+/// уводить запись за пределы temp-каталога.
 pub fn installer_file_name(download_url: &str) -> Result<String, String> {
-    download_url
+    let without_query = download_url
+        .split(|c| c == '?' || c == '#')
+        .next()
+        .unwrap_or(download_url);
+    let name = without_query
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .ok_or_else(|| format!("Некорректный URL установщика: {}", download_url))
+        .ok_or_else(|| format!("Некорректный URL установщика: {}", download_url))?;
+    if name == "." || name == ".." || name.contains('\\') || name.chars().any(|c| c.is_control()) {
+        return Err(format!("Некорректное имя файла установщика: {}", name));
+    }
+    Ok(name.to_string())
 }
 
 /// Путь установщика в системном temp. Имя берётся из URL — единственный
@@ -263,6 +274,31 @@ mod tests {
     #[test]
     fn trailing_slash_is_invalid_url() {
         assert!(installer_file_name("https://github.com/o/r/releases/download/").is_err());
+    }
+
+    /// Query/fragment не должны попадать в имя файла (Windows запрещает `?`/`#`).
+    #[test]
+    fn query_and_fragment_are_stripped() {
+        assert_eq!(
+            installer_file_name("https://x/App_1.0_x64-setup.exe?download=1").unwrap(),
+            "App_1.0_x64-setup.exe"
+        );
+        assert_eq!(
+            installer_file_name("https://x/App_1.0_x64-setup.exe#frag").unwrap(),
+            "App_1.0_x64-setup.exe"
+        );
+        assert_eq!(
+            installer_file_name("https://x/King.Orch_26.12.9_arm64.apk?raw=true").unwrap(),
+            "King.Orch_26.12.9_arm64.apk"
+        );
+    }
+
+    /// Имя не должно уводить запись за пределы temp-каталога.
+    #[test]
+    fn path_traversal_names_are_rejected() {
+        assert!(installer_file_name("https://x/..").is_err());
+        assert!(installer_file_name("https://x/.").is_err());
+        assert!(installer_file_name("https://x/..\\evil.exe").is_err());
     }
 
     /// План установки = сам установщик + ровно три флага NSIS.

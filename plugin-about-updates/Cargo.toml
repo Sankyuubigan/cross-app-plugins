@@ -14,6 +14,12 @@ log = { workspace = true }
 # GPUI-хосты берут его напрямую, минуя tauri-фасад.
 about-updates-core = { path = "core" }
 
+# Android-установка APK: content:// URI через custom-file-provider и единый
+# движок скачивания. На десктопе эти зависимости не нужны (NSIS-путь).
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-android-fs = { version = "31.0.1", features = ["custom_file_provider"] }
+downloader-core = { path = "../plugin-downloader/core" }
+
 [lib]
 name = "plugin_about_updates"
 path = "src/lib.rs"

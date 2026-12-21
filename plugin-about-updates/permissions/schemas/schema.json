@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the check_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-check-update",
+          "markdownDescription": "Enables the check_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the check_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-check-update",
+          "markdownDescription": "Denies the check_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_app_version command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-app-version",
@@ -355,10 +367,22 @@
           "markdownDescription": "Denies the install_release command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the about-updates plugin.\n#### This default permission set includes:\n\n- `allow-get-release-history`\n- `allow-install-release`\n- `allow-get-install-report`\n- `allow-get-app-version`\n- `allow-get-support-url`",
+          "description": "Enables the install_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-install-update",
+          "markdownDescription": "Enables the install_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-install-update",
+          "markdownDescription": "Denies the install_update command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for the about-updates plugin.\n#### This default permission set includes:\n\n- `allow-get-release-history`\n- `allow-install-release`\n- `allow-get-install-report`\n- `allow-get-app-version`\n- `allow-get-support-url`\n- `allow-check-update`\n- `allow-install-update`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the about-updates plugin.\n#### This default permission set includes:\n\n- `allow-get-release-history`\n- `allow-install-release`\n- `allow-get-install-report`\n- `allow-get-app-version`\n- `allow-get-support-url`"
+          "markdownDescription": "Default permissions for the about-updates plugin.\n#### This default permission set includes:\n\n- `allow-get-release-history`\n- `allow-install-release`\n- `allow-get-install-report`\n- `allow-get-app-version`\n- `allow-get-support-url`\n- `allow-check-update`\n- `allow-install-update`"
         },
         {
           "description": "Allow querying the GitHub release history for rollback.",
@@ -389,6 +413,18 @@
           "type": "string",
           "const": "allow-get-support-url",
           "markdownDescription": "Allow reading the configured 'support the author' URL."
+        },
+        {
+          "description": "Allow checking for a newer release (latest.json → GitHub).",
+          "type": "string",
+          "const": "allow-check-update",
+          "markdownDescription": "Allow checking for a newer release (latest.json → GitHub)."
+        },
+        {
+          "description": "Allow downloading an update APK and opening the system installer (Android).",
+          "type": "string",
+          "const": "allow-install-update",
+          "markdownDescription": "Allow downloading an update APK and opening the system installer (Android)."
         }
       ]
     }

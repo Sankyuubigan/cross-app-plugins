@@ -25,6 +25,16 @@ identifier = "allow-get-support-url"
 description = "Allow reading the configured 'support the author' URL."
 commands.allow = ["get_support_url"]
 
+[[permission]]
+identifier = "allow-check-update"
+description = "Allow checking for a newer release (latest.json → GitHub)."
+commands.allow = ["check_update"]
+
+[[permission]]
+identifier = "allow-install-update"
+description = "Allow downloading an update APK and opening the system installer (Android)."
+commands.allow = ["install_update"]
+
 [default]
 description = "Default permissions for the about-updates plugin."
 permissions = [
@@ -32,5 +42,7 @@ permissions = [
   "allow-install-release",
   "allow-get-install-report",
   "allow-get-app-version",
-  "allow-get-support-url"
+  "allow-get-support-url",
+  "allow-check-update",
+  "allow-install-update"
 ]

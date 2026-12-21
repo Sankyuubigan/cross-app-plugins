@@ -6,7 +6,9 @@
 //! путь сохранён.
 
 use about_updates_core::install_report as core;
-pub use about_updates_core::install_report::{InstallKind, InstallReport, InstallState};
+pub use about_updates_core::install_report::{
+    InstallKind, InstallMechanism, InstallReport, InstallState,
+};
 use tauri::{AppHandle, Manager, Runtime};
 
 use std::path::PathBuf;
@@ -53,6 +55,28 @@ pub fn begin<R: Runtime>(
         &previous_version,
         installer,
         install_dir.as_deref(),
+    )
+}
+
+/// Зафиксировать намерение установить APK через системный PackageInstaller.
+/// `launch_args` — описание ACTION_VIEW (MIME + content:// URI), чтобы отчёт
+/// объяснял, чем открывался установщик.
+pub fn begin_android<R: Runtime>(
+    app: &AppHandle<R>,
+    kind: InstallKind,
+    version: &str,
+    installer: &std::path::Path,
+    launch_args: &str,
+) -> Result<(), String> {
+    let dir = data_dir(app)?;
+    let previous_version = app.package_info().version.to_string();
+    core::begin_android(
+        &dir,
+        kind,
+        version,
+        &previous_version,
+        installer,
+        launch_args,
     )
 }
 

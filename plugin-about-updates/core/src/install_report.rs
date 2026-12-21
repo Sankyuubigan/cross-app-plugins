@@ -46,26 +46,58 @@ pub enum InstallState {
     Failed,
 }
 
+/// Чем запускалась установка. Нужен, чтобы вердикт на следующем старте
+/// объяснял провал на языке платформы: NSIS «не отработал», Android —
+/// «отменено пользователем или отклонено системой».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallMechanism {
+    /// Windows NSIS-инсталлер (`/P /UPDATE /R`).
+    #[default]
+    Nsis,
+    /// Android PackageInstaller через ACTION_VIEW.
+    AndroidPackageInstaller,
+}
+
+impl InstallMechanism {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InstallMechanism::Nsis => "NSIS",
+            InstallMechanism::AndroidPackageInstaller => "Android PackageInstaller",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InstallReport {
     pub kind: InstallKind,
     /// Версия, которую устанавливали.
+    #[serde(alias = "target_version")]
     pub target_version: String,
     /// Версия, которая работала до установки.
+    #[serde(alias = "previous_version")]
     pub previous_version: String,
     pub installer: String,
+    #[serde(alias = "installer_bytes")]
     pub installer_bytes: u64,
-    /// Аргументы NSIS — чтобы по логу было видно, что именно запускалось.
-    pub nsis_args: String,
+    /// Аргументы запуска — чтобы по логу было видно, что именно запускалось.
+    /// Для NSIS это `/P /UPDATE /R`; для Android — ACTION_VIEW + MIME.
+    #[serde(default, alias = "nsis_args", alias = "nsisArgs")]
+    pub launch_args: String,
+    #[serde(alias = "started_at")]
     pub started_at: String,
     pub state: InstallState,
-    #[serde(default)]
+    #[serde(default, alias = "finished_at")]
     pub finished_at: Option<String>,
     /// Фактическая версия на момент проверки.
-    #[serde(default)]
+    #[serde(default, alias = "current_version")]
     pub current_version: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Механизм установки. Старые отчёты (до Android-отката) — NSIS.
+    #[serde(default)]
+    pub mechanism: InstallMechanism,
 }
 
 /// Путь к файлу отчёта (`data_dir`, тот же каталог, что и `rollback_backup`).
@@ -119,9 +151,9 @@ pub fn read(data_dir: &Path) -> Option<InstallReport> {
     }
 }
 
-/// Зафиксировать намерение установить `version`. Вызывается до запуска инсталлера.
-/// `previous_version` — версия, которая работает сейчас (у Tauri-фасада —
-/// `app.package_info().version`).
+/// Зафиксировать намерение установить `version` через NSIS. Вызывается до
+/// запуска инсталлера. `previous_version` — версия, которая работает сейчас
+/// (у Tauri-фасада — `app.package_info().version`).
 pub fn begin(
     data_dir: &Path,
     kind: InstallKind,
@@ -130,7 +162,6 @@ pub fn begin(
     installer: &Path,
     install_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let installer_bytes = std::fs::metadata(installer).map(|m| m.len()).unwrap_or(0);
     // Аргументы берём из того же плана, по которому реально запускаем инсталлер,
     // чтобы в отчёте не могло оказаться не то, что было запущено. `/D=` живёт
     // в `raw_install_dir` (без кавычек по требованию NSIS) — печатаем его так же.
@@ -143,28 +174,72 @@ pub fn begin(
     if let Some(dir) = &plan.raw_install_dir {
         rendered.push(format!("/D={}", dir.display()));
     }
-    let nsis_args = rendered.join(" ");
+    begin_with(
+        data_dir,
+        kind,
+        version,
+        previous_version,
+        installer,
+        InstallMechanism::Nsis,
+        &rendered.join(" "),
+    )
+}
+
+/// Зафиксировать намерение установить APK через системный PackageInstaller.
+/// `launch_args` — описание ACTION_VIEW (MIME), чтобы отчёт объяснял, чем
+/// открывался установщик.
+pub fn begin_android(
+    data_dir: &Path,
+    kind: InstallKind,
+    version: &str,
+    previous_version: &str,
+    installer: &Path,
+    launch_args: &str,
+) -> Result<(), String> {
+    begin_with(
+        data_dir,
+        kind,
+        version,
+        previous_version,
+        installer,
+        InstallMechanism::AndroidPackageInstaller,
+        launch_args,
+    )
+}
+
+fn begin_with(
+    data_dir: &Path,
+    kind: InstallKind,
+    version: &str,
+    previous_version: &str,
+    installer: &Path,
+    mechanism: InstallMechanism,
+    launch_args: &str,
+) -> Result<(), String> {
+    let installer_bytes = std::fs::metadata(installer).map(|m| m.len()).unwrap_or(0);
     let report = InstallReport {
         kind,
         target_version: version.to_string(),
         previous_version: previous_version.to_string(),
         installer: installer.display().to_string(),
         installer_bytes,
-        nsis_args,
+        launch_args: launch_args.to_string(),
         started_at: now_iso(),
         state: InstallState::Pending,
         finished_at: None,
         current_version: None,
         detail: None,
+        mechanism,
     };
     log::info!(
-        "[about-updates] отчёт об установке: {} {} (было {}), установщик {} ({} байт), аргументы {}",
+        "[about-updates] отчёт об установке: {} {} (было {}), механизм {}, установщик {} ({} байт), аргументы {}",
         kind.as_str(),
         report.target_version,
         report.previous_version,
+        report.mechanism.as_str(),
         report.installer,
         report.installer_bytes,
-        report.nsis_args
+        report.launch_args
     );
     write_report(data_dir, &report)
 }
@@ -188,18 +263,31 @@ pub fn fail(data_dir: &Path, detail: &str) {
 /// Вердикт по факту: совпала фактически установленная версия с запрошенной —
 /// установка состоялась, иначе установщик не отработал. Единственное место,
 /// где выносится решение (тестируется без Tauri — см. `tests::verdict_*`).
-fn decide(target: &str, current: &str) -> (InstallState, String) {
-    if target == current {
+///
+/// Сравнение — через [`crate::version::compare_versions`], а не `==`: версии
+/// могут отличаться ведущим `v`/ведущими нулями (`v26.12.9` ≡ `26.12.9`).
+fn decide(
+    target: &str,
+    current: &str,
+    mechanism: InstallMechanism,
+) -> (InstallState, String) {
+    if crate::version::compare_versions(target, current) == std::cmp::Ordering::Equal {
         (
             InstallState::Done,
             format!("версия {} установлена", current),
         )
     } else {
+        let reason = match mechanism {
+            InstallMechanism::AndroidPackageInstaller => {
+                "установка отменена пользователем или отклонена системой"
+            }
+            InstallMechanism::Nsis => "установщик не отработал",
+        };
         (
             InstallState::Failed,
             format!(
-                "запрошена {}, работает {} — установщик не отработал",
-                target, current
+                "запрошена {}, работает {} — {}",
+                target, current, reason
             ),
         )
     }
@@ -209,33 +297,42 @@ fn decide(target: &str, current: &str) -> (InstallState, String) {
 ///
 /// Вызывается на старте приложения. Если отчёта нет или он уже не `Pending` —
 /// ничего не делает. Иначе сверяет текущую версию с запрошенной:
-/// совпало → `Done` + `info!`, не совпало → `Failed` + `error!`.
+/// совпало → `Done` + `info!`, не совпало → `Failed` (+ `warn!` на Android,
+/// где отказ штатный: пользователь мог нажать «Отмена»; `error!` на NSIS).
 pub fn resolve_pending(data_dir: &Path, current_version: &str) -> Option<InstallReport> {
     let mut report = read(data_dir)?;
     if report.state != InstallState::Pending {
         return None;
     }
 
-    let (state, detail) = decide(&report.target_version, current_version);
+    let (state, detail) = decide(&report.target_version, current_version, report.mechanism);
     report.state = state;
     report.detail = Some(detail);
     report.current_version = Some(current_version.to_string());
     report.finished_at = Some(now_iso());
 
-    match state {
-        InstallState::Done => log::info!(
+    match (state, report.mechanism) {
+        (InstallState::Done, _) => log::info!(
             "[about-updates] {} завершён: {} (установщик {})",
             report.kind.as_str(),
             report.detail.as_deref().unwrap_or_default(),
             report.installer
         ),
-        _ => log::error!(
+        (InstallState::Failed, InstallMechanism::AndroidPackageInstaller) => log::warn!(
+            "[about-updates] {} НЕ завершён: {} (APK {}, запуск {})",
+            report.kind.as_str(),
+            report.detail.as_deref().unwrap_or_default(),
+            report.installer,
+            report.started_at
+        ),
+        (InstallState::Failed, InstallMechanism::Nsis) => log::error!(
             "[about-updates] {} НЕ завершён: {} (установщик {}, запуск {})",
             report.kind.as_str(),
             report.detail.as_deref().unwrap_or_default(),
             report.installer,
             report.started_at
         ),
+        (InstallState::Pending, _) => {}
     }
 
     if let Err(e) = write_report(data_dir, &report) {
@@ -258,12 +355,13 @@ mod tests {
             previous_version: "26.9.224".to_string(),
             installer: r"C:\Temp\App_26.9.177_x64-setup.exe".to_string(),
             installer_bytes: 14_464_328,
-            nsis_args: "/P /UPDATE /R".to_string(),
+            launch_args: "/P /UPDATE /R".to_string(),
             started_at: "2026-10-01T00:04:40+03:00".to_string(),
             state,
             finished_at: None,
             current_version: None,
             detail: None,
+            mechanism: InstallMechanism::Nsis,
         }
     }
 
@@ -276,7 +374,34 @@ mod tests {
         assert_eq!(back.state, InstallState::Pending);
         assert_eq!(back.target_version, "26.9.177");
         assert_eq!(back.installer_bytes, 14_464_328);
-        assert_eq!(back.nsis_args, "/P /UPDATE /R");
+        assert_eq!(back.launch_args, "/P /UPDATE /R");
+        assert_eq!(back.mechanism, InstallMechanism::Nsis);
+    }
+
+    /// Новый JSON — camelCase (его читает TS-панель), старый snake_case —
+    /// через alias. Оба обязаны читаться: отчёт переживает обновление версии.
+    #[test]
+    fn json_is_camel_case_and_old_snake_case_is_tolerated() {
+        let report = sample(InstallKind::Update, "26.12.0", InstallState::Pending);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"targetVersion\""));
+        assert!(json.contains("\"launchArgs\""));
+        assert!(json.contains("\"startedAt\""));
+        assert!(!json.contains("\"nsis_args\""));
+
+        let old = r#"{
+            "kind": "update",
+            "target_version": "26.9.230",
+            "previous_version": "26.9.224",
+            "installer": "C:/Temp/App.exe",
+            "installer_bytes": 1,
+            "nsis_args": "/P /UPDATE /R",
+            "started_at": "2026-10-01T00:00:00+03:00",
+            "state": "pending"
+        }"#;
+        let parsed: InstallReport = serde_json::from_str(old).expect("старый отчёт читается");
+        assert_eq!(parsed.launch_args, "/P /UPDATE /R");
+        assert_eq!(parsed.mechanism, InstallMechanism::Nsis);
     }
 
     #[test]
@@ -301,12 +426,12 @@ mod tests {
     /// критерий: доверять флагам NSIS нельзя, после выхода их некому проверить.
     #[test]
     fn verdict_is_done_only_when_installed_version_matches() {
-        let (state, detail) = decide("26.9.177", "26.9.177");
+        let (state, detail) = decide("26.9.177", "26.9.177", InstallMechanism::Nsis);
         assert_eq!(state, InstallState::Done);
         assert!(detail.contains("26.9.177"));
 
         // Инсталлер не отработал: версия не сменилась.
-        let (state, detail) = decide("26.9.177", "26.9.224");
+        let (state, detail) = decide("26.9.177", "26.9.224", InstallMechanism::Nsis);
         assert_eq!(state, InstallState::Failed);
         assert!(
             detail.contains("26.9.177"),
@@ -320,14 +445,40 @@ mod tests {
         );
 
         // Установилась другая версия (гонка с параллельной установкой) — тоже провал.
-        assert_eq!(decide("26.9.177", "26.9.230").0, InstallState::Failed);
+        assert_eq!(
+            decide("26.9.177", "26.9.230", InstallMechanism::Nsis).0,
+            InstallState::Failed
+        );
+
+        // Сравнение версий, а не строк: ведущий v и нули не делают установку провалом.
+        assert_eq!(
+            decide("v26.12.9", "26.12.9", InstallMechanism::Nsis).0,
+            InstallState::Done
+        );
+        assert_eq!(
+            decide("26.09.1", "26.9.1", InstallMechanism::Nsis).0,
+            InstallState::Done
+        );
+    }
+
+    /// Android-провал объясняется отменой/отказом системы, а не «NSIS не отработал».
+    #[test]
+    fn android_failure_names_user_cancellation() {
+        let (state, detail) = decide(
+            "26.12.9",
+            "26.12.10",
+            InstallMechanism::AndroidPackageInstaller,
+        );
+        assert_eq!(state, InstallState::Failed);
+        assert!(detail.contains("отменена пользователем или отклонена системой"));
+        assert!(!detail.contains("установщик не отработал"));
     }
 
     /// Провал всегда объяснён: пустой `detail` = ложь в UI/логе (core rules §2.2).
     #[test]
     fn verdict_never_leaves_detail_empty() {
         for (target, current) in [("26.9.177", "26.9.177"), ("26.9.177", "26.9.224")] {
-            let (_, detail) = decide(target, current);
+            let (_, detail) = decide(target, current, InstallMechanism::Nsis);
             assert!(!detail.trim().is_empty(), "detail не должен быть пустым");
         }
     }
@@ -366,7 +517,41 @@ mod tests {
         )
         .expect("намерение записано");
         let r = read(&dir).expect("отчёт читается");
-        assert_eq!(r.nsis_args, r"/P /UPDATE /R /D=C:\Users\A B\Desktop\мама");
+        assert_eq!(r.launch_args, r"/P /UPDATE /R /D=C:\Users\A B\Desktop\мама");
+        assert_eq!(r.mechanism, InstallMechanism::Nsis);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Android-отчёт: механизм и ACTION_VIEW-аргументы фиксируются, вердикт
+    /// по совпадению версии — Done.
+    #[test]
+    fn android_report_records_mechanism_and_verdict() {
+        let dir = std::env::temp_dir().join(format!(
+            "about_updates_core_report_android_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        begin_android(
+            &dir,
+            InstallKind::Rollback,
+            "26.12.9",
+            "26.12.10",
+            Path::new("C:/cache/King.Orch_26.12.9_arm64.apk"),
+            "ACTION_VIEW application/vnd.android.package-archive",
+        )
+        .expect("намерение записано");
+        let r = read(&dir).expect("отчёт читается");
+        assert_eq!(r.mechanism, InstallMechanism::AndroidPackageInstaller);
+        assert_eq!(
+            r.launch_args,
+            "ACTION_VIEW application/vnd.android.package-archive"
+        );
+
+        let verdict = resolve_pending(&dir, "26.12.9").expect("вердикт вынесен");
+        assert_eq!(verdict.state, InstallState::Done);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -392,7 +577,7 @@ mod tests {
         let r = read(&dir).expect("отчёт читается");
         assert_eq!(r.state, InstallState::Pending);
         assert_eq!(r.previous_version, "26.11.5");
-        assert_eq!(r.nsis_args, "/P /UPDATE /R");
+        assert_eq!(r.launch_args, "/P /UPDATE /R");
 
         // Версия не сменилась → вердикт Failed, повторный resolve — не Pending → None.
         let verdict = resolve_pending(&dir, "26.11.5").expect("вервикт вынесен");

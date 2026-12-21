@@ -130,8 +130,10 @@ export const updateStore = {
    * startUpdate() по явному действию юзера — правило хостов: auto-install запрещён.
    */
   async checkForUpdates(): Promise<void> {
-    if (state.status === 'checking' || state.status === 'downloading') return
-    set({ status: 'checking', errorMsg: '' })
+    // Взаимные гварды: пока идёт откат, проверка обновлений не стартует —
+    // иначе два пути одновременно дёргают установщик/сеть.
+    if (state.status === 'checking' || state.status === 'downloading' || state.rollbackBusy) return
+    set({ status: 'checking', errorMsg: '', rollbackMsg: '' })
     logStage('проверка обновлений начата')
     try {
       const found = await checkForUpdate()
@@ -150,16 +152,23 @@ export const updateStore = {
 
   /** Скачивание и установка найденного обновления (по явному действию юзера). */
   async startUpdate(): Promise<void> {
-    if (state.status === 'checking' || state.status === 'downloading') return
+    if (state.status === 'checking' || state.status === 'downloading' || state.rollbackBusy) return
     const update = state.update
     if (!update) return
-    set({ status: 'downloading', progress: 0, downloadedBytes: 0, totalBytes: null, errorMsg: '' })
+    set({
+      status: 'downloading',
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: null,
+      errorMsg: '',
+      rollbackMsg: '',
+    })
     logStage(`установка обновления ${update.version} начата`)
     try {
       if (hooks.onBeforeInstall) await hooks.onBeforeInstall()
       let downloaded = 0
       let total: number | null = null
-      await downloadAndInstallUpdate(update, (e: DownloadEvent) => {
+      const outcome = await downloadAndInstallUpdate(update, (e: DownloadEvent) => {
         if (e.event === 'Started') {
           total = e.data.contentLength ?? null
           set({ totalBytes: total })
@@ -173,16 +182,17 @@ export const updateStore = {
             progress: total ? Math.min(100, Math.round((downloaded / total) * 100)) : 0,
           })
         } else if (e.event === 'Finished') {
-          logStage('скачивание завершено, запуск установки (NSIS)')
+          logStage('скачивание завершено, запуск установки')
         }
       })
-      set({ status: update.androidUrl ? 'installer-opened' : 'installed' })
-      if (update.androidUrl) {
+      if (outcome === 'installer-opened') {
         // Android: APK отдан системному установщику (ACTION_VIEW). Факт
         // установки приложению не виден — «установлено» было бы выдумкой.
+        set({ status: 'installer-opened' })
         logStage('APK передан системному установщику')
         return
       }
+      set({ status: 'installed' })
       logStage('установка завершена, перезапуск…')
       if (hooks.onInstalled) hooks.onInstalled()
     } catch (e) {
@@ -193,19 +203,31 @@ export const updateStore = {
 
   /** Откат на конкретный релиз по URL установщика (по явному действию юзера). */
   async startRollback(target: ReleaseInfo): Promise<void> {
-    if (state.rollbackBusy) return
+    // Откат не стартует поверх идущей проверки/скачивания обновления.
+    if (state.rollbackBusy || state.status === 'checking' || state.status === 'downloading') return
     set({
       rollbackBusy: true,
-      rollbackMsg: `Откат на ${target.version}: скачивание установщика...`,
+      rollbackMsg: `Откат на ${target.version}: скачивание пакета...`,
     })
-    logStage(`откат на ${target.version}: скачивание установщика`)
+    logStage(`откат на ${target.version}: скачивание пакета`)
     try {
       if (hooks.onBeforeInstall) await hooks.onBeforeInstall()
-      await installRelease(target.downloadUrl, target.version)
+      const outcome = await installRelease(target.downloadUrl, target.version)
+      if (outcome === 'installer-opened') {
+        // Android: установщик открыт, приложение живо. Снимаем busy, иначе
+        // кнопка навсегда останется заблокированной до перезапуска. Текст
+        // статуса даёт ветка 'installer-opened' в syncState — не дублируем.
+        set({ rollbackBusy: false, rollbackMsg: '', status: 'installer-opened' })
+        logStage(`откат на ${target.version}: APK передан системному установщику`)
+        return
+      }
+      // Десктоп: NSIS запущен, приложение сейчас закроется и перезапустится.
       set({ rollbackMsg: `Откат на ${target.version} запущен, приложение будет перезапущено.` })
       logStage(`откат на ${target.version} запущен`)
     } catch (e) {
-      set({ rollbackBusy: false, rollbackMsg: errorText(e) })
+      // Ошибка отката — это ошибка операции, а не «сообщение отката»:
+      // кладём её в status/errorMsg, иначе syncState() затирал реальный текст.
+      set({ rollbackBusy: false, rollbackMsg: '', status: 'error', errorMsg: errorText(e) })
       logStageError(`ошибка отката: ${errorText(e)}`)
     }
   },

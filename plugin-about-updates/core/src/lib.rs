@@ -32,13 +32,18 @@ pub mod version;
 
 // Корневые реэкспорты: самые частые точки входа.
 pub use check::{check_for_update, UpdateCandidate, UpdateConfig};
-pub use history::{fetch_release_history, setup_asset_url};
-pub use install_report::{InstallKind, InstallReport, InstallState};
+pub use history::{
+    fetch_release_history, fetch_release_history_with_baseline, filter_rollback_candidates,
+    setup_asset_url,
+};
+pub use install_report::{
+    begin_android, InstallKind, InstallMechanism, InstallReport, InstallState,
+};
 pub use installer::{download_installer, run_install, InstallOptions};
 pub use latest::{fetch_latest_json, LatestJson, PlatformArtifact};
 pub use minisign::{unwrap_base64_layer, verify_installer_file};
 pub use models::ReleaseInfo;
-pub use rollback::{backup_before_rollback, DEFAULT_BACKUP_ITEMS};
+pub use rollback::{backup_before_rollback, backup_items, BACKUP_KEEP, DEFAULT_BACKUP_ITEMS};
 pub use version::compare_versions;
 
 // Прогресс скачивания установщика идёт через хуки downloader-core (ССОТ);

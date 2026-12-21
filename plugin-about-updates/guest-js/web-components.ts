@@ -54,13 +54,29 @@ class AboutUpdatesPanel extends HTMLElement {
     if (el) el.textContent = s
   }
 
+  /**
+   * Выбранный пункт списка отката.
+   *
+   * Через `options[selectedIndex]`, а не `selectedOptions`: последний в jsdom
+   * возвращает устаревший набор (placeholder с `selected = true`), из-за чего
+   * кнопка «Откатить» оставалась заблокированной при выбранной версии.
+   */
+  private selectedOption(): HTMLOptionElement | null {
+    const sel = this.rollbackSelect
+    if (!sel || sel.selectedIndex < 0) return null
+    return (sel.options[sel.selectedIndex] as HTMLOptionElement) ?? null
+  }
+
   private async render() {
     if (!this.root) return
-    // Android: обновление по кнопке работает (APK из GitHub Releases), а
-    // «История / откат» — нет: откат ставит NSIS-инсталлер, которого на
-    // телефоне не существует. Поэтому скрываем ОДНУ кнопку, а не весь ряд.
-    const mobile = typeof document !== 'undefined'
-      && document.body.classList.contains('platform-mobile')
+    // Полная перерисовка сбрасывает DOM истории: ссылки на select/button и
+    // флаг «история загружена» обязаны сброситься вместе с ним, иначе после
+    // смены атрибута `repo` кнопка «Откатить» остаётся мёртвой, а история —
+    // пустой (флаг говорил «уже загружено», хотя DOM новый).
+    this.historyLoaded = false
+    this.historyOpen = false
+    this.rollbackSelect = null
+    this.rollbackBtn = null
     this.root.innerHTML = `
       <style>
         :host { display: block; color: var(--text, #333); font-family: var(--font, system-ui, sans-serif); }
@@ -81,7 +97,7 @@ class AboutUpdatesPanel extends HTMLElement {
         <div class="row" id="actions">
           <button id="check">Проверить обновления</button>
           <button id="install" class="primary" hidden>Обновить</button>
-          <button id="rollback" ${mobile ? 'hidden' : ''}>История / откат</button>
+          <button id="rollback">История / откат</button>
         </div>
         <div id="status" class="muted" style="margin-top:8px"></div>
         <progress id="install-progress" max="100" hidden></progress>
@@ -138,12 +154,18 @@ class AboutUpdatesPanel extends HTMLElement {
     }
 
     if (this.rollbackBtn) {
-      const hasUrl = Boolean(this.rollbackSelect?.selectedOptions[0]?.dataset.url)
-      this.rollbackBtn.disabled = st.rollbackBusy || !hasUrl
+      const hasUrl = Boolean(this.selectedOption()?.dataset.url)
+      this.rollbackBtn.disabled =
+        st.rollbackBusy || st.status === 'downloading' || !hasUrl
     }
 
     if (st.rollbackBusy) {
       this.setStatus(st.rollbackMsg || 'Откат…')
+    } else if (st.rollbackMsg) {
+      // Финальное сообщение отката (успех/ошибка) не должно затираться
+      // статусом обновления: на Android приложение остаётся жить, и это
+      // единственное место, где юзер увидит «APK передан установщику».
+      this.setStatus(st.rollbackMsg)
     } else {
       switch (st.status) {
         case 'idle':
@@ -192,10 +214,12 @@ class AboutUpdatesPanel extends HTMLElement {
     box.hidden = !this.historyOpen
     if (!this.historyOpen || this.historyLoaded) return
 
-    this.historyLoaded = true
     this.setStatus('Загрузка истории релизов…')
     try {
       const history: ReleaseInfo[] = await getReleaseHistory()
+      // Флаг ставим ТОЛЬКО после успешной загрузки: иначе ошибка сети
+      // навсегда закрывала повторную попытку («уже загружено», а списка нет).
+      this.historyLoaded = true
       box.innerHTML = ''
 
       const title = document.createElement('div')
@@ -230,7 +254,7 @@ class AboutUpdatesPanel extends HTMLElement {
       rollbackBtn.disabled = true
       this.rollbackBtn = rollbackBtn
       rollbackBtn.addEventListener('click', () => {
-        const selected = this.rollbackSelect?.selectedOptions[0]
+        const selected = this.selectedOption()
         const url = selected?.dataset.url
         const version = selected?.value
         if (!url || !version) return
@@ -244,12 +268,18 @@ class AboutUpdatesPanel extends HTMLElement {
         const none = document.createElement('div')
         none.className = 'muted'
         none.style.marginTop = '8px'
-        none.textContent = 'Реестр более старых версий пуст.'
+        none.textContent = 'Нет версий, доступных для отката.'
         box.appendChild(none)
       }
 
       this.syncState()
     } catch (e) {
+      // Сброс флага — иначе повторная попытка навсегда закрыта. Блок истории
+      // тоже закрываем: следующий клик по «История / откат» откроет его и
+      // сразу перезагрузит список (иначе первый клик лишь сворачивал пустой блок).
+      this.historyLoaded = false
+      this.historyOpen = false
+      box.hidden = true
       logStageError(`ошибка загрузки истории: ${errorText(e)}`)
       this.setStatus('Ошибка: ' + errorText(e))
     }

@@ -4,6 +4,8 @@ const COMMANDS: &[&str] = &[
     "get_install_report",
     "get_app_version",
     "get_support_url",
+    "check_update",
+    "install_update",
 ];
 
 fn main() {
