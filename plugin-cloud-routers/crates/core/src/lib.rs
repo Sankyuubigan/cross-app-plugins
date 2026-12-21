@@ -46,6 +46,9 @@ pub mod presets;
 pub mod protocol;
 pub mod relay_token;
 pub mod store;
+// Маркеры error-кадров SSE: SSOT для шлюза (формирует кадр) и клиента
+// (решает, повторять ли запрос). См. [`stream_contract`].
+pub mod stream_contract;
 // Бухгалтерия токенов по ключам (`token_usage.json`): только данные и
 // атомарная запись, без HTTP и таймеров — таймер флаша живёт в шлюзе.
 pub mod usage;

@@ -34,6 +34,7 @@
 //! - После отдачи байт шлюз не ретраит: клиент получает ошибку и решает сам.
 
 use axum::body::Bytes;
+use cloud_routers_core::stream_contract::EMPTY_COMPLETION_MARKER;
 use futures_util::Stream;
 use std::task::{Context, Poll};
 
@@ -172,9 +173,13 @@ impl<S> ReasoningOnlyGuard<S> {
 
 /// SSE-кадр ошибки «пустой ответ» (ретраибельный для клиента код).
 fn error_frame() -> Vec<u8> {
+    // Токен маркера — из `cloud-routers-core`: клиент (хост) распознаёт по нему
+    // ретраибельный `empty_completion`; правка текста не может разойтись.
     let body = serde_json::json!({
         "error": {
-            "message": "Провайдер вернул пустой ответ: только reasoning, без текста и вызовов инструментов (empty_completion). Запрос можно повторить.",
+            "message": format!(
+                "Провайдер вернул пустой ответ: только reasoning, без текста и вызовов инструментов ({EMPTY_COMPLETION_MARKER}). Запрос можно повторить."
+            ),
             "type": "rate_limit_error",
             "code": "rate_limit_error",
         }
