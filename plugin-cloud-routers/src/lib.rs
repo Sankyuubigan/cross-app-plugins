@@ -121,10 +121,10 @@ static STARTUP: StartupLatch = StartupLatch::new();
 
 /// Стартовые задачи роутеров: автообновление шлюза и автозапуск при старте.
 ///
-/// Вызывается из `on_event(RunEvent::Ready)`: сеть, конфиг и каталоги данных к
-/// этому моменту уже готовы. Сама работа идёт в ФОНОВОМ потоке — проверка
-/// обновления, drain и спавн процесса занимают секунды, а окно хоста не должно
-/// ждать шлюз.
+/// Вызывается из стартового фонового потока (см. `on_event(RunEvent::Ready)`):
+/// сеть, конфиг и каталоги данных к этому моменту уже готовы. Сама работа идёт
+/// в ФОНОВОМ потоке — проверка обновления, drain и спавн процесса занимают
+/// секунды, а окно хоста не должно ждать шлюз.
 ///
 /// Один поток на роутер, а не общий цикл: `install_guard` — мьютекс на роутер,
 /// поэтому роутеры друг друга не блокируют, а общий поток ждал бы их по очереди.
@@ -284,8 +284,24 @@ pub fn init() -> TauriPlugin<Wry, Config> {
             if !is_startup_event(event) || !STARTUP.claim() {
                 return;
             }
-            router::config::migrate_legacy_config(app);
-            spawn_startup_tasks(app);
+            // Стартовая работа НЕ на event-loop потоке: tauri держит
+            // `plugins.lock()` на всё время рассылки on_event (app.rs:2812),
+            // а `data_dir_for` на Android зовёт `app.path().app_data_dir()` —
+            // блокирующий JNI-раундтрип на main thread. Main thread в этот
+            // момент ждёт тот же `plugins.lock()` в onPageLoading → дедлок и
+            // ANR с чёрным экраном (20.12.2026, v26.12.9). Фоновый поток
+            // снимает lock-порядок: plugins.lock() больше не удерживается
+            // во время ожидания main thread.
+            let handle = app.clone();
+            let spawned = std::thread::Builder::new()
+                .name("cloud-routers-startup".to_string())
+                .spawn(move || {
+                    router::config::migrate_legacy_config(&handle);
+                    spawn_startup_tasks(&handle);
+                });
+            if let Err(e) = spawned {
+                log::warn!("cloud-routers: стартовый поток не создан: {}", e);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_status,

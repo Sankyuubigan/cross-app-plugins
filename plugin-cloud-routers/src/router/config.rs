@@ -57,21 +57,26 @@ pub fn set_sandbox_root(root: &Path) -> Result<bool, String> {
 
 /// Каталог данных плагина с учётом платформы.
 ///
-/// ## Почему от `AppHandle`, а не от глобального [`SANDBOX_ROOT`]
+/// ## Почему гибрид: [`SANDBOX_ROOT`] → `AppHandle`
 ///
 /// На Android `%APPDATA%` не существует, поэтому единственный законный корень —
-/// песочница `app.path().app_data_dir()`. Она доступна из handle в ЛЮБОЙ момент,
-/// а `SANDBOX_ROOT` заполняется хостом в ЕГО setup — то есть позже setup'а
-/// плагина. Пока путь зависел от глобального сеттера, раннее чтение (автозапуск)
-/// уходило в desktop-фолбэк, не находило конфиг и молча не срабатывало
-/// (инцидент 04.12.2026). Здесь корень берётся напрямую из handle — порядок
-/// инициализации перестаёт влиять, и забытый сеттер тоже ничего не ломает.
+/// песочница `app.path().app_data_dir()`. Хост фиксирует её в [`SANDBOX_ROOT`]
+/// в своём setup — ДО рассылки `RunEvent::Ready` плагинам. Если корень уже
+/// задан, берём его без JNI: `app.path().app_data_dir()` на Android — это
+/// блокирующий вызов main thread через `run_mobile_plugin`, а вызов из
+/// `on_event`, где tauri держит `plugins.lock()`, даёт дедлок с `onPageLoading`
+/// (ANR 20.12.2026, v26.12.9: чёрный экран после обновления). Если сеттер ещё
+/// не вызван (раннее чтение/другой хост) — fallback на handle, чтобы порядок
+/// инициализации по-прежнему не ломал автозапуск (инцидент 04.12.2026).
 ///
 /// Desktop не меняется: там общий `%APPDATA%/cloud-routers` — один на все
 /// проекты, потому что процесс шлюза один на машину.
 pub fn data_dir_for(app: &AppHandle) -> PathBuf {
     #[cfg(mobile)]
     {
+        if SANDBOX_ROOT.get().is_some() {
+            return app_data_dir();
+        }
         use tauri::Manager;
         match app.path().app_data_dir() {
             Ok(root) => root.join(APP_DATA_DIR_NAME),
@@ -585,6 +590,11 @@ pub fn choose_router_dir_for(
 fn sandbox_root_for(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(mobile)]
     {
+        // Сначала уже заданный корень: без JNI-раундтрипа на main thread
+        // (см. data_dir_for — тот же дедлок-риск).
+        if let Some(root) = SANDBOX_ROOT.get() {
+            return Some(root.as_ref().to_path_buf());
+        }
         use tauri::Manager;
         match app.path().app_data_dir() {
             Ok(root) => Some(root),
@@ -593,7 +603,7 @@ fn sandbox_root_for(app: &AppHandle) -> Option<PathBuf> {
                     "cloud-routers: app_data_dir недоступен ({}), корень песочницы не получен",
                     e
                 );
-                SANDBOX_ROOT.get().map(|p| p.as_ref().to_path_buf())
+                None
             }
         }
     }
