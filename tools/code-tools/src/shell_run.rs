@@ -42,7 +42,9 @@ fn resolve_executable(program: &str) -> String {
 /// Один поток чтения: читает трубу сразу после spawn, держит голову+хвост
 /// до `COND_CAP_BYTES`, ошибки чтения возвращает (никаких `let _ =`, C1).
 /// Результат — сырые байты (декодирование — в `decode_output`).
-fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Result<Vec<u8>, std::io::Error>> {
+fn spawn_reader<R: Read + Send + 'static>(
+    mut reader: R,
+) -> thread::JoinHandle<Result<Vec<u8>, std::io::Error>> {
     thread::spawn(move || {
         let mut head: Vec<u8> = Vec::new();
         let mut tail: Vec<u8> = Vec::new();

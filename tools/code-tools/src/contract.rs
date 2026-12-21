@@ -344,8 +344,16 @@ mod tests {
         let long = format!("{}TAIL-END", "x".repeat(200));
         let cut = truncate_head_tail(&long, 120);
         assert!(cut.contains("вывод обрезан: показано начало и конец"));
-        assert!(cut.starts_with("xxxx"), "голова потеряна: {}", &cut[..cut.len().min(80)]);
-        assert!(cut.ends_with("TAIL-END"), "хвост потерян: {}", &cut[cut.len().saturating_sub(120)..]);
+        assert!(
+            cut.starts_with("xxxx"),
+            "голова потеряна: {}",
+            &cut[..cut.len().min(80)]
+        );
+        assert!(
+            cut.ends_with("TAIL-END"),
+            "хвост потерян: {}",
+            &cut[cut.len().saturating_sub(120)..]
+        );
         // Короткий текст не трогаем.
         assert_eq!(truncate_head_tail("short", 120), "short");
     }

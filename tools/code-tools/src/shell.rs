@@ -28,8 +28,22 @@ const FORBIDDEN_DESTRUCTIVE: &[&str] = &[
 
 /// Git-подкоманды, меняющие историю/рабочее дерево без разрешения.
 const FORBIDDEN_GIT_SUBCOMMANDS: &[&str] = &[
-    "commit", "push", "pull", "rebase", "merge", "checkout", "reset", "clean", "stash", "revert",
-    "rm", "fetch", "switch", "restore", "update-ref", "commit-tree",
+    "commit",
+    "push",
+    "pull",
+    "rebase",
+    "merge",
+    "checkout",
+    "reset",
+    "clean",
+    "stash",
+    "revert",
+    "rm",
+    "fetch",
+    "switch",
+    "restore",
+    "update-ref",
+    "commit-tree",
 ];
 
 /// Zero-Hijack: системный ввод мыши/клавиатуры, перехват фокуса и захват
@@ -413,7 +427,12 @@ impl CodeTool for Bash {
             ];
             run_command_raw("cmd", &raw, &cwd, timeout)?
         } else {
-            run_command("sh", &["-c".to_string(), command.to_string()], &cwd, timeout)?
+            run_command(
+                "sh",
+                &["-c".to_string(), command.to_string()],
+                &cwd,
+                timeout,
+            )?
         };
         // C16: код последней команды цепочки с '&' может быть 0 при упавшей середине.
         let mut output = output;
@@ -867,7 +886,11 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert!(out.contains("кодом 0"), "out head: {}", &out[..out.len().min(200)]);
+        assert!(
+            out.contains("кодом 0"),
+            "out head: {}",
+            &out[..out.len().min(200)]
+        );
         assert!(
             out.contains("[вывод обрезан"),
             "нет пометки обрезки: {}",
@@ -887,7 +910,11 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert!(r.contains("кодом 0"), "ожидался код 0: {}", &r[..200.min(r.len())]);
+        assert!(
+            r.contains("кодом 0"),
+            "ожидался код 0: {}",
+            &r[..200.min(r.len())]
+        );
     }
 
     #[cfg(windows)]
@@ -903,11 +930,19 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert!(r.contains("'A'"), "argv не дошёл: {}", &r[..300.min(r.len())]);
+        assert!(
+            r.contains("'A'"),
+            "argv не дошёл: {}",
+            &r[..300.min(r.len())]
+        );
         let r2 = Bash
             .execute(&serde_json::json!({"command": "echo \"a b\""}), &ctx)
             .unwrap();
-        assert!(r2.contains("\"a b\""), "echo с кавычками: {}", &r2[..300.min(r2.len())]);
+        assert!(
+            r2.contains("\"a b\""),
+            "echo с кавычками: {}",
+            &r2[..300.min(r2.len())]
+        );
     }
 
     #[cfg(windows)]
@@ -919,7 +954,11 @@ mod tests {
         let err = Bash
             .execute(&serde_json::json!({"command": "echo one\necho two"}), &ctx)
             .unwrap_err();
-        assert!(matches!(err, ToolError::Usage(_)), "ожидался Usage: {:?}", err);
+        assert!(
+            matches!(err, ToolError::Usage(_)),
+            "ожидался Usage: {:?}",
+            err
+        );
     }
 
     #[cfg(windows)]
@@ -935,7 +974,11 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert!(r.contains("ВНИМАНИЕ"), "нет предупреждения: {}", &r[..300.min(r.len())]);
+        assert!(
+            r.contains("ВНИМАНИЕ"),
+            "нет предупреждения: {}",
+            &r[..300.min(r.len())]
+        );
     }
 
     #[test]
