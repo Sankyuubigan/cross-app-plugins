@@ -9,17 +9,17 @@
 > - Полные досье провайдеров, Чёрный список и категории C/D: `free_llm_api_providers.md`
 > - Платные API-подписки (крипта / без привязки карт): `paid_api_coding_subscriptions.md`
 
-**Последнее обновление: 2026-12-08.** Добавлены `freellmapihub.com`, `IdoY12/awesome-free-ai-apis`,
-`free-llm.com/changelog` (`FREE-TIER-CHANGELOG.md`), `freellm.net`, `geekicool.com`, трекеры
-платных подписок (`coding-plan.org`, `jia.je/kb`).
+**Последнее обновление: 2026-12-21.** Добавлены `freellmapi.link` (ежедневный трекер 194+ free API),
+`freellmapihub.com`, `IdoY12/awesome-free-ai-apis`, `free-llm.com/changelog` (`FREE-TIER-CHANGELOG.md`),
+`freellm.net`, `geekicool.com`, трекеры платных подписок (`coding-plan.org`, `jia.je/kb`).
 Метрика живости GitHub-репо — **ТОЛЬКО `pushed_at`** (не `updated_at`).
 
 ## ⚠️ ГЛАВНАЯ ЛОВУШКА АГРЕГАТОРОВ
 
 Даже свежие списки постоянно врут по 4 параметрам:
 1. **Ложное «Credit Card: No»:** в списках висели Cerebras, AMD Token Lab (блок РФ+VPN), CheapLLM (просит карту на триал).
-2. **Ложная пригодность для кодинга:** агрегаторы хвалят `Runcrate` (вечный `529`), `LLMTR` (модель не отвечает), `Zro` (1–2M/д), `OVHcloud` (2 RPM / ключи без карты отклонены), `Gonka` (лаги + 3M разово), `Coarena` (2 мин), `Inpherio`/`Kado`/`AnyAPI`/`LiteRouter`/`MegaNova`/`Regolo` (30 msg–2M/день).
-3. **Задержки смерти и фейки:** `100milionseek` и `aethercomputee.com` отваливаются/сломаны раньше, чем их вычистят из списков.
+2. **Ложная пригодность для кодинга:** агрегаторы хвалят `Runcrate` (вечный `529` / сняты `:free`), `Intern InkStone` (~5 req/д), `Dahl` (100M разово + лаги Gonka), `LLMTR` (модель не отвечает), `Zro` (1–2M/д), `OVHcloud` (2 RPM / ключи без карты отклонены), `Gonka` (лаги + 3M разово), `Coarena` (2 мин), `SandBase` (перегрузка / ошибки на новых акках), `Inpherio`/`Kado`/`AnyAPI`/`LiteRouter`/`MegaNova`/`Regolo`/`Malibu`/`Inferway`/`Vaaya`/`Architect` (50 RPD–2M/день).
+3. **Задержки смерти и фейки:** `100milionseek` и `aethercomputee.com` отваливаются/сломаны раньше, чем их вычистят из списков; `GrexLabs` рекламирует несуществующие/невышедшие модели (`deepseek-r2:free`, `kimi-k4:free`).
 4. **Платное мошенничество в поиске:** **`openlimits.app`** обещает Opus/GPT-6/GLM 5.3 за крипту, а реально подсовывает MiniMax-M3.
 
 **Правило:** агрегатор = только наводка. Реальные квоты, карту, `+7` и стабильность проверять живым тестом.
@@ -32,6 +32,7 @@
 - **`https://github.com/nejib1/Free-LLM/blob/main/FREE-TIER-CHANGELOG.md`** (и веб `https://free-llm.com/changelog` + RSS) — ⭐ **лучший ежедневный лог** «кто стал бесплатным / кто закрыл free-тир» (88 провайдеров, 466 моделей, именно отсюда пойманы `LLMTR`, закрытие `ArliAI Free` и чистка Cloudflare).
 - **`https://freellm.net`** (зеркало `open-free-llm-api`) — 298–516 моделей, `STATUS.md` и ежедневная проверка.
 - **`https://aipromonow.com`** — ⭐ лучший трекер **временных акций и квот** (RSS + голосование *Still works / Expired now*).
+- **`https://freellmapi.link`** — ежедневный трекер 194+ free/trial API с журналом изменений по датам (пойман возврат `Inferaft`, `Openference`, `NaraRouter` и `OrcaRouter`).
 - **`https://freellmapihub.com`** — датасет бесплатных API без карты с перепроверкой точных лимитов.
 - **`https://freeaiapi.org`** — новости временных API-ивентов и каталоги провайдеров.
 - **`https://geekicool.com`** (раздел AI/Модели) и **`https://github.com/jiuyuan233/wool-gathering`** — китайские ленты свежих раздач и триалов без привязки карт.
