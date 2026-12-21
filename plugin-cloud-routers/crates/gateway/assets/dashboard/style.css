@@ -727,6 +727,13 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   font-size: 11px;
   white-space: nowrap;
 }
+/* Статус шага комбо релеев — статические классы (SSOT полей бэкенда:
+   active_now / degraded / next_position). */
+.gw-relay-step-now { color: var(--gw-success); font-weight: 600; }
+.gw-relay-step-next { color: var(--gw-primary); }
+.gw-relay-step-down { color: var(--gw-danger); }
+.gw-relay-step-ok { color: var(--muted); }
+.gw-relay-summary { margin-top: 6px; }
 .gw-relay-arrow {
   color: var(--muted);
   text-align: center;

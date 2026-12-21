@@ -28,6 +28,28 @@ use cloud_routers_core::config::{relay_base_url, GatewayConfig, RelayComboConfig
 use crate::admin::{bad_request, internal, not_found, notify_host};
 use crate::app::AppState;
 
+/// Статус одного шага комбо релеев. Считается ТОЛЬКО здесь: дашборд не
+/// пересобирает здоровье маршрутов и не угадывает, какой шаг работает.
+#[derive(Debug, Serialize)]
+pub struct RelayComboStepDto {
+    pub slot_id: String,
+    /// Позиция в цепочке, счёт с единицы.
+    pub position: usize,
+    /// Вид слота (`vercel`/`cloudflare`/`proxy`); `None` — слот исчез.
+    pub kind: Option<String>,
+    pub missing: bool,
+    /// Слот существует и его маршрут не в Degraded-паузе.
+    pub available: bool,
+    pub degraded: bool,
+    /// Остаток Degraded-паузы (0 — не деградирован).
+    pub remaining_sec: u64,
+    pub reason: Option<String>,
+    /// Запрос этого комбо прямо сейчас обслуживает этот шаг.
+    pub active_now: bool,
+    /// Когда этот шаг последним отдал ответ клиенту (мс эпохи).
+    pub last_served_at_ms: Option<u64>,
+}
+
 /// Комбо релеев для панели (SSOT — и для `/api/relay/slots`, и для
 /// `/api/relay/combos`).
 #[derive(Debug, Serialize)]
@@ -35,17 +57,94 @@ pub struct RelayComboDto {
     pub name: String,
     pub members: Vec<String>,
     pub active: bool,
+    pub steps: Vec<RelayComboStepDto>,
+    /// Позиция, обслуживающая запрос прямо сейчас (может быть несколько при
+    /// параллельных запросах — здесь первая).
+    pub active_position: Option<usize>,
+    /// Первый доступный шаг: именно он будет использован следующим запросом.
+    pub next_position: Option<usize>,
+    pub available_count: usize,
+    pub total_count: usize,
+    /// Позиция, последней отдавшая ответ, и когда.
+    pub last_served_position: Option<usize>,
+    pub last_served_at_ms: Option<u64>,
 }
 
-/// DTO всех комбо релеев с вычисляемым признаком «по умолчанию».
-pub fn relay_combos_dto(config: &GatewayConfig) -> Vec<RelayComboDto> {
+/// DTO всех комбо релеев с вычисляемым признаком «по умолчанию» и живым
+/// статусом каждого шага (RouteHealth + RelayActivity).
+pub fn relay_combos_dto(
+    config: &GatewayConfig,
+    health: &crate::route_health::RouteHealth,
+    activity: &crate::comboactivity::RelayActivity,
+) -> Vec<RelayComboDto> {
+    let snapshots = activity.snapshot();
     config
         .relay_combos
         .iter()
-        .map(|c| RelayComboDto {
-            name: c.name.clone(),
-            members: c.members.clone(),
-            active: config.active_relay.as_deref() == Some(c.name.as_str()),
+        .map(|c| {
+            let snap = snapshots.iter().find(|s| s.combo == c.name);
+            let active_ids: Vec<&str> = snap
+                .map(|s| s.now.iter().map(|m| m.slot_id.as_str()).collect())
+                .unwrap_or_default();
+            let last_served = snap.and_then(|s| s.last_served.as_ref());
+            let mut steps = Vec::with_capacity(c.members.len());
+            let mut active_position = None;
+            let mut next_position = None;
+            let mut available_count = 0usize;
+            for (i, member) in c.members.iter().enumerate() {
+                let position = i + 1;
+                let slot = config.relays.iter().find(|s| s.id == *member);
+                let degraded = slot
+                    .map(crate::route_health::route_key_for_slot)
+                    .and_then(|key| health.degraded_info(&key));
+                let available = slot.is_some() && degraded.is_none();
+                if available {
+                    available_count += 1;
+                    if next_position.is_none() {
+                        next_position = Some(position);
+                    }
+                }
+                let active_now = active_ids.contains(&member.as_str());
+                if active_now && active_position.is_none() {
+                    active_position = Some(position);
+                }
+                let last_served_at_ms = last_served
+                    .filter(|(m, _)| m.slot_id == member.as_str())
+                    .map(|(_, at)| *at);
+                steps.push(RelayComboStepDto {
+                    slot_id: member.clone(),
+                    position,
+                    kind: slot.map(|s| s.kind.clone()),
+                    missing: slot.is_none(),
+                    available,
+                    degraded: degraded.is_some(),
+                    remaining_sec: degraded
+                        .as_ref()
+                        .map(|(d, _)| d.as_secs().max(1))
+                        .unwrap_or(0),
+                    reason: degraded.map(|(_, reason)| reason),
+                    active_now,
+                    last_served_at_ms,
+                });
+            }
+            let last_served_position = last_served.and_then(|(m, _)| {
+                c.members
+                    .iter()
+                    .position(|x| x == &m.slot_id)
+                    .map(|i| i + 1)
+            });
+            RelayComboDto {
+                name: c.name.clone(),
+                members: c.members.clone(),
+                active: config.active_relay.as_deref() == Some(c.name.as_str()),
+                steps,
+                active_position,
+                next_position,
+                available_count,
+                total_count: c.members.len(),
+                last_served_position,
+                last_served_at_ms: last_served.map(|(_, at)| *at),
+            }
         })
         .collect()
 }
@@ -98,7 +197,12 @@ struct RelayComboBody {
 /// Список комбо релеев.
 async fn list_relay_combos(State(state): State<AppState>) -> Response {
     let config = state.config();
-    Json(serde_json::json!({ "combos": relay_combos_dto(&config) })).into_response()
+    let health = state.route_health();
+    let activity = state.relay_activity();
+    Json(serde_json::json!({
+        "combos": relay_combos_dto(&config, &health, &activity)
+    }))
+    .into_response()
 }
 
 /// Создать или заменить комбо релеев с именем из пути.
@@ -252,4 +356,102 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
             state.clone(),
             crate::admin::log_admin_errors,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloud_routers_core::config::{RelayComboConfig, RelaySlot};
+
+    fn slot(id: &str) -> RelaySlot {
+        RelaySlot {
+            id: id.into(),
+            kind: "vercel".into(),
+            url: Some(format!("https://{id}.example")),
+            ..Default::default()
+        }
+    }
+
+    /// SSOT статусов шагов: позиции, доступность, Degraded-пауза, живая
+    /// активность и последний ответ — всё из одного снимка бэкенда.
+    #[test]
+    fn steps_report_positions_availability_activity_and_last_served() {
+        let mut cfg = GatewayConfig::default();
+        cfg.relays = vec![slot("s1"), slot("s2"), slot("s3")];
+        cfg.relay_combos = vec![RelayComboConfig {
+            name: "chain".into(),
+            members: vec!["s1".into(), "s2".into(), "gone".into(), "s3".into()],
+        }];
+        let health = crate::route_health::RouteHealth::new();
+        health.note_relay_platform_down("relay:s2", "p", "403 края Vercel");
+        let activity = std::sync::Arc::new(crate::comboactivity::RelayActivity::new());
+        activity.note_served(
+            "chain",
+            crate::comboactivity::RelaySlotRef {
+                slot_id: "s1".into(),
+                position: 1,
+            },
+        );
+        let _guard = activity.begin_arc(
+            "chain",
+            crate::comboactivity::RelaySlotRef {
+                slot_id: "s3".into(),
+                position: 4,
+            },
+        );
+
+        let dto = relay_combos_dto(&cfg, &health, &activity);
+        assert_eq!(dto.len(), 1);
+        let c = &dto[0];
+        assert_eq!(c.name, "chain");
+        assert_eq!(c.total_count, 4);
+        assert_eq!(c.available_count, 2, "живые s1 и s3");
+        assert_eq!(c.next_position, Some(1), "следующий запрос — первый живой");
+        assert_eq!(c.active_position, Some(4), "сейчас работает s3");
+        assert_eq!(c.last_served_position, Some(1));
+        assert!(c.last_served_at_ms.is_some());
+
+        assert_eq!(c.steps[0].slot_id, "s1");
+        assert_eq!(c.steps[0].kind.as_deref(), Some("vercel"));
+        assert!(c.steps[0].available && !c.steps[0].degraded && !c.steps[0].missing);
+        assert!(!c.steps[0].active_now);
+        assert!(c.steps[0].last_served_at_ms.is_some());
+
+        assert_eq!(c.steps[1].slot_id, "s2");
+        assert!(c.steps[1].degraded && !c.steps[1].available);
+        assert!(c.steps[1].remaining_sec >= 1, "остаток паузы виден");
+        assert_eq!(c.steps[1].reason.as_deref(), Some("403 края Vercel"));
+
+        assert_eq!(c.steps[2].slot_id, "gone");
+        assert!(c.steps[2].missing && !c.steps[2].available);
+        assert_eq!(c.steps[2].kind, None);
+
+        assert_eq!(c.steps[3].slot_id, "s3");
+        assert!(c.steps[3].active_now, "живая активность шага из RelayActivity");
+    }
+
+    /// Активность удалённого/переименованного слота не воскресает под старым
+    /// id: `forget_slot` чистит и «в работе», и «последний ответ».
+    #[test]
+    fn forget_slot_removes_activity_from_steps() {
+        let mut cfg = GatewayConfig::default();
+        cfg.relays = vec![slot("s1")];
+        cfg.relay_combos = vec![RelayComboConfig {
+            name: "chain".into(),
+            members: vec!["s1".into()],
+        }];
+        let health = crate::route_health::RouteHealth::new();
+        let activity = std::sync::Arc::new(crate::comboactivity::RelayActivity::new());
+        activity.note_served(
+            "chain",
+            crate::comboactivity::RelaySlotRef {
+                slot_id: "s1".into(),
+                position: 1,
+            },
+        );
+        activity.forget_slot("s1");
+        let dto = relay_combos_dto(&cfg, &health, &activity);
+        assert_eq!(dto[0].last_served_position, None);
+        assert_eq!(dto[0].active_position, None);
+    }
 }

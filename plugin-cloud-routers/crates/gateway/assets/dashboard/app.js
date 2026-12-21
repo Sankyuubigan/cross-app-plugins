@@ -25,6 +25,15 @@ import { renderRelaySlots, bindRelayComboExtras } from './relay_combos.js';
 
 // ────────────────────────────── загрузка ──────────────────────────────
 
+/** Единая точка применения снимка `/api/relay/slots` к состоянию вкладки.
+ *  Слоты/комбо/активный релей — один ответ, поэтому и запись одна. */
+function applyRelaySlots(slots) {
+  state.relaySlots = slots ? (slots.slots || []) : [];
+  state.activeRelay = slots ? (slots.active ?? null) : null;
+  state.relayCombos = slots ? (slots.combos || []) : [];
+  state.activeRelayKind = slots ? (slots.active_kind ?? null) : null;
+}
+
 export async function refreshAll() {
   try {
     const [status, config] = await Promise.all([api('/api/status'), api('/api/config')]);
@@ -35,10 +44,7 @@ export async function refreshAll() {
     // при отказе селект показывает только «напрямую», вкладка «Релей» — пустоту.
     let slots = null;
     try { slots = await api('/api/relay/slots'); } catch { /* не критично */ }
-    state.relaySlots = slots ? (slots.slots || []) : [];
-    state.activeRelay = slots ? (slots.active ?? null) : null;
-    state.relayCombos = slots ? (slots.combos || []) : [];
-    state.activeRelayKind = slots ? (slots.active_kind ?? null) : null;
+    applyRelaySlots(slots);
     renderHeader();
     renderProviders();
     // Модалка «Модели» — только если открыта: конфиг перечитывается по любому
@@ -49,6 +55,19 @@ export async function refreshAll() {
     renderRelaySlots(slots);
   } catch (e) {
     fail('Не удалось загрузить настройки', e);
+  }
+}
+
+/** Свежий снимок вкладки «Релей» без перезагрузки всей страницы: живой
+ *  статус шагов комбо (кто работает сейчас, кто в Degraded-паузе) обязан
+ *  обновляться по таймеру, а `/api/relay/slots` — его SSOT. */
+export async function refreshRelaySlots() {
+  try {
+    const slots = await api('/api/relay/slots');
+    applyRelaySlots(slots);
+    renderRelaySlots(slots);
+  } catch {
+    // Фоновая вкладка не должна спамить тостами: следующий тик повторит.
   }
 }
 
@@ -430,6 +449,9 @@ function startMetricsPolling() {
     if (!$('#page-combos').hidden) {
       void refreshMetrics().then(() => applyComboStats());
     }
+    // «Релей»: живой статус шагов комбо (сейчас работает / лежит / следующий)
+    // приходит из `/api/relay/slots`, метрики моделей для него не нужны.
+    if (!$('#page-relay').hidden) { void refreshRelaySlots(); }
   }, 5000);
 }
 
@@ -516,12 +538,8 @@ function initTabs() {
     if (btn.dataset.tab === 'combos') {
       void refreshMetrics().then(() => applyComboStats());
     }
-    // Релей: свежие метрики — статусы деградации слотов и шагов комбо.
-    if (btn.dataset.tab === 'relay') {
-      void refreshMetrics().then(() => renderRelaySlots({
-        slots: state.relaySlots, combos: state.relayCombos,
-      }));
-    }
+    // Релей: свежий снимок слотов/комбо — статусы шагов и Degraded-паузы.
+    if (btn.dataset.tab === 'relay') void refreshRelaySlots();
   }));
 }
 

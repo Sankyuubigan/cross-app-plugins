@@ -532,6 +532,62 @@ mod tests {
         }
     }
 
+    /// SSOT статусов комбо релеев (запрос владельца 21.12.2026): дашборд НЕ
+    /// пересобирает ключи маршрутов и не читает `/api/metrics` для вкладки
+    /// «Релей» — статус шага приходит полями `steps[]` из `/api/relay/slots`
+    /// (позиция, доступность, Degraded-пауза, «сейчас работает», последний
+    /// ответ). Регрессия-инвариант: вернуть клиентское вычисление здоровья
+    /// нельзя, не уронив этот тест.
+    #[test]
+    fn dashboard_relay_status_comes_from_backend_steps() {
+        for legacy in ["slotRouteKey", "degradedForKey", "degradedForSlot"] {
+            assert!(
+                !DASHBOARD_RELAY_COMBOS_JS.contains(legacy),
+                "дашборд обязан брать статус слота из `/api/relay/slots`, а не пересобирать `{legacy}`"
+            );
+        }
+        assert!(
+            !DASHBOARD_RELAY_COMBOS_JS.contains("/api/metrics"),
+            "вкладка «Релей» не зависит от метрик моделей: SSOT — `/api/relay/slots`"
+        );
+        for field in [
+            "st.active_now",
+            "st.degraded",
+            "st.missing",
+            "c.next_position",
+            "c.active_position",
+            "c.last_served_position",
+        ] {
+            assert!(
+                DASHBOARD_RELAY_COMBOS_JS.contains(field),
+                "карточка комбо обязана читать поле бэкенда `{field}`"
+            );
+        }
+        // Редактирование слота: кнопка в карточке + модалка + эндпоинт.
+        assert!(
+            DASHBOARD_RELAY_COMBOS_JS.contains("data-slot-edit"),
+            "у карточки слота обязана быть кнопка «Изменить»"
+        );
+        assert!(
+            DASHBOARD_RELAY_COMBOS_JS.contains("/api/relay/slots/update"),
+            "модалка правки слота обязана сохранять через POST /api/relay/slots/update"
+        );
+        assert!(
+            DASHBOARD_HTML.contains("id=\"relay-edit-modal\"")
+                && DASHBOARD_HTML.contains("id=\"relay-edit-new-id\""),
+            "в index.html обязана быть модалка редактирования слота релея"
+        );
+        // Живое обновление вкладки — свой снимок, без метрик моделей.
+        assert!(
+            DASHBOARD_JS.contains("export async function refreshRelaySlots()"),
+            "app.js обязан иметь refreshRelaySlots для поллинга вкладки «Релей»"
+        );
+        assert!(
+            DASHBOARD_JS.contains("if (!$('#page-relay').hidden) { void refreshRelaySlots(); }"),
+            "поллинг обязан обновлять вкладку «Релей» через refreshRelaySlots"
+        );
+    }
+
     #[tokio::test]
     async fn v1_models_uses_owned_by_combo_for_host_compatibility() {
         let dir = tmp("models");

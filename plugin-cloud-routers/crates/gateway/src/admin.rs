@@ -30,8 +30,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use cloud_routers_core::config::{
-    trim_base_url, AccountKey, ProviderConfig, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5,
-    RELAY_KIND_CLOUDFLARE, RELAY_KIND_PROXY, RELAY_KIND_VERCEL,
+    relay_base_url, trim_base_url, validate_relay_id, AccountKey, ProviderConfig,
+    PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5, RELAY_KIND_CLOUDFLARE, RELAY_KIND_PROXY,
+    RELAY_KIND_VERCEL,
 };
 use cloud_routers_core::dangling::{appeared, DanglingKind, DanglingMember};
 use cloud_routers_core::presets;
@@ -2063,35 +2064,61 @@ struct RelaySlotDto {
     proxy_type: Option<String>,
     host: Option<String>,
     port: Option<u16>,
+    /// Логин прокси — не секрет (нужен для формы редактирования).
+    proxy_user: Option<String>,
+    /// Пароль прокси маскируется флагом, как и секрет воркера.
+    proxy_password_set: bool,
     active: bool,
+    /// Живой статус маршрута слота (RouteHealth) — SSOT для карточки:
+    /// дашборд не пересобирает ключ маршрута и не читает `/api/metrics`.
+    degraded: bool,
+    remaining_sec: u64,
+    reason: Option<String>,
 }
 
 /// Список слотов релея + активный путь доставки.
 async fn relay_slots_list(State(state): State<AppState>) -> Json<serde_json::Value> {
     let config = state.config();
+    let health = state.route_health();
     let slots: Vec<RelaySlotDto> = config
         .relays
         .iter()
-        .map(|s| RelaySlotDto {
-            id: s.id.clone(),
-            kind: s.kind.clone(),
-            url: s.url.clone(),
-            // «Задан» = непустая непробельная строка: воркер сравнивает
-            // заголовок посимвольно, пробельный секрет отклонял бы всё 401.
-            relay_secret_set: s
-                .relay_secret
-                .as_deref()
-                .map(|t| !t.trim().is_empty())
-                .unwrap_or(false),
-            cf_account_id: s.cf_account_id.clone(),
-            cf_script_name: s.cf_script_name.clone(),
-            proxy_type: s.proxy_type.clone(),
-            host: s.host.clone(),
-            port: s.port,
-            active: config.active_relay.as_deref() == Some(s.id.as_str()),
+        .map(|s| {
+            let degraded = health.degraded_info(&crate::route_health::route_key_for_slot(s));
+            RelaySlotDto {
+                id: s.id.clone(),
+                kind: s.kind.clone(),
+                url: s.url.clone(),
+                // «Задан» = непустая непробельная строка: воркер сравнивает
+                // заголовок посимвольно, пробельный секрет отклонял бы всё 401.
+                relay_secret_set: s
+                    .relay_secret
+                    .as_deref()
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false),
+                cf_account_id: s.cf_account_id.clone(),
+                cf_script_name: s.cf_script_name.clone(),
+                proxy_type: s.proxy_type.clone(),
+                host: s.host.clone(),
+                port: s.port,
+                proxy_user: s.proxy_user.clone(),
+                proxy_password_set: s
+                    .proxy_password
+                    .as_deref()
+                    .map(|p| !p.trim().is_empty())
+                    .unwrap_or(false),
+                active: config.active_relay.as_deref() == Some(s.id.as_str()),
+                degraded: degraded.is_some(),
+                remaining_sec: degraded
+                    .as_ref()
+                    .map(|(d, _)| d.as_secs().max(1))
+                    .unwrap_or(0),
+                reason: degraded.map(|(_, reason)| reason),
+            }
         })
         .collect();
-    let combos = crate::relay_combos_admin::relay_combos_dto(&config);
+    let activity = state.relay_activity();
+    let combos = crate::relay_combos_admin::relay_combos_dto(&config, &health, &activity);
     let active_kind = match config.active_relay_ref() {
         Some(cloud_routers_core::config::ResolvedRelayRef::Slot(_)) => Some("slot"),
         Some(cloud_routers_core::config::ResolvedRelayRef::Combo(_)) => Some("combo"),
@@ -2232,6 +2259,7 @@ async fn relay_slot_delete(
     state
         .route_health()
         .clear_route(&crate::route_health::route_key_for_slot(&slot_snapshot));
+    state.relay_activity().forget_slot(&id_for_err);
     for pid in &unbound {
         state.rotation().clear_cdn_blocked(pid);
         state.member_health().clear_provider(pid);
@@ -2357,6 +2385,282 @@ async fn relay_slot_create(
     ));
     notify_host(&state, "relay-slot-created");
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+/// Тело `POST /api/relay/slots/update`.
+///
+/// Частичное обновление: `None` — «не менять». Пустая строка в текстовом
+/// поле — «очистить» (для секретов есть ещё явный `clear_*`, чтобы UI мог
+/// не присылать сам секрет). `kind` не меняется: смена вида — это другой слот.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RelaySlotUpdateBody {
+    id: String,
+    new_id: Option<String>,
+    url: Option<String>,
+    relay_secret: Option<String>,
+    clear_relay_secret: bool,
+    cf_account_id: Option<String>,
+    cf_script_name: Option<String>,
+    proxy_type: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: Option<String>,
+    clear_proxy_auth: bool,
+}
+
+/// Изменить слот релея: имя (с каскадом привязок), URL/секрет воркера или
+/// параметры прокси.
+///
+/// Переименование — не косметика: `active_relay`, `provider.relay_id` и
+/// `relay_combos[].members` хранят id строкой. Все три места правятся в ОДНОЙ
+/// записи конфига, иначе между ними существовало бы состояние с висячей
+/// ссылкой. Старые RouteHealth-записи и карантины затронутых провайдеров
+/// снимаются: маршрут сменил имя/адрес, старая пауза к нему не относится.
+async fn relay_slot_update(
+    State(state): State<AppState>,
+    Json(body): Json<RelaySlotUpdateBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let id = body.id.trim().to_string();
+    if id.is_empty() {
+        return Err(bad_request("Не указан id слота релея".to_string()));
+    }
+    let snapshot = state
+        .config()
+        .relays
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or_else(|| not_found(format!("Слот релея «{id}» не найден")))?;
+    let is_proxy = snapshot.kind == RELAY_KIND_PROXY;
+
+    // Поля другого вида — не «молча проигнорировать», а честная ошибка:
+    // иначе UI мог бы думать, что сохранил URL, которого у прокси нет.
+    if is_proxy
+        && (body.url.is_some()
+            || body.relay_secret.is_some()
+            || body.clear_relay_secret
+            || body.cf_account_id.is_some()
+            || body.cf_script_name.is_some())
+    {
+        return Err(bad_request(
+            "У прокси-слота нет URL/секрета воркера и полей Cloudflare".to_string(),
+        ));
+    }
+    if !is_proxy
+        && (body.proxy_type.is_some()
+            || body.host.is_some()
+            || body.port.is_some()
+            || body.username.is_some()
+            || body.password.is_some()
+            || body.clear_proxy_auth)
+    {
+        return Err(bad_request(
+            "У воркер-слота нет параметров прокси".to_string(),
+        ));
+    }
+
+    let new_id = match body.new_id.as_deref().map(str::trim) {
+        Some(v) if v != id => {
+            if let Some(problem) = validate_relay_id(v, "имя слота релея") {
+                return Err(bad_request(problem));
+            }
+            if state.config().is_relay_name_taken(v) {
+                return Err(bad_request(format!(
+                    "Имя «{v}» уже занято слотом или комбо релеев"
+                )));
+            }
+            Some(v.to_string())
+        }
+        _ => None,
+    };
+
+    let mut updated = snapshot.clone();
+    if let Some(v) = new_id.clone() {
+        updated.id = v;
+    }
+    if is_proxy {
+        if let Some(raw) = body.proxy_type.as_deref() {
+            let kind = raw.trim();
+            if kind != PROXY_TYPE_SOCKS5 && kind != PROXY_TYPE_HTTP {
+                return Err(bad_request(format!(
+                    "Тип прокси обязан быть socks5 или http (сейчас «{kind}»)"
+                )));
+            }
+            updated.proxy_type = Some(kind.to_string());
+        }
+        if let Some(raw) = body.host.as_deref() {
+            let host = raw.trim();
+            if host.is_empty() {
+                return Err(bad_request("Хост прокси обязателен".to_string()));
+            }
+            updated.host = Some(host.to_string());
+        }
+        if let Some(port) = body.port {
+            if port == 0 {
+                return Err(bad_request("Порт прокси обязан быть 1–65535".to_string()));
+            }
+            updated.port = Some(port);
+        }
+        if body.clear_proxy_auth {
+            updated.proxy_user = None;
+            updated.proxy_password = None;
+        } else {
+            if let Some(raw) = body.username.as_deref() {
+                let user = raw.trim();
+                updated.proxy_user = if user.is_empty() {
+                    None
+                } else {
+                    Some(user.to_string())
+                };
+            }
+            if let Some(raw) = body.password.as_deref() {
+                let pass = raw.trim();
+                updated.proxy_password = if pass.is_empty() {
+                    None
+                } else {
+                    Some(pass.to_string())
+                };
+            }
+        }
+    } else {
+        if let Some(raw) = body.url.as_deref() {
+            let url = raw.trim();
+            if url.is_empty() {
+                updated.url = None;
+            } else {
+                let Some(base) = relay_base_url(url) else {
+                    return Err(bad_request(
+                        "URL релея обязан быть абсолютным http:// или https://".to_string(),
+                    ));
+                };
+                updated.url = Some(base);
+            }
+        }
+        if body.clear_relay_secret {
+            updated.relay_secret = None;
+        } else if let Some(raw) = body.relay_secret.as_deref() {
+            let secret = raw.trim();
+            updated.relay_secret = if secret.is_empty() {
+                None
+            } else {
+                Some(secret.to_string())
+            };
+        }
+        if let Some(raw) = body.cf_account_id.as_deref() {
+            let v = raw.trim();
+            updated.cf_account_id = if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+        if let Some(raw) = body.cf_script_name.as_deref() {
+            let v = raw.trim();
+            updated.cf_script_name = if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+    }
+
+    // Кого затронула правка — по СТАРОМУ имени (провайдеры на слоте и на
+    // «по умолчанию», если этот слот активен). Считаем до записи: после
+    // переименования старых привязок уже нет.
+    let affected: Vec<String> = state
+        .config()
+        .providers_affected_by_relay(&id)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let old_key = crate::route_health::route_key_for_slot(&snapshot);
+    let new_key = crate::route_health::route_key_for_slot(&updated);
+    let old_id = id.clone();
+    let old_id_for_closure = old_id.clone();
+    let updated_for_closure = updated.clone();
+    let renamed = updated.id != old_id;
+    let outcome = state
+        .update_config(move |c| {
+            let Some(pos) = c.relays.iter().position(|s| s.id == old_id_for_closure) else {
+                return Err(format!(
+                    "relay_not_found:Слот релея «{old_id_for_closure}» не найден"
+                ));
+            };
+            // Решающая проверка имени внутри записи (TOCTOU): между снимком
+            // и записью имя мог занять другой слот или комбо.
+            if updated_for_closure.id != old_id_for_closure
+                && c.is_relay_name_taken(&updated_for_closure.id)
+            {
+                return Err(format!(
+                    "relay_name_taken:Имя «{}» уже занято слотом или комбо релеев",
+                    updated_for_closure.id
+                ));
+            }
+            c.relays[pos] = updated_for_closure.clone();
+            let mut renamed_providers: Vec<String> = Vec::new();
+            if updated_for_closure.id != old_id_for_closure {
+                if c.active_relay.as_deref() == Some(old_id_for_closure.as_str()) {
+                    c.active_relay = Some(updated_for_closure.id.clone());
+                }
+                for p in &mut c.providers {
+                    if p.relay_id.as_deref() == Some(old_id_for_closure.as_str()) {
+                        p.relay_id = Some(updated_for_closure.id.clone());
+                        renamed_providers.push(p.id.clone());
+                    }
+                }
+                for combo in &mut c.relay_combos {
+                    let mut seen = std::collections::HashSet::new();
+                    combo.members.retain_mut(|m| {
+                        if *m == old_id_for_closure {
+                            *m = updated_for_closure.id.clone();
+                        }
+                        seen.insert(m.clone())
+                    });
+                }
+            }
+            let problems = c.validate();
+            if !problems.is_empty() {
+                return Err(format!("relay_update:{}", problems.join("; ")));
+            }
+            Ok(renamed_providers)
+        })
+        .map_err(|e| {
+            if let Some(msg) = e.strip_prefix("relay_not_found:") {
+                return not_found(msg.to_string());
+            }
+            if let Some(msg) = e.strip_prefix("relay_name_taken:") {
+                return bad_request(msg.to_string());
+            }
+            if let Some(msg) = e.strip_prefix("relay_update:") {
+                return bad_request(msg.to_string());
+            }
+            internal(e)
+        })?;
+
+    // Маршрут сменил имя/адрес — старые паузы и карантины к нему не относятся.
+    state.route_health().clear_route(&old_key);
+    if new_key != old_key {
+        state.route_health().clear_route(&new_key);
+    }
+    for pid in &affected {
+        state.rotation().clear_cdn_blocked(pid);
+        state.member_health().clear_provider(pid);
+    }
+    if renamed {
+        state.relay_activity().forget_slot(&old_id);
+    }
+    let mut msg = format!("слот «{old_id}» обновлён");
+    if renamed {
+        msg.push_str(&format!("; переименован в «{}»", updated.id));
+    }
+    if !outcome.is_empty() {
+        msg.push_str(&format!(
+            "; перепривязаны провайдеры {}",
+            outcome.join(", ")
+        ));
+    }
+    state.events().host_info(msg);
+    notify_host(&state, "relay-slot-updated");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": updated.id,
+        "renamed": renamed,
+        "affected_providers": affected,
+    })))
 }
 
 /// Проверка прокси-слота: GET `https://api.ipify.org` через его прокси.
@@ -3822,6 +4126,10 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         .route(
             "/api/relay/slots/create",
             axum::routing::post(relay_slot_create),
+        )
+        .route(
+            "/api/relay/slots/update",
+            axum::routing::post(relay_slot_update),
         )
         .route(
             "/api/relay/slots/test",
@@ -6984,6 +7292,178 @@ mod tests {
         let cfg = state.config();
         assert!(cfg.relay_combo("trim").is_none());
         assert_eq!(cfg.provider("p1").expect("p1").relay_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_slot_update_renames_cascades_and_validates() {
+        let dir = tmp("relay_slot_update");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.relays.push(cloud_routers_core::config::RelaySlot {
+            id: "s1".into(),
+            kind: RELAY_KIND_VERCEL.into(),
+            url: Some("https://old.example".into()),
+            relay_secret: Some("old-secret".into()),
+            ..Default::default()
+        });
+        cfg.relays.push(cloud_routers_core::config::RelaySlot {
+            id: "s2".into(),
+            kind: RELAY_KIND_VERCEL.into(),
+            url: Some("https://s2.example".into()),
+            ..Default::default()
+        });
+        cfg.relay_combos
+            .push(cloud_routers_core::config::RelayComboConfig {
+                name: "chain".into(),
+                members: vec!["s1".into(), "s2".into()],
+            });
+        cfg.active_relay = Some("s1".into());
+        cfg.providers.push(ProviderConfig {
+            id: "p1".into(),
+            name: "P1".into(),
+            base_url: "https://api.example/v1".into(),
+            relay_id: Some("s1".into()),
+            ..Default::default()
+        });
+        cfg.providers.push(ProviderConfig {
+            id: "p2".into(),
+            name: "P2".into(),
+            base_url: "https://api.example/v1".into(),
+            relay_id: Some(cloud_routers_core::config::RELAY_ID_DEFAULT.into()),
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        state
+            .route_health()
+            .note_relay_platform_down("relay:s1", "p1", "platform 403");
+        let app = crate::server::build(state.clone());
+
+        // Переименование + новый URL + очистка секрета.
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"s1","new_id":"s1x","url":"https://new.example","clear_relay_secret":true}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["id"], "s1x");
+        assert_eq!(v["renamed"], true);
+        let affected: Vec<&str> = v["affected_providers"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(affected.contains(&"p1"));
+        assert!(
+            affected.contains(&"p2"),
+            "привязка __default__ следует за активным слотом"
+        );
+
+        let cfg = state.config();
+        let slot = cfg.relays.iter().find(|s| s.id == "s1x").expect("renamed");
+        assert_eq!(slot.url.as_deref(), Some("https://new.example"));
+        assert!(slot.relay_secret.is_none(), "clear_relay_secret очистил секрет");
+        assert_eq!(cfg.active_relay.as_deref(), Some("s1x"));
+        assert_eq!(
+            cfg.provider("p1").expect("p1").relay_id.as_deref(),
+            Some("s1x")
+        );
+        assert_eq!(
+            cfg.provider("p2").expect("p2").relay_id.as_deref(),
+            Some(cloud_routers_core::config::RELAY_ID_DEFAULT)
+        );
+        assert_eq!(
+            cfg.relay_combo("chain").expect("chain").members,
+            vec!["s1x".to_string(), "s2".to_string()]
+        );
+        // Старый ключ маршрута мёртв, новый чист: пауза не переезжает на новое имя.
+        assert!(!state.route_health().is_degraded("relay:s1"));
+        assert!(!state.route_health().is_degraded("relay:s1x"));
+
+        // Имя занято комбо — 400.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"s1x","new_id":"chain"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Зарезервированное имя — 400.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"s1x","new_id":"__default__"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Поля прокси у воркера — 400.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"s1x","host":"127.0.0.1","port":8080}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Несуществующий слот — 404.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"nope","new_id":"nope2"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Прокси-слот: правка параметров и запрет воркер-полей.
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/create",
+            r#"{"id":"px","proxy_type":"http","host":"127.0.0.1","port":8080}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"px","proxy_type":"socks5","host":"10.0.0.1","port":1080,"username":"u","password":"p"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let cfg = state.config();
+        let px = cfg.relays.iter().find(|s| s.id == "px").expect("px");
+        assert_eq!(px.proxy_type.as_deref(), Some("socks5"));
+        assert_eq!(px.host.as_deref(), Some("10.0.0.1"));
+        assert_eq!(px.port, Some(1080));
+        assert_eq!(px.proxy_user.as_deref(), Some("u"));
+        assert_eq!(px.proxy_password.as_deref(), Some("p"));
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"px","url":"https://x.example"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "у прокси нет URL воркера");
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/relay/slots/update",
+            r#"{"id":"px","clear_proxy_auth":true}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let cfg = state.config();
+        let px = cfg.relays.iter().find(|s| s.id == "px").expect("px");
+        assert!(px.proxy_user.is_none() && px.proxy_password.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3,9 +3,10 @@
 //
 // Единственный источник правды — REST API шлюза (/api/relay/slots*,
 // /api/relay/combos*). После изменения хост уведомляется postMessage
-// (notifyHost). Карточки показывают живой статус деградации из
-// /api/metrics.routes (ключ маршрута — SSOT бэкенда: relay:<id> или
-// proxy:<spec>).
+// (notifyHost). Живой статус (Degraded-пауза слота, позиция «сейчас
+// работает», последний ответ) считается ТОЛЬКО на бэкенде: `/api/relay/slots`
+// отдаёт `degraded/remaining_sec/reason` у слота и `steps[]` у комбо.
+// Дашборд не пересобирает ключи маршрутов и не угадывает здоровье.
 
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, confirmAction,
@@ -39,27 +40,12 @@ function slotOk(s) {
   return Boolean(s.url && /^https?:\/\//i.test(String(s.url).trim()));
 }
 
-/** Ключ маршрута слота — тот же формат, что у шлюза (route_key_for_slot). */
-function slotRouteKey(s) {
-  if (s.kind === 'proxy') {
-    return `proxy:${s.proxy_type || ''}://${s.host || ''}:${s.port ?? ''}`;
-  }
-  return `relay:${s.id}`;
-}
-
-function degradedForKey(key) {
-  const list = (state.metrics && state.metrics.routes) || [];
-  return list.find(r => r.key === key) || null;
-}
-
-function degradedForSlot(s) {
-  return s ? degradedForKey(slotRouteKey(s)) : null;
-}
-
-function degradedBadge(r) {
-  if (!r) return '';
-  const title = r.reason ? ` title="${esc(r.reason)}"` : '';
-  return `<span class="gw-badge gw-err"${title}>⚠ недоступен · ${esc(humanDuration(r.remaining_sec))}</span>`;
+/** Живой статус слота приходит с бэкенда (`/api/relay/slots`): ключ
+ *  маршрута и Degraded-пауза считаются в шлюзе, дашборд их не пересобирает. */
+function degradedBadge(s) {
+  if (!s || !s.degraded) return '';
+  const title = s.reason ? ` title="${esc(s.reason)}"` : '';
+  return `<span class="gw-badge gw-err"${title}>⚠ недоступен · ${esc(humanDuration(s.remaining_sec))}</span>`;
 }
 
 function providersUsing(name) {
@@ -104,13 +90,14 @@ function slotCard(s) {
     `<div class="gw-card-head"><span class="gw-name">${esc(SLOT_KIND_NAMES[s.kind] || s.kind)}</span>` +
     `<span class="gw-id">${esc(s.id)}</span>` +
     `${isDefault ? '<span class="gw-badge gw-relay-default-badge">★ ПО УМОЛЧАНИЮ</span>' : ''}` +
-    degradedBadge(degradedForSlot(s)) +
+    degradedBadge(s) +
     `</div>` +
     proxyRows + urlRow + cfRows +
     (isProxy ? '' : `<div class="gw-kv"><span>Секрет RELAY_TOKEN</span><b>${secret}</b></div>`) +
     providersRow(s.id) +
     `<div class="gw-relay-actions">` +
     `<button class="gw-ghost" data-slot-test="${esc(s.id)}">Проверить</button>` +
+    `<button class="gw-ghost" data-slot-edit="${esc(s.id)}">Изменить</button>` +
     `${isDefault ? '' : `<button class="gw-ghost" data-slot-activate="${esc(s.id)}">Назначить по умолчанию</button>`}` +
     `<button class="gw-ghost" data-slot-delete="${esc(s.id)}">Удалить</button>` +
     `</div>` +
@@ -120,32 +107,70 @@ function slotCard(s) {
     `<div class="gw-test-result" data-test-result="${esc(s.id)}"></div></div>`;
 }
 
+/** Статус шага комбо — только из полей бэкенда (`steps[]`). Приоритет:
+ *  слот исчез → Degraded-пауза → обслуживает запрос сейчас → следующий →
+ *  готов. Классы статические (namespace-страж запрещает интерполяцию). */
+function comboStepStatus(st, c) {
+  if (st.missing) {
+    return '<span class="gw-relay-step-status gw-relay-step-down">слот не найден</span>';
+  }
+  if (st.degraded) {
+    const title = st.reason ? ` title="${esc(st.reason)}"` : '';
+    return `<span class="gw-relay-step-status gw-relay-step-down"${title}>` +
+      `⚠ недоступен · ${esc(humanDuration(st.remaining_sec))}</span>`;
+  }
+  if (st.active_now) {
+    return '<span class="gw-relay-step-status gw-relay-step-now">● сейчас работает</span>';
+  }
+  if (c.next_position === st.position) {
+    return '<span class="gw-relay-step-status gw-relay-step-next">→ следующий</span>';
+  }
+  return '<span class="gw-relay-step-status gw-relay-step-ok">готов</span>';
+}
+
 function comboCard(c) {
   const isDefault = Boolean(c.active);
-  const steps = (c.members || []).map((id, i) => {
-    const slot = slotById(id);
-    const name = slot ? slot.id : id;
-    const kindText = slot ? slotShort(slot) : 'слот не найден';
-    const r = slot ? degradedForSlot(slot) : null;
-    const status = r
-      ? `<span class="gw-relay-step-status" title="${esc(r.reason || '')}">⚠ недоступен · ${esc(humanDuration(r.remaining_sec))}</span>`
+  // `steps[]` — SSOT бэкенда; фолбэк по members нужен только для ответа
+  // старого шлюза (без steps), чтобы карточка не осталась пустой.
+  const stepsData = (c.steps && c.steps.length)
+    ? c.steps
+    : (c.members || []).map((id, i) => {
+        const slot = slotById(id);
+        return {
+          slot_id: id, position: i + 1, kind: slot ? slot.kind : null,
+          missing: !slot, available: Boolean(slot), degraded: false,
+          remaining_sec: 0, reason: null, active_now: false,
+          last_served_at_ms: null,
+        };
+      });
+  const steps = stepsData.map((st) => {
+    const kindText = st.missing ? 'слот не найден' : (SLOT_KIND_NAMES[st.kind] || st.kind || '');
+    const arrow = st.position === 1 ? '' : '<span class="gw-relay-arrow">→</span>';
+    const lastTitle = st.last_served_at_ms
+      ? ` title="последний ответ: ${esc(new Date(st.last_served_at_ms).toLocaleTimeString())}"`
       : '';
-    const arrow = i === 0 ? '' : '<span class="gw-relay-arrow">→</span>';
-    return `<div class="gw-relay-step">${arrow}` +
-      `<span class="gw-relay-step-num">${i + 1}.</span>` +
-      `<span class="gw-relay-step-id">${esc(name)}</span>` +
+    return `<div class="gw-relay-step"${lastTitle}>${arrow}` +
+      `<span class="gw-relay-step-num">${st.position}.</span>` +
+      `<span class="gw-relay-step-id">${esc(st.slot_id)}</span>` +
       `<span class="gw-relay-step-kind">(${esc(kindText)})</span>` +
-      status + `</div>`;
+      comboStepStatus(st, c) + `</div>`;
   }).join('');
+  const total = c.total_count ?? (c.members || []).length;
+  const available = c.available_count ?? total;
+  const summary = [`рабочих ${available} из ${total}`];
+  if (c.active_position) summary.push(`сейчас: ${c.active_position}`);
+  else if (c.next_position) summary.push(`следующий: ${c.next_position}`);
+  if (c.last_served_position) summary.push(`последний ответ: ${c.last_served_position}`);
   const open = isDefault ? '<div class="gw-card gw-relay-default">' : '<div class="gw-card">';
   return open +
     `<div class="gw-card-head"><span class="gw-name">${esc(c.name)}</span>` +
     `<span class="gw-badge gw-relay-combo-badge">КОМБО</span>` +
-    `<span class="gw-id">${c.members.length} ${plural(c.members.length, 'релей', 'релея', 'релеев')}</span>` +
+    `<span class="gw-id">${total} ${plural(total, 'релей', 'релея', 'релеев')}</span>` +
     `${isDefault ? '<span class="gw-badge gw-relay-default-badge">★ ПО УМОЛЧАНИЮ</span>' : ''}` +
     `</div>` +
     providersRow(c.name) +
     `<div class="gw-relay-chain">${steps}</div>` +
+    `<div class="gw-hint gw-relay-summary">${esc(summary.join(' · '))}</div>` +
     `<div class="gw-relay-actions">` +
     `<button class="gw-ghost" data-relay-combo-edit="${esc(c.name)}">Изменить</button>` +
     `${isDefault ? '' : `<button class="gw-ghost" data-relay-combo-activate="${esc(c.name)}">Назначить по умолчанию</button>`}` +
@@ -154,7 +179,7 @@ function comboCard(c) {
 }
 
 /** Перерисовать карточки слотов и комбо релеев. Вызывается из refreshAll и
- *  при открытии вкладки «Релей» после свежих метрик. */
+ *  при открытии вкладки «Релей» после свежего `/api/relay/slots`. */
 export function renderRelaySlots(r) {
   const box = $('#relay-slots');
   if (!box) return;
@@ -176,6 +201,8 @@ export function renderRelaySlots(r) {
   });
   $$('#relay-slots [data-slot-test]').forEach(btn =>
     btn.addEventListener('click', () => void testRelaySlot(btn.dataset.slotTest, btn)));
+  $$('#relay-slots [data-slot-edit]').forEach(btn =>
+    btn.addEventListener('click', () => openRelayEditModal(btn.dataset.slotEdit)));
   $$('#relay-slots [data-slot-activate]').forEach(btn =>
     btn.addEventListener('click', () => void activateRelay(btn.dataset.slotActivate, btn)));
   $$('#relay-slots [data-slot-delete]').forEach(btn =>
@@ -277,6 +304,130 @@ async function deleteRelaySlot(id, btn) {
     notifyHost('relay-slot-deleted');
   } catch (e) { fail('Не удалось удалить релей', e); }
   finally { busy(btn, false); }
+}
+
+// ─────────────────────────── редактирование слота ───────────────────────────
+
+let editingSlotId = null;
+
+/** Клиентская проверка нового id — зеркало `validate_relay_id` +
+ *  `is_relay_name_taken`. Окончательное решение — за бэкендом (TOCTOU). */
+function relayIdProblem(nextId, currentId) {
+  if (!nextId) return 'Имя не может быть пустым';
+  if (nextId !== nextId.trim()) return 'Имя не должно содержать пробелы по краям';
+  if (nextId.includes('/')) return 'Имя не должно содержать «/»';
+  if (nextId === '__default__') return 'Имя «__default__» зарезервировано';
+  if (nextId === currentId) return null;
+  if ((state.relaySlots || []).some(s => s.id === nextId)) {
+    return `Имя «${nextId}» уже занято слотом релея`;
+  }
+  if ((state.relayCombos || []).some(c => c.name === nextId)) {
+    return `Имя «${nextId}» уже занято комбо релеев`;
+  }
+  return null;
+}
+
+function openRelayEditModal(id) {
+  const slot = slotById(id);
+  if (!slot) {
+    toast('Слот не найден — обновите список', 'err');
+    return;
+  }
+  editingSlotId = id;
+  const isProxy = slot.kind === 'proxy';
+  $('#relay-edit-title').textContent = `Изменить релей «${id}»`;
+  $('#relay-edit-new-id').value = id;
+  $('#relay-edit-worker-fields').hidden = isProxy;
+  $('#relay-edit-proxy-fields').hidden = !isProxy;
+  $('#relay-edit-result').textContent = '';
+  if (isProxy) {
+    $('#relay-edit-proxy-type').value = slot.proxy_type || 'socks5';
+    $('#relay-edit-host').value = slot.host || '';
+    $('#relay-edit-port').value = slot.port ?? '';
+    $('#relay-edit-user').value = slot.proxy_user || '';
+    $('#relay-edit-password').value = '';
+    $('#relay-edit-clear-auth').checked = false;
+  } else {
+    $('#relay-edit-url').value = slot.url || '';
+    $('#relay-edit-secret').value = '';
+    $('#relay-edit-clear-secret').checked = false;
+    $('#relay-edit-cf-account').value = slot.cf_account_id || '';
+    $('#relay-edit-cf-script').value = slot.cf_script_name || '';
+  }
+  $('#relay-edit-modal').hidden = false;
+  $('#relay-edit-new-id').focus();
+}
+
+function closeRelayEditModal() {
+  const modal = $('#relay-edit-modal');
+  if (modal) modal.hidden = true;
+  editingSlotId = null;
+}
+
+/** Сохранить правку слота (`POST /api/relay/slots/update`). Пустое поле
+ *  секрета/пароля = «не менять»; чекбокс «Очистить» — явное удаление. */
+async function saveRelayEdit() {
+  const id = editingSlotId;
+  const slot = slotById(id);
+  if (!slot) {
+    toast('Слот не найден — обновите список', 'err');
+    return;
+  }
+  const newId = $('#relay-edit-new-id').value.trim();
+  const problem = relayIdProblem(newId, id);
+  if (problem) {
+    toast(problem, 'err');
+    return;
+  }
+  const isProxy = slot.kind === 'proxy';
+  const body = { id, new_id: newId };
+  if (isProxy) {
+    const host = $('#relay-edit-host').value.trim();
+    const port = Number($('#relay-edit-port').value);
+    if (!host) {
+      toast('Укажите хост прокси', 'err');
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      toast('Порт прокси — целое число 1–65535', 'err');
+      return;
+    }
+    body.proxy_type = $('#relay-edit-proxy-type').value;
+    body.host = host;
+    body.port = port;
+    body.username = $('#relay-edit-user').value.trim();
+    const password = $('#relay-edit-password').value;
+    if (password) body.password = password;
+    if ($('#relay-edit-clear-auth').checked) body.clear_proxy_auth = true;
+  } else {
+    const url = $('#relay-edit-url').value.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      toast('URL воркера должен начинаться с http:// или https://', 'err');
+      return;
+    }
+    body.url = url;
+    const secret = $('#relay-edit-secret').value;
+    if (secret) body.relay_secret = secret;
+    if ($('#relay-edit-clear-secret').checked) body.clear_relay_secret = true;
+    body.cf_account_id = $('#relay-edit-cf-account').value.trim();
+    body.cf_script_name = $('#relay-edit-cf-script').value.trim();
+  }
+  const btn = $('#btn-relay-edit-save');
+  busy(btn, true);
+  try {
+    const r = await api('/api/relay/slots/update', { method: 'POST', body: JSON.stringify(body) });
+    closeRelayEditModal();
+    const affected = (r && r.affected_providers) || [];
+    toast(affected.length
+      ? `Релей «${r.id}» сохранён; провайдеры ${affected.join(', ')} переключены на новое имя`
+      : `Релей «${r.id}» сохранён`);
+    await refreshAll();
+    notifyHost('relay-slot-updated');
+  } catch (e) {
+    const box = $('#relay-edit-result');
+    if (box) box.textContent = `Не сохранено: ${e.message || e}`;
+    fail('Не удалось сохранить релей', e);
+  } finally { busy(btn, false); }
 }
 
 // ─────────────────────────── комбо релеев ───────────────────────────
@@ -467,8 +618,14 @@ async function deleteRelayCombo(name, btn) {
   finally { busy(btn, false); }
 }
 
-/** Вызывается один раз из init() app.js: статические кнопки модалки комбо. */
+/** Вызывается один раз из init() app.js: статические кнопки модалок
+ *  редактирования слота и комбо релеев. */
 export function bindRelayComboExtras() {
+  $('#btn-relay-edit-cancel')?.addEventListener('click', closeRelayEditModal);
+  $('#btn-relay-edit-save')?.addEventListener('click', () => void saveRelayEdit());
+  $('#relay-edit-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'relay-edit-modal') closeRelayEditModal();
+  });
   $('#btn-open-relay-combo-modal')?.addEventListener('click', () => openRelayComboModal(null));
   $('#btn-relay-combo-add-member')?.addEventListener('click', () => {
     draftSlots.push('');

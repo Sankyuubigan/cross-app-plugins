@@ -1490,6 +1490,16 @@ fn route_provider<'a>(
             let mut slot_provider = provider.clone();
             slot_provider.relay_id = Some(slot_id.clone());
             let has_next_slot = i + 1 < total;
+            // Живая отметка «шаг N сейчас работает» для карточки комбо релеев.
+            // Тот же трекер, что у комбо моделей (SSOT): гард живёт до конца
+            // попытки, при финальном ответе переезжает в тело стрима.
+            let relay_guard = state.relay_activity().begin_arc(
+                &combo_name,
+                crate::comboactivity::RelaySlotRef {
+                    slot_id: slot_id.clone(),
+                    position: i + 1,
+                },
+            );
             let outcome = route_provider_inner(
                 state,
                 headers,
@@ -1510,6 +1520,34 @@ fn route_provider<'a>(
             )
             .await;
             if !outcome.relay_switchable {
+                // Финальный ответ этого слота: «последним ответил» пишем в той
+                // же воронке, что и у комбо моделей, а гард держим до последнего
+                // байта — иначе «сейчас работает» погасло бы на первом чанке.
+                if outcome.kind == AttemptKind::Final {
+                    if matches!(outcome.verdict, MemberVerdict::Served) {
+                        state.relay_activity().note_served(
+                            &combo_name,
+                            crate::comboactivity::RelaySlotRef {
+                                slot_id: slot_id.clone(),
+                                position: i + 1,
+                            },
+                        );
+                    }
+                    // Гард переезжает в тело ответа, сам исход сохраняет вид
+                    // и вердикт: обёртка не меняет решение связки.
+                    let AttemptOutcome {
+                        kind,
+                        verdict,
+                        response,
+                        relay_switchable,
+                    } = outcome;
+                    return AttemptOutcome {
+                        kind,
+                        verdict,
+                        response: relay_guard.attach_to(response),
+                        relay_switchable,
+                    };
+                }
                 return outcome;
             }
             let (class, summary) = match outcome.verdict {

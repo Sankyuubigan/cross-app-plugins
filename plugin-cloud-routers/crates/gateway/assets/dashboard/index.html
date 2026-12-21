@@ -168,6 +168,63 @@
   </div>
 </div>
 
+<!-- ───────────────── Модалка: изменить релей ───────────────── -->
+<!-- Переименование каскадно правит active_relay, привязки провайдеров и
+     состав комбо релеев на бэкенде — здесь только поля слота. -->
+<div class="gw-modal-backdrop" id="relay-edit-modal" hidden>
+  <div class="gw-modal">
+    <h3 id="relay-edit-title">Изменить релей</h3>
+    <div class="gw-hint">
+      Имя — это id слота: на него ссылаются привязки провайдеров и комбо
+      релеев. Переименование переносит все ссылки одной записью.
+    </div>
+    <label>Имя (id)
+      <input id="relay-edit-new-id" type="text" autocomplete="off">
+    </label>
+    <div id="relay-edit-worker-fields" hidden>
+      <label>URL релея
+        <input id="relay-edit-url" type="text" placeholder="https://my-relay.vercel.app" autocomplete="off">
+      </label>
+      <label>Секрет RELAY_TOKEN
+        <input id="relay-edit-secret" type="password" placeholder="оставьте пустым — не менять" autocomplete="off">
+      </label>
+      <label class="gw-inline"><input type="checkbox" id="relay-edit-clear-secret"> Очистить секрет</label>
+      <label>Cloudflare Account ID (необязательно)
+        <input id="relay-edit-cf-account" type="text" autocomplete="off">
+      </label>
+      <label>Cloudflare Worker (необязательно)
+        <input id="relay-edit-cf-script" type="text" autocomplete="off">
+      </label>
+    </div>
+    <div id="relay-edit-proxy-fields" hidden>
+      <label>Тип
+        <select id="relay-edit-proxy-type">
+          <option value="socks5">SOCKS5</option>
+          <option value="http">HTTP</option>
+        </select>
+      </label>
+      <label>Хост
+        <input id="relay-edit-host" type="text" autocomplete="off">
+      </label>
+      <label>Порт
+        <input id="relay-edit-port" type="number" min="1" max="65535">
+      </label>
+      <label>Логин (необязательно)
+        <input id="relay-edit-user" type="text" autocomplete="off">
+      </label>
+      <label>Пароль (необязательно)
+        <input id="relay-edit-password" type="password" placeholder="оставьте пустым — не менять" autocomplete="off">
+      </label>
+      <label class="gw-inline"><input type="checkbox" id="relay-edit-clear-auth"> Очистить логин и пароль</label>
+    </div>
+    <div id="relay-edit-result" class="gw-hint"></div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-relay-edit-cancel" class="gw-ghost">Отмена</button>
+      <button id="btn-relay-edit-save" class="gw-primary">Сохранить</button>
+    </div>
+  </div>
+</div>
+
 <!-- ───────────────── Модалка: развернуть релей автоматически ───────────────── -->
 <div class="gw-modal-backdrop" id="relay-deploy-modal" hidden>
   <div class="gw-modal">

@@ -133,6 +133,10 @@ struct Inner {
     /// маршрутизации — отсюда ничего не читается при выборе участника.
     /// `Arc`, потому что гард попытки уезжает в тело ответа.
     combo_activity: std::sync::Arc<crate::comboactivity::ComboActivity>,
+    /// Живая память исполнения комбо релеев: какой шаг цепочки обслуживает
+    /// запрос прямо сейчас и какой последним отдал ответ. Тот же трекер, что
+    /// у комбо моделей (SSOT), отдельный экземпляр — своё пространство имён.
+    relay_activity: std::sync::Arc<crate::comboactivity::RelayActivity>,
     /// Единая воронка наблюдения попытки: метрики + учёт одним вызовом.
     ///
     /// Один `record`, а не два независимых, чтобы ветка прокси физически не
@@ -254,6 +258,7 @@ impl AppState {
                 usage,
                 observe_sink,
                 combo_activity: std::sync::Arc::new(crate::comboactivity::ComboActivity::new()),
+                relay_activity: std::sync::Arc::new(crate::comboactivity::RelayActivity::new()),
                 proxy_inflight: AtomicUsize::new(0),
                 started_at: Instant::now(),
             }),
@@ -541,6 +546,11 @@ impl AppState {
     /// Живая память исполнения связок (дашборд: «кто сейчас работает»).
     pub fn combo_activity(&self) -> std::sync::Arc<crate::comboactivity::ComboActivity> {
         std::sync::Arc::clone(&self.inner.combo_activity)
+    }
+
+    /// Живая память исполнения комбо релеев (дашборд: «какой шаг работает»).
+    pub fn relay_activity(&self) -> std::sync::Arc<crate::comboactivity::RelayActivity> {
+        std::sync::Arc::clone(&self.inner.relay_activity)
     }
 
     /// Unix-время старта шлюза: подпись «с запуска ЧЧ:ММ» в дашборде.
