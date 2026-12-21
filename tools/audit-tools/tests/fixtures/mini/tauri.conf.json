@@ -1,0 +1,7 @@
+{
+  "productName": "mini",
+  "identifier": "com.example.mini",
+  "build": {
+    "frontendDist": "../dist-js"
+  }
+}

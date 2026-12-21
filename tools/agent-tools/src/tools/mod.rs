@@ -10,6 +10,7 @@
 use crate::exit::Exit;
 
 pub mod anim;
+pub mod audit;
 pub mod code;
 pub mod codemap;
 pub mod consult;
@@ -24,6 +25,7 @@ pub mod websearch;
 /// и который обходится при добавлении нового инструмента.
 pub const ALL: &[Tool] = &[
     Tool::Consult,
+    Tool::Audit,
     Tool::Codemap,
     Tool::Code,
     Tool::Websearch,
@@ -40,6 +42,8 @@ pub const ALL: &[Tool] = &[
 pub enum Tool {
     /// Эскалация отчёта рабочего агента к умной модели (первый инструмент).
     Consult,
+    /// Статический аудит мёртвого кода: отчёт (schema=1) и гейт по baseline.json.
+    Audit,
     /// Карта репозитория: AST → лексика → граф → сжатая карта под бюджет.
     Codemap,
     /// Кодо-тулы ядра code-tools: файлы, поиск, shell (SSOT с хост-приложениями).
@@ -65,6 +69,7 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Tool::Consult => "consult",
+            Tool::Audit => "audit",
             Tool::Codemap => "codemap",
             Tool::Code => "code",
             Tool::Websearch => "websearch",
@@ -82,6 +87,9 @@ impl Tool {
         match self {
             Tool::Consult => {
                 "Отправить отчёт рабочего агента умной модели (эскалация) с жёстким лимитом вызовов"
+            }
+            Tool::Audit => {
+                "Статический аудит мёртвого кода: отчёт (schema=1) и гейт по baseline.json"
             }
             Tool::Codemap => {
                 "Построить карту репозитория: AST, граф, ранжирование символов, карта под бюджет токенов"
@@ -120,6 +128,7 @@ impl Tool {
     pub fn from_args(args: &[String]) -> Option<Self> {
         match args.first().map(String::as_str) {
             Some("consult") => Some(Tool::Consult),
+            Some("audit") => Some(Tool::Audit),
             Some("codemap") => Some(Tool::Codemap),
             Some("code") => Some(Tool::Code),
             Some("websearch") => Some(Tool::Websearch),
@@ -138,6 +147,7 @@ impl Tool {
     pub fn run(self, args: Vec<String>) -> Exit {
         match self {
             Tool::Consult => consult::run(args),
+            Tool::Audit => audit::run(args),
             Tool::Codemap => codemap::run(args),
             Tool::Code => code::run(args),
             Tool::Websearch => websearch::run(args),
@@ -162,6 +172,7 @@ mod tests {
     #[test]
     fn registry_parses_known_tool() {
         assert_eq!(Tool::from_args(&args(&["consult"])), Some(Tool::Consult));
+        assert_eq!(Tool::from_args(&args(&["audit"])), Some(Tool::Audit));
         assert_eq!(Tool::from_args(&args(&["codemap"])), Some(Tool::Codemap));
         assert_eq!(Tool::from_args(&args(&["code"])), Some(Tool::Code));
         assert_eq!(
@@ -185,6 +196,8 @@ mod tests {
     fn tool_names_are_unique_and_documented() {
         assert_eq!(Tool::Consult.name(), "consult");
         assert!(!Tool::Consult.about().is_empty());
+        assert_eq!(Tool::Audit.name(), "audit");
+        assert!(!Tool::Audit.about().is_empty());
         assert_eq!(Tool::Codemap.name(), "codemap");
         assert!(!Tool::Codemap.about().is_empty());
         assert_eq!(Tool::Code.name(), "code");
@@ -209,6 +222,7 @@ mod tests {
             ALL,
             &[
                 Tool::Consult,
+                Tool::Audit,
                 Tool::Codemap,
                 Tool::Code,
                 Tool::Websearch,

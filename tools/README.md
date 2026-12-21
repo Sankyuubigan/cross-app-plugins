@@ -13,10 +13,15 @@
   path-зависимостями в `src-tauri/Cargo.toml` и оборачивает в тонкие L3-адаптеры
   (`src-tauri/src/infra/tools/*`).
 - Исключение — **`agent-tools` (L0)**: CLI-бинарь для самого агента (codemap, vision,
-  websearch, consult, pack, tokens), а не lib-крейт; в path-зависимостях хоста отсутствует и
+  websearch, consult, pack, tokens, `audit`), а не lib-крейт; в path-зависимостях хоста отсутствует и
   вызывается агентом/скриптами. Это единственный крейт папки, где есть `unsafe` (и
   единственный, кто носит в себе 4.65 МБ вендоренных данных — токенизатор Gemma 4
-  для `tokens`, см. `token-count-tools/README.md`).
+  для `tokens`, см. `token-count-tools/README.md`). L0 зависит от L1 `audit-tools`
+  (path-зависимость `../audit-tools`); обратной зависимости нет — цикла Cargo нет.
+- **`audit-tools` (L1, tooling-only)**: в хост не линкуется вообще — это общий
+  инструмент аудита для любых репозиториев. Ноль cc/cmake/bindgen/pkg-config/nasm
+  в графе зависимостей (чистый Rust: syn/toml/serde/regex), к аудируемым репозиториям
+  read-only (пишет только свой `.audit-cache/`, с `--no-cache` — ничего).
 
 ## Крейты: что делают и кто потребляет
 
@@ -32,7 +37,8 @@
 | `research-tools` | L1 | Вертикальный поиск без ключей: GitHub, OpenAlex→Crossref, YouTube, Wikipedia, погода | L3 `infra/tools/research.rs`, агенты `agents/research/backend/*` | 31 |
 | `fetch-tools` | L1 | Чтение веб-страниц: WebFetch/батч, статьи (CSDN/Juejin/linux.do), README GitHub; SSRF-гард на каждом хопе | L3 `infra/tools/fetch.rs`, агенты `agents/research/backend/*` | 31 |
 | `browser-tools` | L1 | Внешний `chrome.exe` + CDP: рендер с JS, поиск с рендером выдачи, профили, скачивание. **Desktop-only** (на Android — честные заглушки) | L3 `infra/tools/browser.rs`, агент `agents/research/backend/web_researcher.md` | 25 |
-| `agent-tools` | **L0** | CLI для агента: codemap, vision, websearch, `consult`, `pack`, `tokens`; вспомогательные тулы | Вызывается агентом/скриптами (в Cargo.toml хоста нет) | — |
+| `audit-tools` | **L1** (tooling-only) | Статический аудит мёртвого/дублирующегося кода Rust-first (syn): индекс+граф ссылок, M1–M13, кандидаты П/Р/С/Т/К, `gate` по общему `baseline.json` (deny/knip/jscpd — адаптеры) | L0 `agent-tools audit`; в хост НЕ линкуется (общий инструмент, не продуктовый) | 62 |
+| `agent-tools` | **L0** | CLI для агента: codemap, vision, websearch, `consult`, `pack`, `tokens`, `audit`; вспомогательные тулы | Вызывается агентом/скриптами (в Cargo.toml хоста нет) | — |
 
 Числа тестов — из README соответствующих крейтов (там же команда запуска и разбивка).
 

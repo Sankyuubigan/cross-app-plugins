@@ -1,0 +1,44 @@
+[package]
+name = "audit-tools"
+version = "0.1.0"
+edition = "2021"
+# L1 TOOLING-ONLY (ТЗ спеца v2.1 §4.1): чистое Rust-ядро код-аудита.
+# ИНВАРИАНТЫ DoD:
+# - НЕ зависит от agent-tools (иначе цикл Cargo: agent-tools -> audit-tools -> agent-tools);
+# - НЕ линкуется в хост-приложения (тяжёлые syn/oxc): только agent-tools (L0) и CI;
+# - 0 build-dep на cc/cmake во всём графе зависимостей (проверка — этап 0).
+
+[[bin]]
+name = "audit-tools"
+path = "src/bin/audit-tools.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+# Строгий TOML для policy.toml/scopes/<repo>.toml (deny_unknown_fields) и манифесты Cargo.
+toml = { workspace = true }
+cargo_toml = { workspace = true }
+# Обход ФС и globs — те же чистые крейты, что в code-tools. СВОЙ index:
+# codemap::scan не годится (выкидывает Cargo.lock, секундный mtime, молчаливый кап 2МБ).
+ignore = "0.4"
+globset = "0.4"
+# Граф ссылок: Tarjan SCC (мёртвые циклы-острова) + dominator_diff (этап 3).
+petgraph = { workspace = true }
+# Хеши окон-дублей и ключей кэша (уже в workspace для plugin-llama-engine).
+sha2 = { workspace = true }
+# Атомарный JSON-кэш (.audit-cache/) — тот же крейт, что у agent-tools.
+json-store = { path = "../../json-store" }
+
+# Парсеры кода — пины, синхронные с codemap/agent-tools (полный набор проверен
+# рекурсивно по crates.io: без build-dep на cc/cmake — комментарий в корневом Cargo.toml).
+syn = { workspace = true }
+proc-macro2 = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_span = { workspace = true }
+# ModuleRecord/ImportEntry (импорты/экспорты) — oxc_syntax, чистый Rust.
+oxc_syntax = { workspace = true }

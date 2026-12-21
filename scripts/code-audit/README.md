@@ -12,12 +12,19 @@
 при ревью после крупного рефакторинга (разбиения god-файлов) и при приёмке чужого
 кода. Скан — не вердикт: находки классов «К» требуют чтения кода.
 
-**Почему `scripts/`, а не `tools/`.** Каталог `tools/` этого репозитория — набор
-Rust-крейтов workspace'а с собственными Cargo.toml. Этот инструмент — скрипт без
-зависимостей, поэтому живёт рядом с другим кросс-проектным скриптом
-(`scripts/build_binaries.cmd`). Если его понадобится отдать единым бинарём вместе с
-`agent-tools.exe` (как `codemap`), его место — подкоманда L0-CLI `tools/agent-tools`
-(порт на Rust; тогда же строка контракта уходит в `global_ai_docs/agent_tools.md`).
+**Основной путь с 21.12.2026 — Rust-first:** `agent-tools audit` (L0) → L1-крейт
+`tools/audit-tools` (syn-парсер, граф ссылок, M1–M13, тиры П/Р/С/Т/К) и `audit gate`
+по тому же `baseline.json`, что и Python-гейт. Python-скрипты (`code_audit.py`,
+`code_audit_gate.py`) остаются **эталоном алгоритма и фолбэком**: их норма в baseline
+не перетирается (Rust пишет только ключи владельца `audit`/`M*`, которые сам измерил).
+Подробности Rust-пути — раздел «Rust-first: `audit` и `audit gate`» ниже.
+
+**Почему `scripts/`, а не `tools/`.** Исторически: первый инструмент был скриптом без
+зависимостей. С 21.12.2026 порт на Rust живёт в `tools/audit-tools` (L1, tooling-only,
+в хост не линкуется) + обёртка `agent-tools audit` (L0), контракт — в
+`global_ai_docs/agent_tools.md` §10. Этот каталог остаётся SSOT конфигов
+(`policy.toml`, `scopes/*.toml`, `baseline.json`, `deny.toml`, `knip.json`,
+`jscpd.json`) и Python-референса.
 
 ## ОБЯЗАТЕЛЬНО: в каждом отчёте писать ВЫИГРЫШ (правило владельца, 17.12.2026)
 
@@ -65,6 +72,56 @@ python -I -X utf8 scripts/code-audit/code_audit.py --root D:/Projects/other-repo
 
 Вывод — текстовый отчёт в stdout (перенаправляйте в файл; писать его можно только в
 `test/`, `temp/`, `target/` по правилам проекта).
+
+## Rust-first: `audit` и `audit gate` (с 21.12.2026)
+
+Бинарь L1: `D:/Programs/cargo-target/release/audit-tools.exe` (сборка:
+`cargo build -p audit-tools --release`), обёртка L0: `bin/agent-tools.exe audit ...`
+(тот же CLI, коды 0/1/2).
+
+```powershell
+# отчёт (JSON schema=1, без timing_ms; два прогона — побайтово одинаковый JSON)
+agent-tools audit --root D:/Projects/king_orch_3 --policy scripts/code-audit/policy.toml --respect-gitignore --no-cache --top 20
+
+# гейт: сверка с baseline.json (0 — регрессий нет, 1 — есть, 2 — ошибка ввода/конфига/baseline)
+agent-tools audit gate --root D:/Projects/king_orch_3 --policy scripts/code-audit/policy.toml --respect-gitignore --no-cache
+
+# зафиксировать норму ТОЛЬКО выбранных проверок (по умолчанию --only audit)
+agent-tools audit gate --root D:/Projects/king_orch_3 --policy scripts/code-audit/policy.toml --respect-gitignore --no-cache --only audit --update
+```
+
+Флаги отчёта: `--root`, `--policy`, `--scope`, `--related-root` (повторяемый), `--src`,
+`--top N`, `--json`, `--no-cache`, `--respect-gitignore`, `--logs DIR`. У gate ещё:
+`--baseline FILE` (по умолчанию `<каталог policy>/baseline.json`), `--name REPO`,
+`--only LIST`, `--gate-tiers 1,2`, `--update`, `--timeout SECS`.
+
+Чем Rust-путь отличается (и почему ему можно верить):
+- **AST, а не текст**: `syn` парсит Rust — M1/M3/M4-классы считаются по объявлениям и
+  ссылкам с номерами строк; TS — своим экстрактором (типы, импорты, `invoke("…")`).
+- **Граф достижимости**: roots = `#[tauri::command]` из `generate_handler!`, таргеты Cargo
+  (`[lib]`/`[[bin]]`/`[[test]]`), `fn main`, entry points `package.json`; живость = BFS +
+  `--related-root` (кросс-репо ссылки только квалифицированные/резолвленные).
+- **Тиры достоверности**: П (доказано), Р (owner-retired), С (policy-disabled), Т (только
+  тесты), К (advisory). Гейт жёстко гейтит Tier 1 + Tier 2 + per-crate `M8.unused` + рост
+  `keep_count`; Tier 3 по умолчанию advisory (`--gate-tiers 1,2,3` — жёстко), Tier 4 — всегда
+  advisory.
+- **Baseline без wipeout**: `--update` перезаписывает только ключи ИЗМЕРЕННЫХ выбранных
+  проверок. Чужие (`deny.*`, `knip.*`, `jscpd.*`), чужие репозитории и явно пропущенные
+  показатели (`M4` — этап 7, `M9` без `Cargo.lock`) сохраняют старую норму и попадают в
+  `unchecked[]` (`SKIP` — не успех, но и не регрессия).
+- **Новые ключи baseline** (Python-гейт их игнорирует — `key_owner` → `?`, общий файл не
+  ломается): `audit.tier1`, `audit.tier2`, `audit.tier3`, `audit.M8.unused`,
+  `audit.keep_count`.
+- **Read-only**: пишет только свой `<repo>/.audit-cache/`; с `--no-cache` — ничего; логи
+  внешних тулов только по `--logs DIR`.
+- **Детерминизм**: два прогона → побайтово одинаковый JSON (`timing_ms` не пишется).
+
+Ограничения, которые нельзя замалчивать:
+- `--respect-gitignore` обязателен для живого репо с вендоренными/временными каталогами:
+  без него `king_orch_3/temp/llamacpp-probe-src` добавляет ~37k файлов и мусорные метрики.
+- `M9` требует `Cargo.lock` в корне или предке — иначе `SKIP`; `M4` (AST-клоны) — этап 7.
+- Адаптеры `deny`/`knip`/`jscpd` запускаются только если явно запрошены в `--only`
+  (по умолчанию `--only audit`), требуют установленных тулов и уходят в `SKIP` без них.
 
 ## Что находит
 
@@ -160,6 +217,21 @@ M8–M12 честно помечены как **текстовые**: они н�
 `M8–M12` обходят **весь корень** (манифесты, импортёры и конфиги живут вне `--src`), поэтому на
 большом workspace прогон заметно дольше — для быстрых проходов есть `--no-extra`.
 
+### Замеры Rust-first (21.12.2026)
+
+Команда замера (release-бинарь, `--respect-gitignore --no-cache --top 0 --json`,
+время `real` из `time`):
+
+| Репозиторий | Python (17.12) | Rust (21.12) | Выигрыш |
+|---|---|---|---|
+| `cross-app-plugins` (весь репо) | 2 м 16 с | **6.1 с** | ≈22× быстрее |
+| `king_orch_3` (весь репо) | 10.7 с | **5.8 с** | ≈1.8× быстрее |
+| `king_orch_3` — `audit gate --only audit` (отчёт + сверка с baseline) | — | **5.8 с** | — |
+
+Сравнение честное по объёму: Python прогон ограничивался `--src src-tauri/src` (один каталог),
+Rust обходит **весь репозиторий** (минус `.gitignore`/`skip_dirs`), т.е. покрывает больше файлов
+и всё равно быстрее. Обе сборки — в `D:/Programs/cargo-target/release/`.
+
 **Сверка кандидатов не только самопроверкой:**
 
 - `lazy_static`, `indexmap` — объявлены в `src-tauri/Cargo.toml`, в `.rs` **0 вхождений**
@@ -253,8 +325,9 @@ M8–M12 честно помечены как **текстовые**: они н�
 
 ## Места для ревьюера
 
-- Хотите единый бинарь с `codemap`? Тогда порт на Rust в `tools/agent-tools` + контракт
-  в `global_ai_docs/agent_tools.md`; этот скрипт остаётся как эталон алгоритма.
+- Порт на Rust выполнен (21.12.2026): `tools/audit-tools` (L1) + `agent-tools audit` (L0),
+  контракт — `global_ai_docs/agent_tools.md` §10. Python-скрипты остаются эталоном алгоритма
+  и фолбэком для сверки чисел.
 - Проверить ловушки лексера на файле, где много lifetimes и строк с `\`-продолжением
   (регресс-кейс: `king_orch_3/src-tauri/src/api/chat.rs:355-394`).
 
@@ -336,6 +409,34 @@ python -I -X utf8 .../code_audit_gate.py --root D:/Projects/king_orch_3 --update
 14 переведены под `#[cfg(test)]`, 8 сняты с живого кода, 3 impl-блока), мёртвые `pub`-имена
 удалены. Оставшиеся 6 `M2` — только `infra/tools/refmod*.rs` (refmod владелец запретил трогать),
 поэтому норма не ноль. После обновления повторный прогон — 30 строк «норма», exit 0.
+
+### Норма `king_orch_3` после Rust-порта (21.12.2026)
+
+`--update` выполнен в режиме `--respect-gitignore --no-cache` (весь репо, кроме gitignored
+и `skip_dirs`). Ключи `deny.*`/`knip.*`/`jscpd.*` и старые нормы `M4`/`M9` не тронуты.
+
+| Показатель | Значение | Комментарий |
+|---|---|---|
+| `M1.файлы-сироты` | 0 | совпадает с Python-нормой |
+| `M2.глушители-dead_code` | 6 | без изменений (refmod не тронут) |
+| `M3.pub-мёртвые` | 41 | Rust видит весь репо (Python смотрел только `src-tauri/src`) — шире, не регрессия |
+| `M3.pub-только-в-текстах` | 1 | без изменений |
+| `M3.только-тесты` | 14 | 18 → 14 (учтены все тест-файлы репо) |
+| `M4.дубли-тел` | 7 | **SKIP** (AST-клоны — этап 7), старая норма сохранена |
+| `M5.дубли-диапазонов` | 99 | 97 → 99 |
+| `M6.дубли-литералов` | 30 | 26 → 30 |
+| `M9.версий-пакета-дубли` | 98 | **SKIP** (нет `Cargo.lock` в корне), старая норма сохранена |
+| `M10.npm-зависимости-без-упоминаний` | 1 | без изменений |
+| `M11.экспорты-без-импортёров` | 44 | 29 → 44 (весь фронтенд репо, а не один `src`) |
+| `audit.M8.unused` | 1 | per-crate депы без использования |
+| `audit.keep_count` | 0 | keep-якорей нет; рост = регрессия |
+| `audit.tier1` | 79 | кандидаты «П» (доказано) |
+| `audit.tier2` | 0 | «Р»+«С» |
+| `audit.tier3` | 50 | «Т» — advisory по умолчанию |
+
+Повторный прогон после `--update` — все строки «норма» (кроме SKIP/ADVIS.), `ИТОГ: регрессий нет`,
+exit 0. Числа `M3/M5/M6/M11` выше Python-нормы не потому, что код стал хуже, а потому что
+Rust-путь сканирует **весь** репозиторий; норма фиксирует текущее состояние как потолок.
 
 ### Честные ограничения гейта
 

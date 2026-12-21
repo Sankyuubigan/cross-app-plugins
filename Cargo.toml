@@ -66,6 +66,9 @@ members = [
     # Ядро ведической астрологии (порт agents/astrologist/tools/*.ts).
     "tools/astro-tools",
     "tools/agent-tools",
+    # Аудит-ядро (L1 TOOLING-ONLY, ТЗ спеца v2.1 21.12.26): НЕ линкуется в хосты,
+    # НЕ зависит от agent-tools (иначе цикл Cargo). L0-обёртка — agent-tools audit.
+    "tools/audit-tools",
 ]
 
 [workspace.dependencies]
@@ -96,12 +99,20 @@ oxc_semantic = "0.154.0"
 oxc_allocator = "0.154.0"
 oxc_ast = "0.154.0"
 oxc_span = "0.154.0"
+oxc_syntax = "0.154.0"
 
 # Python: rustpython-parser (чистый Rust, в отличие от ruff_python_parser,
 # который тянет stacker -> обязательный cc build-dep на Windows).
 # Оговорка: последний релиз 06.08.2024, актуальность грамматики не проверена.
 rustpython-parser = "0.4.0"
 rustpython-ast = "0.4.0"
+
+# audit-tools (L1 tooling-only): строгий TOML (policy/scopes), разбор манифестов
+# Cargo и граф ссылок с Tarjan SCC — pure Rust, без cc/cmake (этап 0 ТЗ спеца:
+# отсутствие build-dep на cc/cmake проверяется cargo tree -e build + тестом).
+toml = "1.2"
+cargo_toml = "1.0"
+petgraph = "0.8"
 
 # Аудио (декод + шумоподавление + ресемплинг для голосов TTS)
 symphonia = { version = "0.6", features = ["ogg", "vorbis", "wav", "pcm", "flac", "mp3"] }

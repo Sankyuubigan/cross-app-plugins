@@ -1,0 +1,19 @@
+{
+  "name": "mini-web",
+  "private": true,
+  "type": "module",
+  "main": "src/main.ts",
+  "exports": {
+    ".": "./src/main.ts"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "react": "^18.0.0",
+    "lodash": "^4.17.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  }
+}

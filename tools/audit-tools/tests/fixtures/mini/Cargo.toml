@@ -1,0 +1,17 @@
+# Фикстура аудита: намеренно НЕ собирается (цель — парсинг/граф, не cargo build).
+# Ловушки: log используется, serde — нет; [[bin]] для src/bin/cli.rs; build.rs с COMMANDS.
+[package]
+name = "mini"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log = "0.4"
+serde = "1"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cli"
+path = "src/bin/cli.rs"

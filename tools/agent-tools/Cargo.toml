@@ -17,6 +17,9 @@ path = "src/main.rs"
 clap = { workspace = true }
 # Ядро кодо-тулов (SSOT с хост-приложениями): файлы/поиск/shell. Отдаёт CodeTool-контракт
 # тула `code` (CLI call/mcp). regex/ignore/globset приходят через это ядро.
+# L1-ядро код-аудита (tooling-only): L0-обёртка `agent-tools audit`/`audit gate`.
+# Обратной зависимости нет (audit-tools не зависит от agent-tools — нет цикла).
+audit-tools = { path = "../audit-tools" }
 code-tools = { path = "../code-tools" }
 # Фича blocking аддитивна: остальные крейты воркспейса её не получают.
 reqwest = { workspace = true, features = ["blocking"] }

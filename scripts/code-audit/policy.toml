@@ -1,0 +1,80 @@
+# SSOT общих правил аудита (audit-tools, schema = 1).
+# Конфиг строгий: неизвестное поле/опечатка = ошибка (exit 2), а не «тихий зелёный гейт».
+# Решения по конкретным репозиториям — scopes/<repo>.toml.
+
+schema = 1
+
+# Каталоги-мусор: НЕ исходники. Простые имена (без / и *).
+# ВАЖНО (ТЗ спеца v2.1): здесь НЕТ bin/gen/tasks/archive/temp.
+#   - src/bin/*.rs — легитимные Cargo-таргеты ([[bin]]), их нельзя прятать;
+#   - gen/ — классифицируется как generated (generated_globs), а не skip;
+#   - tasks/ и т.п. — репо-специфичны и прятали бы реальный код в чужих репозиториях.
+skip_dirs = [
+  ".git",
+  ".codemap",
+  ".opencode",
+  ".audit-cache",
+  ".secrets", # реальный кейс: docs/free-llms-api-keys/.secrets — дампы chrome-профилей, не документация
+  "node_modules",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+]
+
+# Сгенерированное: индексируется только для generated_lines и НИКОГДА не доказывает
+# живость символа (M3/M10/M11/M13). Согласовано тестом с jscpd.json/knip.json.
+generated_globs = [
+  "**/dist/**",
+  "**/dist-js/**",
+  "**/build/**",
+  "**/out/**",
+  # Вендоренные копии сторонних крейтов (gpui-kit/vendor/...): это не first-party
+  # код, его живость решает upstream. В liveness/кандидатах не участвует (как generated),
+  # иначе аудит выдаёт ложные dead island'ы на чужом коде.
+  "**/vendor/**",
+  "**/api-iife.js",
+  "**/*.d.ts",
+  "**/*.min.js",
+  "**/assets/index-*.js",
+  "**/*.log",
+]
+
+# Узкие глобы тестов (пути). Inline #[cfg(test)] ловится отдельно на уровне AST,
+# а не этим списком (иначе 128 unit-тестов плагина считаются боевым кодом).
+test_globs = [
+  "**/tests/**",
+  "**/*tests.rs",
+  "**/tests.*",
+  "**/*.test.ts",
+  "**/*.test.tsx",
+  "**/*.spec.*",
+]
+
+# Tier 2 «С»: имена реестров/флагов, которыми хост отключает функциональность.
+# Нормализация ключей (":", case, префиксы) — в discovery.rs.
+policy_disable_name_patterns = [
+  "HIDDEN_*",
+  "DISABLED_*",
+  "DEPRECATED_*",
+  "REMOVED_*",
+  "OBSOLETE_*",
+  "RETIRED_*",
+  "BLACKLIST*",
+]
+
+# Tier 4 «К»: advisory по именам — ниже таблицы, гейт не роняет.
+advisory_name_patterns = [
+  "experiment",
+  "probe",
+  "scratch",
+  "legacy",
+  "old",
+  "v2",
+]
+
+# Детекторы заглушек: error-only (все cfg-ветки!), empty no-op pub, shadowed const param.
+stub_checks = true
+
+# Файлы больше 4 МБ не парсятся, но попадают в unchecked[] (не молчаливый skip).
+max_file_bytes = 4194304
