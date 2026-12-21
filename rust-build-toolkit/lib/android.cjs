@@ -87,6 +87,99 @@ function toolPath(buildToolsDir, name) {
     throw new Error(`не найден ${name} в ${buildToolsDir}`);
 }
 
+/** Прочитать платформенный конфиг Tauri (tauri.android.conf.json), если он есть. */
+function readAndroidConfig(projectRoot) {
+    const p = path.join(projectRoot, 'src-tauri', 'tauri.android.conf.json');
+    if (!fs.existsSync(p)) return {};
+    try {
+        return JSON.parse(fs.readFileSync(p, 'utf8'));
+    } catch (e) {
+        throw new Error(`tauri.android.conf.json не парсится: ${e.message}`);
+    }
+}
+
+/**
+ * Ожидаемый versionCode APK.
+ *
+ * SSOT — `bundle.android.versionCode` в `tauri.android.conf.json`. Если поле не
+ * задано, повторяем формулу Tauri: major*1e6 + minor*1e3 + patch.
+ *
+ * Зачем проверять: Android разрешает установку поверх только при
+ * `after.versionCode >= before.versionCode` (AOSP `checkDowngrade`). Для отката
+ * на старую versionName нужен РАВНЫЙ versionCode; случайный бамп сломал бы
+ * откат, а случайное уменьшение — обычное обновление.
+ */
+function expectedVersionCode(projectRoot, version) {
+    const conf = readAndroidConfig(projectRoot);
+    const explicit = conf && conf.bundle && conf.bundle.android
+        ? conf.bundle.android.versionCode
+        : undefined;
+    if (Number.isInteger(explicit) && explicit > 0) return explicit;
+    const m = String(version || '').match(/^(\d+)\.(\d+)\.(\d+)/);
+    if (!m) {
+        throw new Error(
+            `не удалось вычислить versionCode: version=${JSON.stringify(version)} ` +
+            `и в tauri.android.conf.json нет bundle.android.versionCode`,
+        );
+    }
+    return Number(m[1]) * 1000000 + Number(m[2]) * 1000 + Number(m[3]);
+}
+
+/**
+ * Fail-closed проверка подписанного APK фактом (aapt2), а не по конфигу.
+ *
+ * Проверяет:
+ *  - versionCode равен ожидаемому (замороженному) — иначе откат/обновление
+ *    поведут себя не так, как обещает UI;
+ *  - versionName равен версии релиза — иначе latest.json и APK расходятся;
+ *  - в манифесте есть REQUEST_INSTALL_PACKAGES — без него системный установщик
+ *    не откроется, и кнопка «Обновить/Откатить» станет мёртвой.
+ */
+function verifyApk(cfg, apkPath, { version, versionCode } = {}) {
+    const a = cfg.android;
+    if (!a || !a.sdkDir) throw new Error('в .build-config.json нет android.sdkDir');
+    if (!fs.existsSync(apkPath)) throw new Error(`APK не найден: ${apkPath}`);
+    const buildTools = findBuildTools(a.sdkDir);
+    const aapt2 = toolPath(buildTools, 'aapt2');
+
+    const badging = run(cfg, aapt2, ['dump', 'badging', apkPath], { capture: true });
+    const codeMatch = badging.match(/versionCode=['"](\d+)['"]/);
+    const nameMatch = badging.match(/versionName=['"]([^'"]*)['"]/);
+    if (!codeMatch) throw new Error(`aapt2 dump badging не отдал versionCode: ${badging.slice(0, 400)}`);
+    if (!nameMatch) throw new Error(`aapt2 dump badging не отдал versionName: ${badging.slice(0, 400)}`);
+
+    const actualCode = Number(codeMatch[1]);
+    const actualName = nameMatch[1];
+    const expectedCode = versionCode != null
+        ? Number(versionCode)
+        : expectedVersionCode(cfg.projectRoot, version);
+
+    if (actualCode !== expectedCode) {
+        throw new Error(
+            `APK versionCode=${actualCode}, ожидался ${expectedCode}. ` +
+            `Для Android-отката versionCode обязан быть заморожен ` +
+            `(bundle.android.versionCode в tauri.android.conf.json).`,
+        );
+    }
+    if (version && actualName !== version) {
+        throw new Error(`APK versionName=${actualName}, ожидался ${version} (версия релиза)`);
+    }
+
+    const permissions = run(cfg, aapt2, ['dump', 'permissions', apkPath], { capture: true });
+    if (!/REQUEST_INSTALL_PACKAGES/.test(permissions)) {
+        throw new Error(
+            'в APK нет android.permission.REQUEST_INSTALL_PACKAGES — ' +
+            'системный установщик не откроется (проверьте scripts/stage-android-assets.cjs)',
+        );
+    }
+
+    console.log(
+        `[android] APK проверен: versionName=${actualName}, versionCode=${actualCode}, ` +
+        `REQUEST_INSTALL_PACKAGES есть`,
+    );
+    return { versionCode: actualCode, versionName: actualName };
+}
+
 /**
  * Подписать APK: zipalign (обязательно ДО apksigner — иначе подпись
  * инвалидируется выравниванием) -> apksigner sign.
@@ -189,6 +282,7 @@ function prepareAndroidApk(cfg, version) {
     const signedPath = path.join(outDir, assetName);
 
     signApk(cfg, unsigned, signedPath);
+    verifyApk(cfg, signedPath, { version });
 
     const sizeMb = (fs.statSync(signedPath).size / (1024 * 1024)).toFixed(1);
     console.log(`[android] APK собран и подписан: ${assetName} (${sizeMb} MB)`);
@@ -219,6 +313,9 @@ module.exports = {
     findUnsignedApk,
     findBuildTools,
     toolPath,
+    readAndroidConfig,
+    expectedVersionCode,
+    verifyApk,
     signApk,
     buildApk,
     prepareAndroidApk,
