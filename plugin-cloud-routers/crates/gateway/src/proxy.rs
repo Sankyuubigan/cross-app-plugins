@@ -69,6 +69,15 @@ const MODEL_UNAVAILABLE_RETRIES: u32 = 2;
 /// другой бэкенд, не превращая отказ в busy-loop.
 const MODEL_UNAVAILABLE_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// Сколько раз за один запрос можно снять параметры, названные провайдером в
+/// `400 Unsupported parameter(s): …`, и повторить тот же upstream-запрос.
+///
+/// Два раунда, а не один: sandbase-валидатор (22.12.2026) перечислил сначала
+/// `enable_thinking` и `reasoning`, а некоторые валидаторы отчитываются
+/// порциями — вторая попытка закрывает и такой случай. Дальше не продолжаем:
+/// каждый новый раунд — это лишний сетевой запрос с тем же ответом.
+const UNSUPPORTED_PARAM_RETRIES: u32 = 2;
+
 /// Пауза перед повтором, когда канал занят своими же запросами
 /// (`model_concurrency`, очередь допуска). Короткая: занятость отпускает за
 /// секунды, а в связке этот повтор вовсе не делается — идём к следующему.
@@ -1774,6 +1783,10 @@ async fn route_provider_inner(
     // заново. `stripped_payload` — клон, который уходит апстриму после этого;
     // исходный `payload` не трогаем (нужен дампу, сессии и другим участникам).
     let mut reasoning_retried = false;
+    // Таргетный повтор после `400 Unsupported parameter(s): …` (sandbase,
+    // 22.12.2026): провайдер сам называет поля, которые не принимает, —
+    // снимаем их и повторяем; без этого sandbase просто выпадал из связки.
+    let mut unsupported_param_retries: u32 = 0;
     let mut stripped_payload: Option<serde_json::Value> = None;
     // Ожидание, отсчитанное ПЕРЕД текущей попыткой. Попадает в запись метрики:
     // без него провайдер, пять раз поспавший по 60 с, выглядел бы быстрым —
@@ -2784,6 +2797,32 @@ async fn route_provider_inner(
                 }
                 // Ошибка запроса: другой ключ даст тот же ответ — сразу клиенту.
                 if kind == FailureKind::BadRequest {
+                    // sandbase (22.12.2026): `400 Validation: Unsupported
+                    // parameter(s): `enable_thinking`, `reasoning`` — провайдер
+                    // сам называет top-level поля, которые не поддерживает.
+                    // Это конфликт совместимости, а не битый промпт клиента:
+                    // снимаем ровно названные (из безопасного семейства
+                    // thinking-параметров) и повторяем тот же запрос.
+                    if unsupported_param_retries < UNSUPPORTED_PARAM_RETRIES
+                        && attempts_used < max_attempts
+                    {
+                        if let Some((stripped, removed)) =
+                            strip_unsupported_parameters(attempt_payload, &detail)
+                        {
+                            unsupported_param_retries += 1;
+                            stripped_payload = Some(stripped);
+                            state.events().warn(format!(
+                                "ключ {} провайдера «{}» ({}): HTTP 400 «Unsupported parameter(s)» — убрали поля [{}], повтор {}/{} (карантина участнику нет)",
+                                key_id,
+                                provider_id,
+                                route_note,
+                                removed.join(", "),
+                                unsupported_param_retries,
+                                UNSUPPORTED_PARAM_RETRIES
+                            ));
+                            continue;
+                        }
+                    }
                     // OpenRouter (09.12.2026, P5): `400 Reasoning is mandatory
                     // for this endpoint and cannot be disabled` — это конфликт
                     // с НАШИМИ отключающими thinking-флагами, а не битый промпт
@@ -5286,6 +5325,80 @@ fn strip_disabling_thinking_fields(payload: &serde_json::Value) -> Option<serde_
     changed.then(|| serde_json::Value::Object(cleaned))
 }
 
+/// Поля запроса, которые безопасно снять, если провайдер назвал их
+/// неподдерживаемыми в `400 Unsupported parameter(s): …`.
+///
+/// Список закрытый намеренно: текст ошибки — данные провайдера. Снять по нему
+/// `messages`, `tools` или `model` значило бы молча отправить другой запрос
+/// (например, без инструментов) и получить «успешный» ответ не на тот вопрос.
+const UNSUPPORTED_PARAM_WHITELIST: &[&str] = &[
+    "enable_thinking",
+    "reasoning",
+    "reasoning_effort",
+    "thinking",
+];
+
+/// Вытащить имена параметров из тела `400` вида
+/// `Validation: Unsupported parameter(s): `enable_thinking`, `reasoning``.
+///
+/// Возвращает только известные безопасные thinking-поля: порядок и набор
+/// задаёт провайдер, фильтр — мы. Если обратных кавычек нет (другой формат
+/// ошибки), разбираем список через запятую/точку с запятой.
+fn extract_unsupported_parameters(detail: &str) -> Vec<String> {
+    let lower = detail.to_ascii_lowercase();
+    let marker = "unsupported parameter(s):";
+    let Some(pos) = lower.find(marker) else {
+        return Vec::new();
+    };
+    let rest = &detail[pos + marker.len()..];
+    let rest = rest.split(['\n', '\r']).next().unwrap_or(rest);
+    let mut raw: Vec<String> = if rest.contains('`') {
+        rest.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        rest.split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for name in raw.drain(..) {
+        let name = name.to_ascii_lowercase();
+        if UNSUPPORTED_PARAM_WHITELIST.contains(&name.as_str()) && !seen.contains(&name) {
+            seen.push(name);
+        }
+    }
+    seen
+}
+
+/// Снять с копии payload поля, которые провайдер назвал неподдерживаемыми.
+///
+/// `None` — в теле нет `Unsupported parameter(s)` либо ни одно из названных
+/// полей не найдено в запросе/не входит в whitelist: повторять нечего.
+fn strip_unsupported_parameters(
+    payload: &serde_json::Value,
+    detail: &str,
+) -> Option<(serde_json::Value, Vec<String>)> {
+    let names = extract_unsupported_parameters(detail);
+    if names.is_empty() {
+        return None;
+    }
+    let mut cleaned = payload.as_object()?.clone();
+    let mut removed = Vec::new();
+    for name in names {
+        if cleaned.remove(&name).is_some() {
+            removed.push(name);
+        }
+    }
+    (!removed.is_empty()).then(|| (serde_json::Value::Object(cleaned), removed))
+}
+
 /// Идентификатор сессии клиента для журнала.
 ///
 /// `X-Session-Id` — если клиент его прислал: так параллельные чаты одного
@@ -6008,6 +6121,81 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use cloud_routers_core::config::AccountKey;
+
+    #[test]
+    fn unsupported_parameters_from_sandbase_are_stripped_and_retried() {
+        // 22.12.2026: sandbase отвечает 400 `Validation: Unsupported
+        // parameter(s): `enable_thinking`, `reasoning`` на пачку thinking-полей.
+        // Повтор должен уйти без названных полей, остальное — нетронутым.
+        let payload = serde_json::json!({
+            "model": "deepseek/deepseek-v4.1-flash:free",
+            "messages": [{"role": "user", "content": "привет"}],
+            "stream": true,
+            "enable_thinking": false,
+            "reasoning": {"enabled": false},
+            "reasoning_effort": "none",
+            "thinking": {"type": "disabled"},
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        });
+        let detail = r#"{"error":{"code":null,"message":"Validation: Unsupported parameter(s): `enable_thinking`, `reasoning`","param":null,"type":"invalid_request_error"}}"#;
+        let (cleaned, removed) =
+            strip_unsupported_parameters(&payload, detail).expect("есть что снимать");
+        assert_eq!(removed, vec!["enable_thinking", "reasoning"]);
+        assert!(cleaned.get("enable_thinking").is_none());
+        assert!(cleaned.get("reasoning").is_none());
+        // Не названные провайдером поля не трогаем.
+        assert!(cleaned.get("thinking").is_some());
+        assert!(cleaned.get("reasoning_effort").is_some());
+        assert!(cleaned.get("tools").is_some());
+        assert_eq!(cleaned["model"], "deepseek/deepseek-v4.1-flash:free");
+        assert_eq!(cleaned["messages"][0]["content"], "привет");
+        // Исходный payload не портим: он нужен дампу и другим участникам.
+        assert!(payload.get("reasoning").is_some());
+        assert!(payload.get("enable_thinking").is_some());
+
+        // Включающие значения тоже снимаем, если провайдер отверг сам
+        // параметр: валидатору всё равно, true там или false.
+        let on = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "enable_thinking": true,
+            "reasoning": {"enabled": true}
+        });
+        let detail_on = "Validation: UNSUPPORTED PARAMETER(S): `reasoning`, `enable_thinking`";
+        let (cleaned, removed) =
+            strip_unsupported_parameters(&on, detail_on).expect("снимать есть что");
+        assert_eq!(removed, vec!["reasoning", "enable_thinking"]);
+        assert!(cleaned.get("reasoning").is_none());
+        assert!(cleaned.get("enable_thinking").is_none());
+
+        // Список без обратных кавычек и без пробелов — тот же разбор.
+        let bare = serde_json::json!({"model": "m", "enable_thinking": false, "reasoning": false});
+        let detail_bare = "Unsupported parameter(s): enable_thinking, reasoning";
+        let (cleaned, _) =
+            strip_unsupported_parameters(&bare, detail_bare).expect("снимать есть что");
+        assert!(cleaned.get("enable_thinking").is_none());
+        assert!(cleaned.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn unsupported_parameters_never_strip_protected_fields() {
+        // Текст ошибки — данные провайдера: по нему нельзя снять messages/tools/
+        // model, иначе «успешный» повтор отправит другой запрос.
+        let payload = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "привет"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "reasoning": {"enabled": false}
+        });
+        let detail = "Unsupported parameter(s): `tools`, `messages`, `model`";
+        assert!(strip_unsupported_parameters(&payload, detail).is_none());
+        // Нет маркера или названное поле отсутствует в запросе — повторять нечем.
+        assert!(strip_unsupported_parameters(&payload, "Validation: bad request").is_none());
+        assert!(
+            strip_unsupported_parameters(&payload, "Unsupported parameter(s): `thinking`")
+                .is_none()
+        );
+    }
 
     #[test]
     fn disabling_thinking_fields_are_stripped_only_when_disabling() {

@@ -135,6 +135,9 @@ pub(crate) struct MockState {
     chat_auth_headers: Mutex<Vec<String>>,
     chat_models: Mutex<Vec<String>>,
     chat_header_names: Mutex<Vec<Vec<String>>>,
+    /// Тела чат-запросов: по ним проверяем, что ретрай ушёл с исправленным
+    /// payload (например, без полей, названных в 400).
+    chat_bodies: Mutex<Vec<serde_json::Value>>,
 }
 
 impl MockState {
@@ -181,6 +184,12 @@ impl MockState {
     }
     fn chat_count(&self) -> usize {
         self.chat_calls.load(Ordering::SeqCst)
+    }
+    fn chat_bodies(&self) -> Vec<serde_json::Value> {
+        self.chat_bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -239,10 +248,18 @@ async fn mock_chat(
         .unwrap_or_else(|p| p.into_inner())
         .push(names);
 
+    // Тело целиком: тесты проверяют, что ретрай ушёл с очищенной формой.
+    let parsed_body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    if let Some(v) = parsed_body.as_ref() {
+        s.chat_bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(v.clone());
+    }
     // Реально пришедшая модель: по ней судим, что подстановка
     // combo_id -> апстрим-id работает.
-    let model = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
+    let model = parsed_body
+        .as_ref()
         .and_then(|v| {
             v.get("model")
                 .and_then(|m| m.as_str())
@@ -1028,6 +1045,57 @@ async fn client_error_is_not_retried_with_another_key() {
     let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     assert_eq!(mock.chat_count(), 1, "400 не должен ретраиться");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unsupported_parameters_are_stripped_and_retried_with_same_key() {
+    // 400 с перечнем неподдерживаемых полей — конфликт совместимости, а не
+    // вина ключа: шлюз снимает названные thinking-поля и повторяет тем же k1.
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            400,
+            r#"{"error":{"code":null,"message":"Validation: Unsupported parameter(s): `enable_thinking`, `reasoning`","param":null,"type":"invalid_request_error"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+
+    let r = post_chat(
+        state,
+        serde_json::json!({
+            "model": "mock/m1",
+            "messages": [{"role":"user","content":"x"}],
+            "stream": false,
+            "enable_thinking": false,
+            "reasoning": {"enabled": false},
+            "reasoning_effort": "none",
+            "thinking": {"type": "disabled"}
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(mock.chat_count(), 2, "после 400 должен быть один повтор");
+    assert_eq!(
+        mock.auths(),
+        vec!["Bearer sk-1".to_string(), "Bearer sk-1".to_string()],
+        "повтор идёт тем же ключом: 400 не вина ключа"
+    );
+    let bodies = mock.chat_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("enable_thinking").is_some());
+    assert!(bodies[0].get("reasoning").is_some());
+    assert!(
+        bodies[1].get("enable_thinking").is_none(),
+        "повтор без enable_thinking"
+    );
+    assert!(bodies[1].get("reasoning").is_none(), "повтор без reasoning");
+    // Не названные провайдером поля и остальной запрос на месте.
+    assert!(bodies[1].get("thinking").is_some());
+    assert!(bodies[1].get("reasoning_effort").is_some());
+    assert_eq!(bodies[1]["messages"][0]["content"], "x");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
