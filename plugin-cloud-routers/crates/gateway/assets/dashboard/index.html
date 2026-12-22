@@ -24,6 +24,7 @@
 
 <nav class="gw-tabs" id="tabs">
   <button data-tab="providers" class="gw-active">Провайдеры</button>
+  <button data-tab="stats">Статистика</button>
   <button data-tab="combos">Комбо</button>
   <button data-tab="relay">Релей</button>
   <button data-tab="log">Журнал</button>
@@ -50,6 +51,27 @@
   </div>
 
   <div id="providers-list" class="gw-cards"></div>
+</section>
+
+<!-- ─────────────────────────── Статистика ─────────────────────────── -->
+<!-- Запросы по UTC-дням из персистентной книги учёта (`token_usage.json`,
+     `GET /api/usage?days=N`). Столбик = все попытки за день, красная часть —
+     отказы. День без записи в книге — «нет данных», а не ноль. -->
+<section class="gw-page" id="page-stats" hidden>
+  <div class="gw-row">
+    <div class="gw-seg" id="stats-period">
+      <button data-days="7" class="gw-active">7 дней</button>
+      <button data-days="30">30 дней</button>
+    </div>
+    <span class="gw-hint" id="stats-caption"></span>
+    <span class="gw-spacer"></span>
+    <button id="btn-stats-refresh" class="gw-ghost">Обновить</button>
+  </div>
+  <div class="gw-stats-capsules" id="stats-capsules"></div>
+  <div class="gw-chart" id="stats-chart"></div>
+  <div class="gw-hint gw-stats-note">Запросы — все попытки, включая отказы
+    (красная часть столбика). День — UTC. История хранится 31 день.</div>
+  <div class="gw-stats-day" id="stats-day" hidden></div>
 </section>
 
 <!-- ───────────────────────────── Модели ───────────────────────────── -->

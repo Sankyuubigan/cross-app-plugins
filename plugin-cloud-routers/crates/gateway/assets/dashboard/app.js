@@ -22,6 +22,7 @@ import { renderProviders, bindProviderExtras, refreshMetrics, refreshUsage } fro
 import { renderCombos, bindComboExtras, applyComboStats } from './combos.js';
 import { refreshModelsModal, bindModelExtras } from './models.js';
 import { renderRelaySlots, bindRelayComboExtras } from './relay_combos.js';
+import { refreshStats, bindStatsExtras } from './stats.js';
 
 // ────────────────────────────── загрузка ──────────────────────────────
 
@@ -464,6 +465,9 @@ function startUsagePolling() {
   if (state.usageTimer) clearInterval(state.usageTimer);
   state.usageTimer = setInterval(() => {
     if (!$('#page-providers').hidden) void refreshUsage();
+    // «Статистика» — тот же источник (`/api/usage`), но окно 7/30 дней:
+    // обновляем только когда вкладка видима, чтобы не грузить шлюз в фоне.
+    if (!$('#page-stats').hidden) void refreshStats();
   }, 30000);
 }
 
@@ -540,6 +544,8 @@ function initTabs() {
     }
     // Релей: свежий снимок слотов/комбо — статусы шагов и Degraded-паузы.
     if (btn.dataset.tab === 'relay') void refreshRelaySlots();
+    // Статистика: история по дням из персистентной книги — читаем при входе.
+    if (btn.dataset.tab === 'stats') void refreshStats();
   }));
 }
 
@@ -550,6 +556,7 @@ function init() {
   bindModelExtras();
   bindComboExtras();
   bindRelayComboExtras();
+  bindStatsExtras();
   $('#btn-sync-presets').addEventListener('click', (e) => void syncPresets(e.currentTarget));
   $('#btn-modal-sync').addEventListener('click', (e) => void syncPresets(e.currentTarget));
 

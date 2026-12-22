@@ -3333,6 +3333,13 @@ async fn get_usage(
     // Провайдер → ключ → агрегат за окно и разбивка по дням.
     let mut aggregated: std::collections::BTreeMap<String, KeyMap> = Default::default();
     let mut daily: std::collections::BTreeMap<String, DailyMap> = Default::default();
+    // Сводка «весь гейтвей за день»: сумма по всем (отфильтрованным) провайдерам
+    // и ключам, плюс разбивка по провайдерам для панели «за день». Дни без
+    // записей в книге сюда не попадают — это «нет данных», а не ноль запросов.
+    let mut day_providers: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, cloud_routers_core::usage::TokenTotals>,
+    > = Default::default();
 
     for (day, day_usage) in ledger.recent(days) {
         for (provider_id, provider_usage) in &day_usage.providers {
@@ -3347,6 +3354,14 @@ async fn get_usage(
                         .entry(provider_id.clone())
                         .or_default()
                         .entry(uid.clone())
+                        .or_default(),
+                    totals,
+                );
+                merge_totals(
+                    day_providers
+                        .entry(day.clone())
+                        .or_default()
+                        .entry(provider_id.clone())
                         .or_default(),
                     totals,
                 );
@@ -3423,9 +3438,35 @@ async fn get_usage(
         );
     }
 
+    // Ряд для графика: только дни, где в книге есть данные, по возрастанию даты.
+    let daily_json: Vec<serde_json::Value> = day_providers
+        .iter()
+        .map(|(day, providers)| {
+            let mut totals = cloud_routers_core::usage::TokenTotals::default();
+            let mut providers_json = serde_json::Map::new();
+            for (provider_id, provider_totals) in providers {
+                merge_totals(&mut totals, provider_totals);
+                providers_json.insert(
+                    provider_id.clone(),
+                    serde_json::json!({
+                        "totals": usage_totals_json(provider_totals),
+                        "display": usage_display_json(provider_totals),
+                    }),
+                );
+            }
+            serde_json::json!({
+                "date": day,
+                "totals": usage_totals_json(&totals),
+                "display": usage_display_json(&totals),
+                "providers": providers_json,
+            })
+        })
+        .collect();
+
     Json(serde_json::json!({
         "today": crate::usage_store::today_utc(),
         "days": days,
+        "daily": daily_json,
         "providers": providers_json,
     }))
     .into_response()
@@ -6971,6 +7012,18 @@ mod tests {
                 ..Default::default()
             },
         );
+        // Второй день: отказ, чтобы сводка по дням видела failed_requests.
+        state.usage().record_at(
+            "2026-12-08",
+            "zro",
+            "uid-a",
+            &UsageSample {
+                prompt_tokens: Some(100),
+                completion_tokens: Some(0),
+                failed: true,
+                ..Default::default()
+            },
+        );
 
         let r = get_usage(
             State(state.clone()),
@@ -6993,17 +7046,31 @@ mod tests {
         assert_eq!(live["id"], "a");
         assert_eq!(live["name"], "mihael");
         assert_eq!(live["masked"], mask_secret("sk-hidden-a"));
-        assert_eq!(live["totals"]["total_tokens"], 21_800);
-        assert_eq!(live["totals"]["uncached_tokens"], 1_704);
+        // За окно: 21 800 (07.12) + 100 (08.12) = 21 900; без кэша 1 804.
+        assert_eq!(live["totals"]["total_tokens"], 21_900);
+        assert_eq!(live["totals"]["uncached_tokens"], 1_804);
         assert_eq!(live["totals"]["cached_tokens"], 20_096);
         // Формат владельца: первое — после кэша, второе — всего.
-        assert_eq!(live["display"]["line"], "1,7К из 21,8К");
+        assert_eq!(live["display"]["line"], "1,8К из 21,9К");
         assert_eq!(
             live["daily"]["2026-12-07"]["display"]["line"],
             "1,7К из 21,8К"
         );
         // Секрет ключа не уходит даже в учёт.
         assert!(!String::from_utf8_lossy(&bytes).contains("sk-hidden-a"));
+
+        // Сводка по дням для графика: по возрастанию даты, сумма по всем ключам.
+        let daily = v["daily"].as_array().expect("daily");
+        assert_eq!(daily.len(), 2, "два дня с данными");
+        assert_eq!(daily[0]["date"], "2026-12-07");
+        assert_eq!(daily[0]["totals"]["requests"], 2);
+        assert_eq!(daily[0]["totals"]["failed_requests"], 0);
+        assert_eq!(daily[1]["date"], "2026-12-08");
+        assert_eq!(daily[1]["totals"]["requests"], 1);
+        assert_eq!(daily[1]["totals"]["failed_requests"], 1);
+        // Разбивка по провайдерам — для панели «за день».
+        assert_eq!(daily[0]["providers"]["zro"]["totals"]["requests"], 2);
+        assert_eq!(daily[1]["providers"]["zro"]["totals"]["failed_requests"], 1);
 
         let gone = keys
             .iter()
@@ -7026,6 +7093,10 @@ mod tests {
             .expect("body");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert!(v["providers"].as_object().expect("obj").is_empty());
+        assert!(
+            v["daily"].as_array().expect("daily").is_empty(),
+            "фильтр без совпадений не рисует пустых дней"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

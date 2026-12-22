@@ -1286,3 +1286,88 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
   .gw-modal { max-width: none; }
   .gw-page > .gw-cards { gap: 8px; }
 }
+
+/* ─────────────────────── вкладка «Статистика» ─────────────────────── */
+/* Столбики — чистый CSS: высота заливки в процентах от максимума окна.
+   Трек фиксированной высоты, чтобы процентные высоты были предсказуемы. */
+.gw-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.gw-seg button { border: 0; border-radius: 0; background: transparent; color: var(--muted); }
+.gw-seg button + button { border-left: 1px solid var(--border); }
+.gw-seg button.gw-active { background: var(--bg-hover); color: var(--text); }
+
+.gw-stats-capsules { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.gw-stat {
+  flex: 1 1 150px;
+  min-width: 130px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.gw-stat-value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.gw-stat-label { margin-top: 2px; font-size: 12px; color: var(--muted); }
+
+.gw-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 14px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  overflow-x: auto;
+}
+.gw-bar-col {
+  flex: 1 1 0;
+  min-width: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.gw-bar-col:hover { background: var(--bg-hover); }
+.gw-bar-col.gw-selected { background: var(--bg-hover); outline: 1px solid var(--gw-primary); }
+.gw-bar-value { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gw-bar-track {
+  width: 100%;
+  height: 200px;
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-start;
+}
+.gw-bar-fill { width: 100%; background: var(--gw-primary); border-radius: 3px 3px 0 0; }
+.gw-bar-fill--fail { background: var(--gw-danger); border-radius: 0; }
+.gw-bar-empty { width: 100%; height: 2px; background: var(--border); }
+.gw-bar-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.gw-chart--dense .gw-bar-value { display: none; }
+.gw-chart--dense .gw-bar-col { min-width: 12px; }
+
+.gw-stats-note { display: block; margin-top: 8px; }
+.gw-stats-day {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.gw-stats-day h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+.gw-day-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.gw-day-row:first-of-type { border-top: 0; }
+.gw-day-provider { color: var(--text); }
+.gw-day-num { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+
+@media (max-width: 780px) {
+  .gw-bar-track { height: 150px; }
+  .gw-bar-value { display: none; }
+  .gw-stat { flex: 1 1 45%; }
+}

@@ -57,6 +57,8 @@ const DASHBOARD_COMBOS_JS: &str = include_str!("../assets/dashboard/combos.js");
 const DASHBOARD_MODELS_JS: &str = include_str!("../assets/dashboard/models.js");
 /// ES-модуль вкладки «Релей» (слоты, комбо релеев, редактор): импортируется app.js.
 const DASHBOARD_RELAY_COMBOS_JS: &str = include_str!("../assets/dashboard/relay_combos.js");
+/// ES-модуль вкладки «Статистика» (запросы по UTC-дням): импортируется app.js.
+const DASHBOARD_STATS_JS: &str = include_str!("../assets/dashboard/stats.js");
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
     (
@@ -102,6 +104,10 @@ async fn dashboard_models_js() -> Response {
 
 async fn dashboard_relay_combos_js() -> Response {
     asset("text/javascript; charset=utf-8", DASHBOARD_RELAY_COMBOS_JS)
+}
+
+async fn dashboard_stats_js() -> Response {
+    asset("text/javascript; charset=utf-8", DASHBOARD_STATS_JS)
 }
 
 /// `GET /health` — лёгкая проверка без чтения конфига.
@@ -186,6 +192,7 @@ pub fn build(state: AppState) -> Router {
         .route("/dashboard/combos.js", get(dashboard_combos_js))
         .route("/dashboard/models.js", get(dashboard_models_js))
         .route("/dashboard/relay_combos.js", get(dashboard_relay_combos_js))
+        .route("/dashboard/stats.js", get(dashboard_stats_js))
         .route("/dashboard/utils.js", get(dashboard_utils_js))
         .route("/style.css", get(dashboard_css))
         .route("/app.js", get(dashboard_js))
@@ -358,7 +365,7 @@ mod tests {
         // app.js — гвард обязан читать источники, а не «где удобно».
         // Прямые `assert`-строки для каждого файла ниже.
         let js_all = format!(
-            "{DASHBOARD_JS}\n{DASHBOARD_PROVIDERS_JS}\n{DASHBOARD_COMBOS_JS}\n{DASHBOARD_MODELS_JS}\n{DASHBOARD_UTILS_JS}\n{DASHBOARD_RELAY_COMBOS_JS}\n"
+            "{DASHBOARD_JS}\n{DASHBOARD_PROVIDERS_JS}\n{DASHBOARD_COMBOS_JS}\n{DASHBOARD_MODELS_JS}\n{DASHBOARD_UTILS_JS}\n{DASHBOARD_RELAY_COMBOS_JS}\n{DASHBOARD_STATS_JS}\n"
         );
         let (js_n, js_bad) = dotted_tokens(&js_all);
         assert!(
