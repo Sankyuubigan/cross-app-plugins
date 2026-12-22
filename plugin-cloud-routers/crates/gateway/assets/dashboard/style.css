@@ -1245,6 +1245,10 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
 .gw-modal-confirm { max-width: 460px; }
 .gw-confirm-body { white-space: pre-line; }
 
+/* Предупреждение в модалке редактирования провайдера: смена base_url
+   очищает models/visible_models на бэкенде. */
+.gw-edit-url-warn { color: var(--gw-warning); margin: 0 0 8px; }
+
 .gw-empty {
   padding: 24px 12px;
   text-align: center;

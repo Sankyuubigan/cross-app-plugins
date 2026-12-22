@@ -414,6 +414,32 @@
   </div>
 </div>
 
+<!-- ───────────────────── Модалка редактирования провайдера ───────────────────── -->
+<!-- Меняет только имя и базовый URL: остальные поля уже редактируются
+     контролами карточки (включённость, релей, режим ключей, авторизация),
+     а список моделей — модалкой «Модели». ID и протокол неизменяемы. -->
+<div class="gw-modal-backdrop" id="provider-edit-modal" hidden>
+  <div class="gw-modal">
+    <h3>Изменить провайдера<span id="edit-provider-id" class="gw-id"></span></h3>
+    <div class="gw-hint">Идентификатор и протокол не меняются. Ключи, релей и режим
+      авторизации редактируются в карточке провайдера.</div>
+    <label>Название
+      <input id="edit-name" type="text" autocomplete="off">
+    </label>
+    <label>Базовый URL
+      <input id="edit-base-url" type="text" placeholder="https://api.example.com/v1" autocomplete="off">
+    </label>
+    <div class="gw-hint gw-edit-url-warn" id="edit-base-url-hint" hidden>
+      Смена базового URL очистит список моделей и выбор видимых моделей.
+      После сохранения откройте «Модели» и нажмите «Обновить модели».
+    </div>
+    <div class="gw-row gw-modal-actions">
+      <button id="btn-edit-provider-cancel" class="gw-ghost">Отмена</button>
+      <button id="btn-edit-provider-save" class="gw-primary">Сохранить</button>
+    </div>
+  </div>
+</div>
+
 <!-- ───────────────────── Модалка добавления ключей ───────────────────── -->
 <!-- По ключу на строку: «имя|ключ» или просто «ключ». Имя видно в карточке
      провайдера рядом с маской, так что пять безликих AQ.Ab8… становится

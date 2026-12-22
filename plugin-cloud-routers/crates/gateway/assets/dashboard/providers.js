@@ -483,6 +483,8 @@ function providerCard(p, isFirst, isLast) {
     `<b class="gw-usage-total" data-usage-provider="${esc(p.id)}">—</b></div>` +
     keyModeSelect +
     `<div class="gw-row">` +
+    `<button class="gw-ghost gw-btn-prov-edit" data-provider="${esc(p.id)}"` +
+    ` title="Изменить название и базовый URL провайдера">Изменить</button>` +
     `<button class="gw-ghost gw-btn-models-open" data-provider="${esc(p.id)}"` +
     ` title="Список моделей провайдера: видимость в чате, поиск, проверки, обновление списка">Модели</button>` +
     `<button class="gw-ghost gw-btn-test" data-provider="${esc(p.id)}">Проверить связь</button>` +
@@ -537,6 +539,7 @@ function bindProviderButtons() {
   $$('.gw-prov-key-mode').forEach(el => el.addEventListener('change', () =>
     patchProvider(el.dataset.provider, { key_mode: el.value })));
 
+  $$('.gw-btn-prov-edit').forEach(el => el.addEventListener('click', () => openProviderEditModal(el.dataset.provider)));
   $$('.gw-btn-models-open').forEach(el => el.addEventListener('click', () => openModelsModal(el.dataset.provider)));
   $$('.gw-btn-move').forEach(el => el.addEventListener('click', () => void moveProvider(el)));
   $$('.gw-btn-test').forEach(el => el.addEventListener('click', () => testProvider(el)));
@@ -1784,11 +1787,110 @@ async function saveNewProvider() {
   finally { busy(btn, false); }
 }
 
+// ─────────────── модалка редактирования провайдера ───────────────
+
+let editProviderId = null;
+let editOriginalBaseUrl = '';
+
+/** Сравнивать базовые URL для PATCH нужно нормализованно: бэкенд снимает
+ *  хвостовые «/», а PATCH с base_url (даже тем же) очищает models и
+ *  visible_models. Иначе правка одного имени стирала бы список моделей. */
+function normalizeBaseUrlForCompare(value) {
+  return String(value || '').trim().replace(/\/+$/, '');
+}
+
+function updateEditBaseUrlHint() {
+  const input = $('#edit-base-url');
+  const hint = $('#edit-base-url-hint');
+  if (!input || !hint) return;
+  const changed = normalizeBaseUrlForCompare(input.value) !==
+    normalizeBaseUrlForCompare(editOriginalBaseUrl);
+  hint.hidden = !changed;
+}
+
+function openProviderEditModal(providerId) {
+  const p = (state.config.providers || []).find(x => x.id === providerId);
+  if (!p) return;
+  const idEl = $('#edit-provider-id');
+  const nameInput = $('#edit-name');
+  const urlInput = $('#edit-base-url');
+  if (!nameInput || !urlInput) return;
+  editProviderId = p.id;
+  editOriginalBaseUrl = p.base_url || '';
+  if (idEl) idEl.textContent = p.id;
+  nameInput.value = p.name || '';
+  urlInput.value = p.base_url || '';
+  updateEditBaseUrlHint();
+  $('#provider-edit-modal').hidden = false;
+  nameInput.focus();
+}
+
+function closeProviderEditModal() {
+  const modal = $('#provider-edit-modal');
+  if (modal) modal.hidden = true;
+  editProviderId = null;
+  editOriginalBaseUrl = '';
+}
+
+async function saveProviderEdit() {
+  if (!editProviderId) return;
+  const p = (state.config.providers || []).find(x => x.id === editProviderId);
+  if (!p) { closeProviderEditModal(); return; }
+  const name = ($('#edit-name').value || '').trim();
+  const baseUrl = ($('#edit-base-url').value || '').trim();
+  if (!name) {
+    toast('Название провайдера не может быть пустым', 'err');
+    $('#edit-name').focus();
+    return;
+  }
+  if (!baseUrl) {
+    toast('Базовый URL не может быть пустым', 'err');
+    $('#edit-base-url').focus();
+    return;
+  }
+  const patch = {};
+  if (name !== p.name) patch.name = name;
+  if (normalizeBaseUrlForCompare(baseUrl) !== normalizeBaseUrlForCompare(p.base_url)) {
+    patch.base_url = baseUrl;
+  }
+  if (!Object.keys(patch).length) {
+    closeProviderEditModal();
+    return;
+  }
+  const baseChanged = Object.prototype.hasOwnProperty.call(patch, 'base_url');
+  const id = editProviderId;
+  const btn = $('#btn-edit-provider-save');
+  busy(btn, true);
+  try {
+    await api(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    closeProviderEditModal();
+    toast(baseChanged
+      ? 'Провайдер сохранён. Список моделей очищен — откройте «Модели» и нажмите «Обновить модели».'
+      : 'Провайдер сохранён');
+    await refreshAll();
+    notifyHost('provider-patched');
+  } catch (e) { fail('Не удалось сохранить провайдера', e); }
+  finally { busy(btn, false); }
+}
+
 // ─────────────── статические привязки домена провайдеров ───────────────
 
 /** Вызывается один раз из init() app.js: кнопки модалок и поиск каталога. */
 export function bindProviderExtras() {
   $('#btn-add-provider').addEventListener('click', () => openAddModal());
+
+  const editModal = $('#provider-edit-modal');
+  if (editModal) {
+    $('#btn-edit-provider-save').addEventListener('click', () => void saveProviderEdit());
+    $('#btn-edit-provider-cancel').addEventListener('click', closeProviderEditModal);
+    editModal.addEventListener('click', (e) => {
+      if (e.target.id === 'provider-edit-modal') closeProviderEditModal();
+    });
+    $('#edit-base-url').addEventListener('input', updateEditBaseUrlHint);
+  }
   $('#btn-modal-cancel').addEventListener('click', closeAddModal);
   $('#btn-modal-save').addEventListener('click', () => void saveNewProvider());
   $('#add-modal').addEventListener('click', (e) => { if (e.target.id === 'add-modal') closeAddModal(); });
