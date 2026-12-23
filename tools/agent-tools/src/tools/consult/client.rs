@@ -11,12 +11,16 @@
 //! Таймаут 300 с — с запасом к требуемым 180 с: промпт на 250k токенов умная
 //! модель считает долго.
 
+use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 /// Таймаут HTTP-запроса, секунды (ТЗ требует не менее 180).
 pub const TIMEOUT_SECS: u64 = 300;
+
+/// Порог предупреждения о размере контекста (символов), не блокирующий запрос.
+pub const CONTEXT_WARN_CHARS: usize = 400_000;
 
 /// Дефолтный адрес шлюза (OpenAI-совместимый префикс `/v1`).
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:20131/v1";
@@ -161,8 +165,18 @@ impl AssistantMessage {
     }
 }
 
+fn warn_if_large_context(system_prompt: &str, report: &str) {
+    let chars = system_prompt.chars().count() + report.chars().count();
+    if chars > CONTEXT_WARN_CHARS {
+        eprintln!(
+            "[consult] предупреждение: контекст {chars} символов > {CONTEXT_WARN_CHARS}; запрос отправлен, но возможен 429 по минутному лимиту токенов"
+        );
+    }
+}
+
 /// Спросить умную модель и вернуть текст ответа.
 pub fn ask(config: &RouterConfig, system_prompt: &str, report: &str) -> Result<String, ApiError> {
+    warn_if_large_context(system_prompt, report);
     let url = config.chat_url();
     let body = ChatRequest {
         model: &config.model,
@@ -176,7 +190,9 @@ pub fn ask(config: &RouterConfig, system_prompt: &str, report: &str) -> Result<S
                 content: report,
             },
         ],
-        stream: false,
+        // Всегда stream:true: шлюз снимает attempt_deadline после заголовков
+        // и первого кадра, и долгий prefill/thinking не режется таймаутом.
+        stream: true,
     };
 
     let client = reqwest::blocking::Client::builder()
@@ -210,12 +226,25 @@ pub fn ask(config: &RouterConfig, system_prompt: &str, report: &str) -> Result<S
         });
     }
 
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    if is_sse {
+        return parse_sse_response(BufReader::new(response), &url);
+    }
+
+    // Не-SSE (обычный JSON): прежний разбор ChatResponse как fallback.
     let raw = response
         .text()
         .map_err(|e| ApiError::Decode(e.to_string()))?;
-    let parsed: ChatResponse = serde_json::from_str(&raw)
-        .map_err(|e| ApiError::Decode(format!("{}: {}", e, first_chars(&raw))))?;
+    parse_json_response(&raw)
+}
 
+fn parse_json_response(raw: &str) -> Result<String, ApiError> {
+    let parsed: ChatResponse = serde_json::from_str(raw)
+        .map_err(|e| ApiError::Decode(format!("{}: {}", e, first_chars(raw))))?;
     parsed
         .choices
         .into_iter()
@@ -224,7 +253,82 @@ pub fn ask(config: &RouterConfig, system_prompt: &str, report: &str) -> Result<S
         .and_then(|message| message.text())
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
-        .ok_or_else(|| ApiError::NoContent(first_chars(&raw)))
+        .ok_or_else(|| ApiError::NoContent(first_chars(raw)))
+}
+
+fn append_sse_content(value: &serde_json::Value, out: &mut String) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            out.push_str(text);
+            true
+        }
+        serde_json::Value::Array(parts) => {
+            let mut appended = false;
+            for part in parts {
+                if let Some(text) = part
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| part.as_str())
+                {
+                    out.push_str(text);
+                    appended = true;
+                }
+            }
+            appended
+        }
+        _ => false,
+    }
+}
+
+fn parse_sse_response<R: BufRead>(reader: R, url: &str) -> Result<String, ApiError> {
+    let mut text = String::new();
+    let mut raw_preview = String::new();
+    for line in reader.lines() {
+        let line = line.map_err(|e| ApiError::Decode(format!("ошибка чтения SSE: {e}")))?;
+        let trimmed = line.trim();
+        // Пустые строки и SSE-комментарии (`: gateway retry N/M waiting Xs`).
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            // event:/id:/retry: и прочие поля SSE не несут текста ответа.
+            continue;
+        };
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            break;
+        }
+        if raw_preview.len() < 600 {
+            raw_preview.push_str(data);
+            raw_preview.push('\n');
+        }
+        let value: serde_json::Value = match serde_json::from_str(data) {
+            Ok(value) => value,
+            // Битый/неполный кадр не должен превращать живой поток в ошибку:
+            // ждём следующий data-кадр.
+            Err(_) => continue,
+        };
+        if value
+            .get("error")
+            .is_some_and(|error| !error.is_null())
+        {
+            return Err(ApiError::Status {
+                url: url.to_string(),
+                status: 200,
+                body: data.chars().take(600).collect(),
+            });
+        }
+        if let Some(content) = value.pointer("/choices/0/delta/content") {
+            append_sse_content(content, &mut text);
+        }
+        // reasoning_content и прочие поля дельты сознательно игнорируем:
+        // клиенту нужен только итоговый текст ответа.
+    }
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(ApiError::NoContent(first_chars(&raw_preview)));
+    }
+    Ok(text)
 }
 
 fn first_chars(raw: &str) -> String {
@@ -308,6 +412,64 @@ mod tests {
     #[test]
     fn timeout_is_not_below_the_required_180s() {
         assert!(RouterConfig::default().timeout >= Duration::from_secs(180));
+    }
+
+    #[test]
+    fn sse_joins_content_chunks_and_ignores_comments_and_reasoning() {
+        let sse = concat!(
+            ": gateway retry 1/20 waiting 5s\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"думаю\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\" мир\"}]}}]}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" лишнее после DONE\"}}]}\n\n",
+        );
+        let text = parse_sse_response(
+            std::io::Cursor::new(sse.as_bytes()),
+            "http://127.0.0.1:20131/v1/chat/completions",
+        )
+        .expect("sse response");
+        assert_eq!(text, "Привет мир");
+    }
+
+    #[test]
+    fn sse_error_frame_returns_status_error() {
+        let sse = concat!(
+            "data: {\"error\":{\"message\":\"quota exceeded\",\"type\":\"insufficient_quota\"}}\n\n",
+        );
+        let err = parse_sse_response(
+            std::io::Cursor::new(sse.as_bytes()),
+            "http://127.0.0.1:20131/v1/chat/completions",
+        )
+        .expect_err("error frame");
+        match err {
+            ApiError::Status { status, body, .. } => {
+                assert_eq!(status, 200);
+                assert!(body.contains("quota exceeded"), "{body}");
+            }
+            other => panic!("ожидался Status, получили {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_fallback_parses_chat_response() {
+        let raw = r#"{"choices":[{"message":{"content":"ответ из JSON"}}]}"#;
+        assert_eq!(parse_json_response(raw).expect("json"), "ответ из JSON");
+    }
+
+    #[test]
+    fn empty_sse_is_no_content() {
+        let sse = concat!(
+            ": ping\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"только размышления\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let err = parse_sse_response(
+            std::io::Cursor::new(sse.as_bytes()),
+            "http://127.0.0.1:20131/v1/chat/completions",
+        )
+        .expect_err("empty response");
+        assert!(matches!(err, ApiError::NoContent(_)), "{err:?}");
     }
 
     #[test]

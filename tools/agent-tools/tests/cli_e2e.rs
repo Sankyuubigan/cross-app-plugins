@@ -381,7 +381,7 @@ fn request_goes_to_chat_completions_with_right_auth_model_and_messages() {
 
     let body = request.json();
     assert_eq!(body["model"], TEST_MODEL);
-    assert_eq!(body["stream"], serde_json::json!(false));
+    assert_eq!(body["stream"], serde_json::json!(true));
     assert_eq!(body["messages"][0]["role"], "system");
     assert!(
         body["messages"][0]["content"]
