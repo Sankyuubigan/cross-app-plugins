@@ -10,6 +10,9 @@
 // правды — REST API шлюза (см. src/admin.rs). После изменения конфигурации
 // хост уведомляется через postMessage (notifyHost).
 
+import { bindBackdropClose } from './backdrop-close.js';
+export { bindBackdropClose };
+
 export const $ = (sel) => document.querySelector(sel);
 export const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
@@ -186,19 +189,19 @@ export function confirmAction({ title, body = '', confirmText = 'Удалить'
       activeConfirm = null;
       modal.hidden = true;
       document.removeEventListener('keydown', onKey, true);
-      modal.removeEventListener('click', onBackdrop);
+      unbindBackdrop();
       ok.removeEventListener('click', onOk);
       cancel.removeEventListener('click', onCancel);
       resolve(value);
     };
     const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(false); } };
-    const onBackdrop = (e) => { if (e.target === modal) close(false); };
+    const unbindBackdrop = bindBackdropClose(modal, () => close(false));
     const onOk = () => close(true);
     const onCancel = () => close(false);
 
     activeConfirm = { close };
     document.addEventListener('keydown', onKey, true);
-    modal.addEventListener('click', onBackdrop);
+
     ok.addEventListener('click', onOk);
     cancel.addEventListener('click', onCancel);
     modal.hidden = false;

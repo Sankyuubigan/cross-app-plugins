@@ -51,6 +51,9 @@ const DASHBOARD_JS: &str = include_str!("../assets/dashboard/app.js");
 /// app.js импортирует его домен и утилиты — их надо отдавать по HTTP.
 const DASHBOARD_PROVIDERS_JS: &str = include_str!("../assets/dashboard/providers.js");
 const DASHBOARD_UTILS_JS: &str = include_str!("../assets/dashboard/utils.js");
+/// Общий helper закрытия модалки по фону из `web-ui-utils`: отдаётся как
+/// ES-модуль, чтобы дашборд использовал тот же код, что и остальные фронтенды.
+const DASHBOARD_BACKDROP_CLOSE_JS: &str = include_str!("../../../../web-ui-utils/backdrop-close.js");
 /// ES-модуль домена комбо-связок (вкладка «Комбо»): импортируется app.js.
 const DASHBOARD_COMBOS_JS: &str = include_str!("../assets/dashboard/combos.js");
 /// ES-модуль вкладки «Модели» (отбор моделей, видимых в чате): импортируется app.js.
@@ -92,6 +95,10 @@ async fn dashboard_providers_js() -> Response {
 
 async fn dashboard_utils_js() -> Response {
     asset("text/javascript; charset=utf-8", DASHBOARD_UTILS_JS)
+}
+
+async fn dashboard_backdrop_close_js() -> Response {
+    asset("text/javascript; charset=utf-8", DASHBOARD_BACKDROP_CLOSE_JS)
 }
 
 async fn dashboard_combos_js() -> Response {
@@ -194,6 +201,7 @@ pub fn build(state: AppState) -> Router {
         .route("/dashboard/relay_combos.js", get(dashboard_relay_combos_js))
         .route("/dashboard/stats.js", get(dashboard_stats_js))
         .route("/dashboard/utils.js", get(dashboard_utils_js))
+        .route("/dashboard/backdrop-close.js", get(dashboard_backdrop_close_js))
         .route("/style.css", get(dashboard_css))
         .route("/app.js", get(dashboard_js))
         .route("/", get(dashboard_html))
@@ -720,6 +728,7 @@ mod tests {
             ("/dashboard/models.js", "text/javascript; charset=utf-8"),
             ("/dashboard/relay_combos.js", "text/javascript; charset=utf-8"),
             ("/dashboard/utils.js", "text/javascript; charset=utf-8"),
+            ("/dashboard/backdrop-close.js", "text/javascript; charset=utf-8"),
             ("/style.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),
         ] {

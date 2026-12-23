@@ -10,7 +10,7 @@
 
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, confirmAction,
-  humanDuration, bindListDrag,
+  humanDuration, bindListDrag, bindBackdropClose,
 } from './utils.js';
 // Циклический импорт безопасен: refreshAll — function-декларация в app.js,
 // к моменту любого вызова модуль с ней уже вычислен.
@@ -623,9 +623,7 @@ async function deleteRelayCombo(name, btn) {
 export function bindRelayComboExtras() {
   $('#btn-relay-edit-cancel')?.addEventListener('click', closeRelayEditModal);
   $('#btn-relay-edit-save')?.addEventListener('click', () => void saveRelayEdit());
-  $('#relay-edit-modal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'relay-edit-modal') closeRelayEditModal();
-  });
+  bindBackdropClose($('#relay-edit-modal'), closeRelayEditModal);
   $('#btn-open-relay-combo-modal')?.addEventListener('click', () => openRelayComboModal(null));
   $('#btn-relay-combo-add-member')?.addEventListener('click', () => {
     draftSlots.push('');
@@ -633,7 +631,5 @@ export function bindRelayComboExtras() {
   });
   $('#btn-relay-combo-cancel')?.addEventListener('click', closeRelayComboModal);
   $('#btn-relay-combo-save')?.addEventListener('click', () => void saveRelayCombo());
-  $('#relay-combo-modal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'relay-combo-modal') closeRelayComboModal();
-  });
+  bindBackdropClose($('#relay-combo-modal'), closeRelayComboModal);
 }

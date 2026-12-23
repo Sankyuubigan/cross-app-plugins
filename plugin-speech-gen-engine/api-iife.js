@@ -32,6 +32,32 @@
     return dlg.open(opts);
   }
 
+  // ../web-ui-utils/backdrop-close.js
+  function bindBackdropClose(backdrop, onClose) {
+    if (!backdrop) return () => {
+    };
+    let pressedOnBackdrop = false;
+    const onPointerDown = (event) => {
+      pressedOnBackdrop = event.target === backdrop;
+    };
+    const onClick = (event) => {
+      const shouldClose = pressedOnBackdrop && event.target === backdrop;
+      pressedOnBackdrop = false;
+      if (shouldClose) onClose(event);
+    };
+    const onPointerCancel = () => {
+      pressedOnBackdrop = false;
+    };
+    backdrop.addEventListener("pointerdown", onPointerDown);
+    backdrop.addEventListener("pointercancel", onPointerCancel);
+    backdrop.addEventListener("click", onClick);
+    return () => {
+      backdrop.removeEventListener("pointerdown", onPointerDown);
+      backdrop.removeEventListener("pointercancel", onPointerCancel);
+      backdrop.removeEventListener("click", onClick);
+    };
+  }
+
   // guest-js/panels/styles.ts
   var PANEL_STYLES = `
   :host { display: block; color: var(--text, #333); font-family: var(--font, system-ui, sans-serif); }
@@ -890,9 +916,8 @@
       this.root.addEventListener("keydown", (e) => {
         if (e.key === "Escape") close();
       }, { signal: ac.signal });
-      $("ve_overlay").addEventListener("click", (e) => {
-        if (e.target === e.currentTarget) close();
-      }, { signal: ac.signal });
+      const unbindOverlay = bindBackdropClose($("ve_overlay"), close);
+      ac.signal.addEventListener("abort", unbindOverlay, { once: true });
       $("ve_cancel").addEventListener("click", () => close(), { signal: ac.signal });
       const denoiseChk = $("ve_denoise");
       const denoiseStr = $("ve_denoise_strength");

@@ -14,7 +14,7 @@
 
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, reportUiError,
-  copyToClipboard, confirmAction,
+  copyToClipboard, confirmAction, bindBackdropClose,
 } from './utils.js';
 // Циклический импорт безопасен: это function-декларации в providers.js,
 // к моменту любого вызова модуль с ними уже вычислен.
@@ -573,7 +573,7 @@ function init() {
   // Клик по фону вокруг модалки релеев — закрытие (как у остальных модалок —
   // только явные кнопки; фон здесь лишь у этих трёх форм создания).
   for (const sel of ['#proxy-modal', '#relay-deploy-modal', '#relay-manual-modal']) {
-    $(sel)?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeModal(sel); });
+    bindBackdropClose($(sel), () => closeModal(sel));
   }
   $('#btn-relay-deploy').addEventListener('click', () => void deployRelay());
   $('#btn-relay-save').addEventListener('click', () => void saveRelayUrl());

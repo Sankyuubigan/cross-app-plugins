@@ -7,7 +7,7 @@
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, humanDuration,
   notifyHost, parseKeySpecs, keySpecsForPayload, keySpecsWithNameButNoSecret,
-  confirmAction,
+  confirmAction, bindBackdropClose,
 } from './utils.js';
 // Циклический импорт app.js безопасен: там это function-декларации,
 // hoisted и уже вычисленные к моменту любого вызова из этого файла.
@@ -1886,14 +1886,12 @@ export function bindProviderExtras() {
   if (editModal) {
     $('#btn-edit-provider-save').addEventListener('click', () => void saveProviderEdit());
     $('#btn-edit-provider-cancel').addEventListener('click', closeProviderEditModal);
-    editModal.addEventListener('click', (e) => {
-      if (e.target.id === 'provider-edit-modal') closeProviderEditModal();
-    });
+    bindBackdropClose(editModal, closeProviderEditModal);
     $('#edit-base-url').addEventListener('input', updateEditBaseUrlHint);
   }
   $('#btn-modal-cancel').addEventListener('click', closeAddModal);
   $('#btn-modal-save').addEventListener('click', () => void saveNewProvider());
-  $('#add-modal').addEventListener('click', (e) => { if (e.target.id === 'add-modal') closeAddModal(); });
+  bindBackdropClose($('#add-modal'), closeAddModal);
 
   $('#new-auth').addEventListener('change', () => applyAddAuthMode());
 
@@ -1927,13 +1925,13 @@ export function bindProviderExtras() {
   });
 
   $('#btn-oauth-cancel').addEventListener('click', stopOAuthPolling);
-  $('#oauth-modal').addEventListener('click', (e) => { if (e.target.id === 'oauth-modal') stopOAuthPolling(); });
+  bindBackdropClose($('#oauth-modal'), stopOAuthPolling);
 
   $('#btn-keys-cancel').addEventListener('click', closeKeysModal);
   $('#btn-keys-save').addEventListener('click', () => void saveKeys());
-  $('#keys-modal').addEventListener('click', (e) => { if (e.target.id === 'keys-modal') closeKeysModal(); });
+  bindBackdropClose($('#keys-modal'), closeKeysModal);
 
   $('#btn-checkkeys-cancel').addEventListener('click', closeCheckKeysModal);
   $('#btn-checkkeys-run').addEventListener('click', () => void runCheckKeys());
-  $('#checkkeys-modal').addEventListener('click', (e) => { if (e.target.id === 'checkkeys-modal') closeCheckKeysModal(); });
+  bindBackdropClose($('#checkkeys-modal'), closeCheckKeysModal);
 }

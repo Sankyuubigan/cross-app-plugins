@@ -1,0 +1,41 @@
+{
+  "name": "@my-tauri-plugins/web-ui-utils",
+  "version": "0.1.0",
+  "description": "Shared DOM/UI helpers for our web and Tauri frontends (no Tauri APIs, no runtime dependencies).",
+  "type": "module",
+  "main": "./backdrop-close.js",
+  "types": "./backdrop-close.d.ts",
+  "exports": {
+    ".": {
+      "types": "./backdrop-close.d.ts",
+      "default": "./backdrop-close.js"
+    },
+    "./backdrop-close": {
+      "types": "./backdrop-close.d.ts",
+      "default": "./backdrop-close.js"
+    },
+    "./react": {
+      "types": "./react.d.ts",
+      "default": "./react.js"
+    }
+  },
+  "files": [
+    "backdrop-close.js",
+    "backdrop-close.d.ts",
+    "react.js",
+    "react.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/backdrop-close.test.js"
+  },
+  "peerDependencies": {
+    "react": ">=17"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "license": "MIT"
+}

@@ -32,6 +32,7 @@
 
 import {
   $, $$, state, api, esc, plural, fail, busy, notifyHost, toast, copyToClipboard,
+  bindBackdropClose,
 } from './utils.js';
 // Циклический импорт безопасен: refreshAll — function-декларация в app.js,
 // к моменту любого вызова модуль с ней уже вычислен (паттерн combos.js).
@@ -761,10 +762,7 @@ export function bindModelExtras() {
   if (close) close.addEventListener('click', closeModelsModal);
   const refresh = $('#btn-models-refresh');
   if (refresh) refresh.addEventListener('click', () => void refreshModels(refresh));
-  const modal = $('#models-modal');
-  if (modal) {
-    modal.addEventListener('click', (e) => { if (e.target.id === 'models-modal') closeModelsModal(); });
-  }
+  bindBackdropClose($('#models-modal'), closeModelsModal);
   const list = $('#models-list');
   // change ВСПЛЫВАЕТ (в отличие от focus/blur), поэтому делегированный change
   // честен; для булк-кнопок — click.

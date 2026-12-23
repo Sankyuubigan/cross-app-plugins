@@ -14,7 +14,7 @@
 
 import {
   $, $$, state, api, toast, fail, busy, esc, plural, notifyHost, confirmAction,
-  bindListDrag,
+  bindListDrag, bindBackdropClose,
 } from './utils.js';
 // Циклический импорт безопасен: refreshAll — function-декларация в app.js,
 // к моменту любого вызова модуль с ней уже вычислен.
@@ -984,9 +984,7 @@ export function bindComboExtras() {
   $('#btn-combo-close-x').addEventListener('click', () => void requestCloseComboModal());
   $('#btn-combo-cancel').addEventListener('click', () => void requestCloseComboModal());
   $('#btn-combo-save').addEventListener('click', () => void saveCombo());
-  $('#combo-modal').addEventListener('click', (e) => {
-    if (e.target.id === 'combo-modal') void requestCloseComboModal();
-  });
+  bindBackdropClose($('#combo-modal'), () => void requestCloseComboModal());
 
   // Пикер: провайдер и поиск. Поиск перерисовывает только список — фокус в
   // поле не теряется; смена провайдера сбрасывает отметки, ключи и фильтры.

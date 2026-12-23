@@ -15,6 +15,7 @@ import {
 } from './index'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
+import { bindBackdropClose } from '@my-tauri-plugins/web-ui-utils'
 import { PANEL_STYLES } from './panels/styles'
 import './panels/speech-engine-panel'
 
@@ -423,9 +424,8 @@ class SpeechVoiceStorage extends HTMLElement {
     this.root.addEventListener('keydown', (e: Event) => {
       if ((e as KeyboardEvent).key === 'Escape') close()
     }, { signal: ac.signal })
-    $('ve_overlay').addEventListener('click', (e) => {
-      if (e.target === e.currentTarget) close()
-    }, { signal: ac.signal })
+    const unbindOverlay = bindBackdropClose($('ve_overlay'), close)
+    ac.signal.addEventListener('abort', unbindOverlay, { once: true })
     $('ve_cancel').addEventListener('click', () => close(), { signal: ac.signal })
 
     const denoiseChk = $('ve_denoise') as HTMLInputElement | null
