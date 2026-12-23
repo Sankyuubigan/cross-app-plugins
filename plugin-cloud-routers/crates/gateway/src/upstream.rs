@@ -458,6 +458,43 @@ pub fn route_with_relay_slot(
         .route)
 }
 
+/// Проверить пригодность слота без сборки URL/маршрута.
+///
+/// Общий SSOT для `route_for_slot`/`routes_with_relay_slots` и отбора слотов
+/// в `route_provider`: битый слот комбо релеев должен пропускаться с причиной,
+/// а не ронять всю цепочку.
+pub fn validate_relay_slot(slot: &RelaySlot) -> Result<(), String> {
+    if slot.kind == RELAY_KIND_PROXY {
+        proxy_spec_from_slot(slot).map(|_| ())
+    } else {
+        relay_slot_base_url(slot).map(|_| ())
+    }
+}
+
+fn relay_slot_base_url(slot: &RelaySlot) -> Result<String, String> {
+    match slot
+        .url
+        .as_deref()
+        .and_then(cloud_routers_core::config::relay_base_url)
+    {
+        Some(base) => Ok(base),
+        None => {
+            let described = slot
+                .url
+                .as_deref()
+                .filter(|s| !cloud_routers_core::config::trim_base_url(s).is_empty())
+                .map_or_else(
+                    || "не задан".to_string(),
+                    |raw| format!("задан без http:// или https:// префикса: «{raw}»"),
+                );
+            Err(format!(
+                "Релей «{}»: URL релея {}",
+                slot.id, described
+            ))
+        }
+    }
+}
+
 /// Маршрут для одного слота (с проверкой его URL/прокси-спеки).
 pub fn route_for_slot(
     slot: &RelaySlot,
@@ -476,27 +513,7 @@ pub fn route_for_slot(
             },
         });
     }
-    let relay = match slot
-        .url
-        .as_deref()
-        .and_then(cloud_routers_core::config::relay_base_url)
-    {
-        Some(base) => base,
-        None => {
-            let described = slot
-                .url
-                .as_deref()
-                .filter(|s| !cloud_routers_core::config::trim_base_url(s).is_empty())
-                .map_or_else(
-                    || "не задан".to_string(),
-                    |raw| format!("задан без http:// или https:// префикса: «{raw}»"),
-                );
-            return Err(format!(
-                "Релей «{}»: URL релея {}",
-                slot.id, described
-            ));
-        }
-    };
+    let relay = relay_slot_base_url(slot)?;
     Ok(ResolvedRoute {
         slot_id,
         combo_name,
@@ -507,6 +524,7 @@ pub fn route_for_slot(
         },
     })
 }
+
 
 /// Все кандидаты маршрута провайдера: Direct или цепочка слотов (комбо/слот).
 ///
@@ -1218,6 +1236,33 @@ mod tests {
             .iter()
             .all(|r| r.combo_name.as_deref() == Some("chain")));
         assert_eq!(routes[0].slot_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn describe_uses_actual_relay_combo_name_for_logs() {
+        let route = ResolvedRoute {
+            slot_id: Some("s1".into()),
+            combo_name: None,
+            route: Route::Relay {
+                url: "https://relay-abc123.vercel.app/api/gateway/chat/completions".into(),
+                target_url: "https://api.groq.com/openai/v1/chat/completions".into(),
+                token: Some("secret".into()),
+            },
+        };
+        let described = route.describe(Some("combo-relays"));
+        assert!(
+            described.contains("через релей «s1» (relay-abc123.vercel.app) [комбо «combo-relays»]"),
+            "{described}"
+        );
+        assert!(
+            !described.contains("[комбо «s1»]"),
+            "имя слота не должно подменять имя комбо: {described}"
+        );
+        assert!(!route.describe(None).contains("[комбо"));
+
+        let direct = ResolvedRoute::direct("https://example.com/chat".into());
+        assert_eq!(direct.describe(Some("combo-relays")), "напрямую [комбо «combo-relays»]");
+        assert_eq!(direct.describe(None), "напрямую");
     }
 
     #[test]

@@ -306,6 +306,23 @@ async fn mock_chat(
             )
             .body(Body::from_stream(stream))
             .expect("build")
+    } else if b.chat_hang_ms > 0 {
+        // Нестримовый ответ: заголовки (200/502) уже ушли, а тело молчит до
+        // дедлайна попытки — так проверяется чтение тела под `attempt_deadline`.
+        let hang_ms = b.chat_hang_ms;
+        let chunks = b.chat_body.clone();
+        let stream = async_stream::stream! {
+            tokio::time::sleep(std::time::Duration::from_millis(hang_ms)).await;
+            yield Ok::<_, std::io::Error>(bytes::Bytes::from(chunks));
+        };
+        Response::builder()
+            .status(status)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                b.chat_content_type.clone(),
+            )
+            .body(Body::from_stream(stream))
+            .expect("build")
     } else {
         (
             status,
@@ -2409,12 +2426,15 @@ async fn combo_expired_budget_keeps_previous_member_error() {
         })
         .expect("retry config");
 
-    let r = post_chat(state, serde_json::json!({"model":"fast","messages":[]})).await;
-    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let r = post_chat(state.clone(), serde_json::json!({"model":"fast","messages":[]})).await;
+    // 23.12.2026: попытка до ответа теперь ограничена дедлайном бюджета (1 с),
+    // поэтому зависший на 1.2 с первый участник обрывается честным 504, а не
+    // успевает отдать 503 после истечения бюджета.
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
     let text = body_string(r).await;
     assert!(
-        text.contains("upstream exploded"),
-        "клиент видит реальную ошибку предыдущей позиции: {text}"
+        text.contains("request_timeout") && text.contains("не ответил"),
+        "клиент видит честный таймаут попытки: {text}"
     );
     assert!(
         !text.contains("не осталось ключей"),
@@ -2423,12 +2443,17 @@ async fn combo_expired_budget_keeps_previous_member_error() {
     assert_eq!(
         mock_a.chat_count(),
         1,
-        "первый участник действительно ответил"
+        "первый участник действительно получил запрос"
     );
     assert_eq!(
         mock_b.chat_count(),
         0,
         "после дедлайна следующий участник не вызывается"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("бюджет failover 1 с исчерпан"),
+        "журнал честно объясняет остановку: {logs}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2790,18 +2815,19 @@ async fn combo_failover_phase_is_bounded_by_deadline() {
 
     let r = post_chat(state, serde_json::json!({"model":"fast","messages":[]})).await;
 
-    // Клиент получает РЕАЛЬНУЮ ошибку первого участника (429 от апстрима), а
-    // не синтетическое «не осталось ключей»: после исчерпания бюджета связка
-    // не подменяет последнюю позицию выдуманной ошибкой.
+    // 23.12.2026: попытка до ответа ограничена дедлайном бюджета (1 с).
+    // Перебор ключей первого участника режется не между попытками, а на
+    // `req.execute()`: клиент получает честный 504 request_timeout, а не
+    // поздний 429/синтетическое «не осталось ключей».
     assert_eq!(
         r.status(),
-        StatusCode::TOO_MANY_REQUESTS,
-        "бюджет исчерпан — честная ошибка последней позиции, а не поздний успех последнего"
+        StatusCode::GATEWAY_TIMEOUT,
+        "бюджет исчерпан — честный таймаут попытки, а не поздний успех последнего"
     );
     let text = body_string(r).await;
     assert!(
-        text.contains("rate limited"),
-        "текст апстрима сохранён: {text}"
+        text.contains("request_timeout") && text.contains("не ответил"),
+        "текст называет таймаут: {text}"
     );
     assert!(
         !text.contains("не осталось ключей"),
@@ -8436,5 +8462,567 @@ async fn relay_combo_drain_stops_before_second_slot() {
     state.cancel_drain();
     assert_ne!(r.status(), StatusCode::OK);
     assert_eq!(mock2.chat_count(), 0, "при drain второй слот не стартует");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─────────────── дедлайн попытки и честный failover (23.12.2026) ───────────────
+
+#[tokio::test]
+async fn relay_combo_expired_degraded_slot_gets_half_open_probe_and_recovers() {
+    // Слот был Degraded с истёкшей паузой: route_user_combo обязан смотреть
+    // probe_permit (half-open разрешён), а не is_degraded (вечный 503).
+    let (base1, mock1) = start_mock(ok_chat_behavior()).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    add_fast_combo_single_mock_with_budget(&state, 5);
+    state
+        .route_health()
+        .note_relay_platform_down("relay:s1", "mock", "platform 403");
+    assert!(state.route_health().is_degraded("relay:s1"));
+    state
+        .route_health()
+        .expire_degraded_for_test("relay:s1");
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock1.chat_count(), 1, "half-open проба дошла до слота 1");
+    assert_eq!(mock2.chat_count(), 0);
+    assert!(
+        !state.route_health().is_degraded("relay:s1"),
+        "успешная проба обязана снять Degraded"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn all_event_messages(state: &AppState) -> String {
+    state
+        .events()
+        .since(0)
+        .iter()
+        .map(|e| e.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn add_fast_combo_single_mock_with_budget(state: &AppState, max_total_secs: u64) {
+    state
+        .update_config(|cfg| {
+            cfg.retry.max_total_secs = max_total_secs;
+            cfg.combos.push(ComboConfig {
+                name: "fast".into(),
+                members: vec![ComboMember {
+                    provider_id: "mock".into(),
+                    model_id: "m1".into(),
+                    key_ids: None,
+                }],
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .expect("combo fast");
+}
+
+#[tokio::test]
+async fn relay_combo_hung_first_slot_fails_over_within_budget_and_logs_combo_name() {
+    // Инцидент consult: слот 1 держит запрос без ответа 180 с, бюджет связки
+    // 120 с истекает раньше, failover на слот 2 не происходит. Теперь попытка
+    // слота ограничена долей бюджета, и слот 2 получает шанс в том же бюджете.
+    let mut first = ok_chat_behavior();
+    first.chat_delay_ms = 30_000;
+    let mut second = ok_chat_behavior();
+    second.chat_body = br#"{"id":"s2","choices":[{"message":{"content":"from-s2"}}]}"#.to_vec();
+    let (base1, mock1) = start_mock(first).await;
+    let (base2, mock2) = start_mock(second).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    // MIN_ATTEMPT_TIMEOUT=10 с: при бюджете 12 с слот 1 получает 10 с, слот 2 — остаток.
+    add_fast_combo_single_mock_with_budget(&state, 12);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = body_string(r).await;
+    assert!(
+        text.contains("from-s2"),
+        "ответ обязан прийти со второго слота: {text}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "failover обязан уложиться в бюджет, а не ждать 180 с: {elapsed:?}"
+    );
+    assert_eq!(mock1.chat_count(), 1, "первый слот спрошен один раз");
+    assert_eq!(mock2.chat_count(), 1, "второй слот обслужил запрос");
+    let logs = all_event_messages(&state);
+    assert!(logs.contains("[комбо «chain»]"), "в логе имя комбо релеев: {logs}");
+    assert!(
+        !logs.contains("[комбо «s1»]"),
+        "имя слота не подменяет имя комбо: {logs}"
+    );
+    assert!(
+        logs.contains("переходим к следующему слоту «s2»"),
+        "честный лог перехода до вызова слота 2: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_nonstream_200_hung_body_fails_over_without_success_log() {
+    // Заголовки 200 пришли, но тело молчит: клиенту ещё ничего не отдано,
+    // поэтому это отказ слота до коммита. Не должно быть mark_success,
+    // HTTP 200 в журнале и «обслужено» для зависшего слота.
+    let mut first = ok_chat_behavior();
+    first.chat_hang_ms = 30_000;
+    let mut second = ok_chat_behavior();
+    second.chat_body = br#"{"id":"s2","choices":[{"message":{"content":"from-s2"}}]}"#.to_vec();
+    let (base1, mock1) = start_mock(first).await;
+    let (base2, mock2) = start_mock(second).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    add_fast_combo_single_mock_with_budget(&state, 12);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "чтение зависшего тела ограничено attempt_deadline: {elapsed:?}"
+    );
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("ошибка чтения ответа")
+            && logs.contains("чтение тела ответа 2xx"),
+        "журнал называет фазу таймаута: {logs}"
+    );
+    let success_logs = logs.matches("ответ fast от провайдера «mock» ключ k1 (HTTP 200)").count();
+    assert_eq!(success_logs, 1, "только слот 2 пишет HTTP 200: {logs}");
+    let s = state.metrics().series("mock", "m1");
+    assert_eq!(s.attempts, 1, "промежуточный отказ слота не пишет Fail-метрику");
+    assert_eq!(s.fails, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_502_hung_body_is_cut_by_attempt_deadline() {
+    // HTTP 502: заголовки пришли, тело молчит. Чтение тела ошибки обязано
+    // прерваться дедлайном попытки, а классификация — идти по статусу/заголовкам.
+    let (base1, mock1) = start_mock(MockBehavior {
+        chat_status: 502,
+        chat_content_type: "application/json".into(),
+        chat_body: br#"{"error":{"message":"upstream fetch failed"}}"#.to_vec(),
+        chat_hang_ms: 30_000,
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    add_fast_combo_single_mock_with_budget(&state, 3);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "502 не должен висеть 180 с на чтении тела: {elapsed:?}"
+    );
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 0, "обычная ошибка 502 не переключает слот");
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("не удалось прочитать тело ответа HTTP 502")
+            && logs.contains("классифицируем по статусу и заголовкам"),
+        "WARN о прерванном чтении тела 502: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_all_slots_silent_stops_at_budget_with_single_fail_metric() {
+    // Все слоты молчат: клиент получает 504 в пределах бюджета, следующие
+    // слоты не вызываются, в логе перечислены пропущенные слоты и остаток 0 с,
+    // метрика Fail пишется ровно один раз (отложенная), дамп не ждёт 180 с.
+    let mut first = ok_chat_behavior();
+    first.chat_delay_ms = 30_000;
+    let (base1, mock1) = start_mock(first).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    add_fast_combo_single_mock_with_budget(&state, 2);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    let text = body_string(r).await;
+    assert!(text.contains("request_timeout"), "{text}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "бюджет 2 с обязан остановить запрос: {elapsed:?}"
+    );
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 0, "после исчерпания бюджета слот 2 не вызывается");
+
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("слоты «s2» не вызываются")
+            && logs.contains("осталось бюджета 0 с"),
+        "лог перечисляет пропущенные слоты и остаток: {logs}"
+    );
+    assert!(
+        !logs.contains("переходим к следующему слоту «s2»"),
+        "нельзя писать переход, который не состоится: {logs}"
+    );
+    let s = state.metrics().series("mock", "m1");
+    assert_eq!(s.attempts, 1);
+    assert_eq!(s.fails, 1, "отложенный Fail записывается ровно один раз");
+
+    let recs = dump_records(&dir);
+    let resp = recs
+        .iter()
+        .find(|r| r["dir"] == "resp")
+        .expect("дамп ответа/ошибки");
+    assert_eq!(resp["status"], 0);
+    let dur = resp["dur_ms"].as_u64().expect("dur_ms");
+    assert!(
+        (1500..=4000).contains(&dur),
+        "дамп обязан зафиксировать ~бюджет, а не 180 с: {dur} мс"
+    );
+    assert!(
+        resp["body"].as_str().unwrap_or("").contains("таймаут фазы"),
+        "дамп хранит причину таймаута: {:?}",
+        resp["body"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn user_combo_budget_exhaustion_does_not_log_false_transition() {
+    // Участник 1/3 съел весь бюджет таймаутом. Нельзя печатать «переход к
+    // следующему» до проверки дедлайна: журнал обязан перечислить пропущенных
+    // участников 2/3–3/3 и сказать, что они не вызывались.
+    let mut first = ok_chat_behavior();
+    first.chat_delay_ms = 30_000;
+    let (base_a, mock_a) = start_mock(first).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (base_c, mock_c) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    let base_c_url = base_c.clone();
+    state
+        .update_config(|cfg| {
+            cfg.retry.max_total_secs = 2;
+            cfg.retry.max_attempts = 1;
+            cfg.providers.push(ProviderConfig {
+                id: "c".into(),
+                name: "C".into(),
+                base_url: base_c_url,
+                is_enabled: true,
+                relay_id: None,
+                keys: vec![key("kc1", "sk-c1", true)],
+                models: vec![DiscoveredModel {
+                    id: "m1".into(),
+                    ..Default::default()
+                }],
+                visible_models: vec!["m1".into()],
+                ..Default::default()
+            });
+            let combo = cfg
+                .combos
+                .iter_mut()
+                .find(|c| c.name == "fast")
+                .ok_or_else(|| "нет комбо fast".to_string())?;
+            combo.members = vec![
+                ComboMember {
+                    provider_id: "a".into(),
+                    model_id: "m1".into(),
+                    key_ids: None,
+                },
+                ComboMember {
+                    provider_id: "b".into(),
+                    model_id: "m1".into(),
+                    key_ids: None,
+                },
+                ComboMember {
+                    provider_id: "c".into(),
+                    model_id: "m1".into(),
+                    key_ids: None,
+                },
+            ];
+            Ok(())
+        })
+        .expect("третий участник");
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    let _ = body_string(r).await;
+    assert_eq!(mock_a.chat_count(), 1);
+    assert_eq!(mock_b.chat_count(), 0, "участник 2/3 не вызывается");
+    assert_eq!(mock_c.chat_count(), 0, "участник 3/3 не вызывается");
+
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("участники 2/3–3/3 не вызываются")
+            && logs.contains("бюджет failover 2 с исчерпан"),
+        "журнал честно перечисляет пропущенных участников: {logs}"
+    );
+    assert!(
+        !logs.contains("переход к следующему"),
+        "ложный переход до проверки дедлайна запрещён: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_skips_broken_slot_without_url_and_serves_healthy() {
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let broken = RelaySlot {
+        id: "bad".into(),
+        kind: cloud_routers_core::config::RELAY_KIND_VERCEL.into(),
+        url: None,
+        relay_secret: Some("secret".into()),
+        ..Default::default()
+    };
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![broken, worker_slot("good", &base2)],
+        "chain",
+        Some(vec!["bad".into(), "good".into()]),
+        combo_retry(),
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock2.chat_count(), 1, "здоровый слот обслужен");
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("слот «bad» пропущен")
+            && logs.contains("негодная конфигурация")
+            && logs.contains("URL релея не задан"),
+        "WARN о битом слоте с причиной: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_combo_fast_slot_failure_passes_remaining_budget_to_next_slot() {
+    let (hole, _count) = start_black_hole().await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &hole), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    add_fast_combo_single_mock_with_budget(&state, 4);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":false}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "быстрый отказ слота 1 не съедает бюджет: {elapsed:?}"
+    );
+    assert_eq!(mock2.chat_count(), 1);
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("переходим к следующему слоту «s2» (осталось бюджета"),
+        "переход с остатком бюджета: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_sse_stream_continues_past_combo_budget_after_first_frame() {
+    // Бюджет ограничивает только фазу до первого содержательного кадра.
+    // Живой SSE после коммита не обрывается: поток идёт дольше max_total_secs.
+    let mut frames = String::new();
+    for i in 0..12 {
+        frames.push_str(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"tok{i}\"}}}}]}}\n\n"
+        ));
+    }
+    frames.push_str("data: [DONE]\n\n");
+    let sse = frames.as_bytes().to_vec();
+    let (base, _mock) = start_mock(MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: sse,
+        // ~630 байт по 48 байт = ~14 кусков × 150 мс ≈ 2.1 с.
+        chat_chunk_delay_ms: 150,
+        models_body: models_body_json(),
+        ..Default::default()
+    })
+    .await;
+    let (state, dir) = state_combo(
+        &base,
+        vec![key("ka1", "sk-a1", true)],
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    state
+        .update_config(|cfg| {
+            cfg.retry.max_total_secs = 1;
+            Ok(())
+        })
+        .expect("бюджет 1 с");
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"fast","messages":[],"stream":true}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = body_string(r).await;
+    let elapsed = started.elapsed();
+    assert!(
+        body.contains("tok11") && body.contains("[DONE]"),
+        "поток обязан дойти до конца: {body}"
+    );
+    assert!(
+        elapsed > std::time::Duration::from_millis(1200),
+        "поток шёл дольше бюджета 1 с и не был оборван: {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn max_total_secs_zero_and_sole_without_relay_combo_keep_behavior() {
+    // max_total_secs=0 — без дедлайна: медленный участник связки успевает ответить.
+    let mut slow = ok_chat_behavior();
+    slow.chat_delay_ms = 800;
+    let (base_a, mock_a) = start_mock(slow).await;
+    let (base_b, mock_b) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_combo(
+        &base_a,
+        vec![key("ka1", "sk-a1", true)],
+        Some(&base_b),
+        vec![key("kb1", "sk-b1", true)],
+        None,
+        None,
+    );
+    state
+        .update_config(|cfg| {
+            cfg.retry.max_total_secs = 0;
+            Ok(())
+        })
+        .expect("без дедлайна");
+    let r = post_chat(state, serde_json::json!({"model":"fast","messages":[]})).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock_a.chat_count(), 1);
+    assert_eq!(mock_b.chat_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Одиночный путь без комбо релеев не режется ни max_total_secs, ни новым
+    // жёстким потолком попытки: медленный ответ (1.5 с) обязан дойти.
+    let mut sole_slow = ok_chat_behavior();
+    sole_slow.chat_delay_ms = 1500;
+    let (base, mock) = start_mock(sole_slow).await;
+    let (state, dir) = state_for_retry(
+        &base,
+        vec![key("k1", "sk-1", true)],
+        RetryConfig {
+            max_attempts: 1,
+            max_total_secs: 1,
+            sole_max_total_secs: 600,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let r = post_chat(state, serde_json::json!({"model":"mock/m1","messages":[]})).await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock.chat_count(), 1);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1200)
+            && elapsed < std::time::Duration::from_secs(5),
+        "Sole ждёт в пределах sole_max_total_secs, а не max_total_secs: {elapsed:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

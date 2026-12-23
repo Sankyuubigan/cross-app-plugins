@@ -118,6 +118,11 @@ const ROUTE_DEGRADED_WAIT_MAX: Duration = Duration::from_secs(15);
 /// сон подряд превратил бы запрос в ожидание без предела.
 const ROUTE_DEGRADED_WAITS: u32 = 1;
 
+/// Верхний потолок одной попытки в пользовательской связке (SSOT с probe_cap_for_budget).
+const COMBO_ATTEMPT_HARD_CAP: Duration = Duration::from_secs(60);
+/// Нижняя осмысленная граница попытки (всегда дополнительно режется по остатку бюджета).
+const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Тело ошибки в формате OpenAI API.
 ///
 /// Формат обязателен: IDE (Cursor, Cline, Roo) парсят тело ошибки и показывают
@@ -635,6 +640,87 @@ fn retry_deadline(retry: &RetryConfig) -> Option<Instant> {
     (retry.max_total_secs > 0).then(|| Instant::now() + Duration::from_secs(retry.max_total_secs))
 }
 
+/// Абсолютный срок одной попытки до коммита ответа клиенту.
+///
+/// `remaining_relay_slots` — число пригодных (валидных и с ProbePermit::Allowed)
+/// слотов комбо релеев от текущей позиции до конца цепочки, включая текущий (>= 1).
+fn attempt_deadline_for(
+    budget: RouteBudget,
+    now: Instant,
+    in_relay_chain: bool,
+    remaining_relay_slots: usize,
+) -> Option<Instant> {
+    let deadline = budget.deadline()?;
+    let left = deadline.saturating_duration_since(now);
+    if left.is_zero() {
+        return Some(deadline);
+    }
+    let cap = match budget {
+        RouteBudget::ComboMember { .. } => {
+            let share = if in_relay_chain && remaining_relay_slots >= 2 {
+                left / (remaining_relay_slots as u32)
+            } else {
+                // Одиночный слот/direct: оставляем половину следующему участнику
+                // (согласовано с probe_cap_for_budget).
+                left / 2
+            };
+            share
+                .max(MIN_ATTEMPT_TIMEOUT)
+                .min(left)
+                .min(COMBO_ATTEMPT_HARD_CAP)
+        }
+        RouteBudget::Sole { .. } => {
+            if in_relay_chain && remaining_relay_slots >= 2 {
+                (left / (remaining_relay_slots as u32))
+                    .max(MIN_ATTEMPT_TIMEOUT)
+                    .min(left)
+            } else {
+                left
+            }
+        }
+    };
+    Some(now + cap)
+}
+
+/// Ограничение пред-ответной фазы одним абсолютным сроком.
+///
+/// `sole_deadline` передаётся только для одиночного пути без комбо релеев:
+/// по нему таймаут отличает исчерпание `sole_max_total_secs` от обычного
+/// истечения попытки слота/участника.
+async fn run_with_deadline<T, F>(
+    attempt_deadline: Option<Instant>,
+    phase: &'static str,
+    sole_deadline: Option<Instant>,
+    fut: F,
+) -> Result<T, PreResponseError>
+where
+    F: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    let started = Instant::now();
+    let left = match attempt_deadline {
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(started);
+            if left.is_zero() {
+                return Err(PreResponseError::Timeout {
+                    phase,
+                    waited: Duration::ZERO,
+                    sole_budget_expired: sole_deadline.is_some_and(|d| started >= d),
+                });
+            }
+            left
+        }
+        None => return fut.await.map_err(PreResponseError::Reqwest),
+    };
+    match tokio::time::timeout(left, fut).await {
+        Ok(result) => result.map_err(PreResponseError::Reqwest),
+        Err(_) => Err(PreResponseError::Timeout {
+            phase,
+            waited: started.elapsed(),
+            sole_budget_expired: sole_deadline.is_some_and(|d| Instant::now() >= d),
+        }),
+    }
+}
+
 /// Потолок ожидания единственного пути: фаза до первого содержательного байта.
 ///
 /// Отдельно от `max_total_secs`: у одиночного пути нет перехода, и обрыв по
@@ -657,6 +743,48 @@ fn sole_timeout(model: &str, secs: u64) -> Response {
         ),
         "request_timeout",
     )
+}
+
+
+/// Ошибка пред-ответной фазы попытки (до первого байта ответа клиенту).
+enum PreResponseError {
+    Reqwest(reqwest::Error),
+    Timeout {
+        phase: &'static str,
+        waited: Duration,
+        sole_budget_expired: bool,
+    },
+}
+
+impl PreResponseError {
+    fn describe(&self) -> String {
+        match self {
+            Self::Reqwest(e) => crate::neterr::describe(e),
+            Self::Timeout { phase, waited, .. } => {
+                format!("таймаут фазы «{phase}» через {:.1} с", waited.as_secs_f64())
+            }
+        }
+    }
+}
+
+/// Отложенная метрика отказа слота комбо релеев: пишется ровно один раз,
+/// когда цепочка окончательно не смогла обслужить запрос.
+struct DeferredFailure {
+    ctx: crate::observe::ObserveCtx,
+    kind: AttemptOutcomeKind,
+    elapsed_ms: u64,
+}
+
+impl DeferredFailure {
+    fn record(self) {
+        self.ctx.record_failure(self.kind, self.elapsed_ms);
+    }
+}
+
+/// Исход попытки слота вместе с отложенной метрикой для комбо релеев.
+struct InnerOutcome {
+    outcome: AttemptOutcome,
+    deferred_failure: Option<DeferredFailure>,
 }
 
 /// Маршрутизация запроса по пользовательской связке: участники в порядке
@@ -828,40 +956,67 @@ async fn route_user_combo(
             // Пауза истекла → ровно одна half-open проба на маршрут; guard
             // держим до конца попытки route_provider.
             let route_key = crate::route_health::route_key_for_provider(&provider, config);
-            let is_relay_combo = matches!(
-                crate::upstream::provider_relay_slots(&provider, config),
-                Ok(Some((_, Some(_))))
-            );
-            if is_relay_combo {
+            let relay_combo_name = match crate::upstream::provider_relay_slots(&provider, config) {
+                Ok(Some((_, Some(name)))) => Some(name),
+                _ => None,
+            };
+            let is_relay_combo = relay_combo_name.is_some();
+            if let Some(combo_relay_name) = relay_combo_name.as_deref() {
                 // Провайдер за комбо релеев: пропускаем участника, только если
-                // деградировали ВСЕ слоты. Если жив хотя бы один — wrapper
-                // переберёт слоты сам и пропустит мёртвые по per-slot health.
+                // ВСЕ слоты сейчас недоступны по `probe_permit` (активная пауза
+                // или чужая half-open проба). Истёкшая пауза даёт Allowed —
+                // иначе связка навсегда залипала бы в 503 и не пробовала слот.
                 let keys = crate::route_health::route_keys_for_provider(&provider, config);
-                let degraded: Vec<(String, Duration, String)> = keys
-                    .iter()
-                    .filter_map(|k| {
-                        state.route_health().is_degraded(k).then(|| {
-                            let (rem, reason) = state
+                let mut blocked: Vec<(String, Duration, String)> = Vec::new();
+                for k in &keys {
+                    match state.route_health().probe_permit(k) {
+                        crate::route_health::ProbePermit::Allowed => {}
+                        crate::route_health::ProbePermit::WaitUntil(until) => {
+                            let remaining = until.saturating_duration_since(Instant::now());
+                            let (_, reason) = state
+                                .route_health()
+                                .degraded_info(k)
+                                .unwrap_or((remaining, String::new()));
+                            blocked.push((
+                                k.clone(),
+                                remaining,
+                                if reason.is_empty() {
+                                    "транспорт временно недоступен".to_string()
+                                } else {
+                                    reason
+                                },
+                            ));
+                        }
+                        crate::route_health::ProbePermit::Probing => {
+                            let (_, reason) = state
                                 .route_health()
                                 .degraded_info(k)
                                 .unwrap_or((Duration::ZERO, String::new()));
-                            (k.clone(), rem, reason)
-                        })
-                    })
-                    .collect();
-                if !keys.is_empty() && degraded.len() == keys.len() {
-                    let remaining = degraded
+                            blocked.push((
+                                k.clone(),
+                                Duration::ZERO,
+                                if reason.is_empty() {
+                                    "идёт half-open проба другим запросом".to_string()
+                                } else {
+                                    format!("идёт half-open проба другим запросом ({reason})")
+                                },
+                            ));
+                        }
+                    }
+                }
+                if !keys.is_empty() && blocked.len() == keys.len() {
+                    let remaining = blocked
                         .iter()
                         .map(|(_, r, _)| *r)
                         .min()
                         .unwrap_or(Duration::ZERO);
-                    let reason = degraded
+                    let reason = blocked
                         .iter()
                         .map(|(k, _, r)| format!("{k}: {r}"))
                         .collect::<Vec<_>>()
                         .join("; ");
                     state.events().warn(format!(
-                        "связка «{}»: участник {}/{} («{}») пропущен по комбо релеев: все слоты деградировали ({reason}), пауза ещё {} — без карантина участника",
+                        "связка «{}»: участник {}/{} («{}») пропущен по комбо релеев «{combo_relay_name}»: все слоты недоступны ({reason}), пауза ещё {} — без карантина участника",
                         combo.name,
                         idx + 1,
                         total,
@@ -871,7 +1026,7 @@ async fn route_user_combo(
                     if route_block.as_ref().map_or(true, |(r, ..)| remaining < *r) {
                         route_block = Some((
                             remaining,
-                            format!("комбо релеев «{route_key}»"),
+                            format!("комбо релеев «{combo_relay_name}»"),
                             reason,
                         ));
                     }
@@ -1087,10 +1242,12 @@ async fn route_user_combo(
             // ключей» перетирал реальный отказ предыдущей позиции.
             if last.is_some() && deadline.is_some_and(|d| Instant::now() >= d) {
                 state.events().warn(format!(
-                    "связка «{}»: бюджет failover {} с исчерпан — участник {}/{} не вызывается, отдаём ошибку предыдущей позиции",
+                    "связка «{}»: бюджет failover {} с исчерпан (осталось 0 с) — участники {}/{}–{}/{} не вызываются, отдаём ошибку предыдущей позиции",
                     combo.name,
                     config.retry.max_total_secs,
                     idx + 1,
+                    total,
+                    total,
                     total
                 ));
                 break;
@@ -1229,21 +1386,62 @@ async fn route_user_combo(
                         MemberVerdict::Failed { class, .. } => format!(" ({})", class.label()),
                         MemberVerdict::Neutral | MemberVerdict::Served => String::new(),
                     };
-                    if idx + 1 < total {
-                        state.events().warn(format!(
-                            "связка «{}»: участник {}/{} («{}») не принял запрос{} — переход к следующему",
-                            combo.name,
-                            idx + 1,
-                            total,
-                            member.provider_id,
-                            why
-                        ));
-                    }
                     // Пропуск без обращения к апстриму не подменяет реальную
                     // ошибку предыдущей позиции. Если реальной ошибки ещё нет —
                     // синтетика нужна: иначе клиенту нечего показать.
                     if upstream_attempted || last.is_none() {
                         last = Some(outcome.response);
+                    }
+                    if idx + 1 < total {
+                        // Сначала честно проверяем, сможет ли следующий участник
+                        // вообще начаться: drain и дедлайн важнее лога о переходе.
+                        if state.is_draining() {
+                            state.events().warn(format!(
+                                "связка «{}»: участник {}/{} («{}») не принял запрос{} — идёт мягкое обновление шлюза, участники {}/{}–{}/{} не вызываются, отдаём последнюю ошибку",
+                                combo.name,
+                                idx + 1,
+                                total,
+                                member.provider_id,
+                                why,
+                                idx + 2,
+                                total,
+                                total,
+                                total
+                            ));
+                            break;
+                        }
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            state.events().warn(format!(
+                                "связка «{}»: участник {}/{} («{}») не принял запрос{} — бюджет failover {} с исчерпан (осталось 0 с), участники {}/{}–{}/{} не вызываются, отдаём последнюю ошибку",
+                                combo.name,
+                                idx + 1,
+                                total,
+                                member.provider_id,
+                                why,
+                                config.retry.max_total_secs,
+                                idx + 2,
+                                total,
+                                total,
+                                total
+                            ));
+                            break;
+                        }
+                        let left = deadline
+                            .map(|d| human_duration(d.saturating_duration_since(Instant::now())))
+                            .unwrap_or_else(|| "без лимита".to_string());
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») не принял запрос{} — переход к следующему (участники {}/{}–{}/{}), осталось бюджета {}",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id,
+                            why,
+                            idx + 2,
+                            total,
+                            total,
+                            total,
+                            left
+                        ));
                     }
                 }
             }
@@ -1367,6 +1565,165 @@ async fn route_user_combo(
 /// Degraded жёстче обычного, но его HTTP-успех всегда лечит маршрут.
 type ProbeGuardArg = Option<crate::route_health::ProbeGuard>;
 
+/// Единый обработчик отказов до коммита ответа клиенту: `req.execute()`
+/// (заголовки не пришли) и чтение нестримового тела `2xx` (заголовки пришли,
+/// тело нет). Возвращает `Some(outcome)` для завершения попытки слота или
+/// `None`, если одиночному пути можно продолжить цикл с последней ошибкой.
+#[allow(clippy::too_many_arguments)]
+fn handle_pre_response_error(
+    state: &AppState,
+    config: &GatewayConfig,
+    provider_id: &str,
+    key_id: &str,
+    route_key: &str,
+    route_note: &str,
+    is_relay: bool,
+    error: PreResponseError,
+    read_failed: bool,
+    requested_model: &str,
+    budget: RouteBudget,
+    in_relay_chain: bool,
+    attempt_started: Instant,
+    observed_attempt: &crate::observe::ObserveCtx,
+    probe_guard: &mut ProbeGuardArg,
+    provider_transient_streak: &mut u32,
+    deferred_failure: &mut Option<DeferredFailure>,
+    last: &mut Option<Response>,
+) -> Option<AttemptOutcome> {
+    let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+    let mut route_transport = false;
+    let mut log_reason = String::new();
+    let mut response_message = String::new();
+    let status;
+    let code: &'static str;
+    let mut sole_budget_expired = false;
+    let mut is_timeout = false;
+
+    match &error {
+        PreResponseError::Reqwest(e) => {
+            route_transport = crate::neterr::is_route_transport_error(e);
+            let failure_reason = crate::neterr::describe(e);
+            if route_transport {
+                match probe_guard.take() {
+                    Some(guard) => guard.settle_transport_error(provider_id, &failure_reason),
+                    None => {
+                        state.note_route_transport_error(&route_key, provider_id, &failure_reason);
+                    }
+                }
+            }
+            log_reason = failure_reason;
+            if read_failed {
+                response_message = format!("Не удалось прочитать ответ апстрима: {log_reason}");
+                status = StatusCode::BAD_GATEWAY;
+                code = "upstream_read_error";
+            } else {
+                response_message = transport_unreachable_message(is_relay, route_note, provider_id, e);
+                status = StatusCode::BAD_GATEWAY;
+                code = "upstream_connection_error";
+            }
+        }
+        PreResponseError::Timeout {
+            phase,
+            waited,
+            sole_budget_expired: expired,
+        } => {
+            is_timeout = true;
+            sole_budget_expired = *expired;
+            if let Some(guard) = probe_guard.take() {
+                guard.release();
+            }
+            let actual_waited = attempt_started.elapsed();
+            let secs = actual_waited.as_secs_f64().max(waited.as_secs_f64());
+            let reason = if sole_budget_expired {
+                format!(
+                    "исчерпан лимит ожидания одиночного пути (`sole_max_total_secs` = {} с)",
+                    config.retry.sole_max_total_secs
+                )
+            } else if budget.in_combo() {
+                "исчерпан общий бюджет failover связки".to_string()
+            } else {
+                "исчерпан бюджет попытки слота".to_string()
+            };
+            log_reason = format!("таймаут фазы «{phase}» через {:.1} с ({reason})", secs);
+            response_message = format!(
+                "Провайдер «{}» (ключ {}, {}) не ответил за {:.1} с на фазе «{phase}»: {reason}. Ключ и провайдер не считаются сломанными.",
+                provider_id, key_id, route_note, secs
+            );
+            status = StatusCode::GATEWAY_TIMEOUT;
+            code = "request_timeout";
+        }
+    }
+
+    // Метрика: в комбо релеев откладываем до окончательного провала цепочки,
+    // чтобы не записать Fail за промежуточный слот, если следующий слот ответит.
+    if in_relay_chain {
+        *deferred_failure = Some(DeferredFailure {
+            ctx: observed_attempt.clone(),
+            kind: AttemptOutcomeKind::Fail,
+            elapsed_ms,
+        });
+    } else {
+        observed_attempt.record_failure(AttemptOutcomeKind::Fail, elapsed_ms);
+    }
+    state.dump().transport_error(
+        requested_model,
+        provider_id,
+        key_id,
+        &log_reason,
+        elapsed_ms,
+    );
+    // Ключ не кулдауним: сбой транспорта/таймаут до ответа — не вина ключа.
+    *provider_transient_streak = provider_transient_streak.saturating_add(1);
+    let suffix = if in_relay_chain {
+        " — слот комбо релеев недоступен, решение о переходе принимает комбо релеев"
+    } else if budget.in_combo() {
+        " — в связке не повторяем, отдаём класс отказа участника"
+    } else {
+        ", повторяем тем же ключом"
+    };
+    state.events().error(format!(
+        "ключ {} провайдера «{}» ({}): {} ({}){}",
+        key_id,
+        provider_id,
+        route_note,
+        if read_failed {
+            "ошибка чтения ответа"
+        } else if is_timeout {
+            "таймаут ожидания ответа"
+        } else {
+            "транспортная ошибка"
+        },
+        log_reason,
+        suffix
+    ));
+
+    if sole_budget_expired && !in_relay_chain {
+        return Some(AttemptOutcome::settled(sole_timeout(
+            requested_model,
+            config.retry.sole_max_total_secs,
+        )));
+    }
+
+    *last = Some(openai_error(status, response_message.clone(), code));
+    if budget.in_combo() || in_relay_chain {
+        let class = if route_transport {
+            MemberFailure::Transport
+        } else {
+            MemberFailure::ProviderTransient
+        };
+        let out = AttemptOutcome::exhausted_by(
+            class,
+            openai_error(status, response_message, code),
+        );
+        return Some(if in_relay_chain {
+            out.with_relay_switchable()
+        } else {
+            out
+        });
+    }
+    None
+}
+
 /// Прогнать запрос через одного провайдера: сборка кандидатов, цикл попыток,
 /// честная ошибка в конце.
 ///
@@ -1420,15 +1777,42 @@ fn route_provider<'a>(
         // работает так же, как для одиночного слота (маршрут, health,
         // заголовки воркера). Переход на следующий слот — только по отказу
         // канала (`relay_switchable`), обычные 4xx/5xx/429 слот не меняют.
-        let chain: Option<(String, Vec<String>)> =
+        let chain: Option<(String, Vec<(String, String)>, Vec<String>)> =
             match crate::upstream::provider_relay_slots(&provider, config) {
-                Ok(Some((slots, Some(combo_name)))) if !slots.is_empty() => Some((
-                    combo_name,
-                    slots.iter().map(|s| s.id.clone()).collect(),
-                )),
+                Ok(Some((slots, Some(combo_name)))) if !slots.is_empty() => {
+                    let mut filtered: Vec<(String, String)> = Vec::new();
+                    let mut invalid: Vec<String> = Vec::new();
+                    for slot in slots {
+                        match crate::upstream::validate_relay_slot(slot) {
+                            Ok(()) => filtered.push((
+                                slot.id.clone(),
+                                crate::route_health::route_key_for_slot(slot),
+                            )),
+                            Err(e) => {
+                                state.events().warn(format!(
+                                    "комбо релеев «{combo_name}»: слот «{}» пропущен — негодная конфигурация: {e}",
+                                    slot.id
+                                ));
+                                invalid.push(format!("«{}»: негодная конфигурация — {e}", slot.id));
+                            }
+                        }
+                    }
+                    if filtered.is_empty() {
+                        let detail = format!(
+                            "Комбо релеев «{combo_name}»: ни один слот не годен — {}",
+                            invalid.join("; ")
+                        );
+                        return AttemptOutcome::broken(openai_error(
+                            StatusCode::BAD_GATEWAY,
+                            detail,
+                            "configuration_error",
+                        ));
+                    }
+                    Some((combo_name.to_string(), filtered, invalid))
+                }
                 _ => None,
             };
-        let Some((combo_name, chain)) = chain else {
+        let Some((combo_name, chain, mut reasons)) = chain else {
             return route_provider_inner(
                 state,
                 headers,
@@ -1445,9 +1829,11 @@ fn route_provider<'a>(
                 budget,
                 probe_guard,
                 false,
-                false,
+                None,
+                1,
             )
-            .await;
+            .await
+            .outcome;
         };
         let total = chain.len();
         let in_relay_chain = total > 1;
@@ -1456,26 +1842,56 @@ fn route_provider<'a>(
             g.release();
         }
         let mut last_fail: Option<AttemptOutcome> = None;
-        let mut reasons: Vec<String> = Vec::new();
+        let mut last_deferred: Option<DeferredFailure> = None;
         let mut all_transport = true;
-        for (i, slot_id) in chain.iter().enumerate() {
+        for (i, (slot_id, route_key)) in chain.iter().enumerate() {
             if i > 0 {
+                let skipped: Vec<String> = chain[i..]
+                    .iter()
+                    .map(|(id, _)| format!("«{id}»"))
+                    .collect();
                 if state.is_draining() {
-                    reasons.push(format!("«{slot_id}»: шлюз останавливается"));
+                    let msg = format!(
+                        "слоты {} не вызываются: шлюз останавливается (осталось бюджета {})",
+                        skipped.join(", "),
+                        budget
+                            .deadline()
+                            .map(|d| human_duration(d.saturating_duration_since(Instant::now())))
+                            .unwrap_or_else(|| "без лимита".to_string())
+                    );
+                    state
+                        .events()
+                        .warn(format!("комбо релеев «{combo_name}»: {msg}"));
+                    reasons.push(msg);
                     break;
                 }
                 if budget.deadline().is_some_and(|d| Instant::now() >= d) {
-                    reasons.push(format!("«{slot_id}»: исчерпан бюджет перехода"));
+                    let msg = format!(
+                        "слоты {} не вызываются: исчерпан бюджет перехода (осталось бюджета 0 с)",
+                        skipped.join(", ")
+                    );
+                    state
+                        .events()
+                        .warn(format!("комбо релеев «{combo_name}»: {msg}"));
+                    reasons.push(msg);
                     break;
                 }
             }
-            let route_key = config
-                .relays
+            // Сколько слотов от текущего до конца ещё допущены к попытке
+            // (`ProbePermit::Allowed`), включая текущий. Считаем ДО
+            // `try_acquire_route`: он временно помечает текущий слот как
+            // пробуемый, и permit для него стал бы Probing.
+            let remaining_relay_slots = chain[i..]
                 .iter()
-                .find(|s| s.id == *slot_id)
-                .map(crate::route_health::route_key_for_slot)
-                .unwrap_or_else(|| format!("relay:{slot_id}"));
-            let slot_guard = match state.route_health().try_acquire_route(&route_key) {
+                .filter(|(_, rk)| {
+                    matches!(
+                        state.route_health().probe_permit(rk),
+                        crate::route_health::ProbePermit::Allowed
+                    )
+                })
+                .count()
+                .max(1);
+            let slot_guard = match state.route_health().try_acquire_route(route_key) {
                 crate::route_health::RoutePick::Ready(g) => g,
                 crate::route_health::RoutePick::Degraded { remaining, reason } => {
                     let why = format!("маршрут «{route_key}» деградировал: {reason}");
@@ -1498,7 +1914,6 @@ fn route_provider<'a>(
             };
             let mut slot_provider = provider.clone();
             slot_provider.relay_id = Some(slot_id.clone());
-            let has_next_slot = i + 1 < total;
             // Живая отметка «шаг N сейчас работает» для карточки комбо релеев.
             // Тот же трекер, что у комбо моделей (SSOT): гард живёт до конца
             // попытки, при финальном ответе переезжает в тело стрима.
@@ -1509,7 +1924,10 @@ fn route_provider<'a>(
                     position: i + 1,
                 },
             );
-            let outcome = route_provider_inner(
+            let InnerOutcome {
+                outcome,
+                deferred_failure,
+            } = route_provider_inner(
                 state,
                 headers,
                 payload,
@@ -1525,13 +1943,17 @@ fn route_provider<'a>(
                 budget,
                 slot_guard,
                 in_relay_chain,
-                has_next_slot,
+                Some(combo_name.as_str()),
+                remaining_relay_slots,
             )
             .await;
             if !outcome.relay_switchable {
                 // Финальный ответ этого слота: «последним ответил» пишем в той
                 // же воронке, что и у комбо моделей, а гард держим до последнего
                 // байта — иначе «сейчас работает» погасло бы на первом чанке.
+                // Отложенные метрики прошлых слотов НЕ пишем: запрос не провален
+                // цепочкой, финальный ответ (успех или ошибка провайдера) не
+                // должен пачкать метрики модели чужими отказами канала.
                 if outcome.kind == AttemptKind::Final {
                     if matches!(outcome.verdict, MemberVerdict::Served) {
                         state.relay_activity().note_served(
@@ -1566,23 +1988,83 @@ fn route_provider<'a>(
             if class != MemberFailure::Transport {
                 all_transport = false;
             }
-            if i + 1 < total {
+            reasons.push(format!("«{slot_id}»: {}", summary));
+            last_fail = Some(outcome);
+            if deferred_failure.is_some() {
+                last_deferred = deferred_failure;
+            }
+            if i + 1 >= total {
+                break;
+            }
+            let skipped: Vec<String> = chain[i + 1..]
+                .iter()
+                .map(|(id, _)| format!("«{id}»"))
+                .collect();
+            if state.is_draining() {
+                let msg = format!(
+                    "слот «{slot_id}» недоступен ({summary}) — идёт мягкое обновление шлюза, слоты {} не вызываются (осталось бюджета {})",
+                    skipped.join(", "),
+                    budget
+                        .deadline()
+                        .map(|d| human_duration(d.saturating_duration_since(Instant::now())))
+                        .unwrap_or_else(|| "без лимита".to_string())
+                );
+                state
+                    .events()
+                    .warn(format!("комбо релеев «{combo_name}»: {msg}"));
+                reasons.push(msg);
+                break;
+            }
+            if budget.deadline().is_some_and(|d| Instant::now() >= d) {
+                let msg = format!(
+                    "слот «{slot_id}» недоступен ({summary}) — исчерпан бюджет перехода (осталось бюджета 0 с), слоты {} не вызываются",
+                    skipped.join(", ")
+                );
+                state
+                    .events()
+                    .warn(format!("комбо релеев «{combo_name}»: {msg}"));
+                reasons.push(msg);
+                break;
+            }
+            let next_allowed = chain[i + 1..]
+                .iter()
+                .find(|(_, rk)| {
+                    matches!(
+                        state.route_health().probe_permit(rk),
+                        crate::route_health::ProbePermit::Allowed
+                    )
+                })
+                .map(|(id, _)| id);
+            if let Some(next_id) = next_allowed {
+                let left = budget
+                    .deadline()
+                    .map(|d| human_duration(d.saturating_duration_since(Instant::now())))
+                    .unwrap_or_else(|| "без лимита".to_string());
                 state.events().warn(format!(
-                    "комбо релеев «{}»: слот «{}» ({}/{}) недоступен ({}) — переходим к следующему слоту",
+                    "комбо релеев «{}»: слот «{}» ({}/{}) недоступен ({}) — переходим к следующему слоту «{}» (осталось бюджета {})",
                     combo_name,
                     slot_id,
                     i + 1,
                     total,
-                    summary
+                    summary,
+                    next_id,
+                    left
                 ));
-                reasons.push(format!("«{slot_id}»: {}", summary));
-                last_fail = Some(outcome);
-                continue;
             }
-            reasons.push(format!("«{slot_id}»: {}", summary));
-            last_fail = Some(outcome);
         }
-        // Все слоты исчерпаны/пропущены.
+        // Все слоты исчерпаны/пропущены: отложенная метрика отказа канала
+        // пишется ровно один раз — только на окончательном провале цепочки.
+        if let Some(deferred) = last_deferred.take() {
+            deferred.record();
+        }
+        state.events().warn(format!(
+            "комбо релеев «{combo_name}»: все слоты недоступны — {}",
+            if reasons.is_empty() {
+                "нет живых слотов".to_string()
+            } else {
+                reasons.join("; ")
+            }
+        ));
         if let Some(mut outcome) = last_fail {
             if budget.in_combo() {
                 // Все попытки упали до HTTP — честный Transport; смешанные
@@ -1654,7 +2136,57 @@ async fn route_provider_inner(
     budget: RouteBudget,
     probe_guard: ProbeGuardArg,
     in_relay_chain: bool,
-    relay_has_next: bool,
+    relay_combo_name: Option<&str>,
+    remaining_relay_slots: usize,
+) -> InnerOutcome {
+    let mut deferred_failure = None;
+    let outcome = route_provider_inner_impl(
+        state,
+        headers,
+        payload,
+        shape,
+        config,
+        provider,
+        upstream_model,
+        allowed_keys,
+        requested_model,
+        attempts_used,
+        wait_notify,
+        pre_wait,
+        budget,
+        probe_guard,
+        in_relay_chain,
+        relay_combo_name,
+        remaining_relay_slots,
+        &mut deferred_failure,
+    )
+    .await;
+    InnerOutcome {
+        outcome,
+        deferred_failure,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_provider_inner_impl(
+    state: &AppState,
+    headers: &HeaderMap,
+    payload: &serde_json::Value,
+    shape: &RequestShape,
+    config: &GatewayConfig,
+    provider: ProviderConfig,
+    upstream_model: String,
+    allowed_keys: Option<&[String]>,
+    requested_model: &str,
+    attempts_used: usize,
+    wait_notify: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    pre_wait: Option<Duration>,
+    budget: RouteBudget,
+    probe_guard: ProbeGuardArg,
+    in_relay_chain: bool,
+    relay_combo_name: Option<&str>,
+    remaining_relay_slots: usize,
+    deferred_failure: &mut Option<DeferredFailure>,
 ) -> AttemptOutcome {
     let adapter = match crate::protocol::adapter_for(provider.protocol) {
         Ok(a) => a,
@@ -2458,13 +2990,26 @@ async fn route_provider_inner(
                 &up.body,
             );
         }
-        let route_note = up.primary_route().describe(provider.relay_id.as_deref());
+        let route_note = up.primary_route().describe(relay_combo_name);
         state.events().info(format!(
             "запрос {} (сессия {}) → провайдер «{}» модель «{}» ключ {} ({})",
             requested_model, session, provider_id, upstream_model, key_id, route_note
         ));
 
         let attempt_started = Instant::now();
+        let attempt_deadline = attempt_deadline_for(
+            budget,
+            attempt_started,
+            in_relay_chain,
+            remaining_relay_slots,
+        );
+        // Только одиночный путь без комбо релеев различает «исчерпан
+        // sole_max_total_secs» от обычного срока попытки слота/участника.
+        let sole_deadline = if !budget.in_combo() && !in_relay_chain {
+            budget.deadline()
+        } else {
+            None
+        };
         // Контекст метрик попытки. Собирается до запроса: каждая ветка ниже
         // пишет в него исход, и ветка, добавленная позже, не выпадет из
         // статистики молча — её просто не скомпилируют без `record`.
@@ -2492,107 +3037,37 @@ async fn route_provider_inner(
                     .unwrap_or_else(|_| Box::new(crate::protocol::OpenAiProtocol)),
             ),
         };
-        let response = match req.execute().await {
+        let response = match run_with_deadline(
+            attempt_deadline,
+            "ожидание заголовков ответа",
+            sole_deadline,
+            req.execute(),
+        )
+        .await
+        {
             Ok(r) => r,
-            Err(e) => {
-                // До-HTTP сбой (is_connect / TLS-eof / DNS / refused /
-                // connect-timeout / SOCKS handshake) — это НЕ «провайдер
-                // занят». На маршруте живёт своя память (`RouteHealth`), и
-                // участнику связки за такое ставится только короткий
-                // Transport-карантин (см. ниже); чтение тела проходило —
-                // обычный `ProviderTransient`.
-                let route_transport = crate::neterr::is_route_transport_error(&e);
-                let failure_reason = crate::neterr::describe(&e);
-                if route_transport {
-                    match probe_guard.take() {
-                        Some(guard) => guard.settle_transport_error(&provider_id, &failure_reason),
-                        None => {
-                            state.note_route_transport_error(
-                                &route_key,
-                                &provider_id,
-                                &failure_reason,
-                            );
-                        }
-                    }
-                }
-                // Промежуточный слот relay-цепочки: отказ канала уйдёт на
-                // следующий слот, поэтому НЕ пишем ложный Fail в метрику
-                // модели (спец, Этап 4/8). Последний/одиночный — пишем.
-                if !relay_has_next {
-                    observed_attempt.record_failure(
-                        AttemptOutcomeKind::Fail,
-                        attempt_started.elapsed().as_millis() as u64,
-                    );
-                }
-                state.dump().transport_error(
-                    requested_model,
+            Err(error) => {
+                if let Some(outcome) = handle_pre_response_error(
+                    &state,
+                    &config,
                     &provider_id,
                     &key_id,
-                    &failure_reason,
-                    attempt_started.elapsed().as_millis() as u64,
-                );
-                // Транспорт — отказ канала/провайдера, а не ключа: ключ не
-                // кулдауним, повторяем им же (fill-first вернёт тот же).
-                provider_transient_streak = provider_transient_streak.saturating_add(1);
-                // Транспортный отказ — реальная ошибка (не 429-лимит): красный
-                // уровень, чтобы «релей нестабилен / работает через раз» было
-                // видно (запрос владельца 24.11.2026).
-                state.events().error(format!(
-                    "ключ {} провайдера «{}» ({}): транспортная ошибка ({}){}",
-                    key_id,
-                    provider_id,
-                    route_note,
-                    failure_reason,
-                    if budget.in_combo() {
-                        " — в связке не повторяем, отдаём класс отказа участника"
-                    } else if in_relay_chain {
-                        ", слот комбо релеев исчерпан — переходим к следующему слоту"
-                    } else {
-                        ", повторяем тем же ключом"
-                    }
-                ));
-                // Виновная сторона — по маршруту: при реле соединение падает
-                // с релеем, а не с провайдером (честность 11.12.2026).
-                last = Some(openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    transport_unreachable_message(
-                        up.primary_route().is_relay(),
-                        &route_note,
-                        &provider_id,
-                        &e,
-                    ),
-                    "upstream_connection_error",
-                ));
-                // Баг 1 (ТЗ спеца 09.12.2026) уточнён RouteHealth (14.12.2026):
-                // до-HTTP сбой маршрута — отдельный короткий класс
-                // `Transport` (потолок 45 с): общий мёртвый SOCKS не должен
-                // превращаться в минутные карантины каждого участника
-                // (инцидент A). Чтение тела/обрыв после заголовков остаётся
-                // `ProviderTransient` — это уже про провайдера, а не маршрут.
-                // В связке второго удара в ту же пару `(provider, key, model)`
-                // нет: участник сообщает класс отказа, решение «дальше»
-                // принимает `route_user_combo`.
-                if budget.in_combo() || in_relay_chain {
-                    let class = if route_transport {
-                        MemberFailure::Transport
-                    } else {
-                        MemberFailure::ProviderTransient
-                    };
-                    let out = AttemptOutcome::exhausted_by(
-                        class,
-                        last.take().unwrap_or_else(|| {
-                            openai_error(
-                                StatusCode::BAD_GATEWAY,
-                                format!("Провайдер «{}» недоступен", provider_id),
-                                "upstream_connection_error",
-                            )
-                        }),
-                    );
-                    return if in_relay_chain {
-                        out.with_relay_switchable()
-                    } else {
-                        out
-                    };
+                    &route_key,
+                    &route_note,
+                    up.primary_route().is_relay(),
+                    error,
+                    false,
+                    requested_model,
+                    budget,
+                    in_relay_chain,
+                    attempt_started,
+                    &observed_attempt,
+                    &mut probe_guard,
+                    &mut provider_transient_streak,
+                    deferred_failure,
+                    &mut last,
+                ) {
+                    return outcome;
                 }
                 continue;
             }
@@ -2633,7 +3108,27 @@ async fn route_provider_inner(
                     RetrySource::None
                 };
                 let whitelisted_headers = format_whitelisted_rate_headers(response.headers());
-                let detail = response.text().await.unwrap_or_default();
+                let detail = match run_with_deadline(
+                    attempt_deadline,
+                    "чтение тела ответа ошибки",
+                    sole_deadline,
+                    response.text(),
+                )
+                .await
+                {
+                    Ok(text) => text,
+                    Err(error) => {
+                        state.events().warn(format!(
+                            "ключ {} провайдера «{}» ({}): не удалось прочитать тело ответа HTTP {} ({}) — классифицируем по статусу и заголовкам",
+                            key_id,
+                            provider_id,
+                            route_note,
+                            status.as_u16(),
+                            error.describe()
+                        ));
+                        String::new()
+                    }
+                };
                 // Тело уже прочитано — классифицируем по паре статус+тело:
                 // 403 insufficient_user_quota (New-API) — исчерпанный ключ,
                 // 429 upstream_busy — нестабильность провайдера.
@@ -3273,7 +3768,13 @@ async fn route_provider_inner(
                     && (kind == FailureKind::RelayDown
                         || kind == FailureKind::CdnBlocked
                         || relay_upstream_failed);
-                if !(relay_has_next && relay_channel_fail) {
+                if relay_channel_fail {
+                    *deferred_failure = Some(DeferredFailure {
+                        ctx: observed_attempt.clone(),
+                        kind: outcome,
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
+                } else {
                     observed_attempt
                         .record_failure(outcome, attempt_started.elapsed().as_millis() as u64);
                 }
@@ -3551,11 +4052,12 @@ async fn route_provider_inner(
                         adapter.as_ref(),
                         crate::streamprobe::ProbeLimits {
                             max_bytes: 64 * 1024,
-                            hard_cap: probe_cap_for_budget(
+                            hard_cap: probe_cap_for_attempt(
                                 &config.retry,
                                 &provider_id,
                                 &upstream_model,
                                 budget,
+                                attempt_deadline,
                             ),
                         },
                     )
@@ -3576,11 +4078,7 @@ async fn route_provider_inner(
                                 // путь потока и путь обычного JSON должны
                                 // дампить/считать/переключать участника
                                 // одинаково. Здесь только переносим префикс.
-                                Passthrough {
-                                    response: None,
-                                    body_hint: None,
-                                    empty_body: Some(prefix),
-                                }
+                                Passthrough::Empty200 { body: prefix }
                             } else {
                                 // Потолок пробы, а в префиксе — только SSE-комментарии
                                 // (`: waiting for the model`, `: ping`): это ОЧЕРЕДЬ
@@ -3621,16 +4119,26 @@ async fn route_provider_inner(
                                     provider_id,
                                     route_note,
                                     waited.as_secs(),
-                                    if budget.in_combo() {
+                                    if in_relay_chain {
+                                        ", слот комбо релеев недоступен — решение о переходе принимает комбо релеев"
+                                    } else if budget.in_combo() {
                                         ", в связке не повторяем — отдаём класс отказа участника"
                                     } else {
                                         ", повторяем тем же ключом"
                                     }
                                 ));
-                                    observed_attempt.record_failure(
-                                        AttemptOutcomeKind::Fail,
-                                        waited.as_millis() as u64,
-                                    );
+                                    if in_relay_chain {
+                                        *deferred_failure = Some(DeferredFailure {
+                                            ctx: observed_attempt.clone(),
+                                            kind: AttemptOutcomeKind::Fail,
+                                            elapsed_ms: waited.as_millis() as u64,
+                                        });
+                                    } else {
+                                        observed_attempt.record_failure(
+                                            AttemptOutcomeKind::Fail,
+                                            waited.as_millis() as u64,
+                                        );
+                                    }
                                     last = Some(upstream_busy_response(
                                     &provider_id,
                                     &key_id,
@@ -3648,7 +4156,7 @@ async fn route_provider_inner(
                                     // 75 % бюджета связки на участника, который уже
                                     // молчит. В связке выходим сразу.
                                     if budget.in_combo() {
-                                        return AttemptOutcome::exhausted_by(
+                                        let out = AttemptOutcome::exhausted_by(
                                         MemberFailure::ProviderTransient,
                                         last.take().unwrap_or_else(|| {
                                             openai_error(
@@ -3661,6 +4169,11 @@ async fn route_provider_inner(
                                             )
                                         }),
                                     );
+                                        return if in_relay_chain {
+                                            out.with_relay_switchable()
+                                        } else {
+                                            out
+                                        };
                                     }
                                     continue;
                                 }
@@ -4166,25 +4679,21 @@ async fn route_provider_inner(
                                 .clone()
                                 .with_inspectable(adapter.stream_frames_are_inspectable()),
                         ),
+                        attempt_deadline,
+                        sole_deadline,
                     )
                     .await
                 };
                 let (passthrough_response, body_hint) = match passthrough {
-                    Passthrough {
-                        response: Some(response),
+                    Passthrough::Ready {
+                        response,
                         body_hint,
-                        ..
                     } => (response, body_hint),
-                    Passthrough {
-                        response: None,
-                        empty_body,
-                        ..
-                    } => {
+                    Passthrough::Empty200 { body } => {
                         // Пустой HTTP 200: ни dump, ни record_buffered здесь
                         // уже не было — единая реакция ниже. В связке helper
                         // вернёт исход участника, на одиночном пути положит
                         // `last` и мы повторим тем же ключом.
-                        let body = empty_body.unwrap_or_default();
                         if let Some(outcome) = handle_empty_200(
                             state,
                             requested_model,
@@ -4198,6 +4707,35 @@ async fn route_provider_inner(
                             &mut provider_transient_streak,
                             &mut last,
                             budget.in_combo(),
+                        ) {
+                            return outcome;
+                        }
+                        continue;
+                    }
+                    Passthrough::ReadFailed { error } => {
+                        // Заголовки 2xx пришли, но тело не дочиталось до
+                        // клиенту ни байтом: это отказ слота/канала до коммита.
+                        // Никаких mark_success/HTTP 200/served — единый
+                        // обработчик решает, переключить слот или повторить.
+                        if let Some(outcome) = handle_pre_response_error(
+                            &state,
+                            &config,
+                            &provider_id,
+                            &key_id,
+                            &route_key,
+                            &route_note,
+                            up.primary_route().is_relay(),
+                            error,
+                            true,
+                            requested_model,
+                            budget,
+                            in_relay_chain,
+                            attempt_started,
+                            &observed_attempt,
+                            &mut probe_guard,
+                            &mut provider_transient_streak,
+                            deferred_failure,
+                            &mut last,
                         ) {
                             return outcome;
                         }
@@ -4270,16 +4808,19 @@ async fn route_provider_inner(
 
 /// Что-то, что удалось отдать клиенту, плюс короткая выжимка для журнала.
 ///
-/// `response == None` — нестримовый HTTP 200, который адаптер признал пустым:
-/// тело ещё не отдано клиенту и лежит в `empty_body`, решение принимает
-/// [`handle_empty_200`]. Такой ответ нельзя ни дампить, ни считать успехом
-/// здесь: иначе пустой 200 попадёт в метрики как served и failover не сработает.
-struct Passthrough {
-    response: Option<Response>,
-    /// Первые символы тела, если оно не потоковое — попадают в журнал.
-    body_hint: Option<String>,
-    /// Сырое тело пустого HTTP 200: префикс потока либо нестримовое тело.
-    empty_body: Option<Bytes>,
+/// До коммита ответа клиенту ошибки чтения — отдельный вариант `ReadFailed`:
+/// вызывающий не имеет права логировать HTTP 200/считать ключ успешным и
+/// обязан провести ошибку через единый обработчик пред-ответных сбоев.
+enum Passthrough {
+    /// Готовый ответ клиенту; `body_hint` — первые символы тела (не поток).
+    Ready {
+        response: Response,
+        body_hint: Option<String>,
+    },
+    /// Нестримовый/потоковый пустой HTTP 200: тело ещё не отдано.
+    Empty200 { body: Bytes },
+    /// Тело 2xx не прочитано (таймаут попытки или обрыв).
+    ReadFailed { error: PreResponseError },
 }
 
 /// Единая реакция на пустой HTTP 200 (0 completion-токенов либо поток,
@@ -4372,6 +4913,8 @@ async fn build_passthrough_response(
     adapter: &dyn crate::protocol::VendorProtocol,
     dump: Option<crate::bodydump::DumpCtx>,
     observer: Option<crate::observe::ObserveCtx>,
+    attempt_deadline: Option<Instant>,
+    sole_deadline: Option<Instant>,
 ) -> Passthrough {
     let status = upstream.status();
     let content_type = upstream
@@ -4417,25 +4960,27 @@ async fn build_passthrough_response(
                     "gateway_error",
                 )
             });
-        return Passthrough {
-            response: Some(response),
+        return Passthrough::Ready {
+            response,
             body_hint: None,
-            empty_body: None,
         };
     }
 
-    match upstream.bytes().await {
+    match run_with_deadline(
+        attempt_deadline,
+        "чтение тела ответа 2xx",
+        sole_deadline,
+        upstream.bytes(),
+    )
+    .await
+    {
         Ok(bytes) => {
             // Пустой нестримовый 200 решает адаптер (SSOT `response_is_empty`).
             // Тело ещё не ушло клиенту: не дампим и не пишем метрику здесь —
             // возвращаем байты, `route_provider_inner` вызовет единый
             // `handle_empty_200` ровно один раз.
             if adapter.response_is_empty(&content_type, &bytes) {
-                return Passthrough {
-                    response: None,
-                    body_hint: None,
-                    empty_body: Some(bytes),
-                };
+                return Passthrough::Empty200 { body: bytes };
             }
             let hint = String::from_utf8_lossy(&bytes[..bytes.len().min(400)]).to_string();
             if let Some(ctx) = observer {
@@ -4476,44 +5021,16 @@ async fn build_passthrough_response(
                         "gateway_error",
                     )
                 });
-            Passthrough {
-                response: Some(response),
+            Passthrough::Ready {
+                response,
                 body_hint: Some(hint),
-                empty_body: None,
             }
         }
-        Err(e) => {
-            if let Some(ctx) = dump {
-                ctx.dumper.transport_error(
-                    &ctx.model,
-                    &ctx.provider,
-                    &ctx.key,
-                    &format!(
-                        "Не удалось прочитать ответ апстрима: {}",
-                        crate::neterr::describe(&e)
-                    ),
-                    ctx.started.elapsed().as_millis() as u64,
-                );
-            }
-            if let Some(ctx) = observer {
-                // Обрыв чтения тела — отказ канала, не «нет usage».
-                ctx.record_failure(
-                    AttemptOutcomeKind::Fail,
-                    ctx.started.elapsed().as_millis() as u64,
-                );
-            }
-            Passthrough {
-                response: Some(openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!(
-                        "Не удалось прочитать ответ апстрима: {}",
-                        crate::neterr::describe(&e)
-                    ),
-                    "upstream_read_error",
-                )),
-                body_hint: None,
-                empty_body: None,
-            }
+        Err(error) => {
+            // Ни dump, ни метрику здесь не пишем: единый обработчик
+            // пред-ответных ошибок сделает это ровно один раз и решит, можно
+            // ли переключить слот/повторить попытку.
+            Passthrough::ReadFailed { error }
         }
     }
 }
@@ -4669,10 +5186,9 @@ where
                 "gateway_error",
             )
         });
-    Passthrough {
-        response: Some(response),
+    Passthrough::Ready {
+        response,
         body_hint: None,
-        empty_body: None,
     }
 }
 
@@ -5618,14 +6134,32 @@ fn probe_cap_for_budget(
         RouteBudget::ComboMember { deadline } => match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
-                base.min(left / 2).min(Duration::from_secs(60))
+                base.min(left / 2).min(COMBO_ATTEMPT_HARD_CAP)
             }
             // Связка без дедлайна: делить нечего, но и полного потолка нет.
-            None => base.min(Duration::from_secs(60)),
+            None => base.min(COMBO_ATTEMPT_HARD_CAP),
         },
     };
     // Нулевая проба не имеет смысла; единица — минимальное реальное окно.
     cap.max(Duration::from_secs(1))
+}
+
+/// Потолок пробы с учётом уже вычисленного абсолютного срока попытки:
+/// `req.execute` и `probe_stream` делят один срок, а не складываются.
+fn probe_cap_for_attempt(
+    retry: &RetryConfig,
+    provider_id: &str,
+    upstream_model: &str,
+    budget: RouteBudget,
+    attempt_deadline: Option<Instant>,
+) -> Duration {
+    let base = probe_cap_for_budget(retry, provider_id, upstream_model, budget);
+    match attempt_deadline {
+        Some(d) => base
+            .min(d.saturating_duration_since(Instant::now()))
+            .max(Duration::from_secs(1)),
+        None => base,
+    }
 }
 
 /// Префикс потока состоит только из SSE-комментариев (`: waiting…`, `: ping`)
@@ -6655,6 +7189,118 @@ mod tests {
             probe_cap_for_budget(&retry, "p", "m", combo_without_deadline),
             Duration::from_secs(60),
             "связка без дедлайна: потолок 60 с, а не базовые 180"
+        );
+    }
+
+    #[test]
+    fn attempt_deadline_shares_combo_budget_and_respects_floor_and_hard_cap() {
+        let now = Instant::now();
+        let budget = |secs| RouteBudget::combo_member(Some(now + Duration::from_secs(secs)));
+
+        // Комбо релеев: остаток делится на число пригодных слотов.
+        assert_eq!(
+            attempt_deadline_for(budget(120), now, true, 4),
+            Some(now + Duration::from_secs(30))
+        );
+        assert_eq!(
+            attempt_deadline_for(budget(120), now, true, 3),
+            Some(now + Duration::from_secs(40))
+        );
+        // Одиночный слот/direct в связке — половина остатка следующему участнику.
+        assert_eq!(
+            attempt_deadline_for(budget(120), now, false, 1),
+            Some(now + Duration::from_secs(60))
+        );
+        assert_eq!(
+            attempt_deadline_for(budget(120), now, true, 1),
+            Some(now + Duration::from_secs(60))
+        );
+        // Потолок попытки связки — 60 с, даже если деление даёт больше.
+        assert_eq!(
+            attempt_deadline_for(budget(240), now, true, 4),
+            Some(now + Duration::from_secs(60))
+        );
+        assert_eq!(
+            attempt_deadline_for(budget(360), now, true, 2),
+            Some(now + Duration::from_secs(60))
+        );
+        // Нижняя граница 10 с, но не больше оставшегося бюджета.
+        assert_eq!(
+            attempt_deadline_for(budget(10), now, true, 4),
+            Some(now + Duration::from_secs(10))
+        );
+        assert_eq!(
+            attempt_deadline_for(budget(4), now, true, 2),
+            Some(now + Duration::from_secs(4))
+        );
+        // Истёкший бюджет: срок уже в прошлом, сеть не запускается.
+        let expired = now - Duration::from_secs(1);
+        assert_eq!(
+            attempt_deadline_for(RouteBudget::combo_member(Some(expired)), now, true, 4),
+            Some(expired)
+        );
+        // Без бюджета дедлайна попытки нет.
+        assert_eq!(attempt_deadline_for(RouteBudget::combo_member(None), now, true, 4), None);
+        assert_eq!(attempt_deadline_for(RouteBudget::sole(), now, true, 4), None);
+    }
+
+    #[test]
+    fn attempt_deadline_sole_divides_only_inside_relay_combo_without_cap() {
+        let now = Instant::now();
+        let sole = RouteBudget::sole_with_deadline(Some(now + Duration::from_secs(600)));
+        assert_eq!(
+            attempt_deadline_for(sole, now, true, 4),
+            Some(now + Duration::from_secs(150))
+        );
+        assert_eq!(
+            attempt_deadline_for(sole, now, true, 1),
+            Some(now + Duration::from_secs(600)),
+            "одиночный слот не делит остаток"
+        );
+        assert_eq!(
+            attempt_deadline_for(sole, now, false, 4),
+            Some(now + Duration::from_secs(600)),
+            "Sole без комбо релеев сохраняет прежний лимит"
+        );
+        let zero = RetryConfig {
+            max_total_secs: 0,
+            sole_max_total_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(retry_deadline(&zero), None);
+        assert_eq!(sole_deadline(&zero), None);
+    }
+
+    #[test]
+    fn probe_cap_for_attempt_shares_attempt_deadline_and_floors_at_one_second() {
+        let retry = RetryConfig {
+            probe_hard_cap_secs: 180,
+            ..Default::default()
+        };
+        let budget = RouteBudget::combo_member(Some(Instant::now() + Duration::from_secs(120)));
+        let attempt = Some(Instant::now() + Duration::from_secs(5));
+        let cap = probe_cap_for_attempt(&retry, "p", "m", budget, attempt);
+        assert!(
+            cap <= Duration::from_secs(5) && cap > Duration::from_secs(4),
+            "проба делит срок попытки: {cap:?}"
+        );
+        let almost_expired = Some(Instant::now() + Duration::from_millis(500));
+        assert_eq!(
+            probe_cap_for_attempt(&retry, "p", "m", budget, almost_expired),
+            Duration::from_secs(1),
+            "минимальное реальное окно пробы — 1 с"
+        );
+        let generous = Some(Instant::now() + Duration::from_secs(30));
+        let cap = probe_cap_for_attempt(&retry, "p", "m", budget, generous);
+        assert!(
+            cap >= Duration::from_secs(29) && cap <= Duration::from_secs(30),
+            "min(базовый 60, срок попытки 30) ≈ 30 с: {cap:?}"
+        );
+        let no_attempt = probe_cap_for_attempt(&retry, "p", "m", budget, None);
+        assert!(
+            no_attempt <= Duration::from_secs(60)
+                && no_attempt > Duration::from_secs(59),
+            "без отдельного срока попытки — прежний потолок бюджета связки: {no_attempt:?}"
         );
     }
 

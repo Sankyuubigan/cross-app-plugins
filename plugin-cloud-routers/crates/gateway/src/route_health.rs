@@ -360,6 +360,17 @@ impl RouteHealth {
         routes.remove(route);
     }
 
+    /// Тестовый хук: сделать паузу Degraded истёкшей, не ожидая реальные
+    /// 15–120 секунд. Нужен интеграционным тестам half-open пробы.
+    #[cfg(test)]
+    pub(crate) fn expire_degraded_for_test(&self, route: &str) {
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = routes.get_mut(route).and_then(|s| s.degraded.as_mut()) {
+            d.until = Instant::now() - Duration::from_secs(1);
+            d.probing = false;
+        }
+    }
+
     /// Снять транспортные записи конкретных провайдеров на маршруте (при
     /// удалении/отвязке провайдера). Сама Degraded-запись остаётся: маршрут
     /// всё ещё может быть болен для остальных.
