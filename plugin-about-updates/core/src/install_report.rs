@@ -110,6 +110,19 @@ fn now_iso() -> String {
 }
 
 fn write_report(data_dir: &Path, report: &InstallReport) -> Result<(), String> {
+    // Каталог данных может ещё не существовать (например, у хоста с Local
+    // AppData, тогда как Tauri app_data_dir() указывает на Roaming). Отчёт —
+    // вспомогательный: создаём каталог перед записью, а ошибку пробрасываем
+    // наверх, где запуск установки обязан остаться fail-open.
+    if let Err(e) = std::fs::create_dir_all(data_dir) {
+        let msg = format!(
+            "Не удалось создать каталог отчёта {}: {}",
+            data_dir.display(),
+            e
+        );
+        log::error!("[about-updates] {}", msg);
+        return Err(msg);
+    }
     let path = report_path(data_dir);
     let json = serde_json::to_string_pretty(report)
         .map_err(|e| format!("Не удалось сериализовать отчёт об установке: {}", e))?;
@@ -585,5 +598,57 @@ mod tests {
         assert!(resolve_pending(&dir, "26.12.0").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Каталог данных может отсутствовать (Roaming vs Local AppData — кейс
+    /// отката 23.12.26): begin обязан создать его и записать отчёт.
+    #[test]
+    fn begin_creates_missing_data_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "about_updates_core_report_missing_{}_nested",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!dir.exists());
+
+        begin(
+            &dir,
+            InstallKind::Rollback,
+            "26.12.8",
+            "26.12.9",
+            Path::new("C:/nonexistent/setup.exe"),
+            None,
+        )
+        .expect("отчёт записан в созданный каталог");
+        assert!(dir.is_dir());
+        assert!(report_path(&dir).is_file());
+        let r = read(&dir).expect("отчёт читается");
+        assert_eq!(r.target_version, "26.12.8");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Если data_dir — файл (запись невозможна), begin возвращает честную
+    /// ошибку (её обрабатывает fail-open в installer::run_install).
+    #[test]
+    fn begin_reports_error_when_data_dir_is_file() {
+        let file = std::env::temp_dir().join(format!(
+            "about_updates_core_report_is_file_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, "not a dir").unwrap();
+
+        let res = begin(
+            &file,
+            InstallKind::Update,
+            "26.12.10",
+            "26.12.9",
+            Path::new("C:/nonexistent/setup.exe"),
+            None,
+        );
+        assert!(res.is_err(), "запись в файл-каталог должна вернуть ошибку");
+
+        let _ = std::fs::remove_file(&file);
     }
 }

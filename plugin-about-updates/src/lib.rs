@@ -46,7 +46,7 @@ pub use updater_rollback::backup_before_rollback;
 
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder, TauriPlugin};
-use tauri::{Manager, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 /// Чем закончился запуск установки.
 ///
@@ -102,6 +102,29 @@ pub(crate) struct PluginState {
     pub android_rollback_min_version: Option<String>,
     pub latest_json_url: Option<String>,
     pub backup_items: Option<Vec<String>>,
+    /// Каталог данных хоста, если он отличается от Tauri `app_data_dir()`
+    /// (DPI_GUI хранит данные в LocalAppData\DPI_GUI, а app_data_dir — Roaming).
+    /// `None` — прежнее поведение общего плагина (Roaming app_data_dir).
+    pub data_dir_override: Option<std::path::PathBuf>,
+}
+
+/// Единый каталог данных для отчёта/бэкапа плагина (SSOT для всех фасадов).
+/// Приоритет — override, переданный хостом через `init_with_data_dir`; иначе
+/// стандартный Tauri `app_data_dir()` (Roaming). Ошибку логируем и отдаём
+/// наверх: вызывающий решает, fail-open это (отчёт) или нет.
+pub(crate) fn data_dir<R: Runtime>(app: &AppHandle<R>) -> Result<std::path::PathBuf, String> {
+    if let Some(state) = app.try_state::<PluginState>() {
+        if let Some(dir) = &state.data_dir_override {
+            return Ok(dir.clone());
+        }
+    }
+    app.path().app_data_dir().map_err(|e| {
+        log::error!(
+            "[about-updates] нет app_data_dir для данных плагина: {}",
+            e
+        );
+        format!("Не удалось определить каталог данных приложения: {}", e)
+    })
 }
 
 /// Инициализация плагина. Вызывается из хоста: `.plugin(plugin_about_updates::init())`.
@@ -109,8 +132,21 @@ pub(crate) struct PluginState {
 /// Регистрируется на ВСЕХ платформах: Android-ветка команд — APK через
 /// системный установщик, десктопная — NSIS. Хост не держит второй адаптер.
 pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
+    init_inner(None)
+}
+
+/// То же, но с явным каталогом данных хоста (например, DPI_GUI:
+/// `config::get_app_dir()` → `%LOCALAPPDATA%\DPI_GUI`). Не ломает общий
+/// Roaming-дефолт для остальных хостов.
+pub fn init_with_data_dir<R: Runtime>(
+    data_dir: std::path::PathBuf,
+) -> TauriPlugin<R, Config> {
+    init_inner(Some(data_dir))
+}
+
+fn init_inner<R: Runtime>(data_dir_override: Option<std::path::PathBuf>) -> TauriPlugin<R, Config> {
     Builder::<R, Config>::new("about-updates")
-        .setup(|app, api| {
+        .setup(move |app, api| {
             let cfg = api.config().clone();
             app.manage(PluginState {
                 repo: cfg.repo,
@@ -119,6 +155,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
                 android_rollback_min_version: cfg.android_rollback_min_version,
                 latest_json_url: cfg.latest_json_url,
                 backup_items: cfg.backup_items,
+                data_dir_override: data_dir_override.clone(),
             });
 
             // Вердикт по прошлой установке («откат состоялся / не состоялся»).

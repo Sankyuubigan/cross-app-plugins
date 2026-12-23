@@ -9,18 +9,12 @@ use about_updates_core::install_report as core;
 pub use about_updates_core::install_report::{
     InstallKind, InstallMechanism, InstallReport, InstallState,
 };
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 use std::path::PathBuf;
 
 fn data_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    app.path().app_data_dir().map_err(|e| {
-        log::error!(
-            "[about-updates] нет app_data_dir для отчёта об установке: {}",
-            e
-        );
-        format!("Не удалось определить каталог данных приложения: {}", e)
-    })
+    crate::data_dir(app)
 }
 
 /// Путь к файлу отчёта (`app_data_dir`, тот же каталог, что и `rollback_backup`).

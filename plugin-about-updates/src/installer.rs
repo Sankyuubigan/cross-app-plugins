@@ -23,10 +23,7 @@ pub async fn run_install<R: Runtime>(
     version: &str,
     download_url: &str,
 ) -> Result<(), String> {
-    let data_dir = app.path().app_data_dir().map_err(|e| {
-        log::error!("[about-updates] нет app_data_dir для установки: {}", e);
-        format!("Не удалось определить каталог данных приложения: {}", e)
-    })?;
+    let data_dir = crate::data_dir(app)?;
     let previous_version = app.package_info().version.to_string();
     let pubkey = app
         .try_state::<crate::PluginState>()

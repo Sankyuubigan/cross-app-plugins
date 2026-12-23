@@ -196,8 +196,12 @@ pub async fn install_apk<R: Runtime>(
     // быть выгружено системой, и записать намерение будет нечем.
     let launch_args = format!("ACTION_VIEW {} {}", APK_MIME, uri.uri);
     if let Err(e) = install_report::begin_android(app, kind, version, &path, &launch_args) {
-        let _ = fs.unregister_simple_custom_file(&uri);
-        return Err(e);
+        // Отчёт — диагностика, а не условие установки: ошибка записи не
+        // должна отменять уже подготовленный APK (fail-open, как и на NSIS).
+        log::warn!(
+            "[about-updates] отчёт об установке не записан ({}), установка продолжается",
+            e
+        );
     }
 
     if let Err(e) = fs.opener().open_file(&uri).await {

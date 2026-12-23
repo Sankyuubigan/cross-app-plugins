@@ -231,29 +231,56 @@ pub async fn run_install(
         log::info!("[about-updates] подпись установщика подтверждена");
     }
 
-    // Отчёт пишется ДО запуска: после выхода приложения записать в лог уже нечем.
-    // Вердикт («состоялось / не состоялось») выносится на старт следующей сессии
-    // и определяется сверкой фактически установленной версии.
-    install_report::begin(
+    launch_after_report(kind, version, &installer_path, opts, spawn_installer)?;
+    Ok(())
+}
+
+/// Зафиксировать отчёт (fail-open) и запустить установщик. Вынесено отдельно,
+/// чтобы тестировать fail-open без реального скачивания/спавна.
+fn launch_after_report(
+    kind: InstallKind,
+    version: &str,
+    installer_path: &Path,
+    opts: &InstallOptions<'_>,
+    spawn: impl FnOnce(&LaunchPlan) -> Result<u32, String>,
+) -> Result<bool, String> {
+    // Отчёт — вспомогательная диагностика: его отсутствие/ошибка записи не
+    // должны блокировать откат или обновление (инцидент 23.12.26: откат
+    // падал os error 3 на отсутствующем каталоге ещё до запуска NSIS).
+    let report_written = match install_report::begin(
         opts.data_dir,
         kind,
         version,
         opts.previous_version,
-        &installer_path,
+        installer_path,
         opts.install_dir,
-    )?;
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!(
+                "[about-updates] отчёт об установке не записан ({}), установка продолжается",
+                e
+            );
+            false
+        }
+    };
 
-    let plan = nsis_launch_plan(&installer_path, opts.install_dir);
-    if let Err(e) = spawn_installer(&plan) {
+    let plan = nsis_launch_plan(installer_path, opts.install_dir);
+    if let Err(e) = spawn(&plan) {
         install_report::fail(opts.data_dir, &e);
         return Err(e);
     }
 
+    let report_desc = if report_written {
+        format!("{}", install_report::report_path(opts.data_dir).display())
+    } else {
+        "не записан".to_string()
+    };
     log::info!(
         "[about-updates] приложение закрывается; перезапуск выполнит NSIS (/R), отчёт: {}",
-        install_report::report_path(opts.data_dir).display()
+        report_desc
     );
-    Ok(())
+    Ok(report_written)
 }
 
 #[cfg(test)]
@@ -367,5 +394,76 @@ mod tests {
                 program
             );
         }
+    }
+
+    fn temp_file_data_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "about_updates_installer_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, "not a directory").unwrap();
+        p
+    }
+
+    /// Ошибка записи отчёта (data_dir = файл) НЕ блокирует запуск установщика.
+    #[test]
+    fn report_write_failure_does_not_block_installer_launch() {
+        let data_dir = temp_file_data_dir("failopen");
+        let opts = InstallOptions {
+            data_dir: &data_dir,
+            previous_version: "26.12.9",
+            install_dir: None,
+            signature: None,
+            pubkey: None,
+        };
+        let mut called = false;
+        let res = launch_after_report(
+            InstallKind::Rollback,
+            "26.12.8",
+            Path::new("C:/Temp/setup.exe"),
+            &opts,
+            |plan| {
+                called = true;
+                assert_eq!(plan.program, Path::new("C:/Temp/setup.exe"));
+                Ok(1234)
+            },
+        );
+        assert_eq!(res, Ok(false), "установка продолжена без отчёта");
+        assert!(called, "spawn установщика обязан быть вызван");
+        let _ = std::fs::remove_file(&data_dir);
+    }
+
+    /// При исправном каталоге отчёт пишется и установщик запускается.
+    #[test]
+    fn report_success_still_launches_installer() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "about_updates_installer_ok_{}_nested",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let opts = InstallOptions {
+            data_dir: &data_dir,
+            previous_version: "26.12.9",
+            install_dir: None,
+            signature: None,
+            pubkey: None,
+        };
+        let mut called = false;
+        let res = launch_after_report(
+            InstallKind::Update,
+            "26.12.10",
+            Path::new("C:/Temp/setup.exe"),
+            &opts,
+            |_| {
+                called = true;
+                Ok(42)
+            },
+        );
+        assert_eq!(res, Ok(true));
+        assert!(called);
+        assert!(install_report::report_path(&data_dir).is_file());
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
