@@ -32,6 +32,7 @@
 
 #![cfg(test)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -88,6 +89,9 @@ pub(crate) struct MockBehavior {
     chat_hang_ms: u64,
     /// Дополнительные заголовки ответа чата — например, `Retry-After`.
     chat_headers: Vec<(String, String)>,
+    /// Отдать заголовки 2xx и оборвать чтение тела ошибкой: неоднозначная
+    /// доставка без ожидания таймаута (быстрый аналог таймаута заголовков).
+    chat_body_error: bool,
 }
 
 impl MockBehavior {
@@ -138,6 +142,9 @@ pub(crate) struct MockState {
     /// Тела чат-запросов: по ним проверяем, что ретрай ушёл с исправленным
     /// payload (например, без полей, названных в 400).
     chat_bodies: Mutex<Vec<serde_json::Value>>,
+    /// Поведение по конкретной модели запроса: один мок имитирует несколько
+    /// моделей одного провайдера (например, google-участники комбо consult).
+    chat_by_model: Mutex<HashMap<String, MockBehavior>>,
 }
 
 impl MockState {
@@ -149,6 +156,27 @@ impl MockState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+    /// Задать отдельное поведение для запросов с конкретным upstream-id модели.
+    fn set_model_behavior(&self, model: &str, behavior: MockBehavior) {
+        self.chat_by_model
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(model.to_string(), behavior);
+    }
+    /// Поведение конкретного вызова: модель-специфичное, если задано, иначе
+    /// обычная логика `behavior_for_call` (fail_first_calls + behavior).
+    fn behavior_for_model(&self, model: &str) -> MockBehavior {
+        if let Some(behavior) = self
+            .chat_by_model
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(model)
+            .cloned()
+        {
+            return behavior;
+        }
+        self.behavior_for_call()
     }
     /// Поведение для текущего вызова: пока не исчерпан запас неудачных попыток,
     /// отдаём `failure`, иначе основное поведение.
@@ -225,7 +253,6 @@ async fn mock_chat(
     body: axum::body::Bytes,
 ) -> Response {
     s.chat_calls.fetch_add(1, Ordering::SeqCst);
-    let b = s.behavior_for_call();
 
     // Каждый guard живёт только внутри своего выражения — см. предупреждение
     // о `Send` в заголовке модуля.
@@ -269,14 +296,36 @@ async fn mock_chat(
     s.chat_models
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push(model);
+        .push(model.clone());
+    let b = s.behavior_for_model(&model);
 
     if b.chat_delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(b.chat_delay_ms)).await;
     }
 
     let status = StatusCode::from_u16(b.chat_status).unwrap_or(StatusCode::OK);
-    let mut response = if b.chat_content_type.starts_with("text/event-stream") {
+    let mut response = if b.chat_body_error {
+        // Заголовки уже отправлены, но тело обрывается ошибкой чтения —
+        // ровно неоднозначная доставка (запрос мог дойти до провайдера).
+        let stream = async_stream::stream! {
+            // Сначала отдаём заголовки и первый байт (чтобы reqwest успел
+            // получить Response), затем обрываем тело ошибкой чтения.
+            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(b" "));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            yield Err::<bytes::Bytes, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "mock body read failure",
+            ));
+        };
+        Response::builder()
+            .status(status)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                b.chat_content_type.clone(),
+            )
+            .body(Body::from_stream(stream))
+            .expect("build")
+    } else if b.chat_content_type.starts_with("text/event-stream") {
         // Стримим чанками с задержкой: тест «первый чанк раньше конца» возможен
         // только при настоящей потоковой передаче, а не при буферизации.
         let chunk_delay = b.chat_chunk_delay_ms;
@@ -8534,10 +8583,10 @@ fn add_fast_combo_single_mock_with_budget(state: &AppState, max_total_secs: u64)
 }
 
 #[tokio::test]
-async fn relay_combo_hung_first_slot_fails_over_within_budget_and_logs_combo_name() {
-    // Инцидент consult: слот 1 держит запрос без ответа 180 с, бюджет связки
-    // 120 с истекает раньше, failover на слот 2 не происходит. Теперь попытка
-    // слота ограничена долей бюджета, и слот 2 получает шанс в том же бюджете.
+async fn relay_combo_hung_slot_uses_attempt_cap_and_stops_at_budget() {
+    // ТЗ №3: для ComboMember попытка — min(остаток, 60 с), без деления
+    // 120/4=30 с. При малом бюджете 12 с зависший слот 1 забирает весь
+    // остаток честно и завершает запрос 504, не дублируя запрос на слоте 2.
     let mut first = ok_chat_behavior();
     first.chat_delay_ms = 30_000;
     let mut second = ok_chat_behavior();
@@ -8552,7 +8601,6 @@ async fn relay_combo_hung_first_slot_fails_over_within_budget_and_logs_combo_nam
         Some(vec!["s1".into(), "s2".into()]),
         combo_retry(),
     );
-    // MIN_ATTEMPT_TIMEOUT=10 с: при бюджете 12 с слот 1 получает 10 с, слот 2 — остаток.
     add_fast_combo_single_mock_with_budget(&state, 12);
 
     let started = std::time::Instant::now();
@@ -8562,18 +8610,15 @@ async fn relay_combo_hung_first_slot_fails_over_within_budget_and_logs_combo_nam
     )
     .await;
     let elapsed = started.elapsed();
-    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
     let text = body_string(r).await;
-    assert!(
-        text.contains("from-s2"),
-        "ответ обязан прийти со второго слота: {text}"
-    );
+    assert!(text.contains("request_timeout"), "{text}");
     assert!(
         elapsed < std::time::Duration::from_secs(15),
-        "failover обязан уложиться в бюджет, а не ждать 180 с: {elapsed:?}"
+        "попытка ограничена бюджетом, а не 180 с: {elapsed:?}"
     );
     assert_eq!(mock1.chat_count(), 1, "первый слот спрошен один раз");
-    assert_eq!(mock2.chat_count(), 1, "второй слот обслужил запрос");
+    assert_eq!(mock2.chat_count(), 0, "после исчерпания бюджета слот 2 не вызывается");
     let logs = all_event_messages(&state);
     assert!(logs.contains("[комбо «chain»]"), "в логе имя комбо релеев: {logs}");
     assert!(
@@ -8581,17 +8626,18 @@ async fn relay_combo_hung_first_slot_fails_over_within_budget_and_logs_combo_nam
         "имя слота не подменяет имя комбо: {logs}"
     );
     assert!(
-        logs.contains("переходим к следующему слоту «s2»"),
-        "честный лог перехода до вызова слота 2: {logs}"
+        !logs.contains("переходим к следующему слоту «s2»"),
+        "нельзя писать переход, который не состоится: {logs}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn relay_combo_nonstream_200_hung_body_fails_over_without_success_log() {
-    // Заголовки 200 пришли, но тело молчит: клиенту ещё ничего не отдано,
-    // поэтому это отказ слота до коммита. Не должно быть mark_success,
-    // HTTP 200 в журнале и «обслужено» для зависшего слота.
+async fn relay_combo_nonstream_200_hung_body_times_out_without_success_log() {
+    // Заголовки 200 пришли, но тело молчит до дедлайна попытки: клиенту ещё
+    // ничего не отдано. По ТЗ №3 при бюджете 12 с слот 1 забирает весь
+    // остаток; запрос обязан завершиться 504 без ложного HTTP 200 и без
+    // вызова слота 2 на исчерпанном бюджете.
     let mut first = ok_chat_behavior();
     first.chat_hang_ms = 30_000;
     let mut second = ok_chat_behavior();
@@ -8615,25 +8661,28 @@ async fn relay_combo_nonstream_200_hung_body_fails_over_without_success_log() {
     )
     .await;
     let elapsed = started.elapsed();
-    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    let status = r.status();
+    let text = body_string(r).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{text}");
+    assert!(text.contains("request_timeout"), "{text}");
     assert!(
         elapsed < std::time::Duration::from_secs(15),
         "чтение зависшего тела ограничено attempt_deadline: {elapsed:?}"
     );
     assert_eq!(mock1.chat_count(), 1);
-    assert_eq!(mock2.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 0, "бюджет исчерпан — слот 2 не вызывается");
 
     let logs = all_event_messages(&state);
     assert!(
-        logs.contains("ошибка чтения ответа")
-            && logs.contains("чтение тела ответа 2xx"),
-        "журнал называет фазу таймаута: {logs}"
+        logs.contains("чтение тела ответа 2xx")
+            || logs.contains("ошибка чтения ответа"),
+        "журнал называет фазу таймаута/чтения: {logs}"
     );
     let success_logs = logs.matches("ответ fast от провайдера «mock» ключ k1 (HTTP 200)").count();
-    assert_eq!(success_logs, 1, "только слот 2 пишет HTTP 200: {logs}");
+    assert_eq!(success_logs, 0, "зависший слот не пишет HTTP 200: {logs}");
     let s = state.metrics().series("mock", "m1");
-    assert_eq!(s.attempts, 1, "промежуточный отказ слота не пишет Fail-метрику");
-    assert_eq!(s.fails, 0);
+    assert_eq!(s.attempts, 1);
+    assert_eq!(s.fails, 1, "провал цепочки фиксируется один раз");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -9023,6 +9072,824 @@ async fn max_total_secs_zero_and_sole_without_relay_combo_keep_behavior() {
         elapsed >= std::time::Duration::from_millis(1200)
             && elapsed < std::time::Duration::from_secs(5),
         "Sole ждёт в пределах sole_max_total_secs, а не max_total_secs: {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ─────── неоднозначная доставка, Google TPM и ключи (ТЗ №2/№3, 23.12.2026) ───────
+
+fn body_read_error_behavior() -> MockBehavior {
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "application/json".into(),
+        chat_body: b"{}".to_vec(),
+        chat_body_error: true,
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_read_failure_switches_to_other_key_without_global_cooldown() {
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        body_read_error_behavior(),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true), key("k2", "sk-2", true)]);
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock.chat_count(), 2, "k1 оборвался, k2 обслужил запрос");
+    let auths = mock.auths();
+    assert_eq!(auths, vec!["Bearer sk-1", "Bearer sk-2"]);
+    assert!(
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "неоднозначный обрыв не должен вешать глобальный кулдаун на k1"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("доставка неоднозначна") && logs.contains("переключаемся на другой ключ"),
+        "лог объясняет локальную смену ключа: {logs}"
+    );
+    assert!(
+        !logs.contains("исчерпан общий бюджет failover связки"),
+        "нельзя врать про общий бюджет: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ambiguous_read_failure_one_key_retries_once_and_stops() {
+    let (base, mock) = start_mock(body_read_error_behavior()).await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_ne!(r.status(), StatusCode::OK);
+    assert_eq!(
+        mock.chat_count(),
+        2,
+        "без запасного ключа разрешена ровно одна повторная попытка"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("запасного ключа нет — делаем единственную повторную попытку на следующем слоте (возможен 429)"),
+        "WARN об единственном повторе: {logs}"
+    );
+    assert!(
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "ключ не наказан глобально"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ambiguous_read_failures_exclude_keys_and_reach_fifth_live_key() {
+    let (base, mock) = start_mock_with(ok_chat_behavior(), body_read_error_behavior(), 4).await;
+    let keys = vec![
+        key("k1", "sk-1", true),
+        key("k2", "sk-2", true),
+        key("k3", "sk-3", true),
+        key("k4", "sk-4", true),
+        key("k5", "sk-5", true),
+    ];
+    let (state, dir) = state_for_retry(
+        &base,
+        keys,
+        RetryConfig {
+            max_attempts: 10,
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            jitter_percent: 0,
+            probe_hard_cap_secs: 5,
+            ..Default::default()
+        },
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock.chat_count(), 5, "k1..k4 оборвались, k5 ответил");
+    assert_eq!(
+        mock.auths(),
+        vec![
+            "Bearer sk-1",
+            "Bearer sk-2",
+            "Bearer sk-3",
+            "Bearer sk-4",
+            "Bearer sk-5"
+        ],
+        "неоднозначные ключи не повторяются, выбирается следующий живой"
+    );
+    for id in ["k1", "k2", "k3", "k4", "k5"] {
+        assert!(
+            state.rotation().is_available_for("mock", id, "m1"),
+            "{id}: локальное исключение не должно становиться глобальным кулдауном"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn google_per_minute_429_sets_short_cooldown_and_switches_to_next_key() {
+    let google_body = r#"[{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. Please retry in 10.910317686s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateContentInputTokensPerModelPerMinute-FreeTier","quotaMetric":"generativelanguage.googleapis.com/generate_content_input_tokens_per_minute_free_tier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"10s"}]}}]"#;
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(429, google_body),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true), key("k2", "sk-2", true)]);
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock.chat_count(), 2, "k1 получил 429, k2 ответил");
+    assert_eq!(mock.auths(), vec!["Bearer sk-1", "Bearer sk-2"]);
+    let cooldown = state
+        .rotation()
+        .cooldown_remaining("mock", "k1")
+        .expect("k1 на коротком кулдауне KeyRateLimit");
+    assert!(
+        cooldown.as_secs() >= 10 && cooldown.as_secs() <= 12,
+        "PerMinute TPM: ceil(10.91s) ≈ 11 с, а не 21600: {cooldown:?}"
+    );
+    assert!(
+        state.rotation().is_available_for("mock", "k2", "m1"),
+        "k2 остался доступен"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("quota_id=GenerateContentInputTokensPerModelPerMinute-FreeTier"),
+        "диагностика 4xx печатает quota_id: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn safe_channel_failures_keep_same_key_across_relay_slots() {
+    // Транспорт до HTTP: тот же ключ k1 безопасен на следующем слоте.
+    let (hole, _count) = start_black_hole().await;
+    let (ok_base, ok_mock) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &ok_base,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        vec![worker_slot("s1", &hole), worker_slot("s2", &ok_base)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(ok_mock.chat_count(), 1);
+    assert_eq!(ok_mock.auths(), vec!["Bearer sk-1"]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // RelayDown (403 платформы релея) — тот же ключ.
+    let (base1, mock1) = start_mock(MockBehavior::error(403, relaydown_body())).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.auths(), vec!["Bearer sk-1"]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // CdnBlocked (HTML Cloudflare) — тот же ключ.
+    let (cdn, cdn_mock) = start_mock(MockBehavior::error(
+        403,
+        "<html><title>Just a moment...</title><body>cf-browser-verification</body></html>",
+    ))
+    .await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        vec![worker_slot("s1", &cdn), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":false}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert_eq!(cdn_mock.chat_count(), 1);
+    assert_eq!(mock2.auths(), vec!["Bearer sk-1"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn set_sole_budget(state: &AppState, secs: u64) {
+    state
+        .update_config(|cfg| {
+            cfg.retry.sole_max_total_secs = secs;
+            Ok(())
+        })
+        .expect("sole budget");
+}
+
+#[tokio::test]
+async fn relay_timeout_ambiguous_two_keys_uses_k2_without_global_cooldown() {
+    let mut first = ok_chat_behavior();
+    first.chat_delay_ms = 30_000;
+    let (base1, mock1) = start_mock(first).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true), key("k2", "sk-2", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    // stream:true внутри relay-цепочки: 11 с делятся с MIN_ATTEMPT_TIMEOUT=10 с
+    // → слот 1 ждёт 10 с, слоту 2 остаётся ~1 с (он отвечает сразу).
+    set_sole_budget(&state, 11);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+    assert_eq!(
+        mock2.auths(),
+        vec!["Bearer sk-2"],
+        "после неоднозначного таймаута k1 слот 2 обязан взять k2"
+    );
+    assert!(
+        state.rotation().is_available_for("mock", "k1", "m1"),
+        "k1 не в глобальном кулдауне"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("исчерпан лимит времени одной попытки (доставка неоднозначна)"),
+        "честная причина таймаута: {logs}"
+    );
+    assert!(
+        !logs.contains("исчерпан общий бюджет failover связки"),
+        "лог не врёт про общий бюджет: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_timeout_ambiguous_one_key_allows_single_retry_on_next_slot() {
+    let mut first = ok_chat_behavior();
+    first.chat_delay_ms = 30_000;
+    let (base1, mock1) = start_mock(first).await;
+    let (base2, mock2) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base2,
+        vec![key("k1", "sk-1", true)],
+        vec![worker_slot("s1", &base1), worker_slot("s2", &base2)],
+        "chain",
+        Some(vec!["s1".into(), "s2".into()]),
+        combo_retry(),
+    );
+    set_sole_budget(&state, 11);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_string(r).await);
+    assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1);
+    assert_eq!(
+        mock2.auths(),
+        vec!["Bearer sk-1"],
+        "запасного ключа нет — повтор разрешён тем же k1"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("запасного ключа нет — делаем единственную повторную попытку на следующем слоте (возможен 429)"),
+        "явный WARN об единственном повторе: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_timeout_ambiguous_one_key_stops_after_single_retry() {
+    let mut first = ok_chat_behavior();
+    first.chat_delay_ms = 30_000;
+    let mut second = ok_chat_behavior();
+    second.chat_delay_ms = 30_000;
+    let (base1, mock1) = start_mock(first).await;
+    let (base2, mock2) = start_mock(second).await;
+    let (base3, mock3) = start_mock(ok_chat_behavior()).await;
+    let (base4, mock4) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for_relay_ref(
+        &base4,
+        vec![key("k1", "sk-1", true)],
+        vec![
+            worker_slot("s1", &base1),
+            worker_slot("s2", &base2),
+            worker_slot("s3", &base3),
+            worker_slot("s4", &base4),
+        ],
+        "chain",
+        Some(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()]),
+        combo_retry(),
+    );
+    set_sole_budget(&state, 11);
+
+    let started = std::time::Instant::now();
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({"model":"mock/m1","messages":[],"stream":true}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let status = r.status();
+    let text = body_string(r).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{text}");
+    assert!(text.contains("request_timeout"), "{text}");
+    assert!(elapsed < std::time::Duration::from_secs(16), "{elapsed:?}");
+    assert_eq!(mock1.chat_count(), 1);
+    assert_eq!(mock2.chat_count(), 1, "разрешён ровно 1 повтор");
+    assert_eq!(mock3.chat_count(), 0, "после 1 повтора s3 не вызывается");
+    assert_eq!(mock4.chat_count(), 0, "после 1 повтора s4 не вызывается");
+    let logs = all_event_messages(&state);
+    assert_eq!(
+        logs.matches("запасного ключа нет — делаем единственную повторную попытку на следующем слоте (возможен 429)").count(),
+        1,
+        "WARN о повторе один раз: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ─────── формы реальных пользовательских комбо на мок-апстримах (23.12.2026) ───────
+//
+// Тесты ниже не используют реальные ключи и сеть: структура провайдеров,
+// моделей и участников повторяет фактические комбо из gateway.json, а роли
+// «упавшего/живого» апстрима играют локальные моки.
+
+fn shape_json_ok(content: &str) -> MockBehavior {
+    let body = format!(
+        r#"{{"id":"shape-json","choices":[{{"message":{{"content":"{content}"}}}}]}}"#
+    );
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "application/json".into(),
+        chat_body: body.into_bytes(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+fn shape_sse_ok(content: &str) -> MockBehavior {
+    let body = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\ndata: [DONE]\n\n"
+    );
+    MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: body.into_bytes(),
+        models_body: models_body_json(),
+        ..Default::default()
+    }
+}
+
+fn google_per_minute_shape_429(quota_id: &str) -> MockBehavior {
+    let body = format!(
+        r#"[{{"error":{{"code":429,"message":"You exceeded your current quota. Please retry in 10.910317686s.","status":"RESOURCE_EXHAUSTED","details":[{{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{{"quotaId":"{quota_id}"}}]}},{{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"10s"}}]}}}}]"#
+    );
+    MockBehavior::error(429, &body)
+}
+
+fn shape_transient_503() -> MockBehavior {
+    MockBehavior::error(
+        503,
+        r#"{"error":{"message":"temporarily unavailable","type":"server_error"}}"#,
+    )
+}
+
+fn shape_rate_limit_429() -> MockBehavior {
+    let mut behavior = MockBehavior::error(
+        429,
+        r#"{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}"#,
+    );
+    behavior.chat_headers.push(("retry-after".into(), "1".into()));
+    behavior
+}
+
+/// Состояние шлюза с произвольной формой комбо: провайдеры, их модели и число
+/// фиктивных ключей; все base_url указывают на один модель-зависимый мок.
+fn state_combo_shape(
+    combo_name: &str,
+    providers: Vec<(&str, Vec<&str>, usize)>,
+    members: Vec<(&str, &str)>,
+    base_url: &str,
+) -> (AppState, std::path::PathBuf) {
+    let dir = tmp_dir(&format!("shape_{combo_name}"));
+    let mut cfg = GatewayConfig::default();
+    cfg.retry = combo_retry();
+    for (provider_id, models, key_count) in providers {
+        let keys = (1..=key_count)
+            .map(|i| {
+                key(
+                    &format!("{provider_id}-k{i}"),
+                    &format!("sk-{provider_id}-{i}"),
+                    true,
+                )
+            })
+            .collect();
+        cfg.providers.push(ProviderConfig {
+            id: provider_id.into(),
+            name: provider_id.into(),
+            base_url: base_url.to_string(),
+            is_enabled: true,
+            relay_id: None,
+            keys,
+            models: models
+                .iter()
+                .map(|model| DiscoveredModel {
+                    id: (*model).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            visible_models: models.iter().map(|model| (*model).to_string()).collect(),
+            ..Default::default()
+        });
+    }
+    cfg.combos.push(ComboConfig {
+        name: combo_name.into(),
+        members: members
+            .into_iter()
+            .map(|(provider_id, model_id)| ComboMember {
+                provider_id: provider_id.into(),
+                model_id: model_id.into(),
+                key_ids: None,
+            })
+            .collect(),
+    });
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    cloud_routers_core::save_config(&dir, &cfg).expect("save config");
+    (AppState::new(&dir).expect("state"), dir)
+}
+
+#[tokio::test]
+async fn consult_combo_shape_rotates_google_keys_and_models_after_per_minute_429() {
+    // Фактическая форма consult: google + три модели. Реальные ключи не нужны:
+    // мок различает модели и отдаёт Google-429 PerMinute на первых двух, а на
+    // третьей — SSE-ответ. Три фиктивных ключа заменяют рабочий пул google:
+    // после 429 на модели 1 ключ уходит на короткий кулдаун, а следующий
+    // участник обязан взять следующий живой ключ и дойти до рабочей модели.
+    let (base, mock) = start_mock(ok_chat_behavior()).await;
+    mock.set_model_behavior(
+        "models/gemini-4-helium",
+        google_per_minute_shape_429("GenerateContentInputTokensPerModelPerMinute-FreeTier"),
+    );
+    mock.set_model_behavior(
+        "models/gemini-4-hydrogen",
+        google_per_minute_shape_429("GenerateContentInputTokensPerModelPerMinute-FreeTier"),
+    );
+    mock.set_model_behavior(
+        "models/gemini-3.8-flash",
+        shape_sse_ok("answer-from-google-flash"),
+    );
+    let (state, dir) = state_combo_shape(
+        "consult",
+        vec![(
+            "google",
+            vec![
+                "models/gemini-4-helium",
+                "models/gemini-4-hydrogen",
+                "models/gemini-3.8-flash",
+            ],
+            3,
+        )],
+        vec![
+            ("google", "models/gemini-4-helium"),
+            ("google", "models/gemini-4-hydrogen"),
+            ("google", "models/gemini-3.8-flash"),
+        ],
+        &base,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "consult",
+            "messages": [{"role":"user","content":"проверка consult"}],
+            "stream": true
+        }),
+    )
+    .await;
+    let status = r.status();
+    let body = body_string(r).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("answer-from-google-flash") && body.contains("[DONE]"),
+        "SSE обязан дойти до конца: {body}"
+    );
+    assert_eq!(
+        mock.models(),
+        vec![
+            "models/gemini-4-helium",
+            "models/gemini-4-hydrogen",
+            "models/gemini-3.8-flash",
+        ],
+        "порядок участников consult сохранён"
+    );
+    assert_eq!(
+        mock.auths(),
+        vec![
+            "Bearer sk-google-1",
+            "Bearer sk-google-2",
+            "Bearer sk-google-3",
+        ],
+        "после 429 ключи google ротируются, а не блокируются все разом"
+    );
+    let logs = all_event_messages(&state);
+    assert!(
+        logs.contains("quota_id=GenerateContentInputTokensPerModelPerMinute-FreeTier"),
+        "в диагностике 429 виден quota_id: {logs}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn garbage_shit_combo_shape_falls_through_to_last_runcrate_model() {
+    // Фактическая форма garbage-shit-combo: 8 участников из 7 провайдеров.
+    // Первые семь отвечают 429/503 (включая первую модель runcrate), последняя
+    // модель runcrate обязана обслужить запрос.
+    let (base, mock) = start_mock(ok_chat_behavior()).await;
+    mock.set_model_behavior("~z-ai/glm-latest:free", shape_rate_limit_429());
+    mock.set_model_behavior("deepseek/deepseek-v4.1-flash:free", shape_transient_503());
+    mock.set_model_behavior("deepseek-v4.1-flash", shape_rate_limit_429());
+    mock.set_model_behavior("deepseek-v4.1-flash-free", shape_transient_503());
+    mock.set_model_behavior("deepseek-v4-1-flash-1017", shape_rate_limit_429());
+    mock.set_model_behavior("deepseek-ai/DeepSeek-V4.1-Flash-1017", shape_transient_503());
+    mock.set_model_behavior(
+        "zai-org/GLM-5.3-Flash",
+        shape_json_ok("answer-from-runcrate-glm"),
+    );
+    // foglare в реальном конфиге использует то же upstream-имя модели, что zro;
+    // мок различает только upstream-id, поэтому foglare получает отдельный
+    // мок-апстрим с 503 и проверяется отдельным счётчиком.
+    let (foglare_base, foglare_mock) = start_mock(shape_transient_503()).await;
+    let (state, dir) = state_combo_shape(
+        "garbage-shit-combo",
+        vec![
+            ("openrouter", vec!["~z-ai/glm-latest:free"], 1),
+            ("sandbase", vec!["deepseek/deepseek-v4.1-flash:free"], 1),
+            ("zro", vec!["deepseek-v4.1-flash"], 1),
+            ("100milionseek", vec!["deepseek-v4.1-flash-free"], 1),
+            ("coarena", vec!["deepseek-v4-1-flash-1017"], 1),
+            ("foglare", vec!["deepseek-v4.1-flash"], 1),
+            (
+                "runcrate",
+                vec![
+                    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "zai-org/GLM-5.3-Flash",
+                ],
+                1,
+            ),
+        ],
+        vec![
+            ("openrouter", "~z-ai/glm-latest:free"),
+            ("sandbase", "deepseek/deepseek-v4.1-flash:free"),
+            ("zro", "deepseek-v4.1-flash"),
+            ("100milionseek", "deepseek-v4.1-flash-free"),
+            ("coarena", "deepseek-v4-1-flash-1017"),
+            ("foglare", "deepseek-v4.1-flash"),
+            ("runcrate", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+            ("runcrate", "zai-org/GLM-5.3-Flash"),
+        ],
+        &base,
+    );
+    // foglare должен ходить на свой мок-апстрим с 503, иначе его модель
+    // совпадает с zro и получила бы модельный ответ zro.
+    state
+        .update_config(|cfg| {
+            let provider = cfg
+                .provider_mut("foglare")
+                .ok_or_else(|| "нет foglare".to_string())?;
+            provider.base_url = foglare_base.clone();
+            Ok(())
+        })
+        .expect("foglare base");
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "garbage-shit-combo",
+            "messages": [{"role":"user","content":"проверка garbage"}],
+            "stream": false
+        }),
+    )
+    .await;
+    let status = r.status();
+    let body = body_string(r).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("answer-from-runcrate-glm"), "{body}");
+    assert_eq!(
+        mock.models(),
+        vec![
+            "~z-ai/glm-latest:free".to_string(),
+            "deepseek/deepseek-v4.1-flash:free".to_string(),
+            "deepseek-v4.1-flash".to_string(),
+            "deepseek-v4.1-flash-free".to_string(),
+            "deepseek-v4-1-flash-1017".to_string(),
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+            "zai-org/GLM-5.3-Flash".to_string(),
+        ],
+        "порядок участников garbage-shit-combo сохранён"
+    );
+    assert_eq!(foglare_mock.models(), vec!["deepseek-v4.1-flash"]);
+    assert_eq!(
+        mock.chat_count() + foglare_mock.chat_count(),
+        8,
+        "все 8 участников garbage-shit-combo получили шанс"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn top_lead_tier_shape_falls_through_to_tokenharbor_in_stream() {
+    // Фактическая форма top-lead-tier: 7 участников из 7 провайдеров.
+    // Первые шесть отдают 429/503, последний tokenharbor отвечает SSE.
+    let (base, mock) = start_mock(ok_chat_behavior()).await;
+    mock.set_model_behavior(
+        "deepseek/deepseek-v4.1-flash-1214-free",
+        shape_rate_limit_429(),
+    );
+    mock.set_model_behavior("deepseek-v4.1-flash", shape_transient_503());
+    mock.set_model_behavior("glm-5.3-flash-free", shape_rate_limit_429());
+    mock.set_model_behavior("~z-ai/glm-latest:free", shape_transient_503());
+    mock.set_model_behavior("deepseek/deepseek-v4.1-flash-1017:free", shape_rate_limit_429());
+    mock.set_model_behavior("deepseek/deepseek-v4.1-flash:free", shape_transient_503());
+    mock.set_model_behavior(
+        "deepseek-v4.1-flash:free",
+        shape_sse_ok("answer-from-tokenharbor"),
+    );
+    let (state, dir) = state_combo_shape(
+        "top-lead-tier",
+        vec![
+            (
+                "tokenrouter-com",
+                vec!["deepseek/deepseek-v4.1-flash-1214-free"],
+                1,
+            ),
+            ("inferaft", vec!["deepseek-v4.1-flash"], 1),
+            ("bynara", vec!["glm-5.3-flash-free"], 1),
+            ("openrouter", vec!["~z-ai/glm-latest:free"], 1),
+            (
+                "infron",
+                vec!["deepseek/deepseek-v4.1-flash-1017:free"],
+                1,
+            ),
+            ("sandbase", vec!["deepseek/deepseek-v4.1-flash:free"], 1),
+            ("tokenharbor", vec!["deepseek-v4.1-flash:free"], 1),
+        ],
+        vec![
+            ("tokenrouter-com", "deepseek/deepseek-v4.1-flash-1214-free"),
+            ("inferaft", "deepseek-v4.1-flash"),
+            ("bynara", "glm-5.3-flash-free"),
+            ("openrouter", "~z-ai/glm-latest:free"),
+            ("infron", "deepseek/deepseek-v4.1-flash-1017:free"),
+            ("sandbase", "deepseek/deepseek-v4.1-flash:free"),
+            ("tokenharbor", "deepseek-v4.1-flash:free"),
+        ],
+        &base,
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "top-lead-tier",
+            "messages": [{"role":"user","content":"проверка top-lead"}],
+            "stream": true
+        }),
+    )
+    .await;
+    let status = r.status();
+    let body = body_string(r).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("answer-from-tokenharbor") && body.contains("[DONE]"),
+        "SSE от последнего участника обязан дойти до конца: {body}"
+    );
+    assert_eq!(
+        mock.models(),
+        vec![
+            "deepseek/deepseek-v4.1-flash-1214-free".to_string(),
+            "deepseek-v4.1-flash".to_string(),
+            "glm-5.3-flash-free".to_string(),
+            "~z-ai/glm-latest:free".to_string(),
+            "deepseek/deepseek-v4.1-flash-1017:free".to_string(),
+            "deepseek/deepseek-v4.1-flash:free".to_string(),
+            "deepseek-v4.1-flash:free".to_string(),
+        ],
+        "порядок 7 участников top-lead-tier сохранён"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn combo_relays_shape_switches_slots_and_serves_last_vercel_in_stream() {
+    // Фактическая форма relay-комбо combo-relays: 4 слота
+    // (авг протон варп → платный → cloudflare → vercel). Проверяем, что
+    // transport/RelayDown/CdnBlocked безопасно переключают слоты с тем же
+    // ключом, а последний слот отдаёт живой SSE до [DONE].
+    let (hole, hole_count) = start_black_hole().await;
+    let (relaydown, mock_relaydown) = start_mock(MockBehavior::error(403, relaydown_body())).await;
+    let (cdn, mock_cdn) = start_mock(MockBehavior::error(
+        403,
+        "<html><title>Just a moment...</title><body>cf-browser-verification</body></html>",
+    ))
+    .await;
+    let (vercel, mock_vercel) = start_mock(shape_sse_ok("answer-from-vercel")).await;
+    let names = vec![
+        "авг протон варп".to_string(),
+        "платный".to_string(),
+        "cloudflare".to_string(),
+        "vercel".to_string(),
+    ];
+    let (state, dir) = state_for_relay_ref(
+        &vercel,
+        vec![key("tk1", "sk-tk1", true)],
+        vec![
+            worker_slot("авг протон варп", &hole),
+            worker_slot("платный", &relaydown),
+            worker_slot("cloudflare", &cdn),
+            worker_slot("vercel", &vercel),
+        ],
+        "combo-relays",
+        Some(names),
+        combo_retry(),
+    );
+
+    let r = post_chat(
+        state.clone(),
+        serde_json::json!({
+            "model": "mock/m1",
+            "messages": [{"role":"user","content":"проверка combo-relays"}],
+            "stream": true
+        }),
+    )
+    .await;
+    let status = r.status();
+    let body = body_string(r).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("answer-from-vercel") && body.contains("[DONE]"),
+        "SSE последнего слота обязан дойти до конца: {body}"
+    );
+    assert_eq!(hole_count.load(Ordering::SeqCst), 1, "первый слот получил одну попытку");
+    assert_eq!(mock_relaydown.chat_count(), 1, "второй слот получил одну попытку");
+    assert_eq!(mock_cdn.chat_count(), 1, "третий слот получил одну попытку");
+    assert_eq!(mock_vercel.chat_count(), 1, "четвёртый слот обслужил запрос");
+    assert_eq!(
+        mock_vercel.auths(),
+        vec!["Bearer sk-tk1"],
+        "безопасные отказы слота сохраняют исходный ключ"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

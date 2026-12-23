@@ -450,6 +450,15 @@ fn contains_extra(haystack: &str, extra: &[String]) -> bool {
     })
 }
 
+/// Корень JSON-ответа с ошибкой: разворачивает массив верхнего уровня
+/// вида `[{"error": {...}}]` (Google/Gemini), иначе возвращает сам `value`.
+pub fn error_root_ref(value: &serde_json::Value) -> &serde_json::Value {
+    value
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(value)
+}
+
 /// Коды ошибок из тела ответа: `error.code`, `error.type`, затем top-level
 /// `code`/`type`. Нижний регистр, без краевых пробелов, без повторов.
 /// Не-JSON и тела >64 КБ не парсим: остаётся текстовый fallback.
@@ -461,8 +470,9 @@ fn body_error_codes(body: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut codes = Vec::new();
-    let error = value.get("error");
-    for source in [error, Some(&value)] {
+    let root = error_root_ref(&value);
+    let error = root.get("error");
+    for source in [error, Some(root)] {
         let Some(obj) = source.and_then(|s| s.as_object()) else {
             continue;
         };
@@ -533,6 +543,10 @@ pub struct ErrorBodyMeta {
     /// `error.metadata.limit_source` — чей лимит исчерпан
     /// (`upstream_provider_shared_pool`, `openrouter_free_tier_daily`, …).
     pub limit_source: Option<String>,
+    /// `QuotaFailure.violations[0].quotaId` — идентификатор квоты Google
+    /// (`GenerateContentInputTokensPerModelPerMinute-FreeTier` и т.п.) для
+    /// честной диагностики 4xx без повторного разбора тела.
+    pub quota_id: Option<String>,
 }
 
 /// Вытащить [`ErrorBodyMeta`] из тела ответа. Тела >64 КБ и не-JSON не
@@ -545,7 +559,8 @@ pub fn extract_error_meta(body: &str) -> ErrorBodyMeta {
         return ErrorBodyMeta::default();
     };
     let mut meta = ErrorBodyMeta::default();
-    for source in [value.get("error"), Some(&value)] {
+    let root = error_root_ref(&value);
+    for source in [root.get("error"), Some(root)] {
         let Some(obj) = source.and_then(|s| s.as_object()) else {
             continue;
         };
@@ -566,7 +581,86 @@ pub fn extract_error_meta(body: &str) -> ErrorBodyMeta {
             meta.limit_source = field("limit_source");
         }
     }
+    if meta.quota_id.is_none() {
+        if let Some(details) = root.pointer("/error/details").and_then(|d| d.as_array()) {
+            'outer: for detail in details {
+                let is_quota = detail
+                    .get("@type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.ends_with("google.rpc.QuotaFailure"));
+                if !is_quota {
+                    continue;
+                }
+                if let Some(violations) = detail.get("violations").and_then(|v| v.as_array()) {
+                    for violation in violations {
+                        if let Some(quota_id) = violation.get("quotaId").and_then(|v| v.as_str()) {
+                            let quota_id = quota_id.trim();
+                            if !quota_id.is_empty() {
+                                meta.quota_id = Some(quota_id.to_string());
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     meta
+}
+
+/// Классифицировать Google `google.rpc.QuotaFailure`: минутный лимит
+/// (`PerMinute`) — временный `KeyRateLimit`, дневная квота (`PerDay`) —
+/// `ModelQuotaExhausted`. Если нарушений несколько, побеждает самое жёсткое
+/// (любое дневное). Тела >64 КБ и не-JSON не парсим.
+fn google_quota_failure_kind(body: &str) -> Option<FailureKind> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let root = error_root_ref(&value);
+    let details = root.pointer("/error/details")?.as_array()?;
+    let mut saw_violation = false;
+    let mut any_daily = false;
+    let mut all_minute = true;
+    for detail in details {
+        let is_quota = detail
+            .get("@type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.ends_with("google.rpc.QuotaFailure"));
+        if !is_quota {
+            continue;
+        }
+        let Some(violations) = detail.get("violations").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for violation in violations {
+            saw_violation = true;
+            let mut text = String::new();
+            for field in ["quotaId", "quotaMetric"] {
+                if let Some(s) = violation.get(field).and_then(|v| v.as_str()) {
+                    text.push(' ');
+                    text.push_str(&s.to_ascii_lowercase());
+                }
+            }
+            let is_daily = contains_any(&text, &["perday", "per_day", "per day", "daily"]);
+            let is_minute = contains_any(
+                &text,
+                &["perminute", "per_minute", "per minute", "tpm", "rpm"],
+            );
+            any_daily |= is_daily;
+            all_minute &= is_minute;
+        }
+    }
+    if !saw_violation {
+        return None;
+    }
+    if any_daily {
+        Some(FailureKind::ModelQuotaExhausted)
+    } else if all_minute {
+        Some(FailureKind::KeyRateLimit)
+    } else {
+        None
+    }
 }
 
 /// Классифицировать HTTP-статус ответа апстрима.
@@ -693,6 +787,36 @@ pub fn classify_with_retry_after_via_relay(
     if codes.iter().any(|c| KEY_QUOTA_CODES.contains(&c.as_str())) {
         return Some(FailureKind::KeyExhausted);
     }
+    // Google QuotaFailure различает окна явно: `PerMinute` — временный лимит
+    // ключа (ротация/короткий кулдаун), `PerDay` — дневная квота модели.
+    // Структура важнее текста: `generate_content_free_tier*` встречается в
+    // обоих окнах и без этого давал ложный 6-часовой карантин минутному TPM.
+    if base == FailureKind::KeyRateLimit {
+        if let Some(kind) = google_quota_failure_kind(body) {
+            return Some(kind);
+        }
+    }
+    // Занятость модели/очереди — transient, даже если в тексте есть
+    // `rate limit` (dahl добавляет его к `model_concurrency`). Проверяется до
+    // текстового fallback и `rate_code`: иначе явный код занятости проигрывал
+    // бы общему `rate_limit_error` и превращался в ротацию ключей.
+    let model_busy = base == FailureKind::KeyRateLimit
+        && (codes.iter().any(|c| MODEL_BUSY_CODES.contains(&c.as_str()))
+            || contains_any(&lower, MODEL_BUSY_MARKERS));
+    if model_busy {
+        return Some(FailureKind::ChannelBusy);
+    }
+    // Текстовый fallback Google TPM, если структурированных details нет:
+    // явный минутный лимит без дневных маркеров — `KeyRateLimit`.
+    if base == FailureKind::KeyRateLimit
+        && contains_any(
+            &lower,
+            &["per minute", "tokens per min", "requests per min"],
+        )
+        && !contains_any(&lower, &["perday", "per day", "per-day", "daily"])
+    {
+        return Some(FailureKind::KeyRateLimit);
+    }
     // Голый `quota_exceeded` — только после доказанной квоты выше: явный срок
     // от апстрима или пользовательский квотный маркер превращают его в жёсткую
     // квоту; без них это мягкая эскалация, а не слепые 6 ч (Intern, 10.12.2026).
@@ -710,18 +834,10 @@ pub fn classify_with_retry_after_via_relay(
     // подменять. Но конкретная квота МОДЕЛИ (`free_tier_input_token_count`,
     // «free model daily limit») важнее общего rate-кода: Google присылает её
     // вместе с `rate_limit_exceeded`, и это дневная квота, а не минутный RPM.
+    // `generate_content_free_tier*` остаётся запасным маркером для обоих окон
+    // (структурированный QuotaFailure и явный «per minute» проверены выше).
     if contains_any(&lower, MODEL_QUOTA_MARKERS) {
         return Some(FailureKind::ModelQuotaExhausted);
-    }
-    // Занятость модели/очереди — transient, даже если в тексте есть
-    // `rate limit` (dahl добавляет его к `model_concurrency`). Проверяется до
-    // `rate_code`: иначе явный код занятости проигрывал бы общему
-    // `rate_limit_error` и превращался в ротацию ключей.
-    let model_busy = base == FailureKind::KeyRateLimit
-        && (codes.iter().any(|c| MODEL_BUSY_CODES.contains(&c.as_str()))
-            || contains_any(&lower, MODEL_BUSY_MARKERS));
-    if model_busy {
-        return Some(FailureKind::ChannelBusy);
     }
     let rate_code = base == FailureKind::KeyRateLimit
         && codes.iter().any(|c| RATE_LIMIT_CODES.contains(&c.as_str()));
@@ -1339,7 +1455,8 @@ pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let headers = value.pointer("/error/metadata/headers")?.as_object()?;
+    let root = error_root_ref(&value);
+    let headers = root.pointer("/error/metadata/headers")?.as_object()?;
     let mut values: Vec<Duration> = Vec::new();
     for (name, raw) in headers {
         let name = name.to_ascii_lowercase();
@@ -1364,36 +1481,119 @@ pub fn rate_limit_reset_from_body(body: &str) -> Option<Duration> {
     prefer_second_level_bucket(values.into_iter())
 }
 
-/// Подсказка TokenHarbor «try again in 10 s» / «10 seconds».
-/// Число без единицы секунд не принимаем: это мог быть другой текст ошибки.
-fn try_again_in_seconds(body: &str) -> Option<u64> {
-    let lower = body.to_ascii_lowercase();
-    let tail = lower.split("try again in ").nth(1)?;
-    let mut words = tail.split_whitespace();
-    let seconds = words.next()?.parse::<u64>().ok()?;
-    let unit = words
-        .next()?
-        .trim_matches(|c: char| !c.is_ascii_alphabetic());
-    (unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds")
-        .then_some(seconds)
+/// Округлить длительность вверх до целой секунды: окно Google сбрасывается
+/// в `:00`, и просыпаться на долю секунды раньше нельзя.
+fn ceil_duration_secs(d: Duration) -> Duration {
+    if d.subsec_nanos() == 0 {
+        d
+    } else {
+        Duration::from_secs(d.as_secs().saturating_add(1))
+    }
 }
 
-/// Срок ожидания из тела ответа: `retryAfterSeconds` (JSON) либо текст
-/// «try again in N s», «resets at HH:MM UTC» / «reset at …» / «resets on …».
+/// `google.rpc.RetryInfo.retryDelay` из `error.details[]` (Google/Gemini).
+fn google_retry_info_delay(body: &str) -> Option<Duration> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let root = error_root_ref(&value);
+    let details = root.pointer("/error/details")?.as_array()?;
+    let mut result: Option<Duration> = None;
+    for detail in details {
+        let is_retry_info = detail
+            .get("@type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.ends_with("google.rpc.RetryInfo"));
+        if !is_retry_info {
+            continue;
+        }
+        let Some(raw) = detail.get("retryDelay").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(d) = parse_duration_token(raw.trim()) else {
+            continue;
+        };
+        let d = ceil_duration_secs(d);
+        result = Some(result.map_or(d, |cur| cur.max(d)));
+    }
+    result
+}
+
+/// Подсказка в тексте ошибки: «try again in 10 s», «Please retry in
+/// 10.910317686s.», «retry in 2 min». Поддерживает пробельную и слитную
+/// формы; число без единицы времени не принимаем.
+fn retry_in_duration_from_text(body: &str) -> Option<Duration> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    for marker in ["try again in ", "retry in "] {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let rest = lower[pos + marker.len()..].trim_start();
+        // Берём только символы длительности/единицы: в JSON за числом сразу
+        // идёт `","status":…` без пробела, и `split_whitespace` склеил бы всё.
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '.'))
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let first = rest[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')'));
+        // Слитная protobuf-форма: `10.910317686s.`, `45s`, `1m30s`.
+        if first.chars().any(|c| c.is_ascii_alphabetic()) {
+            if let Some(d) = parse_duration_token(first) {
+                return Some(ceil_duration_secs(d));
+            }
+        }
+        // Форма с пробелом: `10 s`, `4 seconds`, `2 min`, `1.5 s`.
+        let Ok(number) = first.parse::<f64>() else {
+            continue;
+        };
+        if !number.is_finite() || number < 0.0 {
+            continue;
+        }
+        let after = rest[end..].trim_start();
+        let unit_end = after
+            .char_indices()
+            .find(|(_, c)| !c.is_ascii_alphabetic())
+            .map(|(i, _)| i)
+            .unwrap_or(after.len());
+        let unit = &after[..unit_end];
+        let mult = match unit {
+            "ms" => 0.001,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            _ => continue,
+        };
+        let d = Duration::from_secs_f64(number * mult);
+        return Some(ceil_duration_secs(d));
+    }
+    None
+}
+
+/// Срок ожидания из тела ответа: `retryAfterSeconds` (JSON), затем
+/// `RetryInfo.retryDelay` / текст «try again in …» / «retry in …» (из двух —
+/// больший), затем `error.metadata.headers`, затем «resets at HH:MM UTC».
 ///
-/// Живые случаи: sandbase — только текст «it resets at 00:00 UTC»; LLMTR —
-/// `error.details.retryAfterSeconds`; Google/Gemini — «try again after …».
 /// Заголовок `Retry-After` сюда не попадает: он разбирается отдельно и
 /// авторитетнее тела.
 fn retry_after_from_body(body: &str) -> Option<Duration> {
     if let Some(secs) = json_retry_after_seconds(body) {
         return Some(Duration::from_secs(secs));
     }
-    if let Some(secs) = try_again_in_seconds(body) {
-        return Some(Duration::from_secs(secs));
+    let retry_info = google_retry_info_delay(body);
+    let retry_text = retry_in_duration_from_text(body);
+    match (retry_info, retry_text) {
+        (Some(a), Some(b)) => return Some(a.max(b)),
+        (Some(a), None) => return Some(a),
+        (None, Some(b)) => return Some(b),
+        (None, None) => {}
     }
     // Те же заголовки, но внутри тела (`error.metadata.headers`) — точнее
-    // любого текста «try again after …», поэтому раньше него.
+    // любого текста, поэтому раньше `clock_reset_in_text`.
     if let Some(wait) = rate_limit_reset_from_body(body) {
         return Some(wait);
     }
@@ -1402,18 +1602,20 @@ fn retry_after_from_body(body: &str) -> Option<Duration> {
 }
 
 /// `retryAfterSeconds` в известных местах JSON-тела. Значение может быть
-/// числом (в т.ч. дробным) или строкой из цифр.
+/// числом (в т.ч. дробным) или строкой из цифр. Массив Google разворачивается
+/// через [`error_root_ref`].
 fn json_retry_after_seconds(body: &str) -> Option<u64> {
     if body.len() > 64 * 1024 {
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let root = error_root_ref(&value);
     for pointer in [
         "/retryAfterSeconds",
         "/error/retryAfterSeconds",
         "/error/details/retryAfterSeconds",
     ] {
-        let Some(node) = value.pointer(pointer) else {
+        let Some(node) = root.pointer(pointer) else {
             continue;
         };
         if let Some(secs) = node.as_u64() {
@@ -2883,6 +3085,89 @@ mod tests {
             ),
             Some(FailureKind::KeyRateLimit)
         );
+    }
+
+    #[test]
+    fn google_per_minute_quota_failure_is_rate_limit_with_ceil_retry() {
+        let body = r#"[{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. Please retry in 10.910317686s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateContentInputTokensPerModelPerMinute-FreeTier","quotaMetric":"generativelanguage.googleapis.com/generate_content_input_tokens_per_minute_free_tier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"10s"}]}}]"#;
+        assert_eq!(
+            classify_failure_with_body(429, body, &[], &[]),
+            Some(FailureKind::KeyRateLimit),
+            "Google PerMinute TPM — временный лимит ключа, не дневная квота"
+        );
+        assert_eq!(google_retry_info_delay(body), Some(Duration::from_secs(10)));
+        assert_eq!(retry_in_duration_from_text(body), Some(Duration::from_secs(11)));
+        assert_eq!(
+            FailureKind::KeyRateLimit.retry_after_with_body(None, body),
+            Some(Duration::from_secs(11)),
+            "ceil(10.910317686s) = 11s"
+        );
+        assert_eq!(
+            FailureKind::KeyRateLimit.cooldown(Some(Duration::from_secs(11))),
+            Duration::from_secs(11)
+        );
+        // Массив верхнего уровня — единый корень для всех JSON-парсеров.
+        let array_codes = r#"[{"error":{"code":"rate_limit_exceeded","type":"resource_exhausted"}}]"#;
+        let codes = body_error_codes(array_codes);
+        assert!(codes.iter().any(|c| c == "rate_limit_exceeded"));
+        assert!(codes.iter().any(|c| c == "resource_exhausted"));
+        assert_eq!(
+            extract_error_meta(body).quota_id.as_deref(),
+            Some("GenerateContentInputTokensPerModelPerMinute-FreeTier")
+        );
+        let reset = r#"[{"error":{"metadata":{"headers":{"X-RateLimit-Reset":"6m0s"}}}}]"#;
+        assert_eq!(
+            rate_limit_reset_from_body(reset),
+            Some(Duration::from_secs(360))
+        );
+        let json = r#"[{"error":{"retryAfterSeconds":"7"}}]"#;
+        assert_eq!(json_retry_after_seconds(json), Some(7));
+    }
+
+    #[test]
+    fn google_quota_failure_per_day_and_mixed_are_model_quota() {
+        let daily = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier","quotaMetric":"generativelanguage.googleapis.com/generate_requests_per_day_free_tier"}]}]}}]"#;
+        assert_eq!(
+            classify_failure_with_body(429, daily, &[], &[]),
+            Some(FailureKind::ModelQuotaExhausted)
+        );
+        assert!(
+            FailureKind::ModelQuotaExhausted.cooldown(None) >= Duration::from_secs(3600)
+        );
+        let mixed = r#"[{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateContentInputTokensPerModelPerMinute-FreeTier"},{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}]"#;
+        assert_eq!(
+            classify_failure_with_body(429, mixed, &[], &[]),
+            Some(FailureKind::ModelQuotaExhausted),
+            "дневное ограничение жёстче минутного"
+        );
+    }
+
+    #[test]
+    fn google_per_minute_text_fallback_without_details() {
+        let body = r#"{"error":{"code":429,"message":"Quota exceeded for input tokens per minute: generate_content_free_tier_input_token_count"}}"#;
+        assert_eq!(
+            classify_failure_with_body(429, body, &[], &[]),
+            Some(FailureKind::KeyRateLimit)
+        );
+    }
+
+    #[test]
+    fn retry_in_text_supports_retry_in_and_spaced_units() {
+        assert_eq!(
+            retry_in_duration_from_text("Please retry in 2 min."),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            retry_in_duration_from_text("retry in 1.2s;"),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry_in_duration_from_text("try again in 4 seconds"),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(retry_in_duration_from_text("Please retry in 10s"), Some(Duration::from_secs(10)));
+        assert_eq!(retry_in_duration_from_text("Please retry in 10.910317686s."), Some(Duration::from_secs(11)));
+        assert_eq!(parse_duration_token("10.910317686s"), Some(Duration::from_secs_f64(10.910317686)));
     }
 
     #[test]

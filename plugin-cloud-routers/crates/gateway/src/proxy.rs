@@ -31,7 +31,9 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use cloud_routers_core::config::RetryConfig;
-use cloud_routers_core::config::{trim_base_url, ComboConfig, GatewayConfig, ProviderConfig};
+use cloud_routers_core::config::{
+    trim_base_url, AccountKey, ComboConfig, GatewayConfig, ProviderConfig,
+};
 use cloud_routers_core::keys::{
     backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, extract_error_meta,
     parse_rate_limit_reset, parse_retry_after, positive_jitter, prefer_second_level_bucket,
@@ -41,7 +43,8 @@ use cloud_routers_core::member_health::{MemberFailure, RequestShape};
 use cloud_routers_core::models::{resolve_combo, resolve_user_combo};
 use futures_util::StreamExt;
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::app::AppState;
@@ -296,6 +299,7 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         // Одиночный путь пробу не берёт: Degraded его не блокирует жёстче
         // обычного, но HTTP-успех/транспортный отказ внутри лечат маршрут.
         None,
+        None,
     );
     // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
     // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
@@ -347,13 +351,128 @@ impl Drop for DisconnectLogGuard {
 /// а не выводиться вызывающим кодом из HTTP-кода: классификация отказа уже
 /// сделана внутри (`keys::FailureKind`), и второй её вариант снаружи разъехался
 /// бы с первым при первой же правке.
+/// Причина переключения слота комбо релеев.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelaySwitch {
+    /// Не переключать: ответ получен либо отказ не про канал.
+    No,
+    /// Доказано, что запрос не дошёл до провайдера (маршрутный транспорт,
+    /// RelayDown, CdnBlocked, worker `upstream fetch failed`): тот же ключ безопасен.
+    SafeSameKey,
+    /// Тело могло дойти до провайдера (таймаут заголовков, обрыв чтения 2xx):
+    /// не дублировать тем же ключом при наличии другого пригодного ключа.
+    AmbiguousDelivery,
+}
+
+/// Локальная (в рамках одного запроса клиента) память неоднозначных доставок.
+/// Глобальный `KeyRotation` за таймаут не наказывается.
+#[derive(Default)]
+struct AmbiguousDeliveryState {
+    keys_by_provider: HashMap<String, HashSet<String>>,
+    same_key_retried: HashSet<String>,
+    /// Последний неоднозначный ключ провайдера — именно он повторяется в
+    /// единственной аварийной попытке без запасного ключа.
+    last_ambiguous_by_provider: HashMap<String, String>,
+}
+
+impl AmbiguousDeliveryState {
+    fn key_is_ambiguous(&self, provider_id: &str, key_id: &str) -> bool {
+        self.keys_by_provider
+            .get(provider_id)
+            .is_some_and(|set| set.contains(key_id))
+    }
+
+    fn mark_key(&mut self, provider_id: &str, key_id: &str) {
+        self.keys_by_provider
+            .entry(provider_id.to_string())
+            .or_default()
+            .insert(key_id.to_string());
+        self.last_ambiguous_by_provider
+            .insert(provider_id.to_string(), key_id.to_string());
+    }
+
+    /// Разрешить единственный аварийный повтор тем же ключом (провайдер без
+    /// запасного ключа). Возвращает true только при первом вызове для провайдера.
+    fn allow_same_key_retry(&mut self, provider_id: &str) -> bool {
+        self.same_key_retried.insert(provider_id.to_string())
+    }
+}
+
+fn lock_ambiguous(
+    ambiguous: &Arc<Mutex<AmbiguousDeliveryState>>,
+) -> std::sync::MutexGuard<'_, AmbiguousDeliveryState> {
+    ambiguous.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ключи провайдера для очередной попытки: исключаем локально неоднозначные.
+/// Если для провайдера уже разрешён единственный аварийный повтор — берём
+/// именно последний неоднозначный ключ.
+fn keys_for_attempt(
+    provider_id: &str,
+    keys: &[AccountKey],
+    ambiguous: &Arc<Mutex<AmbiguousDeliveryState>>,
+) -> Vec<AccountKey> {
+    let amb = lock_ambiguous(ambiguous);
+    if amb.same_key_retried.contains(provider_id) {
+        if let Some(retry_key) = amb.last_ambiguous_by_provider.get(provider_id) {
+            return keys
+                .iter()
+                .filter(|k| &k.id == retry_key)
+                .cloned()
+                .collect();
+        }
+    }
+    keys.iter()
+        .filter(|k| !amb.key_is_ambiguous(provider_id, &k.id))
+        .cloned()
+        .collect()
+}
+
+/// Есть ли у провайдера другой пригодный (не в ambiguous и не в кулдауне) ключ.
+fn has_other_eligible_key(
+    state: &AppState,
+    provider: &ProviderConfig,
+    allowed_keys: Option<&[String]>,
+    upstream_model: &str,
+    ambiguous: &Arc<Mutex<AmbiguousDeliveryState>>,
+) -> bool {
+    if !matches!(
+        provider.auth,
+        cloud_routers_core::protocol::ProviderAuth::ApiKeys
+    ) {
+        return false;
+    }
+    let others: Vec<AccountKey> = {
+        let amb = lock_ambiguous(ambiguous);
+        provider
+            .keys
+            .iter()
+            .filter(|k| !amb.key_is_ambiguous(&provider.id, &k.id))
+            .cloned()
+            .collect()
+    };
+    if others.is_empty() {
+        return false;
+    }
+    matches!(
+        state.rotation().probe_member_keys(
+            &provider.id,
+            &others,
+            allowed_keys,
+            Some(upstream_model),
+        ),
+        MemberKeysStatus::Ready
+    )
+}
+
 struct AttemptOutcome {
     kind: AttemptKind,
     verdict: MemberVerdict,
     response: Response,
-    /// Исход можно переиграть на следующем слоте комбо релеев: отказ канала
-    /// (до-HTTP транспорт, RelayDown, CdnBlocked, worker `upstream fetch failed`).
-    relay_switchable: bool,
+    /// Нужно ли переигрывать исход на следующем слоте комбо релеев.
+    relay_switch: RelaySwitch,
+    /// Краткая причина переключения для журнала.
+    switch_reason: Option<&'static str>,
 }
 
 /// Вид исхода: что связка делает с ответом.
@@ -420,7 +539,8 @@ impl AttemptOutcome {
             kind: AttemptKind::Final,
             verdict: MemberVerdict::Neutral,
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
@@ -430,7 +550,8 @@ impl AttemptOutcome {
             kind: AttemptKind::Final,
             verdict: MemberVerdict::Served,
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
@@ -441,7 +562,8 @@ impl AttemptOutcome {
             kind: AttemptKind::Exhausted,
             verdict: MemberVerdict::Neutral,
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
@@ -479,7 +601,8 @@ impl AttemptOutcome {
                 retry_after,
             },
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
@@ -491,7 +614,8 @@ impl AttemptOutcome {
             kind: AttemptKind::Broken,
             verdict: MemberVerdict::Neutral,
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
@@ -504,7 +628,8 @@ impl AttemptOutcome {
                 retry_after: None,
             },
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
@@ -516,13 +641,15 @@ impl AttemptOutcome {
             kind: AttemptKind::MemberUnavailable,
             verdict: MemberVerdict::Neutral,
             response,
-            relay_switchable: false,
+            relay_switch: RelaySwitch::No,
+            switch_reason: None,
         }
     }
 
-    /// Пометить исход как переигрываемый на следующем слоте комбо релеев.
-    fn with_relay_switchable(mut self) -> Self {
-        self.relay_switchable = true;
+    /// Пометить исход причиной переключения слота комбо релеев.
+    fn with_relay_switch(mut self, switch: RelaySwitch, reason: Option<&'static str>) -> Self {
+        self.relay_switch = switch;
+        self.switch_reason = reason;
         self
     }
 
@@ -649,6 +776,7 @@ fn attempt_deadline_for(
     now: Instant,
     in_relay_chain: bool,
     remaining_relay_slots: usize,
+    stream_requested: bool,
 ) -> Option<Instant> {
     let deadline = budget.deadline()?;
     let left = deadline.saturating_duration_since(now);
@@ -656,21 +784,14 @@ fn attempt_deadline_for(
         return Some(deadline);
     }
     let cap = match budget {
-        RouteBudget::ComboMember { .. } => {
-            let share = if in_relay_chain && remaining_relay_slots >= 2 {
-                left / (remaining_relay_slots as u32)
-            } else {
-                // Одиночный слот/direct: оставляем половину следующему участнику
-                // (согласовано с probe_cap_for_budget).
-                left / 2
-            };
-            share
-                .max(MIN_ATTEMPT_TIMEOUT)
-                .min(left)
-                .min(COMBO_ATTEMPT_HARD_CAP)
-        }
+        // Поправка ТЗ №3: для ComboMember не дробим 120с на 30/24/10/6 —
+        // не обрываем медленно думающие модели (prefill 150–200K токенов).
+        // Потолок одной попытки — min(остаток, 60с) в обоих режимах stream.
+        RouteBudget::ComboMember { .. } => left.min(COMBO_ATTEMPT_HARD_CAP),
         RouteBudget::Sole { .. } => {
-            if in_relay_chain && remaining_relay_slots >= 2 {
+            if !stream_requested {
+                left
+            } else if in_relay_chain && remaining_relay_slots >= 2 {
                 (left / (remaining_relay_slots as u32))
                     .max(MIN_ATTEMPT_TIMEOUT)
                     .min(left)
@@ -870,6 +991,7 @@ async fn route_user_combo(
     // Значение ставит сброс в начале КАЖДОГО прохода loop (ниже) — объявление
     // без начального значения: иначе первый сброс считался бы мёртвым присваиванием.
     let mut route_block: Option<(Duration, String, String)>;
+    let ambiguous = Arc::new(Mutex::new(AmbiguousDeliveryState::default()));
     loop {
         last = None;
         // Сброс на каждый проход: ожидание маршрута относится к этому проходу.
@@ -1312,6 +1434,7 @@ async fn route_user_combo(
                     RouteBudget::combo_member(deadline)
                 },
                 probe_guard,
+                Some(ambiguous.clone()),
             )
             .await;
             // «Испробован» — только если участник реально сходил в апстрим:
@@ -1598,10 +1721,24 @@ fn handle_pre_response_error(
     let code: &'static str;
     let mut sole_budget_expired = false;
     let mut is_timeout = false;
+    let mut relay_switch = RelaySwitch::SafeSameKey;
+    let mut switch_reason: Option<&'static str> = None;
 
     match &error {
         PreResponseError::Reqwest(e) => {
             route_transport = crate::neterr::is_route_transport_error(e);
+            let timeout_not_connect = e.is_timeout() && !e.is_connect();
+            if read_failed || timeout_not_connect {
+                relay_switch = RelaySwitch::AmbiguousDelivery;
+                switch_reason = Some(if read_failed {
+                    "обрыв чтения ответа (доставка неоднозначна)"
+                } else {
+                    "таймаут заголовков (доставка неоднозначна)"
+                });
+            } else {
+                relay_switch = RelaySwitch::SafeSameKey;
+                switch_reason = Some(if route_transport { "транспорт" } else { "ошибка запроса" });
+            }
             let failure_reason = crate::neterr::describe(e);
             if route_transport {
                 match probe_guard.take() {
@@ -1629,20 +1766,24 @@ fn handle_pre_response_error(
         } => {
             is_timeout = true;
             sole_budget_expired = *expired;
+            relay_switch = RelaySwitch::AmbiguousDelivery;
+            switch_reason = Some("таймаут заголовков (доставка неоднозначна)");
             if let Some(guard) = probe_guard.take() {
                 guard.release();
             }
             let actual_waited = attempt_started.elapsed();
             let secs = actual_waited.as_secs_f64().max(waited.as_secs_f64());
+            let combo_budget_expired = budget.in_combo()
+                && budget.deadline().is_some_and(|d| Instant::now() >= d);
             let reason = if sole_budget_expired {
                 format!(
                     "исчерпан лимит ожидания одиночного пути (`sole_max_total_secs` = {} с)",
                     config.retry.sole_max_total_secs
                 )
-            } else if budget.in_combo() {
+            } else if combo_budget_expired {
                 "исчерпан общий бюджет failover связки".to_string()
             } else {
-                "исчерпан бюджет попытки слота".to_string()
+                "исчерпан лимит времени одной попытки (доставка неоднозначна)".to_string()
             };
             log_reason = format!("таймаут фазы «{phase}» через {:.1} с ({reason})", secs);
             response_message = format!(
@@ -1676,6 +1817,8 @@ fn handle_pre_response_error(
     *provider_transient_streak = provider_transient_streak.saturating_add(1);
     let suffix = if in_relay_chain {
         " — слот комбо релеев недоступен, решение о переходе принимает комбо релеев"
+    } else if relay_switch == RelaySwitch::AmbiguousDelivery {
+        " — доставка неоднозначна, ключ исключается локально в этом запросе (глобального кулдауна нет)"
     } else if budget.in_combo() {
         " — в связке не повторяем, отдаём класс отказа участника"
     } else {
@@ -1705,8 +1848,8 @@ fn handle_pre_response_error(
     }
 
     *last = Some(openai_error(status, response_message.clone(), code));
-    if budget.in_combo() || in_relay_chain {
-        let class = if route_transport {
+    if budget.in_combo() || in_relay_chain || relay_switch == RelaySwitch::AmbiguousDelivery {
+        let class = if route_transport && relay_switch == RelaySwitch::SafeSameKey {
             MemberFailure::Transport
         } else {
             MemberFailure::ProviderTransient
@@ -1715,11 +1858,16 @@ fn handle_pre_response_error(
             class,
             openai_error(status, response_message, code),
         );
-        return Some(if in_relay_chain {
-            out.with_relay_switchable()
-        } else {
-            out
-        });
+        return Some(out.with_relay_switch(
+            if budget.in_combo() || in_relay_chain {
+                relay_switch
+            } else {
+                // Для одиночного пути исхода-переключения нет, но внутренний
+                // цикл обязан увидеть неоднозначность и выбрать другой ключ.
+                relay_switch
+            },
+            switch_reason,
+        ));
     }
     None
 }
@@ -1761,6 +1909,7 @@ fn route_provider<'a>(
     pre_wait: Option<Duration>,
     budget: RouteBudget,
     probe_guard: ProbeGuardArg,
+    ambiguous: Option<Arc<Mutex<AmbiguousDeliveryState>>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AttemptOutcome> + Send + 'a>> {
     // Тип future стёрт намеренно: цикл попыток может вернуть SSE keep-alive,
     // который внутри себя снова запускает цикл. Конкретные типы future в такой
@@ -1772,6 +1921,8 @@ fn route_provider<'a>(
     // только страхует: если inner вышел без обращения к апстриму, проба
     // освобождается без settle (Drop/release).
     Box::pin(async move {
+        let ambiguous = ambiguous
+            .unwrap_or_else(|| Arc::new(Mutex::new(AmbiguousDeliveryState::default())));
         // Комбо релеев: каждый слот — отдельный кандидат. Провайдер-клон
         // привязывается к ОДНОМУ слоту, поэтому цикл попыток/классификации
         // работает так же, как для одиночного слота (маршрут, health,
@@ -1831,6 +1982,7 @@ fn route_provider<'a>(
                 false,
                 None,
                 1,
+                ambiguous.clone(),
             )
             .await
             .outcome;
@@ -1844,6 +1996,7 @@ fn route_provider<'a>(
         let mut last_fail: Option<AttemptOutcome> = None;
         let mut last_deferred: Option<DeferredFailure> = None;
         let mut all_transport = true;
+        let mut ambiguous_stop = false;
         for (i, (slot_id, route_key)) in chain.iter().enumerate() {
             if i > 0 {
                 let skipped: Vec<String> = chain[i..]
@@ -1945,9 +2098,10 @@ fn route_provider<'a>(
                 in_relay_chain,
                 Some(combo_name.as_str()),
                 remaining_relay_slots,
+                ambiguous.clone(),
             )
             .await;
-            if !outcome.relay_switchable {
+            if outcome.relay_switch == RelaySwitch::No {
                 // Финальный ответ этого слота: «последним ответил» пишем в той
                 // же воронке, что и у комбо моделей, а гард держим до последнего
                 // байта — иначе «сейчас работает» погасло бы на первом чанке.
@@ -1970,20 +2124,54 @@ fn route_provider<'a>(
                         kind,
                         verdict,
                         response,
-                        relay_switchable,
+                        relay_switch,
+                        switch_reason,
                     } = outcome;
                     return AttemptOutcome {
                         kind,
                         verdict,
                         response: relay_guard.attach_to(response),
-                        relay_switchable,
+                        relay_switch,
+                        switch_reason,
                     };
                 }
                 return outcome;
             }
+            let mut stop_ambiguous = false;
+            if outcome.relay_switch == RelaySwitch::AmbiguousDelivery {
+                let has_next_slot = i + 1 < total;
+                if has_next_slot
+                    && has_other_eligible_key(
+                        state,
+                        &provider,
+                        allowed_keys,
+                        &upstream_model,
+                        &ambiguous,
+                    )
+                {
+                    state.events().warn(format!(
+                        "провайдер «{}»: доставка предыдущей попытки неоднозначна — есть запасной ключ, следующий слот возьмёт другой ключ (глобального кулдауна нет)",
+                        provider.id
+                    ));
+                } else if has_next_slot
+                    && lock_ambiguous(&ambiguous).allow_same_key_retry(&provider.id)
+                {
+                    state.events().warn(format!(
+                        "провайдер «{}»: доставка предыдущей попытки неоднозначна; запасного ключа нет — делаем единственную повторную попытку на следующем слоте (возможен 429)",
+                        provider.id
+                    ));
+                } else {
+                    stop_ambiguous = true;
+                }
+            }
             let (class, summary) = match outcome.verdict {
-                MemberVerdict::Failed { class, .. } => (class, class.label()),
-                _ => (MemberFailure::ProviderTransient, "отказ канала"),
+                MemberVerdict::Failed { class, .. } => {
+                    (class, outcome.switch_reason.unwrap_or(class.label()))
+                }
+                _ => (
+                    MemberFailure::ProviderTransient,
+                    outcome.switch_reason.unwrap_or("отказ канала"),
+                ),
             };
             if class != MemberFailure::Transport {
                 all_transport = false;
@@ -1992,6 +2180,10 @@ fn route_provider<'a>(
             last_fail = Some(outcome);
             if deferred_failure.is_some() {
                 last_deferred = deferred_failure;
+            }
+            if stop_ambiguous {
+                ambiguous_stop = true;
+                break;
             }
             if i + 1 >= total {
                 break;
@@ -2066,6 +2258,11 @@ fn route_provider<'a>(
             }
         ));
         if let Some(mut outcome) = last_fail {
+            if ambiguous_stop {
+                // Доставка неоднозначна и запасного ключа/слота больше нет:
+                // честно отдаём 504 request_timeout, не подменяя синтетическим 502.
+                return outcome;
+            }
             if budget.in_combo() {
                 // Все попытки упали до HTTP — честный Transport; смешанные
                 // причины (RelayDown/CdnBlocked/upstream fetch) — ProviderTransient.
@@ -2138,6 +2335,7 @@ async fn route_provider_inner(
     in_relay_chain: bool,
     relay_combo_name: Option<&str>,
     remaining_relay_slots: usize,
+    ambiguous: Arc<Mutex<AmbiguousDeliveryState>>,
 ) -> InnerOutcome {
     let mut deferred_failure = None;
     let outcome = route_provider_inner_impl(
@@ -2159,6 +2357,7 @@ async fn route_provider_inner(
         relay_combo_name,
         remaining_relay_slots,
         &mut deferred_failure,
+        ambiguous,
     )
     .await;
     InnerOutcome {
@@ -2187,6 +2386,7 @@ async fn route_provider_inner_impl(
     relay_combo_name: Option<&str>,
     remaining_relay_slots: usize,
     deferred_failure: &mut Option<DeferredFailure>,
+    ambiguous: Arc<Mutex<AmbiguousDeliveryState>>,
 ) -> AttemptOutcome {
     let adapter = match crate::protocol::adapter_for(provider.protocol) {
         Ok(a) => a,
@@ -2534,6 +2734,7 @@ async fn route_provider_inner_impl(
                             max_attempts,
                             budget,
                             probe_guard,
+                            ambiguous.clone(),
                         )
                         .await;
                     }
@@ -2633,16 +2834,37 @@ async fn route_provider_inner_impl(
             }
             (label.clone(), cred.clone())
         } else {
+            // Локальный фильтр неоднозначных доставок этого запроса. Если
+            // запасного ключа не было и уже разрешён один аварийный повтор —
+            // keys_for_attempt вернёт именно последний неоднозначный ключ.
+            let keys_for_pick = keys_for_attempt(&provider_id, &provider.keys, &ambiguous);
+            if keys_for_pick.is_empty() {
+                let response = last.unwrap_or_else(|| {
+                    openai_error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!(
+                            "Провайдер «{}»: доставка предыдущих попыток неоднозначна, других пригодных ключей нет — повтор отменён",
+                            provider_id
+                        ),
+                        "request_timeout",
+                    )
+                });
+                return if attempted.is_empty() {
+                    AttemptOutcome::skipped(response)
+                } else {
+                    AttemptOutcome::exhausted(response)
+                };
+            }
             match state.rotation().pick_key_for(
                 &provider_id,
-                &provider.keys,
+                &keys_for_pick,
                 allowed_keys,
                 Some(&upstream_model),
                 provider.key_mode,
                 Some(&session),
             ) {
                 Some(id) => {
-                    let Some(key) = provider.keys.iter().find(|k| k.id == id) else {
+                    let Some(key) = keys_for_pick.iter().find(|k| k.id == id) else {
                         continue;
                     };
                     (key.id.clone(), key.key.clone())
@@ -2652,7 +2874,7 @@ async fn route_provider_inner_impl(
                     // ключ/квота, ждать бессмысленно: сразу честная ошибка.
                     if state.rotation().all_keys_terminal_for(
                         &provider_id,
-                        &provider.keys,
+                        &keys_for_pick,
                         allowed_keys,
                         Some(&upstream_model),
                     ) {
@@ -2662,7 +2884,7 @@ async fn route_provider_inner_impl(
                         // `key_status`, что и решение о терминальности.
                         match state.rotation().probe_member_keys(
                             &provider_id,
-                            &provider.keys,
+                            &keys_for_pick,
                             allowed_keys,
                             Some(&upstream_model),
                         ) {
@@ -2754,7 +2976,7 @@ async fn route_provider_inner_impl(
                     }
                     let min_cd = state.rotation().min_cooldown_remaining_for(
                         &provider_id,
-                        &provider.keys,
+                        &keys_for_pick,
                         allowed_keys,
                         Some(&upstream_model),
                     );
@@ -2861,6 +3083,7 @@ async fn route_provider_inner_impl(
                             max_attempts,
                             budget,
                             probe_guard,
+                            ambiguous.clone(),
                         )
                         .await;
                     }
@@ -3002,6 +3225,7 @@ async fn route_provider_inner_impl(
             attempt_started,
             in_relay_chain,
             remaining_relay_slots,
+            stream_requested,
         );
         // Только одиночный путь без комбо релеев различает «исчерпан
         // sole_max_total_secs» от обычного срока попытки слота/участника.
@@ -3067,6 +3291,35 @@ async fn route_provider_inner_impl(
                     deferred_failure,
                     &mut last,
                 ) {
+                    if outcome.relay_switch == RelaySwitch::AmbiguousDelivery {
+                        lock_ambiguous(&ambiguous).mark_key(&provider_id, &key_id);
+                        if !in_relay_chain {
+                            if has_other_eligible_key(
+                                &state,
+                                &provider,
+                                allowed_keys,
+                                &upstream_model,
+                                &ambiguous,
+                            ) {
+                                state.events().warn(format!(
+                                    "провайдер «{}»: таймаут/обрыв после отправки ключа {} — доставка неоднозначна, переключаемся на другой ключ (без глобального кулдауна)",
+                                    provider_id, key_id
+                                ));
+                                provider_transient_streak = 0;
+                                continue;
+                            }
+                            if lock_ambiguous(&ambiguous).allow_same_key_retry(&provider_id) {
+                                state.events().warn(format!(
+                                    "провайдер «{}»: доставка предыдущей попытки неоднозначна; запасного ключа нет — делаем единственную повторную попытку на следующем слоте (возможен 429)",
+                                    provider_id
+                                ));
+                                // streak НЕ сбрасываем: он удерживает повтор
+                                // того же credential (fixed) и остаётся < 2,
+                                // чтобы выбор ключа не ушёл в паузу провайдера.
+                                continue;
+                            }
+                        }
+                    }
                     return outcome;
                 }
                 continue;
@@ -3866,7 +4119,10 @@ async fn route_provider_inner_impl(
                             )
                         }),
                     )
-                    .with_relay_switchable();
+                    .with_relay_switch(
+                        RelaySwitch::SafeSameKey,
+                        Some("worker upstream fetch failed"),
+                    );
                     return out;
                 }
                 if kind == FailureKind::RelayDown {
@@ -3888,7 +4144,7 @@ async fn route_provider_inner_impl(
                             response,
                         );
                         return if in_relay_chain {
-                            out.with_relay_switchable()
+                            out.with_relay_switch(RelaySwitch::SafeSameKey, Some("RelayDown"))
                         } else {
                             out
                         };
@@ -3899,7 +4155,7 @@ async fn route_provider_inner_impl(
                     ));
                     let out = AttemptOutcome::exhausted(response);
                     return if in_relay_chain {
-                        out.with_relay_switchable()
+                        out.with_relay_switch(RelaySwitch::SafeSameKey, Some("RelayDown"))
                     } else {
                         out
                     };
@@ -3932,7 +4188,7 @@ async fn route_provider_inner_impl(
                             response,
                         );
                         return if in_relay_chain {
-                            out.with_relay_switchable()
+                            out.with_relay_switch(RelaySwitch::SafeSameKey, Some("CdnBlocked"))
                         } else {
                             out
                         };
@@ -3943,7 +4199,7 @@ async fn route_provider_inner_impl(
                     ));
                     let out = AttemptOutcome::exhausted(response);
                     return if in_relay_chain {
-                        out.with_relay_switchable()
+                        out.with_relay_switch(RelaySwitch::SafeSameKey, Some("CdnBlocked"))
                     } else {
                         out
                     };
@@ -4170,7 +4426,10 @@ async fn route_provider_inner_impl(
                                         }),
                                     );
                                         return if in_relay_chain {
-                                            out.with_relay_switchable()
+                                            out.with_relay_switch(
+                                                RelaySwitch::SafeSameKey,
+                                                Some("очередь апстрима не дождалась кадра"),
+                                            )
                                         } else {
                                             out
                                         };
@@ -4737,6 +4996,33 @@ async fn route_provider_inner_impl(
                             deferred_failure,
                             &mut last,
                         ) {
+                            if outcome.relay_switch == RelaySwitch::AmbiguousDelivery {
+                                lock_ambiguous(&ambiguous).mark_key(&provider_id, &key_id);
+                                if !in_relay_chain {
+                                    if has_other_eligible_key(
+                                        &state,
+                                        &provider,
+                                        allowed_keys,
+                                        &upstream_model,
+                                        &ambiguous,
+                                    ) {
+                                        state.events().warn(format!(
+                                            "провайдер «{}»: обрыв чтения ответа ключа {} — доставка неоднозначна, переключаемся на другой ключ (без глобального кулдауна)",
+                                            provider_id, key_id
+                                        ));
+                                        provider_transient_streak = 0;
+                                        continue;
+                                    }
+                                    if lock_ambiguous(&ambiguous).allow_same_key_retry(&provider_id) {
+                                        state.events().warn(format!(
+                                            "провайдер «{}»: доставка предыдущей попытки неоднозначна; запасного ключа нет — делаем единственную повторную попытку на следующем слоте (возможен 429)",
+                                            provider_id
+                                        ));
+                                        // streak НЕ сбрасываем: см. ветку выше.
+                                        continue;
+                                    }
+                                }
+                            }
                             return outcome;
                         }
                         continue;
@@ -5395,8 +5681,11 @@ fn upstream_error_response(
     }
     // Тело провайдера — JSON. Пытаемся разобрать и достроить наш ответ,
     // сохранив исходный текст в сообщении, если разбор не удался.
-    let mut body: serde_json::Value = serde_json::from_str(trimmed)
-        .unwrap_or_else(|_| json!({ "error": { "message": trimmed } }));
+    let parsed: Option<serde_json::Value> = serde_json::from_str(trimmed).ok();
+    let mut body: serde_json::Value = parsed
+        .as_ref()
+        .map(|v| cloud_routers_core::keys::error_root_ref(v).clone())
+        .unwrap_or_else(|| json!({ "error": { "message": trimmed } }));
     let note = format!("[провайдер {}, ключ {}]", provider_id, key_id);
     if let Some(err) = body.get_mut("error").and_then(|e| e.as_object_mut()) {
         let msg = err
@@ -6022,7 +6311,7 @@ fn log_4xx_diagnostic(
     // `limit_source`, и «квота общего пула» выглядела как лимит ключа.
     let meta = extract_error_meta(body);
     state.events().warn(format!(
-        "4xx {} от провайдера «{}» модель «{}» ключ {}: stream={} msg_count={} total_chars={} max_tokens={} has_tools={} top_level_keys=[{}] retry_src={} retry_raw_s={} limit_src={} provider_code={} headers=[{}] тело(≤400): {}",
+        "4xx {} от провайдера «{}» модель «{}» ключ {}: stream={} msg_count={} total_chars={} max_tokens={} has_tools={} top_level_keys=[{}] retry_src={} retry_raw_s={} quota_id={} limit_src={} provider_code={} headers=[{}] тело(≤400): {}",
         status.as_u16(),
         provider_id,
         upstream_model,
@@ -6038,6 +6327,7 @@ fn log_4xx_diagnostic(
             .raw
             .map(|d| d.as_secs().to_string())
             .unwrap_or_else(|| "нет".to_string()),
+        meta.quota_id.as_deref().unwrap_or("нет"),
         meta.limit_source.as_deref().unwrap_or("нет"),
         meta.provider_error_code.as_deref().unwrap_or("нет"),
         retry.whitelisted_headers,
@@ -6292,6 +6582,7 @@ async fn keepalive_retry_response(
     max_attempts: usize,
     budget: RouteBudget,
     probe_guard: ProbeGuardArg,
+    ambiguous: Arc<Mutex<AmbiguousDeliveryState>>,
 ) -> AttemptOutcome {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     // Первый комментарий — до спawn'а: заголовки 200 должны уйти клиенту
@@ -6334,6 +6625,7 @@ async fn keepalive_retry_response(
             Some(initial_wait),
             budget,
             probe_guard,
+            Some(ambiguous),
         )
         .await;
         let response = outcome.into_response();
@@ -6849,6 +7141,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_error_unwraps_google_top_level_array() {
+        let detail = r#"[{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}]"#;
+        let r = upstream_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "google",
+            "k1",
+            detail,
+            FailureKind::KeyRateLimit,
+            Some(Duration::from_secs(11)),
+        );
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let msg = v["error"]["message"].as_str().expect("msg");
+        assert!(msg.contains("[провайдер google, ключ k1]"), "{msg}");
+        assert!(msg.contains("Resource has been exhausted"), "{msg}");
+        assert!(v["error"].is_object());
+    }
+
+    #[tokio::test]
     async fn upstream_error_survives_non_json_body() {
         let r = upstream_error_response(
             StatusCode::BAD_GATEWAY,
@@ -7193,74 +7505,74 @@ mod tests {
     }
 
     #[test]
-    fn attempt_deadline_shares_combo_budget_and_respects_floor_and_hard_cap() {
+    fn attempt_deadline_combo_caps_at_sixty_for_both_stream_modes() {
         let now = Instant::now();
         let budget = |secs| RouteBudget::combo_member(Some(now + Duration::from_secs(secs)));
 
-        // Комбо релеев: остаток делится на число пригодных слотов.
+        // Поправка ТЗ №3: ComboMember всегда min(left, 60с), без деления
+        // 120с на 30/24/10/6 даже для stream:true.
         assert_eq!(
-            attempt_deadline_for(budget(120), now, true, 4),
-            Some(now + Duration::from_secs(30))
-        );
-        assert_eq!(
-            attempt_deadline_for(budget(120), now, true, 3),
-            Some(now + Duration::from_secs(40))
-        );
-        // Одиночный слот/direct в связке — половина остатка следующему участнику.
-        assert_eq!(
-            attempt_deadline_for(budget(120), now, false, 1),
+            attempt_deadline_for(budget(120), now, true, 4, false),
             Some(now + Duration::from_secs(60))
         );
         assert_eq!(
-            attempt_deadline_for(budget(120), now, true, 1),
-            Some(now + Duration::from_secs(60))
-        );
-        // Потолок попытки связки — 60 с, даже если деление даёт больше.
-        assert_eq!(
-            attempt_deadline_for(budget(240), now, true, 4),
+            attempt_deadline_for(budget(120), now, true, 4, true),
             Some(now + Duration::from_secs(60))
         );
         assert_eq!(
-            attempt_deadline_for(budget(360), now, true, 2),
+            attempt_deadline_for(budget(16), now, true, 4, true),
+            Some(now + Duration::from_secs(16))
+        );
+        assert_eq!(
+            attempt_deadline_for(budget(240), now, true, 4, true),
             Some(now + Duration::from_secs(60))
         );
-        // Нижняя граница 10 с, но не больше оставшегося бюджета.
         assert_eq!(
-            attempt_deadline_for(budget(10), now, true, 4),
-            Some(now + Duration::from_secs(10))
-        );
-        assert_eq!(
-            attempt_deadline_for(budget(4), now, true, 2),
+            attempt_deadline_for(budget(4), now, true, 2, false),
             Some(now + Duration::from_secs(4))
         );
         // Истёкший бюджет: срок уже в прошлом, сеть не запускается.
         let expired = now - Duration::from_secs(1);
         assert_eq!(
-            attempt_deadline_for(RouteBudget::combo_member(Some(expired)), now, true, 4),
+            attempt_deadline_for(
+                RouteBudget::combo_member(Some(expired)),
+                now,
+                true,
+                4,
+                false
+            ),
             Some(expired)
         );
         // Без бюджета дедлайна попытки нет.
-        assert_eq!(attempt_deadline_for(RouteBudget::combo_member(None), now, true, 4), None);
-        assert_eq!(attempt_deadline_for(RouteBudget::sole(), now, true, 4), None);
+        assert_eq!(
+            attempt_deadline_for(RouteBudget::combo_member(None), now, true, 4, false),
+            None
+        );
+        assert_eq!(attempt_deadline_for(RouteBudget::sole(), now, true, 4, true), None);
     }
 
     #[test]
-    fn attempt_deadline_sole_divides_only_inside_relay_combo_without_cap() {
+    fn attempt_deadline_sole_divides_only_for_stream_inside_relay_combo() {
         let now = Instant::now();
         let sole = RouteBudget::sole_with_deadline(Some(now + Duration::from_secs(600)));
         assert_eq!(
-            attempt_deadline_for(sole, now, true, 4),
+            attempt_deadline_for(sole, now, true, 4, true),
             Some(now + Duration::from_secs(150))
         );
         assert_eq!(
-            attempt_deadline_for(sole, now, true, 1),
+            attempt_deadline_for(sole, now, true, 1, true),
             Some(now + Duration::from_secs(600)),
             "одиночный слот не делит остаток"
         );
         assert_eq!(
-            attempt_deadline_for(sole, now, false, 4),
+            attempt_deadline_for(sole, now, false, 4, true),
             Some(now + Duration::from_secs(600)),
             "Sole без комбо релеев сохраняет прежний лимит"
+        );
+        assert_eq!(
+            attempt_deadline_for(sole, now, true, 4, false),
+            Some(now + Duration::from_secs(600)),
+            "Sole stream:false не делит остаток"
         );
         let zero = RetryConfig {
             max_total_secs: 0,
