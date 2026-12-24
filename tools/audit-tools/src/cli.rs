@@ -77,8 +77,19 @@ pub fn resolve_policy_path(opts: &AuditOptions) -> PathBuf {
 }
 
 pub fn root_basename(root: &Path) -> String {
-    root.file_name()
+    // `--root .` (и `..`) не имеют file_name: без канонизации имя репозитория
+    // становилось «repo», ломая авто-scope `scopes/<repo>.toml` и поиск нормы
+    // в baseline.json. Канонизируем только в этом случае — явный путь не трогаем.
+    let direct = root
+        .file_name()
         .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty() && n != "." && n != "..");
+    if let Some(name) = direct {
+        return name;
+    }
+    std::fs::canonicalize(root)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "repo".to_string())
 }
 
@@ -381,4 +392,26 @@ pub fn prod_lines(index: &Index) -> u64 {
         .filter(|f| f.class == FileClass::Prod)
         .map(|f| f.lines.physical)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_basename_resolves_dot_and_explicit_path() {
+        // `--root .` раньше давал «repo» (file_name у "." = None) и ломал
+        // авто-scope/baseline; теперь имя берётся из канонизированного пути.
+        let cwd = std::env::current_dir().expect("cwd");
+        let want = cwd
+            .file_name()
+            .expect("у cwd есть имя")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(root_basename(Path::new(".")), want);
+        assert_eq!(
+            root_basename(Path::new("D:/Projects/king_orch_3")),
+            "king_orch_3"
+        );
+    }
 }
