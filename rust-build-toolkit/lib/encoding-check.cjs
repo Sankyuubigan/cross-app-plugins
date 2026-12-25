@@ -198,28 +198,35 @@ function makeIgnoreTest(ignore) {
 // Таблица CP1251
 // ---------------------------------------------------------------------------
 // Диапазон 0x80-0xBF: символ -> байт. Индекс массива = байт - 0x80.
+// Канонический windows-1251 (WHATWG): в 0xA1-0xA3 — Ў/ў/Ј (U+040E/U+045E/
+// U+0408), а не Ё/Ђ/Є. Точность таблицы сторожит тест сверкой с
+// TextDecoder('windows-1251') по каждому байту 0x80-0xBF.
+// 0x98 в CP1251 не определён (-1): своего символа у него нет, но как «мост»
+// он остаётся байтом 0x98 внутри битого прогона (см. runCharToByte/isBridgeChar).
 const CP1251_HIGH = [
-    0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021, 0x20ac, 0x2030,
-    0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f, 0x0452, 0x2018, 0x2019, 0x201c,
-    0x201d, 0x2022, 0x2013, 0x2014, -1, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
-    0x00a0, 0x0401, 0x0402, 0x0404, 0x00a4, 0x0490, 0x00a6, 0x00a7, 0x0401, 0x00a9,
-    0x0404, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x0407, 0x00b0, 0x00b1, 0x0406, 0x0456,
-    0x0491, 0x00b5, 0x00b6, 0x00b7, 0x0451, 0x2116, 0x0454, 0x00bb, 0x0458, 0x0405, 0x0455, 0x0457,
+    // 0x80-0x8F
+    0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
+    // 0x90-0x9F
+    0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    -1, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
+    // 0xA0-0xAF
+    0x00a0, 0x040e, 0x045e, 0x0408, 0x00a4, 0x0490, 0x00a6, 0x00a7,
+    0x0401, 0x00a9, 0x0404, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x0407,
+    // 0xB0-0xBF
+    0x00b0, 0x00b1, 0x0406, 0x0456, 0x0491, 0x00b5, 0x00b6, 0x00b7,
+    0x0451, 0x2116, 0x0454, 0x00bb, 0x0458, 0x0405, 0x0455, 0x0457,
 ];
 
-// Полная карта символ -> байт CP1251 (только то, что реально встречается в русском тексте).
+// Обратная карта символ -> байт строится из той же таблицы (единый SSOT),
+// плюс А-Я/а-я (0xC0..0xFF). В канонической таблице дублей нет — каждый
+// символ получает ровно один байт.
 const ENCODE = new Map();
 for (let i = 0; i < CP1251_HIGH.length; i++) {
     const code = CP1251_HIGH[i];
-    // Приоритет у младших байтов (0x80-0x9F): именно они получаются при
-    // декодировании UTF-8, а не 0xA0-0xBF.
-    if (code >= 0 && !ENCODE.has(code)) ENCODE.set(code, 0x80 + i);
+    if (code >= 0) ENCODE.set(code, 0x80 + i);
 }
 for (let c = 0x0410; c <= 0x044f; c++) ENCODE.set(c, 0xc0 + (c - 0x0410)); // А-Я а-я
-
-// Символы, которые не встречаются в нормальном русском тексте, но всегда есть
-// в мохибейке. Используются только для грубой фильтрации кандидатов.
-const MOJIBAKE_MARKERS = /[\u0402\u0403\u0453\u201a\u201e\u2026\u2020\u2021\u20ac\u2030\u0409\u2039\u040a\u040c\u040b\u040f\u0452\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u2122\u0459\u203a\u045a\u045c\u045b\u045f\u045e\u0456\u0455\u0457\u0454\u0490\u0491]/;
 
 // Управляющие символы, которые не могут встречаться в исходниках:
 // C0 (кроме \t \n \r) и C1 (0x80-0x9F). Последние особенно опасны — это
@@ -297,30 +304,50 @@ function suspiciousSpans(line) {
 //
 // Одиночные кириллические буквы иногда случайно дают валидный UTF-8:
 //   "СЁ" -> байты D1 A1 -> декодируется как "Я" (ложное срабатывание!)
-// Настоящий же мохибейк всегда длинный и РОВНЫЙ: каждый символ исходника —
-// это ровно один байт CP1251, а декодирование даёт сплошной кириллический текст
-// без единых "дыр".
+// Поэтому голой валидности байтов мало — нужен второй признак. Их два,
+// каждый закрывает свой класс настоящих прогонов (инцидент B25):
+//
+// 1. МАРКЕР: C1-дыры или редкие для русского CP1251-символы (Ђ, Ѓ, Ѕ, ј, ў,
+//    Ј, Љ...). Обычная типографика сюда НЕ входит: многоточие, тире и кавычки
+//    допустимы в нормальном русском тексте и сами по себе ничего не доказуют.
+//    Например, «КОНТЕЙНЕР… » содержит "\u0420…" ("Р" + "…"), которое случайно
+//    декодируется как "Е", но текст не испорчен.
+//    Для длинных прогонов (decoded > 1) маркера достаточно.
+//    Для ОДИНОЧНОЙ decoded-буквы годится только однозначно чужой славянским
+//    алфавитам маркер (сербско-македонские Ђ Ѓ Ѕ Ј Љ ђ ѓ ѕ ј љ... и C1-дыры):
+//    "\u0421\u0403" -> "с", "\u0420\u0458" -> "м" — легитимные хвосты битого
+//    прогона. А «і», «ў», «є», «ї», «ґ» живут в украинском/белорусском/казахском:
+//    "Рі" из нормального «Рівне» декодируется в "г" и неотличимо от хвоста,
+//    поэтому одиночной букве они не доверяют.
+// 2. ЧИСТО БУКВЕННЫЙ прогон: decoded состоит только из кириллических букв
+//    (между словами — одиночные пробелы), минимум две буквы. Случайность
+//    такой структуры в нормальном тексте почти невозможна: кириллический
+//    decoded требует лид-байта Р/С (D0/D1), а следом CP1251-байт 0x80-0xBF;
+//    в нормальном тексте за Р/С такие байты не идут. Так ловится
+//    "\u0421\u201a\u0420\u00b0\u0420\u00b7" -> "таз" — ни одного маркера.
 function isStrongMojibake(original, decoded) {
     if (!/[\u0400-\u04ff]/.test(decoded)) return false;
 
-    // ОБЯЗАТЕЛЬНЫЙ строгий признак: C1-управляющие байты или редкие
-    // кириллические символы из CP1251. Обычная типографика сюда НЕ входит:
-    // многоточие, тире и кавычки допустимы в нормальном русском тексте и
-    // сами по себе ничего не доказывают. Например, «КОНТЕЙНЕР… » содержит
-    // «Р… », которое случайно декодируется как «Ѕ », но текст не испорчен.
-    // Без строгого критерия обычный русский текст даёт ложные срабатывания:
-    //   "за" -> D0 B7 D0 B0 -> декодируется как "Р·Р°" -> "от"
-    const MUST_HAVE_MARKER = /[\u0080-\u009f\u0402\u0403\u0409\u040a\u040b\u040c\u040f\u0452\u0453\u0454\u0455\u0456\u0457\u0459\u045a\u045b\u045c\u045e\u045f\u0490\u0491\u0408\u040e]/;
-    if (!MUST_HAVE_MARKER.test(original)) return false;
-
-    if (decoded.length < 2) return false;
     const bytes = [];
     for (let i = 0; i < original.length; i++) bytes.push(runCharToByte(original.charCodeAt(i)));
     if (bytes.some((b) => b === undefined)) return false;
     const used = Buffer.from(bytes).toString('utf8');
     if (Buffer.compare(Buffer.from(used, 'utf8'), Buffer.from(bytes)) !== 0) return false;
     const cyr = (decoded.match(/[\u0400-\u04ff]/g) || []).length;
-    return cyr / decoded.length >= 0.5;
+    if (cyr === 0) return false;
+
+    // Признак 1: редкий CP1251-символ или C1-дыра в исходном прогоне.
+    const MARKER = /[\u0080-\u009f\u0402\u0403\u0405\u0408\u0409\u040a\u040b\u040c\u040f\u0452\u0453\u0454\u0455\u0456\u0457\u0458\u0459\u045a\u045b\u045c\u045e\u045f\u0490\u0491\u040e]/;
+    // Только «экзотика» + C1-дыры: см. комментарий над функцией.
+    const MARKER_EXOTIC = /[\u0080-\u009f\u0402\u0403\u0405\u0408\u0409\u040a\u040b\u040c\u040f\u0452\u0453\u0455\u0458\u0459\u045a\u045b\u045c\u045f]/;
+    if (decoded.length > 1) {
+        if (MARKER.test(original)) return cyr / decoded.length >= 0.5;
+    } else if (MARKER_EXOTIC.test(original) && /[\u0410-\u044f\u0401\u0451]/.test(decoded)) {
+        return true;
+    }
+
+    // Признак 2: чисто буквенный прогон (без тире/кавычек/хвостов).
+    return cyr >= 2 && /^[\u0400-\u04ff]+(?: [\u0400-\u04ff]+)*$/.test(decoded);
 }
 
 // Байтовое представление символа прогона. Мост-символы (пробел/NBSP/U+0098..)
@@ -445,7 +472,7 @@ function analyzeFile(text) {
     const issues = [];
     for (let i = 0; i < lines.length; i++) {
         for (const run of findMojibakeRuns(lines[i])) {
-            issues.push({ line: i + 1, raw: run.text, fixed: run.fixed });
+            issues.push({ line: i + 1, raw: run.text, fixed: run.fixed, kind: 'mojibake' });
         }
         // Отдельная проверка: управляющие символы (C0/C1) в исходниках недопустимы.
         // Остатки битой перекодировки дают именно их.
@@ -466,20 +493,30 @@ function repairFileText(text) {
     return text.split('\n').map((line) => repairLine(line).text).join('\n');
 }
 
+/**
+ * Сбор текстовых файлов проекта: корневой `.gitignore` + EXCLUDE-списки.
+ * Единая точка для проверки (checkProjectEncodings) и автопочинки
+ * (encoding-fix.cjs) — списки исключений не должны разъезжаться.
+ */
+function collectProjectFiles(root) {
+    const ignore = loadGitignore(root);
+    const isIgnored = makeIgnoreTest(ignore);
+    const stats = { files: 0, skippedDirs: 0, skippedFiles: 0 };
+    const files = walkDir(root, root, [], isIgnored, stats);
+    return { ignore, isIgnored, stats, files };
+}
+
 function checkProjectEncodings(cfg) {
     const root = cfg.projectRoot;
     console.log(`[encoding-check] Scanning project files in ${root} for strict UTF-8 & Mojibake...`);
 
-    const ignore = loadGitignore(root);
-    const isIgnored = makeIgnoreTest(ignore);
+    const { ignore, isIgnored, stats, files } = collectProjectFiles(root);
     if (isIgnored) {
         console.log(`[encoding-check] .gitignore loaded (${ignore.rules.length} rule(s)) — artifacts under it are not scanned`);
     } else {
         console.log('[encoding-check] .gitignore absent or empty — scanning by EXCLUDE_DIRS/EXTENSIONS/FILES only');
     }
 
-    const stats = { files: 0, skippedDirs: 0, skippedFiles: 0 };
-    const files = walkDir(root, root, [], isIgnored, stats);
     console.log(
         `[encoding-check] Проверяется файлов: ${stats.files}` +
         (isIgnored ? `, пропущено по .gitignore: каталогов ${stats.skippedDirs}, файлов ${stats.skippedFiles}` : '')
@@ -554,9 +591,9 @@ function checkProjectEncodings(cfg) {
             `[ENCODING-CHECK] Найдено ${errorCount} файл(ов) с нарушениями кодировки!` +
             `\nВсе исходники должны быть в UTF-8 без BOM и без moхибейк (кракозябр).` +
             `\nМохибейк = русский текст прошёл двойное кодирование UTF-8 -> CP1251.` +
-            `\nТакие строки попадают в интерфейс пользователя как "Р”РѕРјРµРЅ".` +
+            `\nТакие строки попадают в интерфейс пользователя как "\u0420\u201d\u0420\u0455\u0420\u0458\u0420\u00b5\u0420\u0405".` +
             `\nИсправь кодировку этих файлов (пересохрани в UTF-8) и повтори сборку.` +
-            `\nАвтопочинка: node lib/encoding-fix.cjs --project <path>` +
+            `\nАвтопочинка: node "${path.join(__dirname, 'encoding-fix.cjs')}" --project "${root}"` +
             `${details}`
         );
     }
@@ -566,6 +603,7 @@ function checkProjectEncodings(cfg) {
 
 module.exports = {
     checkProjectEncodings,
+    collectProjectFiles,
     analyzeFile,
     repairFileText,
     repairLine,
@@ -575,4 +613,6 @@ module.exports = {
     loadGitignore,
     makeIgnoreTest,
     walkDir,
+    CP1251_HIGH,
+    SOURCE_EXTENSIONS,
 };
