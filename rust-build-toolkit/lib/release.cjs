@@ -1,6 +1,6 @@
-// release: СЃР±РѕСЂРєР° NSIS РїРѕРґРїРёСЃРё -> gh release -> latest.json -> РєРѕРјРјРёС‚ РІРµСЂСЃРёРё.
-// Р“Р°СЂРґС‹: checkRepoMatches РїРµСЂРµРґ Р›Р®Р‘Р«РњР git/gh РѕРїРµСЂР°С†РёСЏРјРё; gh release create
-// РІСЃРµРіРґР° СЃ --repo; РІРµС‚РєР° вЂ” Р°РІС‚РѕРґРµС‚РµРєС‚; latest.json С‚РѕР»СЊРєРѕ РџРћРЎР›Р• РїСѓР±Р»РёРєР°С†РёРё.
+// release: сборка NSIS подписи -> gh release -> latest.json -> коммит версии.
+// Гарды: checkRepoMatches перед ЛЮБЫМИ git/gh операциями; gh release create
+// всегда с --repo; ветка — автодетект; latest.json только ПОСЛЕ публикации.
 
 const fs = require('fs');
 const path = require('path');
@@ -45,7 +45,7 @@ async function run(cfg) {
     // Гард №3: latest.json и файлы версий не должны игнорироваться .gitignore.
     // Без этой проверки падение на `git add` случилось бы уже ПОСЛЕ публикации
     // релиза на GitHub — релиз есть, а манифеста апдейтера в репозитории нет.
-    checkCommittedFilesNotIgnored(cfg); // Р“РђР Р” в„–1: РґРѕ Р»СЋР±С‹С… git/gh РѕРїРµСЂР°С†РёР№
+    checkCommittedFilesNotIgnored(cfg); // ГАРД №1: до любых git/gh операций
 
     // ГАРД §2.6.2: частично опубликованный релиз (тег есть, release-коммит не
     // запушен) НЕ должен пройти дальше prep(): prep() бампает версию -> повтор
@@ -96,7 +96,7 @@ async function run(cfg) {
         throw new Error('Release requires a signed installer (strict).');
     }
 
-    // РџСЂРѕР±РµР»С‹ РІ РёРјРµРЅРё СѓСЃС‚Р°РЅРѕРІС‰РёРєР° Р»РѕРјР°СЋС‚ URL/CLI вЂ” Р·Р°РјРµРЅСЏРµРј РЅР° С‚РѕС‡РєРё (РєР°Рє СЌС‚Р°Р»РѕРЅ).
+    // Пробелы в имени установщика ломают URL/CLI — заменяем на точки (как эталон).
     const dir = path.dirname(installer);
     const dottedName = path.basename(installer).replace(/\s+/g, '.');
     if (dottedName !== path.basename(installer)) {

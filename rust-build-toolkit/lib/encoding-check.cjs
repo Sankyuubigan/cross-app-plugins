@@ -275,7 +275,11 @@ function suspiciousSpans(line) {
     const codes = [];
     for (let i = 0; i < line.length; i++) codes.push(line.charCodeAt(i));
 
-    const isSuspicious = (c) => c >= 0 && (isCyrillicCode(c) || ENCODE.has(c));
+    // C1-дыры (0x80-0x9F) — сами по себе байты мохибейка: например, «И» после
+    // двойной перекодировки — это "Р" + U+0098, и дыра может стоять на краю
+    // слова перед пробелом. Поэтому это suspicion-символ, а не разделитель;
+    // в обычном тексте C1 не бывает (их отдельно ловит проверка ctrl).
+    const isSuspicious = (c) => c >= 0 && (isCyrillicCode(c) || ENCODE.has(c) || (c >= 0x0080 && c <= 0x009f));
     const isFiller = isBridgeChar;
 
     let start = -1;

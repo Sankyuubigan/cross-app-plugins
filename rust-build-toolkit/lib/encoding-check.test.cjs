@@ -94,6 +94,13 @@ test('normal Russian prose and bare Cyrillic are not flagged', () => {
     }
 });
 
+test('C1 bridge hole at the edge of a mojibake run is included', () => {
+    // «И» = D0 98 -> CP1251 «Р» + U+0098: дыра на краю слова перед пробелом.
+    const word = corrupt('перед ЛЮБЫМИ');
+    assert.equal(repairLine(`${word} git/gh`).text, 'перед ЛЮБЫМИ git/gh');
+    assert.equal(repairLine(`x ${corrupt('И')} y`).text, 'x И y');
+});
+
 test('Kazakh, Ukrainian and Belarusian text with non-Russian Cyrillic is not flagged', () => {
     const samples = [
         'Сі',

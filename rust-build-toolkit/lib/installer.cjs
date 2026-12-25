@@ -1,5 +1,5 @@
-// installer: prep + npx tauri build --bundles nsis + РІРµСЂРёС„РёРєР°С†РёСЏ СѓСЃС‚Р°РЅРѕРІС‰РёРєР°
-// Рё СЃРёРіРЅР°С‚СѓСЂС‹ (signer lenient: Р±РµР· РєР»СЋС‡Р° вЂ” РїСЂРµРґСѓРїСЂРµР¶РґР°РµРј Рё СЃРѕР±РёСЂР°РµРј Р±РµР· РїРѕРґРїРёСЃРё).
+// installer: prep + npx tauri build --bundles nsis + верификация установщика
+// и сигнатуры (signer lenient: без ключа — предупреждаем и собираем без подписи).
 
 const fs = require('fs');
 const path = require('path');
@@ -15,7 +15,7 @@ const { buildCargoInstaller } = require('./nsis.cjs');
 const { time, timeAsync } = require('./timing.cjs');
 
 function cleanupOldBundle(cfg) {
-    // РЈРґР°Р»СЏРµРј СЃС‚Р°СЂС‹Рµ СѓСЃС‚Р°РЅРѕРІС‰РёРєРё/СЃРёРіРЅР°С‚СѓСЂС‹, С‡С‚РѕР±С‹ СЃРµР»РµРєС‚РѕСЂ РЅРµ РЅР°С€С‘Р» Р»РёС€РЅРµРµ.
+    // Удаляем старые установщики/сигнатуры, чтобы селектор не нашёл лишнее.
     const nsisDir = path.join(BUNDLE_DIR(cfg), 'nsis');
     if (!fs.existsSync(nsisDir)) return;
     for (const f of fs.readdirSync(nsisDir)) {
