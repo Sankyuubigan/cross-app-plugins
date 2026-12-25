@@ -28,6 +28,7 @@ const {
     assertNotAlreadyPartiallyPublishedAsync,
 } = require('./github.cjs');
 const { printReleaseState } = require('./release-state.cjs');
+const { time, timeAsync } = require('./timing.cjs');
 
 function cleanupBundle(cfg) {
     const nsisDir = path.join(BUNDLE_DIR(cfg), 'nsis');
@@ -55,31 +56,33 @@ async function run(cfg) {
     // отретраены, а просроченный gh-токен должен падать сразу.
     checkGhAuth(cfg);
 
-    await prep(cfg);
+    await timeAsync('prep', () => prep(cfg));
 
     console.log('\n=== release ===');
-    cleanupBundle(cfg); // pre-release cleanup (РїСЂР°РІРёР»Рѕ: Р±РµР· Р°СЂС‚РµС„Р°РєС‚РѕРІ РїСЂРѕС€Р»РѕРіРѕ СЂРµР»РёР·Р°)
-    killApp(cfg); // РѕСЃРІРѕР±РѕРґРёС‚СЊ file lock exe РґРѕ РїРµСЂРµСЃР±РѕСЂРєРё
+    time('release: cleanupBundle', () => cleanupBundle(cfg));
+    time('release: killApp', () => killApp(cfg));
 
-    setupSigningEnv(cfg, { strict: true });
+    time('release: setupSigningEnv', () => setupSigningEnv(cfg, { strict: true }));
     // cargo (без Tauri): tauri.conf.json нет — ensureBundleActive не применим.
-    if (cfg.kind !== 'cargo') ensureBundleActive(cfg);
+    if (cfg.kind !== 'cargo') time('release: ensureBundleActive', () => ensureBundleActive(cfg));
 
-    // VC++ runtime DLL РєРѕРїРёСЂСѓСЋС‚СЃСЏ Р”Рћ СЃР±РѕСЂРєРё, С‡С‚РѕР±С‹ РїРѕРїР°СЃС‚СЊ РІ NSIS-Р±Р°РЅРґР».
-    copyVcRedistTo(cfg, path.join(resolveTargetDir(cfg), 'release'));
+    // VC++ runtime DLL копируются ДО сборки, чтобы попасть в NSIS-бандл.
+    time('release: copyVcRedistTo', () => copyVcRedistTo(cfg, path.join(resolveTargetDir(cfg), 'release')));
 
     if (cfg.kind === 'cargo') {
         // cargo-ветка: cargo build --release + makensis (lib/nsis.cjs) вместо Tauri CLI.
-        const buildStart = Date.now();
-        sh(cfg, 'cargo', ['build', '--release'], { echo: true, cwd: cfg.crateDir });
-        const exe = checkExeFresh(cfg, buildStart);
-        buildCargoInstaller(cfg, exe);
+        time('release: build (cargo + installer)', () => {
+            const buildStart = Date.now();
+            sh(cfg, 'cargo', ['build', '--release'], { echo: true, cwd: cfg.crateDir });
+            const exe = checkExeFresh(cfg, buildStart);
+            buildCargoInstaller(cfg, exe);
+        });
     } else {
         // ОБЯЗАТЕЛЬНО через общую функцию, а не `npx tauri build` напрямую:
         // только она применяет версионный конфиг (resources/<version>/).
         // Прямой вызов здесь уже дал регресс 27.11.2026 — релиз 26.11.13 уехал
         // со старой раскладкой ресурсов, установленная копия получила 0 агентов.
-        buildNsisInstaller(cfg);
+        time('release: buildNsisInstaller', () => buildNsisInstaller(cfg));
     }
 
     const version = readVersion(cfg);
@@ -88,7 +91,7 @@ async function run(cfg) {
         throw new Error(`Installer not found in ${BUNDLE_DIR(cfg)} for version ${version}`);
     }
 
-    const sig = signInstaller(cfg, installer, { strict: true });
+    const sig = time('release: signInstaller', () => signInstaller(cfg, installer, { strict: true }));
     if (!sig) {
         throw new Error('Release requires a signed installer (strict).');
     }
@@ -116,7 +119,7 @@ async function run(cfg) {
     // Android-сборка — ДО создания релиза (см. prepareAndroidApk: упавшая
     // Android-сборка не должна оставлять тег без ассета — такой релиз гард
     // assertNotAlreadyPartiallyPublished не даст перезапустить).
-    const androidApk = prepareAndroidApk(cfg, version);
+    const androidApk = time('release: prepareAndroidApk', () => prepareAndroidApk(cfg, version));
 
     // Обогащение каждой фазы общим state (§2.6.1). Печатается на обоих путях
     // (success/fail) — правдивое состояние релиза вместо голого [ERROR].
@@ -155,15 +158,15 @@ async function run(cfg) {
     }
 
     try {
-        const pushSteps = await commitAndPush(cfg, {
+        const pushSteps = await timeAsync('release: commitAndPush', () => commitAndPush(cfg, {
             // SSOT: тот же список, который проверяет гард checkCommittedFilesNotIgnored.
             files: releaseCommittedFiles(cfg),
             message: `chore(release): ${tag}`,
             branch,
-        });
+        }));
         state.committed = pushSteps.committed;
         state.pushed = pushSteps.pushed;
-        await gitFetchTagsForce(cfg);
+        await timeAsync('release: gitFetchTagsForce', () => gitFetchTagsForce(cfg));
         state.fetchTags = true;
     } catch (e) {
         const extra = e.steps || {};

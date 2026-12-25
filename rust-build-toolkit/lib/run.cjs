@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { resolveTargetDir } = require('./config.cjs');
+const { record } = require('./timing.cjs');
 
 function quoteArg(a) {
     const s = String(a);
@@ -42,11 +43,17 @@ function run(cfg, cmd, args, opts = {}) {
         cwd: opts.cwd || (cfg ? cfg.projectRoot : process.cwd()),
         ...(opts.env ? { env: opts.env } : {}),
     };
-    let res;
-    if (quiet) res = execSync(full, { ...base, stdio: 'ignore' });
-    else if (capture) res = execSync(full, { ...base, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    else res = execSync(full, { ...base, stdio: 'inherit' });
-    return capture ? String(res).trim() : undefined;
+    const t0 = process.hrtime.bigint();
+    try {
+        let res;
+        if (quiet) res = execSync(full, { ...base, stdio: 'ignore' });
+        else if (capture) res = execSync(full, { ...base, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+        else res = execSync(full, { ...base, stdio: 'inherit' });
+        return capture ? String(res).trim() : undefined;
+    } finally {
+        // Авто-замер каждой дочерней команды — единая граница spawn'а.
+        record(`[cmd] ${full}`, Number(process.hrtime.bigint() - t0) / 1e6);
+    }
 }
 
 // Выполнить и вернуть вывод, либо null при ошибке (для чтения git-состояния).

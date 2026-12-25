@@ -13,6 +13,8 @@ const { syncConfiguredResources, copySyncDirsTo } = require('./sync-resources.cj
 const { copyVcRedistIfConfigured } = require('./copy-vc-redist.cjs');
 const { checkProjectEncodings } = require('./encoding-check.cjs');
 const { buildGateway } = require('./gateway-build.cjs');
+const { time, timeAsync } = require('./timing.cjs');
+const { devFastEnv, describeDevFast } = require('./dev-profile.cjs');
 
 const BUNDLE_DIR = (cfg) => path.join(resolveTargetDir(cfg), 'release', 'bundle');
 const RELEASE_EXE = (cfg) =>
@@ -157,12 +159,12 @@ function getExePath(cfg) {
 // --- prep: version bump + sync resources + npm install + icons. ---
 function prep(cfg, opts = {}) {
     console.log('=== prep ===');
-    checkProjectEncodings(cfg);
+    time('prep: checkProjectEncodings', () => checkProjectEncodings(cfg));
     const bump = opts.bump !== false;
     let hostBase;
     if (bump) {
         const oldVersion = readVersion(cfg);
-        hostBase = bumpVersion(cfg, { syncPackageJson: cfg.syncPackageJsonVersion });
+        hostBase = time('prep: bumpVersion', () => bumpVersion(cfg, { syncPackageJson: cfg.syncPackageJsonVersion }));
         console.log(`Version: ${oldVersion} -> ${hostBase}`);
     } else {
         hostBase = readVersion(cfg);
@@ -178,19 +180,19 @@ function prep(cfg, opts = {}) {
     // Gateway собирается ЗДЕСЬ, а не в .bat: prep — единственная точка, где
     // известна только что бампнутая версия хоста (GATEWAY_HOST_VERSION). Для проектов
     // без gateway ключ отсутствует и вызов — no-op.
-    buildGateway(cfg, hostBase);
+    time('prep: gateway', () => buildGateway(cfg, hostBase));
     if (cfg.kind === 'cargo') {
         // cargo/GPUI-проекты: Tauri-ресурсов нет; syncDirs копируются рядом
         // с exe ПОСЛЕ сборки (copySyncDirsTo в run()) и в стейдж установщика
         // (stageCargoFiles в nsis.cjs) — в prep копировать нечего.
     } else {
-        syncConfiguredResources(cfg);
+        time('prep: syncConfiguredResources', () => syncConfiguredResources(cfg));
     }
-    buildLocalPlugins(cfg);
-    runNpmInstall(cfg);
+    time('prep: buildLocalPlugins', () => buildLocalPlugins(cfg));
+    time('prep: runNpmInstall', () => runNpmInstall(cfg));
     // Иконки — только Tauri (src-tauri/icons + `npx tauri icon`). Cargo/GPUI-
     // проекты встраивают .ico сами (winres в build.rs) — тулкит не лезет.
-    if (cfg.kind === 'tauri') return ensureIcons(cfg);
+    if (cfg.kind === 'tauri') return time('prep: ensureIcons', () => ensureIcons(cfg));
     return null;
 }
 
@@ -199,7 +201,7 @@ async function run(cfg, opts = {}) {
     const prepOnly = opts.prepOnly === true;
     const bump = opts.bump !== undefined ? opts.bump : prepOnly;
 
-    await prep(cfg, { bump });
+    await timeAsync('prep', () => prep(cfg, { bump }));
     if (prepOnly) {
         console.log('\n[prep] done. Run `installer` or `release` next.');
         return { skipped: true };
@@ -207,38 +209,48 @@ async function run(cfg, opts = {}) {
 
     console.log('\n=== build (dev) ===');
 
-    killApp(cfg); // освободить file lock exe до пересборки
+    // Dev-сборка: быстрый профиль вместо тяжёлого релизного (lto=off и т.д.).
+    const fastEnv = devFastEnv(cfg);
+    console.log(describeDevFast(fastEnv));
+
+    time('build: killApp', () => killApp(cfg)); // освободить file lock exe до пересборки
     const buildStart = Date.now();
 
     if (cfg.kind === 'cargo') {
         // Универсальная cargo-ветка (GPUI и любые Rust-приложения без Tauri):
         // прямой `cargo build --release`; exe — <target>/release/<appExe>.exe.
         // MSVC-окружение инициализирует .bat, sccache подключает ~/.cargo/config.
-        sh(cfg, 'cargo', ['build', '--release'], { echo: true, cwd: cfg.crateDir });
+        time('build: cargo build --release', () => sh(
+            cfg, 'cargo', ['build', '--release'],
+            { echo: true, cwd: cfg.crateDir, ...(fastEnv ? { env: fastEnv } : {}) },
+        ));
     } else {
         const ovrPath = path.join(cfg.projectRoot, 'src-tauri', 'tauri-dev-override.json');
         fs.writeFileSync(ovrPath, JSON.stringify(buildDevOverride(cfg), null, 2) + '\n', 'utf8');
         try {
-            sh(cfg, 'npx', ['tauri', 'build', '--config', ovrPath], { echo: true });
+            time('build: tauri build (dev)', () => sh(
+                cfg, 'npx', ['tauri', 'build', '--config', ovrPath],
+                { echo: true, ...(fastEnv ? { env: fastEnv } : {}) },
+            ));
         } finally {
             fs.rmSync(ovrPath, { force: true });
         }
     }
 
-    const exe = checkExeFresh(cfg, buildStart);
-    copyVcRedistIfConfigured(cfg, exe);
+    const exe = time('build: checkExeFresh', () => checkExeFresh(cfg, buildStart));
+    time('build: copyVcRedist', () => copyVcRedistIfConfigured(cfg, exe));
 
     // kind=cargo: syncDirs (напр. doc/ с инструкциями) — рядом с exe, чтобы
     // dev-запуск имел файлы «рядом с exe» без подъёма по дереву проекта.
     if (cfg.kind === 'cargo') {
-        copySyncDirsTo(cfg, path.dirname(exe));
+        time('build: copySyncDirsTo', () => copySyncDirsTo(cfg, path.dirname(exe)));
     }
 
     // launchApp: false → краш приложения в первые секунды (PANIC/missing DLL)
     // — фейлим билд, не молчим. 7s вместо дефолтных 2s: смерть приложения
     // ПОЗЖЕ 2s ранее давала «успешный» билд с exit 0 — pause в build.bat не
     // срабатывал и консоль закрывалась без ошибки (репорт «консоль пропадает»).
-    const ok = await launchApp(cfg, exe, { settleMs: LAUNCH_SETTLE_MS });
+    const ok = await timeAsync('build: launchApp (проверка живости)', () => launchApp(cfg, exe, { settleMs: LAUNCH_SETTLE_MS }));
     if (ok === false) {
         console.error('\n[build] FAILED: app did not stay alive after launch.');
         process.exitCode = 1;

@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "plugin-about-updates",
     "plugin-about-updates/core",
+    "plugin-proxy-channels",
+    "plugin-proxy-channels/crates/core",
+    "plugin-proxy-channels/crates/daemon",
+    "plugin-proxy-channels/crates/android-jni",
     "plugin-speech-gen-engine",
     "plugin-speech-gen-engine/core",
     "plugin-log-collector",

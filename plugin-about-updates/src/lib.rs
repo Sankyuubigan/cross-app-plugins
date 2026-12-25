@@ -92,6 +92,13 @@ pub struct Config {
     /// (`app_config.json`, `sessions`).
     #[serde(default)]
     pub backup_items: Option<Vec<String>>,
+    /// SHA-256 DER-сертификата подписи APK (hex, двоеточия/регистр не важны).
+    /// Android перед открытием установщика сверяет подпись скачанного APK с
+    /// этим пином (fail-closed: без пина установка APK отказывает). Пин
+    /// обязателен для self-update: без него подменённый APK на чужом устройстве
+    /// или при откате не отличить от нашего.
+    #[serde(default, alias = "signingCertSha256")]
+    pub signing_cert_sha256: Option<String>,
 }
 
 /// Состояние плагина, доступное командам во время выполнения.
@@ -102,6 +109,9 @@ pub(crate) struct PluginState {
     pub android_rollback_min_version: Option<String>,
     pub latest_json_url: Option<String>,
     pub backup_items: Option<Vec<String>>,
+    // Читается только Android-веткой (installer_android).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub signing_cert_sha256: Option<String>,
     /// Каталог данных хоста, если он отличается от Tauri `app_data_dir()`
     /// (DPI_GUI хранит данные в LocalAppData\DPI_GUI, а app_data_dir — Roaming).
     /// `None` — прежнее поведение общего плагина (Roaming app_data_dir).
@@ -155,6 +165,7 @@ fn init_inner<R: Runtime>(data_dir_override: Option<std::path::PathBuf>) -> Taur
                 android_rollback_min_version: cfg.android_rollback_min_version,
                 latest_json_url: cfg.latest_json_url,
                 backup_items: cfg.backup_items,
+                signing_cert_sha256: cfg.signing_cert_sha256,
                 data_dir_override: data_dir_override.clone(),
             });
 

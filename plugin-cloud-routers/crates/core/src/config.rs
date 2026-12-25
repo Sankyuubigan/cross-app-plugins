@@ -1389,6 +1389,73 @@ impl GatewayConfig {
     }
 }
 
+/// Проверить, ведёт ли ссылка релея к указанному слоту (сам слот или комбо
+/// с ним в составе).
+fn relay_ref_contains_slot(cfg: &GatewayConfig, id: &str, slot_id: &str) -> bool {
+    match cfg.resolve_relay_ref(id) {
+        Some(ResolvedRelayRef::Slot(s)) => s.id == slot_id,
+        Some(ResolvedRelayRef::Combo(c)) => c.members.iter().any(|m| m == slot_id),
+        None => false,
+    }
+}
+
+/// Направить встроенный gateway Android через локальный SOCKS5-слот.
+///
+/// ТЗ Android §3.3: если ProxyHydra активна — её сессия; иначе собственная
+/// proxy-only сессия. Слот обновляется на месте (id сохраняется, чтобы не
+/// ломать ссылки комбо), активный релей и провайдеры без явной привязки
+/// переводятся на него. Явные привязки к другим релеям не трогаем.
+pub fn apply_local_proxy_slot(
+    cfg: &mut GatewayConfig,
+    slot_id: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+) {
+    let mut slot = cfg
+        .relays
+        .iter()
+        .find(|s| s.id == slot_id)
+        .cloned()
+        .unwrap_or_default();
+    slot.id = slot_id.to_string();
+    slot.kind = RELAY_KIND_PROXY.to_string();
+    slot.url = None;
+    slot.relay_secret = None;
+    slot.cf_account_id = None;
+    slot.cf_script_name = None;
+    slot.proxy_type = Some(PROXY_TYPE_SOCKS5.to_string());
+    slot.host = Some("127.0.0.1".to_string());
+    slot.port = Some(port);
+    slot.proxy_user = Some(user.to_string());
+    slot.proxy_password = Some(password.to_string());
+    if let Some(existing) = cfg.relays.iter_mut().find(|s| s.id == slot_id) {
+        *existing = slot;
+    } else {
+        cfg.relays.push(slot);
+    }
+
+    // Активный релей годится, только если он сам этот слот или комбо с ним
+    // в составе. Иначе провайдеры «по умолчанию» обошли бы локальный прокси.
+    let active_routes_local = cfg
+        .active_relay
+        .as_deref()
+        .map(|id| relay_ref_contains_slot(cfg, id, slot_id))
+        .unwrap_or(false);
+    if !active_routes_local {
+        cfg.active_relay = Some(slot_id.to_string());
+    }
+    for p in &mut cfg.providers {
+        match p.relay_id.as_deref() {
+            None => p.relay_id = Some(slot_id.to_string()),
+            Some(RELAY_ID_DEFAULT) if !active_routes_local => {
+                p.relay_id = Some(slot_id.to_string());
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2508,5 +2575,87 @@ mod tests {
             KeyMode::EqualDistribution,
             "дефолт не меняется при добавлении режима"
         );
+    }
+
+    #[test]
+    fn apply_local_proxy_slot_upserts_slot_and_binds_direct_providers() {
+        let mut c = GatewayConfig::default();
+        let mut p_default = provider("def", "https://a.dev");
+        p_default.relay_id = Some(RELAY_ID_DEFAULT.into());
+        let p_direct = provider("direct", "https://b.dev");
+        let mut p_explicit = provider("explicit", "https://c.dev");
+        p_explicit.relay_id = Some("vercel".into());
+        c.providers = vec![p_default, p_direct, p_explicit];
+        c.relays.push(relay_slot("vercel"));
+
+        apply_local_proxy_slot(&mut c, "hydra-combo", 41234, "u1", "p1");
+
+        let px = c
+            .relays
+            .iter()
+            .find(|s| s.id == "hydra-combo")
+            .expect("слот создан");
+        assert_eq!(px.kind, RELAY_KIND_PROXY);
+        assert_eq!(px.proxy_type.as_deref(), Some(PROXY_TYPE_SOCKS5));
+        assert_eq!(px.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(px.port, Some(41234));
+        assert_eq!(px.proxy_user.as_deref(), Some("u1"));
+        assert_eq!(px.proxy_password.as_deref(), Some("p1"));
+        assert_eq!(c.active_relay.as_deref(), Some("hydra-combo"));
+        assert_eq!(c.providers[0].relay_id.as_deref(), Some("hydra-combo"));
+        assert_eq!(c.providers[1].relay_id.as_deref(), Some("hydra-combo"));
+        assert_eq!(
+            c.providers[2].relay_id.as_deref(),
+            Some("vercel"),
+            "явная привязка провайдера не перетирается"
+        );
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+    }
+
+    #[test]
+    fn apply_local_proxy_slot_keeps_combo_that_already_contains_local_slot() {
+        let mut c = GatewayConfig::default();
+        c.relays.push(RelaySlot {
+            id: "hydra-combo".into(),
+            kind: RELAY_KIND_PROXY.into(),
+            proxy_type: Some(PROXY_TYPE_SOCKS5.into()),
+            host: Some("127.0.0.1".into()),
+            port: Some(40000),
+            ..Default::default()
+        });
+        c.relays.push(relay_slot("vercel"));
+        c.relay_combos.push(RelayComboConfig {
+            name: "combo-relays".into(),
+            members: vec!["hydra-combo".into(), "vercel".into()],
+        });
+        c.active_relay = Some("combo-relays".into());
+        let mut p = provider("def", "https://a.dev");
+        p.relay_id = Some(RELAY_ID_DEFAULT.into());
+        c.providers = vec![p];
+
+        apply_local_proxy_slot(&mut c, "hydra-combo", 50000, "u2", "p2");
+
+        assert_eq!(c.active_relay.as_deref(), Some("combo-relays"));
+        assert_eq!(c.providers[0].relay_id.as_deref(), Some(RELAY_ID_DEFAULT));
+        let px = c.relays.iter().find(|s| s.id == "hydra-combo").unwrap();
+        assert_eq!(px.kind, RELAY_KIND_PROXY);
+        assert_eq!(px.port, Some(50000));
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+    }
+
+    #[test]
+    fn apply_local_proxy_slot_overrides_active_relay_that_bypasses_proxy() {
+        let mut c = GatewayConfig::default();
+        c.relays.push(relay_slot("vercel"));
+        c.active_relay = Some("vercel".into());
+        let mut p = provider("def", "https://a.dev");
+        p.relay_id = Some(RELAY_ID_DEFAULT.into());
+        c.providers = vec![p];
+
+        apply_local_proxy_slot(&mut c, "hydra-combo", 41235, "u3", "p3");
+
+        assert_eq!(c.active_relay.as_deref(), Some("hydra-combo"));
+        assert_eq!(c.providers[0].relay_id.as_deref(), Some("hydra-combo"));
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
     }
 }

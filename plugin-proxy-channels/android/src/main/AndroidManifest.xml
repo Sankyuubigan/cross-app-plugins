@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Клиентская сторона signature-AIDL: без явного uses-permission bindService
+         к экспортированному сервису с signature-permission отклоняется. -->
+    <uses-permission android:name="org.proxychannels.permission.BIND_CHANNELS" />
+
+    <!-- signature-permission: только приложения того же release-сертификата -->
+    <permission
+        android:name="org.proxychannels.permission.BIND_CHANNELS"
+        android:protectionLevel="signature" />
+
+    <!-- Android 11+ package visibility: хост должен видеть ProxyHydra Android
+         для signature-AIDL (bindService с action). -->
+    <queries>
+        <intent>
+            <action android:name="org.proxychannels.ChannelsAidlService" />
+        </intent>
+    </queries>
+
+    <application>
+        <!-- Proxy-only режим: без VpnService, без TRANSPORT_VPN -->
+        <service
+            android:name=".ChannelsForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="local proxy tunnel" />
+        </service>
+
+        <!-- VPN-режим: allowlist + UID DROP + protect(fd) -->
+        <service
+            android:name=".ProxyVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="vpn tunnel" />
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
+        <!-- Единственный экспортированный компонент: защищён signature-permission -->
+        <service
+            android:name=".ChannelsAidlService"
+            android:exported="true"
+            android:permission="org.proxychannels.permission.BIND_CHANNELS">
+            <intent-filter>
+                <action android:name="org.proxychannels.ChannelsAidlService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".CleanModeTileService"
+            android:exported="false"
+            android:icon="@android:drawable/ic_menu_close_clear_cancel"
+            android:label="Чистый режим"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

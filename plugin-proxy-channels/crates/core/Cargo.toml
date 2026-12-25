@@ -1,0 +1,28 @@
+[package]
+name = "proxy-channels-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust channel domain for ProxyHydra/King Orch: registry v2, combo policy/SOCKS5, subscriptions (XHTTP), port map, daemon DTO"
+license = "MIT"
+
+[lib]
+name = "proxy_channels_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+log = { workspace = true }
+serde_json = "1"
+serde_yaml = "0.9"
+base64 = "0.22"
+getrandom = "0.2"
+# WARP MASQUE keygen (warp_core): SEC1/PKIX DER-формы контракта usque.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
+socket2 = { version = "0.6", features = ["all"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "socks", "rustls-tls"] }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "socks", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security"] }

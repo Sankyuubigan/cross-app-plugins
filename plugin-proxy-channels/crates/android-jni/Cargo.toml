@@ -1,0 +1,15 @@
+[package]
+name = "proxy-channels-android-jni"
+version = "0.1.0"
+edition = "2021"
+description = "JNI bridge for plugin-proxy-channels Android: libmihomo.so + libhev-socks5-tunnel.so + VpnService.protect(fd)"
+license = "MIT"
+
+[lib]
+name = "proxy_jni"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+jni = "0.21"
+serde_yaml = "0.9"

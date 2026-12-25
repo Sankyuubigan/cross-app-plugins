@@ -17,17 +17,37 @@
     "./react": {
       "types": "./react.d.ts",
       "default": "./react.js"
-    }
+    },
+    "./tauri-prod-guard": {
+      "types": "./tauri-prod-guard.d.ts",
+      "default": "./tauri-prod-guard.js"
+    },
+    "./theme": {
+      "types": "./theme.d.ts",
+      "default": "./theme.js"
+    },
+    "./theme/react": {
+      "types": "./theme-react.d.ts",
+      "default": "./theme-react.js"
+    },
+    "./theme.css": "./theme.css"
   },
   "files": [
     "backdrop-close.js",
     "backdrop-close.d.ts",
     "react.js",
     "react.d.ts",
+    "tauri-prod-guard.js",
+    "tauri-prod-guard.d.ts",
+    "theme.js",
+    "theme.d.ts",
+    "theme-react.js",
+    "theme-react.d.ts",
+    "theme.css",
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/backdrop-close.test.js"
+    "test": "node --test test/backdrop-close.test.js test/tauri-prod-guard.test.js test/theme.test.js"
   },
   "peerDependencies": {
     "react": ">=17"

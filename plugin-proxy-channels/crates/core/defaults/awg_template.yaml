@@ -1,0 +1,56 @@
+# Шаблон AWG-канала DPI GUI (PRP 20.11.26 «Три бесплатных канала»).
+# ПУБЛИЧНЫЙ файл: едет в бандле всем юзерам, СЕКРЕТОВ НЕ СОДЕРЖИТ —
+# плейсхолдеры __...__ подставляются из awg_account.json (регистрация warpscout,
+# 1 клик) и списком эндпоинтов (AppData скан или bundled шортлист).
+# Проверено живьём 20.11.26 (temp/proton_test/awg_hel.yaml, порт 7908):
+# youtube 204/0.2s, 10MB 15-18 МБ/с в вечерний пик, colo=HEL, loc=RU.
+# Нюансы (ломают канал, НЕ УБИРАТЬ):
+#  - i1 — ШАБЛОН-НОТАЦИЯ warpscout <b 0x..><r N>: mihomo v1.19.34 (amnezia
+#    device_v1) парсит i1 только как junk-генератор через ParseTagJunkGenerator;
+#    голый hex mihomo отвергает («IPC error -22: invalid i1: empty input»);
+#  - НЕ добавлять remote-dns-resolve/dns ВНУТРЬ wireguard-outbound: userspace
+#    L3-стек AWG домены сам не резолвит (проверено 20.11: dns resolve failed
+#    на все домены); warpscout-шаблон это поле несёт — генератор его не копирует;
+#  - DoH только top-level: голый udp 8.8.8.8:53 от Дом.ру травит ютуб-домены
+#    (мгновенные отказы, проверено 20.11);
+#  - allowed-ips 0.0.0.0/0 на пирах, keepalive 25 — как в проверенном конфиге.
+#  - КАНАЛ — YouTube-only (28.11.26): loc=RU остаётся даже на европейском
+#    colo (WARP из РФ геофидится в RU), поэтому aistudio/openrouter через
+#    него не открываются — это ожидаемо, НЕ баг. Гео даёт PAWG (Proton NL).
+#  Хвост rules сохраняет trace канала и направляет весь входящий в экземпляр
+#  трафик в __CHANNEL_TARGET__ (AWG WARP или PROTON), без доменной выборки.
+mixed-port: 7897
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+external-controller: 127.0.0.1:9097
+
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  default-nameserver: [1.1.1.1, 8.8.8.8]
+  nameserver: [https://dns.google/dns-query, https://1.1.1.1/dns-query]
+
+proxies:
+__PROXIES_BLOCK__
+
+proxy-groups:
+  - name: "AWG WARP"
+    type: fallback
+    # КРИТЕРИЙ ЗДОРОВЬЯ — googlevideo, НЕ cdn-cgi/trace и НЕ youtube/generate_204
+    # (замер 28.11.26, живой стенд). Причина: trace отвечает быстрее всех с
+    # российского PoP Cloudflare (colo=DME, 5мс) → fallback намертво залипает на
+    # DME, а IPv4-трафик DME до youtube/googlevideo режет РФ-фильтрация.
+    # youtube/generate_204 ТОЖЕ обманка: DME-эндпоинт отдаёт 204, а реальный
+    # https://www.youtube.com/ на нём таймаутит (AWG 4 в замере). Точный
+    # критерий — redirector.googlevideo.com: на DME 000, на живом HEL — 204.
+    url: https://redirector.googlevideo.com/generate_204
+    expected-status: 204
+    interval: 120
+    max-failed-times: 2
+    proxies: __GROUP_MEMBERS__
+
+rules:
+  - DOMAIN,www.cloudflare.com,__CHANNEL_TARGET__
+  - MATCH,__CHANNEL_TARGET__

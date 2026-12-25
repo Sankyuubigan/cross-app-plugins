@@ -291,9 +291,10 @@ pub async fn ensure_started(app: AppHandle, router: String) -> Result<RouterStat
     #[cfg(mobile)]
     {
         let data_dir = config::router_data_dir(&app, router_id);
-        let app_work = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::mobile::in_process::ensure_started(&data_dir)
+            crate::mobile::prepare_local_proxy(&data_dir)?;
+            crate::mobile::in_process::ensure_started(&data_dir)?;
+            Ok::<(), String>(())
         })
         .await
         .map_err(|e| format!("start task join error: {}", e))??;
@@ -346,6 +347,7 @@ pub(crate) fn start_for_host(app: &AppHandle, router_id: RouterId) -> Result<(),
     #[cfg(mobile)]
     {
         let data_dir = config::router_data_dir(app, router_id);
+        crate::mobile::prepare_local_proxy(&data_dir)?;
         crate::mobile::in_process::ensure_started(&data_dir)?;
         Ok(())
     }

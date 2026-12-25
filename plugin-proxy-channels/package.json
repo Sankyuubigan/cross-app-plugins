@@ -1,0 +1,14 @@
+{
+  "name": "@my-tauri-plugins/plugin-proxy-channels",
+  "version": "0.1.0",
+  "description": "Shared channel manager for ProxyHydra and King Orch: pure core, non-elevated Windows daemon, thin Tauri facade and Web Component.",
+  "type": "module",
+  "main": "guest-js/index.js",
+  "types": "guest-js/index.d.ts",
+  "files": ["guest-js", "api-iife.js"],
+  "scripts": {},
+  "dependencies": {
+    "@tauri-apps/api": "^2"
+  },
+  "license": "MIT"
+}

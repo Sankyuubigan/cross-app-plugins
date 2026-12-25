@@ -1,0 +1,25 @@
+"$schema" = "../gen/schemas/acl.json"
+
+[[permission]]
+identifier = "allow-get-status"
+description = "Allow reading proxy-channels daemon status."
+commands.allow = ["get_status"]
+
+[[permission]]
+identifier = "allow-start"
+description = "Allow starting the proxy-channels daemon/combo channel."
+commands.allow = ["start"]
+
+[[permission]]
+identifier = "allow-stop"
+description = "Allow stopping the proxy-channels daemon/combo channel."
+commands.allow = ["stop"]
+
+[[permission]]
+identifier = "allow-open-dashboard"
+description = "Allow requesting the daemon dashboard URL."
+commands.allow = ["open_dashboard"]
+
+[default]
+description = "Default permissions for the proxy-channels plugin."
+permissions = ["allow-get-status", "allow-start", "allow-stop", "allow-open-dashboard"]

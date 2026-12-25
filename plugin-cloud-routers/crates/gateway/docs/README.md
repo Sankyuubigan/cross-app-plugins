@@ -778,6 +778,21 @@ dangling-привязкой его не считает, PATCH `relay_id="__defau
   хостов резолвит прокси-сервер, а не локальный DNS. Это суть фичи — при
   региональной блокировке локальный DNS может отдавать заглушку. HTTP-слоты
   ходят CONNECT-туннелем (`http://`-схема).
+- **Связка с combo-каналом ProxyHydra (24.12.2026).** Локальные каналы
+  ProxyHydra (`paid`/`wg`/`pawg`/`warp`/`awg`/`psiphon`) склеиваются не здесь,
+  а в самом ProxyHydra: combo-канал слушает один SOCKS5-порт (по умолчанию
+  `127.0.0.1:7904`) и сам делает sticky-failover между участниками. В gateway
+  заводится **один** слот вида `proxy` (`socks5`, `127.0.0.1:7904`) вместо
+  отдельных слотов на каждый локальный mihomo-канал. `RelayComboConfig`
+  остаётся для кросс-транспортных цепочек вроде `[hydra-combo, версель-воркер,
+  cloudflare-воркер]` и для Android, где ProxyHydra нет. Ветку `Route::Proxied`
+  и `ProxySpec` это не меняет; если у combo-канала появится SOCKS5-аутентификация,
+  её логин/пароль уже передаются через `proxy_user`/`proxy_password`
+  (`build_proxy_client` поддерживает `basic_auth`). Бюджет connect-фазы combo
+  (≤ 8 с) строго меньше `CONNECT_TIMEOUT` шлюза (10 с, `app.rs`), поэтому шлюз
+  не обрывает перебор участников. Системный PAC ProxyHydra в King Orch не
+  читается (`system_proxy.rs` смотрит только `lpszProxy`) — связь только через
+  явный слот.
 - **Маршрутизация.** Один новый вариант `Route::Proxied { url, proxy }` в
   `upstream.rs`; общий резолвер `route_with_relay_slot` обслуживает и воркер,
   и прокси-слоты для chat/models/ping/Kiro/key_check. Битый прокси-слот

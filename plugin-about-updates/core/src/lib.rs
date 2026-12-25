@@ -20,6 +20,7 @@
 //! параметры: `data_dir: &Path`, `current_version: &str`. Tauri-фасад достаёт их
 //! из AppHandle и вызывает `app.exit(0)` сам; GPUI-хосты подставляют свои.
 
+pub mod apk_signature;
 pub mod check;
 pub mod history;
 pub mod install_report;

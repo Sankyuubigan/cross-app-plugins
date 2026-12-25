@@ -1,0 +1,32 @@
+[package]
+name = "plugin-proxy-channels"
+version = "0.1.0"
+edition = "2021"
+links = "tauri-plugin-proxy-channels"
+description = "Shared channel manager for ProxyHydra and King Orch: pure core, non-elevated Windows daemon, thin Tauri facade"
+license = "MIT"
+
+[lib]
+name = "plugin_proxy_channels"
+path = "src/lib.rs"
+
+[dependencies]
+tauri = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+proxy-channels-core = { path = "crates/core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

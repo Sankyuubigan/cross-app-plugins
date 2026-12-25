@@ -15,6 +15,7 @@
 
 const { loadProjectConfig } = require('./lib/config.cjs');
 const { isolateBuildTemp, SPAWNING_COMMANDS } = require('./lib/scratch.cjs');
+const { begin, finish, resolveLogFile } = require('./lib/timing.cjs');
 
 const COMMANDS = ['build', 'prep', 'gateway', 'installer', 'release', 'test', 'version', 'doctor', 'init'];
 
@@ -63,47 +64,56 @@ async function main() {
     const projectArg = argv.project || process.cwd();
     const cfg = loadProjectConfig(argv.project, process.cwd());
 
-    // Единственная точка подстановки временной папки сборки. Здесь, а не в
-    // каждом .bat и не в каждом модуле: process.env наследуется ВСЕМИ
-    // дочерними процессами, поэтому подстановка не расходится между
-    // build/test/installer/release и не забывается в новой команде.
-    // Подробности и обоснование — lib/scratch.cjs.
-    if (SPAWNING_COMMANDS.has(command)) {
-        try {
-            const tmp = isolateBuildTemp(cfg);
-            console.log(`[build-temp] ${tmp}`);
-        } catch (e) {
-            console.error('\n[ERROR]', e.message);
-            process.exit(1);
+    // Замер времени: begin — до первой работы, finish — в finally (отчёт
+    // печатается и при падении команды: тогда он нужнее всего).
+    begin(command);
+    try {
+        // Единственная точка подстановки временной папки сборки. Здесь, а не в
+        // каждом .bat и не в каждом модуле: process.env наследуется ВСЕМИ
+        // дочерними процессами, поэтому подстановка не расходится между
+        // build/test/installer/release и не забывается в новой команде.
+        // Подробности и обоснование — lib/scratch.cjs.
+        if (SPAWNING_COMMANDS.has(command)) {
+            try {
+                const tmp = isolateBuildTemp(cfg);
+                console.log(`[build-temp] ${tmp}`);
+            } catch (e) {
+                console.error('\n[ERROR]', e.message);
+                process.exit(1);
+            }
         }
-    }
 
-    switch (command) {
-        case 'build':
-            return require('./lib/build.cjs').run(cfg, { prepOnly: !!argv.flags.prepOnly });
-        case 'prep':
-            return require('./lib/build.cjs').run(cfg, { prepOnly: true });
-        case 'gateway':
-            return require('./lib/gateway-build.cjs').buildGatewayOnly(cfg);
-        case 'installer':
-            return require('./lib/installer.cjs').run(cfg);
-        case 'release':
-            return require('./lib/release.cjs').run(cfg);
-        case 'test':
-            return require('./lib/test.cjs').run(cfg, argv.extras);
-        case 'version': {
-            const { bumpVersion } = require('./lib/version.cjs');
-            const v = bumpVersion(cfg, { syncPackageJson: cfg.syncPackageJsonVersion });
-            console.log(`Version: ${v}`);
-            return;
+        // await обязателен: без него finally сработал бы ДО завершения async-команды
+        // (build/installer/release/test возвращают промисы).
+        switch (command) {
+            case 'build':
+                return await require('./lib/build.cjs').run(cfg, { prepOnly: !!argv.flags.prepOnly });
+            case 'prep':
+                return await require('./lib/build.cjs').run(cfg, { prepOnly: true });
+            case 'gateway':
+                return await require('./lib/gateway-build.cjs').buildGatewayOnly(cfg);
+            case 'installer':
+                return await require('./lib/installer.cjs').run(cfg);
+            case 'release':
+                return await require('./lib/release.cjs').run(cfg);
+            case 'test':
+                return await require('./lib/test.cjs').run(cfg, argv.extras);
+            case 'version': {
+                const { bumpVersion } = require('./lib/version.cjs');
+                const v = bumpVersion(cfg, { syncPackageJson: cfg.syncPackageJsonVersion });
+                console.log(`Version: ${v}`);
+                return;
+            }
+            case 'doctor':
+                return await require('./lib/doctor.cjs').run(cfg);
+            case 'init':
+                return await require('./lib/init.cjs').run(cfg, argv.flags);
+            default:
+                console.error(`[ERROR] Unknown command: ${command}`);
+                process.exit(1);
         }
-        case 'doctor':
-            return require('./lib/doctor.cjs').run(cfg);
-        case 'init':
-            return require('./lib/init.cjs').run(cfg, argv.flags);
-        default:
-            console.error(`[ERROR] Unknown command: ${command}`);
-            process.exit(1);
+    } finally {
+        finish({ logFile: resolveLogFile(cfg) });
     }
 }
 

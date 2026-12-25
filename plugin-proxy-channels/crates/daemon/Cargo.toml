@@ -1,0 +1,28 @@
+[package]
+name = "proxy-channels-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Non-elevated Windows channel daemon for ProxyHydra/King Orch (mihomo/aether/combo owner)"
+
+[[bin]]
+name = "proxy-channels-daemon"
+path = "src/main.rs"
+
+[dependencies]
+proxy-channels-core = { path = "../core" }
+tokio = { workspace = true }
+axum = { version = "0.7", features = ["json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
+log = { workspace = true }
+json-store = { path = "../../../json-store" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "socks", "rustls-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

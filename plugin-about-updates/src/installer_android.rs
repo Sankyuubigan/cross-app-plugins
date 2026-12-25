@@ -171,6 +171,34 @@ pub async fn install_apk<R: Runtime>(
         .map(|m| m.len())
         .map_err(|e| format!("Не удалось прочитать размер APK: {}", e))?;
 
+    // Подпись APK проверяем ДО бэкапа и открытия установщика: неподписанный
+    // нашим release-ключом пакет не должен ни запускаться системой, ни
+    // оставлять после себя бэкап/отчёт как состоявшаяся попытка установки.
+    let expected_pin = app
+        .state::<PluginState>()
+        .signing_cert_sha256
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "в tauri.conf.json не настроен plugins.about-updates.signingCertSha256 —              установка APK без проверки подписи запрещена"
+                .to_string()
+        })?;
+    let verified_fp = match about_updates_core::apk_signature::verify_apk_signing_cert(
+        &path,
+        &expected_pin,
+    ) {
+        Ok(fp) => fp,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            log::error!("[about-updates] проверка подписи APK не пройдена: {}", e);
+            return Err(format!("Проверка подписи APK не пройдена: {}", e));
+        }
+    };
+    log::info!(
+        "[about-updates] подпись APK подтверждена: SHA-256 сертификата {}",
+        verified_fp
+    );
+
     // Бэкап — только для отката: обновление не понижает схему данных.
     if kind == InstallKind::Rollback {
         let items = app.state::<PluginState>().backup_items.clone();

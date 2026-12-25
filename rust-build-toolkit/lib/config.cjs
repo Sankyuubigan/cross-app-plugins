@@ -195,6 +195,13 @@ function loadProjectConfig(projectArg, cwd) {
         rootResources: Array.isArray(cfgRaw.rootResources) ? cfgRaw.rootResources : [],
         devWindow: cfgRaw.devWindow || null,
 
+        // Быстрая dev-сборка (25.12.2026): по умолчанию true — `build`/`test`
+        // переопределяют тяжёлый релизный профиль проекта (fat LTO +
+        // codegen-units=1) на lto=off/cgu=16/incremental через env Cargo.
+        // Отключить: "devFast": false в .build-config.json. Release/installer
+        // профиль проекта не трогают (SSOT — Cargo.toml).
+        devFast: cfgRaw.devFast !== false,
+
         // Временная папка сборки. null → <projectRoot>/temp/buildtmp (см.
         // lib/scratch.cjs). Переопределение нужно для ASCII-пути, когда путь
         // проекта содержит кириллицу, либо чтобы вынести temp на короткий путь.
