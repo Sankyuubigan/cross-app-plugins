@@ -249,30 +249,10 @@ impl Cli {
         }
     }
 
-    fn state_file(&self) -> PathBuf {
-        self.dir.join(".consult_state.json")
-    }
-
     fn write_report(&self, name: &str, text: &str) -> PathBuf {
         let path = self.dir.join(name);
         std::fs::write(&path, text).expect("записать отчёт");
         path
-    }
-
-    fn seed_state(&self, calls: u32, limit: u32) {
-        let state = serde_json::json!({ "calls": calls, "limit": limit });
-        std::fs::write(
-            self.state_file(),
-            serde_json::to_string_pretty(&state).expect("сериализовать состояние"),
-        )
-        .expect("подложить состояние");
-    }
-
-    fn calls(&self) -> u32 {
-        let raw = std::fs::read_to_string(self.state_file()).expect("файл состояния создан");
-        serde_json::from_str::<serde_json::Value>(&raw).expect("состояние — JSON")["calls"]
-            .as_u64()
-            .expect("calls — число") as u32
     }
 
     fn run(&self, args: &[&str]) -> Run {
@@ -323,7 +303,7 @@ impl Drop for Cli {
 // ─────────────────────────────────── тесты ───────────────────────────────────
 
 #[test]
-fn success_prints_header_and_answer_and_spends_one_call() {
+fn success_prints_header_and_answer() {
     let stub = Stub::expert();
     let cli = Cli::new("success", stub.base_url.clone());
     let report = cli.write_report("report.md", "Я застрял: borrow конфликтует с push.");
@@ -337,20 +317,20 @@ fn success_prints_header_and_answer_and_spends_one_call() {
 
     run.assert_code(0);
     assert!(
-        run.stdout
-            .contains("[ОТВЕТ ЭКСПЕРТА | Использовано вызовов: 1/5, осталось: 4]"),
-        "шапка с расходом лимита обязана быть в stdout:\n{}",
+        run.stdout.contains("[ОТВЕТ ЭКСПЕРТА]"),
+        "шапка ответа обязана быть в stdout:
+{}",
         run.stdout
     );
     assert!(
         run.stdout.contains("Замени `unwrap()` на `?`."),
-        "чистый ответ модели обязателен в stdout:\n{}",
+        "чистый ответ модели обязателен в stdout:
+{}",
         run.stdout
     );
-    assert_eq!(
-        cli.calls(),
-        1,
-        "успешный вызов тратит ровно одну единицу лимита"
+    assert!(
+        !cli.dir.join(".consult_state.json").exists(),
+        "состояние и лимиты удалены — файл состояния не должен создаваться"
     );
 }
 
@@ -441,7 +421,7 @@ fn report_can_be_piped_through_stdin() {
     );
 
     run.assert_code(0);
-    assert!(run.stdout.contains("Использовано вызовов: 1/5"));
+    assert!(run.stdout.contains("[ОТВЕТ ЭКСПЕРТА]"));
     assert_eq!(
         stub.requests()[0].json()["messages"][1]["content"],
         format!("{DEFAULT_PROMPT}
@@ -466,11 +446,17 @@ fn dash_means_stdin() {
     );
 }
 
+
 #[test]
-fn state_file_lands_in_working_directory_by_default() {
+fn legacy_state_file_with_limit_does_not_block_calls() {
     let stub = Stub::expert();
-    let cli = Cli::new("default_state", stub.base_url.clone());
+    let cli = Cli::new("legacy_state", stub.base_url.clone());
     let report = cli.write_report("report.md", "Отчёт");
+    std::fs::write(
+        cli.dir.join(".consult_state.json"),
+        r#"{"calls": 5, "limit": 5}"#,
+    )
+    .expect("подложить старое состояние");
 
     let run = cli.run(&[
         "consult",
@@ -478,66 +464,12 @@ fn state_file_lands_in_working_directory_by_default() {
         TEST_MODEL,
         &report.display().to_string(),
     ]);
+
     run.assert_code(0);
-
-    assert!(
-        cli.state_file().is_file(),
-        "по умолчанию состояние пишется в ./.consult_state.json"
-    );
-    assert_eq!(cli.calls(), 1);
+    assert!(run.stdout.contains("[ОТВЕТ ЭКСПЕРТА]"));
+    assert_eq!(stub.requests().len(), 1, "старый лимит больше не блокирует");
 }
 
-#[test]
-fn exhausted_limit_blocks_the_call_and_tells_the_agent_to_stop() {
-    let stub = Stub::expert();
-    let cli = Cli::new("limit", stub.base_url.clone());
-    let report = cli.write_report("report.md", "Отчёт");
-    cli.seed_state(5, 5);
-
-    let run = cli.run(&[
-        "consult",
-        "--model",
-        TEST_MODEL,
-        &report.display().to_string(),
-    ]);
-
-    run.assert_code(1);
-    assert!(
-        run.stderr.contains("КРИТИЧЕСКАЯ ОСТАНОВКА"),
-        "директива остановки обязана быть в stderr:\n{}",
-        run.stderr
-    );
-    assert!(run.stderr.contains("[LIMIT_EXCEEDED]"));
-    assert!(run
-        .stderr
-        .contains("Лимит обращений к эксперту исчерпан (5/5)!"));
-    assert!(run.stderr.contains("СТРОГО ЗАПРЕЩЕНО"));
-    assert!(
-        run.stdout.trim().is_empty(),
-        "ответ модели при исчерпанном лимите не печатается: {}",
-        run.stdout
-    );
-    assert_eq!(cli.calls(), 5, "отказ не двигает счётчик");
-    stub.assert_no_requests();
-}
-
-#[test]
-fn zero_limit_blocks_every_call() {
-    let stub = Stub::expert();
-    let cli = Cli::new("zero_limit", stub.base_url.clone());
-    let report = cli.write_report("report.md", "Отчёт");
-    cli.seed_state(0, 0);
-
-    let run = cli.run(&[
-        "consult",
-        "--model",
-        TEST_MODEL,
-        &report.display().to_string(),
-    ]);
-
-    run.assert_code(1);
-    stub.assert_no_requests();
-}
 
 #[test]
 fn missing_report_file_is_input_error() {
@@ -549,7 +481,7 @@ fn missing_report_file_is_input_error() {
     run.assert_code(2);
     assert!(run.stderr.contains("не найден"), "stderr: {}", run.stderr);
     assert!(
-        !cli.state_file().exists(),
+        !cli.dir.join(".consult_state.json").exists(),
         "ошибка ввода не создаёт состояние"
     );
     stub.assert_no_requests();
@@ -602,7 +534,7 @@ fn server_error_is_network_error_and_call_is_refunded() {
 
     run.assert_code(3);
     assert!(run.stderr.contains("500"), "stderr: {}", run.stderr);
-    assert_eq!(cli.calls(), 0, "неудачный запрос не должен стоить лимита");
+    assert!(!cli.dir.join(".consult_state.json").exists());
 }
 
 #[test]
@@ -622,7 +554,7 @@ fn unauthorized_from_router_is_network_error_and_call_is_refunded() {
     ]);
 
     run.assert_code(3);
-    assert_eq!(cli.calls(), 0);
+    assert!(!cli.dir.join(".consult_state.json").exists());
 }
 
 #[test]
@@ -639,7 +571,7 @@ fn unreachable_router_is_network_error_and_call_is_refunded() {
     ]);
 
     run.assert_code(3);
-    assert_eq!(cli.calls(), 0, "обрыв связи не должен стоить лимита");
+    assert!(!cli.dir.join(".consult_state.json").exists());
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "недоступный шлюз обязан определяться быстро, а не по таймауту 300 с"
@@ -660,76 +592,12 @@ fn malformed_answer_is_network_error_and_call_is_refunded() {
     ]);
 
     run.assert_code(3);
-    assert_eq!(cli.calls(), 0);
+    assert!(!cli.dir.join(".consult_state.json").exists());
 }
 
-#[test]
-fn status_reports_usage_without_touching_the_router() {
-    let stub = Stub::expert();
-    let cli = Cli::new("status", stub.base_url.clone());
 
-    let run = cli.run(&["consult", "--status"]);
 
-    run.assert_code(0);
-    assert_eq!(run.stdout.trim(), "Использовано 0 из 5. Осталось: 5");
-    stub.assert_no_requests();
-}
 
-#[test]
-fn set_limit_then_status_then_reset() {
-    let stub = Stub::expert();
-    let cli = Cli::new("manage", stub.base_url.clone());
-    cli.seed_state(3, 5);
-
-    let set = cli.run(&["consult", "--set-limit", "2"]);
-    set.assert_code(0);
-
-    let status = cli.run(&["consult", "--status"]);
-    status.assert_code(0);
-    assert_eq!(status.stdout.trim(), "Использовано 3 из 2. Осталось: 0");
-
-    let reset = cli.run(&["consult", "--reset"]);
-    reset.assert_code(0);
-
-    let status = cli.run(&["consult", "--status"]);
-    status.assert_code(0);
-    assert_eq!(status.stdout.trim(), "Использовано 0 из 2. Осталось: 2");
-    stub.assert_no_requests();
-}
-
-#[test]
-fn management_flag_wins_over_report_argument() {
-    let stub = Stub::expert();
-    let cli = Cli::new("status_wins", stub.base_url.clone());
-    let report = cli.write_report("report.md", "Отчёт");
-
-    let run = cli.run(&["consult", "--status", &report.display().to_string()]);
-
-    run.assert_code(0);
-    assert!(run.stdout.contains("Использовано 0 из 5"));
-    stub.assert_no_requests();
-}
-
-#[test]
-fn corrupt_state_is_reported_and_repaired_by_reset() {
-    let cli = Cli::new("corrupt", closed_port_base_url());
-    std::fs::write(cli.state_file(), "{\"calls\": 3, \"lim").expect("испортить состояние");
-
-    let status = cli.run(&["consult", "--status"]);
-    status.assert_code(4);
-    assert!(
-        status.stderr.contains("--reset"),
-        "агент должен получить подсказку, как починить: {}",
-        status.stderr
-    );
-
-    let reset = cli.run(&["consult", "--reset"]);
-    reset.assert_code(0);
-
-    let status = cli.run(&["consult", "--status"]);
-    status.assert_code(0);
-    assert_eq!(status.stdout.trim(), "Использовано 0 из 5. Осталось: 5");
-}
 
 #[test]
 fn unknown_flag_is_input_error() {
@@ -757,9 +625,9 @@ fn tool_help_is_free_and_does_not_spend_calls() {
     let run = cli.run(&["consult", "--help"]);
 
     run.assert_code(0);
-    assert!(run.stdout.contains("--set-limit"));
-    assert!(run.stdout.contains("--status"));
-    assert!(!cli.state_file().exists());
+    assert!(run.stdout.contains("--model"));
+    assert!(run.stdout.contains("Ограничений на число вызовов нет"));
+    assert!(!cli.dir.join(".consult_state.json").exists());
 }
 
 #[test]
@@ -772,34 +640,6 @@ fn bare_invocation_prints_tool_list() {
     assert!(run.stdout.contains("consult"));
 }
 
-#[test]
-fn custom_state_file_isolates_counters() {
-    let stub = Stub::expert();
-    let cli = Cli::new("custom_state", stub.base_url.clone());
-    let report = cli.write_report("report.md", "Отчёт");
-    let custom = cli.dir.join("nested").join("consult.json");
-
-    cli.seed_state(5, 5);
-    let run = cli.run(&[
-        "consult",
-        "--model",
-        TEST_MODEL,
-        "--state-file",
-        &custom.display().to_string(),
-        &report.display().to_string(),
-    ]);
-
-    run.assert_code(0);
-    assert_eq!(
-        cli.calls(),
-        5,
-        "общий счётчик не должен тронуться при отдельном файле состояния"
-    );
-    assert!(
-        custom.is_file(),
-        "отдельный файл состояния должен быть создан"
-    );
-}
 
 // ─────────────────────────────── живой шлюз (--ignored) ──────────────────────
 
@@ -913,7 +753,6 @@ fn codemap_index_with_no_cache_rejects_with_honest_message() {
 #[ignore = "живой вызов gateway: нужен запущенный шлюз, тратит лимит и токены"]
 fn live_router_answers_on_consult_combo() {
     let dir = tmp_dir("live");
-    let state = dir.join("consult_live.json");
     let report = dir.join("report.md");
     std::fs::write(
         &report,
@@ -926,8 +765,6 @@ fn live_router_answers_on_consult_combo() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-tools"))
         .current_dir(&dir)
         .args(["consult", "--model", TEST_MODEL])
-        .arg("--state-file")
-        .arg(&state)
         .arg(&report)
         .env_remove("ROUTER_BASE_URL")
         .env_remove("ROUTER_API_KEY")
@@ -944,7 +781,7 @@ fn live_router_answers_on_consult_combo() {
         "живой вызов провалился.\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
-        stdout.contains("Использовано вызовов: 1/"),
+        stdout.contains("[ОТВЕТ ЭКСПЕРТА]"),
         "в ответе нет шапки расхода лимита:\n{stdout}"
     );
     let answer = stdout

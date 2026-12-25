@@ -16,6 +16,12 @@ use super::{arg_int, arg_str};
 /// что нельзя копировать её в edit_file целиком — иначе exact-match упадёт).
 const MAX_READ_LINE_CHARS: usize = 2000;
 
+/// Потолок вывода одного `read_file` (байт). Вывод никогда не превышает
+/// этот лимит и, главное, никогда не уходит в spill-файл.
+pub const READ_FILE_MAX_BYTES: usize = 32 * 1024;
+/// Сколько строк читать по умолчанию, если `limit` не задан.
+pub const READ_FILE_DEFAULT_LIMIT_LINES: usize = 500;
+
 /// Резервные имена устройств Windows. Проверка по stem: `NUL.txt` тоже устройство.
 const DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "CLOCK$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
@@ -182,6 +188,17 @@ fn guard_read_path(path: &Path) -> Result<(), ToolError> {
 
 /// Прочитать файл с номерами строк и фрагментацией (offset/limit).
 /// Формат строки — `     N→ текст` (5-поз. номер + стрелка), как у minimax-code.
+fn take_utf8_head(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn read_file_with_lines(path: &Path, offset: usize, limit: usize) -> Result<String, ToolError> {
     guard_read_path(path)?;
     let bytes =
@@ -198,9 +215,10 @@ fn read_file_with_lines(path: &Path, offset: usize, limit: usize) -> Result<Stri
             path.display()
         ))
     })?;
+    let total_bytes = content.len();
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
-    let start = offset.saturating_sub(1);
+    let start = offset.saturating_sub(1).min(total);
     let end = (start + limit).min(total);
     let mut out = String::new();
     // Заголовок только для «не чистого LF»: модель должна знать, что файл
@@ -211,41 +229,80 @@ fn read_file_with_lines(path: &Path, offset: usize, limit: usize) -> Result<Stri
         out.push_str(&format!("[eol: {}]\n", eol.label()));
     }
     let mut truncated: Vec<usize> = Vec::new();
+    let mut shown_bytes = 0usize;
+    let mut last_shown: Option<usize> = None;
+    let mut more_after = false;
     for (i, line) in lines.iter().enumerate().take(end).skip(start) {
         let lineno = i + 1;
-        if line.chars().count() > MAX_READ_LINE_CHARS {
-            truncated.push(lineno);
+        let prefix = format!("{:>5}→ ", lineno);
+        let (mut rendered, mut line_clamped) = if line.chars().count() > MAX_READ_LINE_CHARS {
             let head: String = line.chars().take(MAX_READ_LINE_CHARS).collect();
-            out.push_str(&format!("{:>5}→ {}\n", lineno, head));
+            (format!("{head}…"), true)
         } else {
-            out.push_str(&format!("{:>5}→ {}\n", lineno, line));
+            ((*line).to_string(), false)
+        };
+        let mut needed = prefix.len() + rendered.len() + 1;
+        let remaining = READ_FILE_MAX_BYTES.saturating_sub(out.len());
+        if needed > remaining {
+            if last_shown.is_some() {
+                // Режем строго по границе строки: следующая строка уйдёт
+                // в следующий вызов с offset=lineno.
+                more_after = true;
+                break;
+            }
+            // Одна строка больше всего бюджета: режем по UTF-8 границе.
+            let avail = remaining.saturating_sub(prefix.len() + 2);
+            let head = take_utf8_head(&rendered, avail);
+            rendered = format!("{head}…");
+            line_clamped = true;
+            needed = prefix.len() + rendered.len() + 1;
+        }
+        if line_clamped && !truncated.contains(&lineno) {
+            truncated.push(lineno);
+        }
+        out.push_str(&prefix);
+        out.push_str(&rendered);
+        out.push('\n');
+        shown_bytes += line.len().min(rendered.len());
+        last_shown = Some(lineno);
+        if needed > remaining {
+            more_after = true;
+            break;
         }
     }
-    if total > end {
+    let shown_end = last_shown.unwrap_or(start);
+    let has_more = more_after || end < total;
+    if has_more {
+        let next_offset = shown_end + 1;
         out.push_str(&format!(
-            "… [показаны строки {}-{} из {}. Продолжай с offset={}]\n",
+            "… [показаны строки {}-{} из {} ({} / {} байт); продолжить: read_file(path, offset={})]\n",
             start + 1,
-            end,
+            shown_end,
             total,
-            end + 1
+            shown_bytes,
+            total_bytes,
+            next_offset
         ));
     } else if start > 0 {
         out.push_str(&format!(
-            "… [показаны строки {}-{} из {}]\n",
+            "… [показаны строки {}-{} из {} ({} / {} байт)]\n",
             start + 1,
-            end,
-            total
+            shown_end,
+            total,
+            shown_bytes,
+            total_bytes
         ));
     }
     if !truncated.is_empty() {
         let nums: Vec<String> = truncated.iter().map(|n| n.to_string()).collect();
         out.push_str(&format!(
-            "[Строки [{}] обрезаны до {} символов — не копируй их в edit_file целиком.]\n",
+            "[Строки [{}] обрезаны (лимит {} символов / {} байт вывода) — не копируй их в edit_file целиком; остаток смотри через bash.]\n",
             nums.join(", "),
-            MAX_READ_LINE_CHARS
+            MAX_READ_LINE_CHARS,
+            READ_FILE_MAX_BYTES
         ));
     }
-    if out.is_empty() {
+    if out.trim().is_empty() || last_shown.is_none() {
         out = format!("[файл пуст или нет строк в диапазоне: {} строк(и)]", total);
     }
     Ok(out)
@@ -259,7 +316,7 @@ impl CodeTool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Прочитать текстовый файл с номерами строк (формат '     N→ текст'). path — путь к файлу (абсолютный или относительно корня проекта). offset — номер строки, с которой начать (1-based, по умолчанию 1); limit — сколько строк прочитать (по умолчанию 200). Строки длиннее 2000 символов обрезаются с пометкой внизу. Если в конце вывода есть подсказка 'Продолжай с offset=N' — читай дальше диапазонами. У файла с CRLF/mixed переводами строк первая строка — заголовок '[eol: crlf]'/'[eol: mixed]'. Чтение доступно по любому пути. Бинарные файлы и устройства (NUL и т.п.) не читаются — вернётся 'Запрещено'; для них используй bash."
+        "Прочитать текстовый файл с номерами строк (формат '     N→ текст'). path — путь к файлу (абсолютный или относительно корня проекта). offset — номер строки, с которой начать (1-based, по умолчанию 1); limit — сколько строк прочитать (по умолчанию 500); вывод ограничен 32 KiB и режется по границе строки. Строки длиннее 2000 символов обрезаются с пометкой внизу. Если в конце вывода есть подсказка 'Продолжай с offset=N' — читай дальше диапазонами. У файла с CRLF/mixed переводами строк первая строка — заголовок '[eol: crlf]'/'[eol: mixed]'. Чтение доступно по любому пути. Бинарные файлы и устройства (NUL и т.п.) не читаются — вернётся 'Запрещено'; для них используй bash."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -267,7 +324,7 @@ impl CodeTool for ReadFile {
             "properties": {
                 "path": {"type": "string", "description": "Путь к файлу (абсолютный или относительно корня проекта)"},
                 "offset": {"type": "integer", "description": "Номер строки, с которой начать (1-based, по умолчанию 1)"},
-                "limit": {"type": "integer", "description": "Сколько строк прочитать (по умолчанию 200)"}
+                "limit": {"type": "integer", "description": "Сколько строк прочитать (по умолчанию 500); вывод ограничен 32 KiB"}
             },
             "required": ["path"]
         })
@@ -278,7 +335,7 @@ impl CodeTool for ReadFile {
     fn execute(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
         let path = resolve_path(ctx.workspace_root, &arg_str(args, "path")?);
         let offset = arg_int(args, "offset", 1).max(1) as usize;
-        let limit = arg_int(args, "limit", 200).clamp(1, 2000) as usize;
+        let limit = arg_int(args, "limit", READ_FILE_DEFAULT_LIMIT_LINES as i64).clamp(1, 2000) as usize;
         Ok(read_file_with_lines(&path, offset, limit)?)
     }
 }
@@ -354,7 +411,7 @@ mod tests {
         assert!(!r.contains("    1→ l1"));
         assert!(r.contains("строки 2-3"), "произошла замена формата: {}", r);
         assert!(
-            r.contains("Продолжай с offset=4"),
+            r.contains("read_file(path, offset=4)"),
             "hint продолжения: {}",
             r
         );
@@ -464,6 +521,68 @@ mod tests {
         fs::write(&f, "not really png").unwrap();
         let err = guard_read_path(&f).unwrap_err();
         assert!(matches!(err, ToolError::Forbidden(_)));
+    }
+
+    #[test]
+    fn read_file_20kb_150_lines_one_call_without_continuation() {
+        let d = tmpdir("fs", "r60_small");
+        let text: String = (1..=150).map(|i| format!("строка {i:03} {}
+", "a".repeat(120))).collect();
+        assert!(text.len() > 18_000);
+        fs::write(d.join("small.txt"), &text).unwrap();
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let r = ReadFile
+            .execute(&serde_json::json!({"path": "small.txt"}), &ctx)
+            .unwrap();
+        assert!(r.len() <= READ_FILE_MAX_BYTES + 200);
+        assert!(r.contains("150→"), "последняя строка в первом вызове: {}", r.len());
+        assert!(!r.contains("продолжить: read_file"), "продолжение не нужно: {}", r);
+    }
+
+    #[test]
+    fn read_file_35kb_200_lines_paged_by_32kb_without_gap() {
+        let d = tmpdir("fs", "r60_big");
+        let text: String = (1..=200).map(|i| format!("строка {i:03} {}
+", "b".repeat(160))).collect();
+        assert!(text.len() > 33_000);
+        fs::write(d.join("big.txt"), &text).unwrap();
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let first = ReadFile
+            .execute(&serde_json::json!({"path": "big.txt"}), &ctx)
+            .unwrap();
+        assert!(first.len() <= READ_FILE_MAX_BYTES + 300, "первый вызов <= 32 KiB: {}", first.len());
+        let footer_pos = first.find("продолжить: read_file(path, offset=").expect("футер с next_offset");
+        let next: usize = first[footer_pos..]
+            .split("offset=")
+            .nth(1)
+            .and_then(|s| s.split(')').next())
+            .and_then(|s| s.parse().ok())
+            .expect("next_offset");
+        assert!(next > 1 && next <= 200);
+        let second = ReadFile
+            .execute(&serde_json::json!({"path": "big.txt", "offset": next}), &ctx)
+            .unwrap();
+        assert!(second.contains(" 200→"), "второй вызов дошёл до конца");
+        assert!(second.contains(&format!("{:>5}→", next)), "вторая часть начинается с next_offset");
+        assert!(!second.contains(&format!("{:>5}→", next - 1)), "нет перекрытия");
+    }
+
+    #[test]
+    fn read_file_50kb_cyrillic_single_line_no_panic_explicit_truncation() {
+        let d = tmpdir("fs", "r60_line");
+        let line = "ж".repeat(25_000); // 50 000 байт UTF-8
+        fs::write(d.join("line.txt"), &line).unwrap();
+        let auth = auth_for(&d);
+        let ctx = ToolCtx::new(&d, &auth);
+        let r = ReadFile
+            .execute(&serde_json::json!({"path": "line.txt"}), &ctx)
+            .unwrap();
+        assert!(r.len() <= READ_FILE_MAX_BYTES + 400);
+        assert!(r.contains("Строки [1] обрезаны"), "явная пометка обрезки: {}", r);
+        assert!(r.contains('…'));
+        assert!(std::str::from_utf8(r.as_bytes()).is_ok());
     }
 
     #[test]

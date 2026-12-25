@@ -3,24 +3,25 @@
 //! Концепция: дешёвый рабочий агент заходит в тупик, пишет отчёт и (с согласия
 //! пользователя) вызывает этот инструмент. Тот отправляет отчёт умной модели
 //! через локальный OpenAI-совместимый шлюз cloud-routers (gateway,
-//! `127.0.0.1:20131`, combo `consult`), печатает её ответ и
-//! выходит. Каждый вызов стоит денег, поэтому вызовы жёстко ограничены счётчиком
-//! в `.consult_state.json`; при исчерпании лимита инструмент **не выполняет**
-//! запрос, печатает директиву остановки и завершает процесс с кодом 1.
+//! `127.0.0.1:20131`, combo `consult`), печатает её ответ и выходит.
+//! Ограничений на число вызовов нет.
 //!
 //! Поток выполнения (`agent-tools consult report.md`):
 //!
 //! ```text
-//! 1. служебные флаги (--status/--reset/--set-limit) → ответ и выход, сеть не трогаем
-//! 2. чтение отчёта (файл / `-` / stdin) → пусто или слишком велик: код 2
-//! 3. reserve() — атомарный резерв вызова; лимит исчерпан → баннер в stderr, код 1
-//! 4. POST /v1/chat/completions → ошибка сети/API: refund(), код 3
-//! 5. успех → шапка с расходом + чистый ответ модели в stdout, код 0
+//! 1. чтение отчёта (файл / `-` / stdin) → пусто или слишком велик: код 2
+//! 2. POST /v1/chat/completions → ошибка сети/API: код 3
+//! 3. успех → чистый ответ модели в stdout, код 0
 //! ```
+//!
+//! Правила работы агента с инструментом (обязательны):
+//! - до составления отчёта всегда проводить поиск в интернете по задаче,
+//!   чтобы в отчёт попали актуальные данные;
+//! - после получения ответа от Спеца сообщать пользователю в чате простыми
+//!   словами, какие корректировки от Спеца были получены.
 
 pub mod cli;
 pub mod client;
-pub mod state;
 
 use std::io::Read;
 
@@ -29,7 +30,6 @@ use clap::Parser;
 use crate::exit::Exit;
 
 use self::client::RouterConfig;
-use self::state::{ConsultState, Reservation};
 
 /// Системный промпт умной модели (ТЗ).
 pub const SYSTEM_PROMPT: &str = "Ты — ведущий эксперт-архитектор. Рабочий агент прислал тебе отчет. Проанализируй проблему и дай четкое, исчерпывающее решение или готовый код без лишней воды.";
@@ -62,36 +62,9 @@ pub fn run(argv: Vec<String>) -> Exit {
     }
 }
 
-/// Сам инструмент: разбор намерения и весь сценарий выполнения.
+/// Сам инструмент: чтение отчёта и запрос к умной модели.
 fn execute(args: &cli::ConsultArgs) -> Exit {
-    let path = args.state_path();
-
     match args.intent() {
-        cli::Intent::Status => report_status(&path),
-        cli::Intent::Reset => {
-            let mut state = ConsultState::load_or_default(&path);
-            state.reset();
-            match state.save(&path) {
-                Ok(()) => {
-                    log::info!("consult: счётчик сброшен в {}", path.display());
-                    println!("Счётчик вызовов сброшен. {}", state.status_line());
-                    Exit::Ok
-                }
-                Err(err) => internal_error(&err),
-            }
-        }
-        cli::Intent::SetLimit(limit) => {
-            let mut state = ConsultState::load_or_default(&path);
-            state.set_limit(limit);
-            match state.save(&path) {
-                Ok(()) => {
-                    log::info!("consult: лимит вырос до {} в {}", limit, path.display());
-                    println!("Лимит вызовов: {}. {}", limit, state.status_line());
-                    Exit::Ok
-                }
-                Err(err) => internal_error(&err),
-            }
-        }
         cli::Intent::Ask { report } => {
             let report = match read_report(report.as_deref()) {
                 Ok(text) => text,
@@ -103,92 +76,31 @@ fn execute(args: &cli::ConsultArgs) -> Exit {
             };
             let config =
                 RouterConfig::resolve(args.base_url.as_deref(), args.model.as_deref(), None);
-            ask(&path, &config, &report)
+            ask(&config, &report)
         }
     }
 }
 
-/// Запрос к умной модели с резервом, отказом и возвратом вызова при ошибке.
-fn ask(path: &std::path::Path, config: &RouterConfig, report: &str) -> Exit {
-    let state = match ConsultState::reserve(path) {
-        Ok(Reservation::Reserved(state)) => state,
-        Ok(Reservation::Exhausted(state)) => {
-            log::warn!(
-                "consult: лимит исчерпан ({}/{}), запрос не выполнен",
-                state.calls,
-                state.limit
-            );
-            eprint!("{}", stop_directive(&state));
-            return Exit::LimitExceeded;
-        }
-        Err(err) => return internal_error(&err),
-    };
+/// Запрос к умной модели (без ограничений на число вызовов).
+fn ask(config: &RouterConfig, report: &str) -> Exit {
+    log::info!("consult: модель {}, шлюз {}", config.model, config.chat_url());
 
-    log::info!(
-        "consult: вызов {}/{}, модель {}, шлюз {}",
-        state.calls,
-        state.limit,
-        config.model,
-        config.chat_url()
-    );
+    let user_message = format!("{DEFAULT_PROMPT}
 
-    let user_message = format!("{DEFAULT_PROMPT}\n\n{report}");
+{report}");
     let answer = match client::ask(config, SYSTEM_PROMPT, &user_message) {
         Ok(answer) => answer,
         Err(err) => {
-            // Неудачная попытка не должна стоить лимита: вызов возвращается.
-            if let Err(refund_err) = ConsultState::refund(path) {
-                log::error!("consult: не удалось вернуть вызов: {}", refund_err);
-            }
             log::error!("consult: запрос к эксперту не удался: {}", err);
             eprintln!("[ОШИБКА СЕТИ/API] {}", err);
             return Exit::Network;
         }
     };
 
-    println!(
-        "[ОТВЕТ ЭКСПЕРТА | Использовано вызовов: {}/{}, осталось: {}]",
-        state.calls,
-        state.limit,
-        state.remaining()
-    );
+    println!("[ОТВЕТ ЭКСПЕРТА]");
     println!();
     println!("{}", answer);
     Exit::Ok
-}
-
-fn report_status(path: &std::path::Path) -> Exit {
-    match ConsultState::load(path) {
-        Ok(state) => {
-            println!("{}", state.status_line());
-            Exit::Ok
-        }
-        Err(err) => {
-            eprintln!("[ОШИБКА СОСТОЯНИЯ] {}", err);
-            eprintln!("Починить: agent-tools consult --reset");
-            Exit::Internal
-        }
-    }
-}
-
-fn internal_error(err: &state::StateError) -> Exit {
-    log::error!("consult: внутренняя ошибка состояния: {}", err);
-    eprintln!("[ОШИБКА СОСТОЯНИЯ] {}", err);
-    Exit::Internal
-}
-
-/// Директива остановки — то, что читает агент вместо решения (ТЗ).
-fn stop_directive(state: &ConsultState) -> String {
-    format!(
-        "====================== КРИТИЧЕСКАЯ ОСТАНОВКА ======================\n\
-         [LIMIT_EXCEEDED]: Лимит обращений к эксперту исчерпан ({}/{})!\n\
-         ДИРЕКТИВА ДЛЯ АГЕНТА:\n\
-         Тебе СТРОГО ЗАПРЕЩЕНО предпринимать дальнейшие действия по задаче.\n\
-         Ты зашел в тупик. Прекрати выполнение bash-команд и правок кода.\n\
-         Немедленно напиши пользователю отчет о тупике и жди его решения.\n\
-         ===================================================================\n",
-        state.calls, state.limit
-    )
 }
 
 /// Ошибка чтения отчёта — всегда ввод (exit 2).
@@ -285,30 +197,6 @@ fn read_stdin() -> Result<String, ReportError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn state(calls: u32, limit: u32) -> ConsultState {
-        ConsultState { calls, limit }
-    }
-
-    #[test]
-    fn stop_directive_contains_contract_markers() {
-        let text = stop_directive(&state(5, 5));
-
-        assert!(text.starts_with("====================== КРИТИЧЕСКАЯ ОСТАНОВКА ====="));
-        assert!(text.contains("[LIMIT_EXCEEDED]: Лимит обращений к эксперту исчерпан (5/5)!"));
-        assert!(text.contains("ДИРЕКТИВА ДЛЯ АГЕНТА:"));
-        assert!(text.contains("Тебе СТРОГО ЗАПРЕЩЕНО"));
-        assert!(text.contains("Прекрати выполнение bash-команд и правок кода."));
-        assert!(text
-            .trim_end()
-            .ends_with("=================================================================="));
-    }
-
-    #[test]
-    fn stop_directive_reports_actual_numbers() {
-        let text = stop_directive(&state(3, 3));
-        assert!(text.contains("(3/3)"));
-    }
 
     #[test]
     fn report_limit_fits_large_prompts() {

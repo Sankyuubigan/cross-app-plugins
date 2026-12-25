@@ -10,6 +10,70 @@ use std::time::{Duration, Instant};
 
 use crate::contract::ToolError;
 
+#[cfg(windows)]
+mod win_diag {
+    use std::ffi::c_void;
+
+    type HANDLE = *mut c_void;
+    type DWORD = u32;
+    type BOOL = i32;
+
+    const SEM_FAILCRITICALERRORS: DWORD = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: DWORD = 0x0002;
+    const SEM_NOOPENFILEERRORBOX: DWORD = 0x8000;
+    const UOI_NAME: i32 = 2;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetErrorMode(u_mode: DWORD) -> DWORD;
+        fn GetCurrentThreadId() -> DWORD;
+        fn GetThreadDesktop(thread_id: DWORD) -> HANDLE;
+        fn GetUserObjectInformationW(
+            h_obj: HANDLE,
+            n_index: i32,
+            pv_info: *mut c_void,
+            n_length: DWORD,
+            lpn_length_needed: *mut DWORD,
+        ) -> BOOL;
+    }
+
+    /// R58: в headless-процессе (fleet-worker/fleet-lead и CLI-тулы) никаких
+    /// системных диалогов о критических ошибках/DLL/файлах.
+    pub fn disable_error_dialogs() {
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        }
+    }
+
+    /// Имя десктопа текущего потока (для структурного лога 0xC0000142).
+    pub fn desktop_name() -> String {
+        unsafe {
+            let handle = GetThreadDesktop(GetCurrentThreadId());
+            if handle.is_null() {
+                return "unknown".to_string();
+            }
+            let mut buf = [0u16; 256];
+            let mut needed = 0u32;
+            if GetUserObjectInformationW(
+                handle,
+                UOI_NAME,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 2) as DWORD,
+                &mut needed,
+            ) != 0
+            {
+                let len = (needed as usize / 2).min(buf.len());
+                let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+                String::from_utf16_lossy(&buf[..end])
+            } else {
+                "unknown".to_string()
+            }
+        }
+    }
+}
+
+
+
 /// Потолок памяти на поток чтения (2 МБ): дальше — голова+хвост (C1 спеца 06).
 pub(crate) const COND_CAP_BYTES: usize = 2 * 1024 * 1024;
 const CHUNK_BYTES: usize = 8192;
@@ -216,7 +280,9 @@ fn run_command_impl(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW — без пустых консольных окон
+        // R58: только CREATE_NO_WINDOW; CREATE_DEFAULT_ERROR_MODE НЕ передаём.
+        cmd.creation_flags(0x08000000);
+        win_diag::disable_error_dialogs();
         if raw_args {
             for a in args {
                 cmd.raw_arg(a.as_str());
@@ -283,6 +349,33 @@ fn run_command_impl(
     }
 
     let code = status.code().unwrap_or(-1);
+    // R58: структурный лог и понятное сообщение вместо молчаливых popup'ов.
+    if code == -1_073_741_502 {
+        let desktop = {
+            #[cfg(windows)]
+            {
+                win_diag::desktop_name()
+            }
+            #[cfg(not(windows))]
+            {
+                "n/a".to_string()
+            }
+        };
+        let in_job = job.is_some();
+        log::error!(
+            "[shell_run] 0xC0000142 / STATUS_DLL_INIT_FAILED: binary={} args={:?} creation_flags=0x08000000 desktop={} in_job={}",
+            resolved,
+            args,
+            desktop,
+            in_job
+        );
+        output.push_str(&format!(
+            "
+[ОШИБКА ЗАПУСКА] {} завершился с кодом 0xC0000142 / STATUS_DLL_INIT_FAILED (бинарь={}, desktop={}, in_job={}). Повтор без смены условий не поможет — проверь окружение/десктоп и логи.
+",
+            resolved, resolved, desktop, in_job
+        ));
+    }
     Ok((output, code))
 }
 
@@ -307,5 +400,40 @@ mod tests {
         assert!(!has_unconditional_amp("echo \"a & b\""));
         assert!(!has_unconditional_amp("echo 'a & b'"));
         assert!(has_unconditional_amp("echo a & echo b"));
+    }
+
+    /// R58: реальная цепочка spawn (pipes + JobGuard + CREATE_NO_WINDOW) на
+    /// обычном столе демона: >=30 вызовов git/powershell/cmd без 0xC0000142.
+    #[cfg(windows)]
+    #[test]
+    fn r58_lead_cli_spawn_chain_32_calls_no_dll_init_failure() {
+        let tmp = std::env::temp_dir().join(format!("shell_run_r58_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let _ = std::process::Command::new("git").arg("init").arg("-q").arg(&tmp).status();
+        let cwd = tmp.clone();
+        let mut failures = Vec::new();
+        for i in 0..32 {
+            let (program, args): (&str, Vec<String>) = match i % 4 {
+                0 => ("git", vec!["--version".to_string()]),
+                1 => ("git", vec!["status".to_string()]),
+                2 => (
+                    "powershell",
+                    vec!["-NoProfile".to_string(), "-Command".to_string(), "1+1".to_string()],
+                ),
+                _ => ("cmd", vec!["/c".to_string(), "echo ok".to_string()]),
+            };
+            match run_command_raw(program, &args, &cwd, Duration::from_secs(20)) {
+                Ok((out, code)) if code == 0 => {
+                    if out.contains("-1073741502") {
+                        failures.push(format!("#{i} {program}: {out}"));
+                    }
+                }
+                Ok((out, code)) => failures.push(format!("#{i} {program} code={code}: {out}")),
+                Err(e) => failures.push(format!("#{i} {program} err: {e}")),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(failures.is_empty(), "сбои 0xC0000142/запуска: {failures:#?}");
     }
 }
