@@ -1257,7 +1257,7 @@ fn validate_json_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_settings(path: &Path) -> Settings {
+pub(crate) fn load_settings(path: &Path) -> Settings {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
             log::warn!(
@@ -1270,7 +1270,7 @@ fn load_settings(path: &Path) -> Settings {
     }
 }
 
-fn load_registry(data_dir: &Path) -> Result<Registry, String> {
+pub(crate) fn load_registry(data_dir: &Path) -> Result<Registry, String> {
     let path = data_dir.join("channels.json");
     match json_store::read_text(&path) {
         Ok(Some(text)) => {

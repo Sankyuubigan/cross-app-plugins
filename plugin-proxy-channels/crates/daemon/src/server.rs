@@ -29,6 +29,21 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/channels/:id/start", post(start_channel))
         .route("/api/channels/:id/stop", post(stop_channel))
         .route("/api/channels/:id/members", put(set_members))
+        .route("/api/channels/reload", post(reload_registry))
+        .route("/api/channels/:id/rename", put(rename_channel))
+        .route("/api/channels/:id", axum::routing::delete(delete_channel))
+        .route("/api/channels/:id/bind_config", put(bind_config))
+        .route("/api/channels/:id/intercept", put(set_intercept))
+        .route("/api/channels/:id/pac", put(set_pac))
+        // Статический 2-сегментный путь: пустой id в пути невыразим, а desktop-UI
+        // выключает PAC именно через `channel_set_pac { id: "" }`.
+        .route("/api/channels/pac", put(set_pac_body))
+        .route("/api/channels/:id/test", post(test_one))
+        .route("/api/channels/test_all", post(test_all))
+        .route("/api/channels/:id/fix_system", post(fix_system))
+        .route("/api/paid/:id/create", post(paid_create))
+        .route("/api/paid/:id/replace", post(paid_replace))
+        .route("/api/paid/:id/refresh", post(paid_refresh))
         .route("/api/endpoints", get(endpoints))
         .route("/api/drain", get(drain_status).post(drain_start))
         .route("/api/drain/cancel", post(drain_cancel))
@@ -157,8 +172,20 @@ where
         .map_err(|e| format!("внутренняя ошибка задачи: {}", e))?
 }
 
+/// Ошибка «нет такого канала в реестре» → 404.
+///
+/// Решение (зафиксировано осознанно): 404 отдаётся ТОЛЬКО для отсутствующей
+/// сущности реестра — её сообщения строятся канонической формой
+/// `канал «{id}» не найден` (см. `ops.rs`/`state.rs`/`test_stand.rs`).
+/// Остальные «не найден» (нет бинаря mihomo/aether, нет MATCH-правила
+/// в профиле, пустая подписка) — это провал операции, а не «чужой id»,
+/// поэтому 400: UI не должен путать «канала нет» с «движок не найден».
+fn is_channel_missing(e: &str) -> bool {
+    e.starts_with("канал «") && e.contains("» не найден")
+}
+
 fn map_state_err(e: String) -> Response {
-    if e.contains("не найден") || e.contains("не найдено") {
+    if is_channel_missing(&e) {
         err(StatusCode::NOT_FOUND, e)
     } else {
         err(StatusCode::BAD_REQUEST, e)
@@ -842,6 +869,149 @@ async function act(id,what){
 }
 </script></body></html>"#;
 
+// ---------- Роуты Тикета 6 (тонкий клиент ProxyHydra) ----------
+
+/// `POST /api/channels/reload` — перечитать channels.json и связанные
+/// json-store файлы с диска (после миграции данных — без рестарта демона).
+/// Битый файл — честная ошибка 500, не молчаливый отказ.
+async fn reload_registry(State(state): State<Arc<DaemonState>>) -> Response {
+    match blocking(state, |st| st.reload_registry()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+async fn rename_channel(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    match blocking(state, move |st| st.rename_channel(&id, &body.name)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn delete_channel(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
+    match blocking(state, move |st| st.delete_channel(&id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct BindConfigBody {
+    key: String,
+    value: Value,
+}
+
+async fn bind_config(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<BindConfigBody>,
+) -> Response {
+    match blocking(state, move |st| st.bind_config(&id, &body.key, body.value)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct InterceptBody {
+    on: bool,
+}
+
+async fn set_intercept(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<InterceptBody>,
+) -> Response {
+    match blocking(state, move |st| st.set_intercept(&id, body.on)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn set_pac(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
+    match blocking(state, move |st| st.set_pac(&id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PacBody {
+    id: String,
+}
+
+/// `PUT /api/channels/pac` с телом `{"id": "..."}`: `""` — выключить PAC
+/// (`pac_instance = ""`), непустой id — включить (та же валидация, что у
+/// `PUT /api/channels/:id/pac`). Ответ — той же формы.
+async fn set_pac_body(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<PacBody>,
+) -> Response {
+    match blocking(state, move |st| st.set_pac(&body.id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn test_one(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
+    match blocking(state, move |st| st.test_channel(&id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn test_all(State(state): State<Arc<DaemonState>>) -> Response {
+    match blocking(state, |st| st.test_all()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn fix_system(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
+    match blocking(state, move |st| st.fix_system(&id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn paid_create(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    match blocking(state, move |st| st.paid_create(&id, &body)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn paid_replace(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    match blocking(state, move |st| st.paid_replace(&id, &body)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
+async fn paid_refresh(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
+    match blocking(state, move |st| st.paid_refresh(&id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_state_err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,5 +1456,502 @@ mod tests {
         assert!(v.get("private_key").is_none());
         assert!(v.get("token").is_none());
         let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    // ---------- Тикет 6: новые роуты (rename/delete/bind/intercept/pac/test/paid/fix_system/reload) ----------
+
+    /// Все новые роуты — под auth_mw: без Bearer — 401, с чужим Host — 403.
+    #[tokio::test]
+    async fn ticket6_routes_require_bearer_and_local_host() {
+        let st = test_state();
+        let app = router(st.clone());
+        let host = "127.0.0.1:20141";
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("POST", "/api/channels/reload", None),
+            ("PUT", "/api/channels/x/rename", Some(r#"{"name":"n"}"#)),
+            ("DELETE", "/api/channels/x", None),
+            ("PUT", "/api/channels/x/bind_config", Some(r#"{"key":"k","value":1}"#)),
+            ("PUT", "/api/channels/x/intercept", Some(r#"{"on":true}"#)),
+            ("PUT", "/api/channels/x/pac", None),
+            ("POST", "/api/channels/x/test", None),
+            ("POST", "/api/channels/test_all", None),
+            ("POST", "/api/channels/x/fix_system", None),
+            ("POST", "/api/paid/x/create", Some("{}")),
+            ("POST", "/api/paid/x/replace", Some("{}")),
+            ("POST", "/api/paid/x/refresh", None),
+        ];
+        for (method, uri, body) in cases {
+            let r = match body {
+                Some(b) => app
+                    .clone()
+                    .oneshot(req_json(method, uri, None, host, b))
+                    .await
+                    .unwrap(),
+                None => app.clone().oneshot(req(method, uri, None, host)).await.unwrap(),
+            };
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{} {} без токена", method, uri);
+        }
+        let token = format!("Bearer {}", st.token);
+        let r = app
+            .oneshot(req("POST", "/api/channels/reload", Some(&token), "evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// rename/delete: успех, сохранение в channels.json, гварды, 404 на чужой id.
+    #[tokio::test]
+    async fn ticket6_rename_delete_roundtrip_and_404() {
+        let st = test_state();
+        let app = router(st.clone());
+        let token = format!("Bearer {}", st.token);
+        let host = "127.0.0.1:20141";
+        for (id, kind) in [("p1", "paid"), ("w1", "warp")] {
+            let r = app
+                .clone()
+                .oneshot(req_json(
+                    "POST",
+                    "/api/channels/create",
+                    Some(&token),
+                    host,
+                    &format!(r#"{{"id":"{}","kind":"{}","name":"{}"}}"#, id, kind, id),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "create {}", id);
+        }
+        // rename — ок, имя в ответе и на диске
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/p1/rename", Some(&token), host, r#"{"name":"новое имя"}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["id"], "p1");
+        assert_eq!(v["name"], "новое имя");
+        let disk = std::fs::read_to_string(st.data_dir.join("channels.json")).unwrap();
+        assert!(disk.contains("новое имя"), "rename не сохранился в channels.json");
+        // занятое имя — 400
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/w1/rename", Some(&token), host, r#"{"name":"новое имя"}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // пустое имя — 400
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/w1/rename", Some(&token), host, r#"{"name":"   "}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // чужой id — 404
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/ghost/rename", Some(&token), host, r#"{"name":"x"}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // delete — ок, повторный delete — 404
+        let r = app
+            .clone()
+            .oneshot(req("DELETE", "/api/channels/p1", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["id"], "p1");
+        let disk = std::fs::read_to_string(st.data_dir.join("channels.json")).unwrap();
+        assert!(!disk.contains("\"p1\""), "delete не сохранился в channels.json");
+        let r = app
+            .clone()
+            .oneshot(req("DELETE", "/api/channels/p1", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// bind_config / intercept / pac: успех, валидация, 404 на чужой id.
+    #[tokio::test]
+    async fn ticket6_bind_intercept_pac_validation() {
+        let st = test_state();
+        let app = router(st.clone());
+        let token = format!("Bearer {}", st.token);
+        let host = "127.0.0.1:20141";
+        for (id, kind, port) in [("p1", "paid", 7941u16), ("p2", "paid", 7942), ("d1", "dpi", 7943)] {
+            let body = if kind == "paid" {
+                format!(r#"{{"id":"{}","kind":"{}","name":"{}","port":{}}}"#, id, kind, id, port)
+            } else {
+                format!(r#"{{"id":"{}","kind":"{}","name":"{}"}}"#, id, kind, id)
+            };
+            let r = app
+                .clone()
+                .oneshot(req_json(
+                    "POST",
+                    "/api/channels/create",
+                    Some(&token),
+                    host,
+                    &body,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        // bind_config: ключ попадает в config и в channels.json
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "PUT",
+                "/api/channels/p1/bind_config",
+                Some(&token),
+                host,
+                r#"{"key":"config_yaml","value":"port: 1234\n"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["key"], "config_yaml");
+        let disk = std::fs::read_to_string(st.data_dir.join("channels.json")).unwrap();
+        assert!(disk.contains("config_yaml"));
+        // пустой ключ — 400
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/p1/bind_config", Some(&token), host, r#"{"key":" ","value":1}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // чужой id — 404
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/ghost/bind_config", Some(&token), host, r#"{"key":"k","value":1}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // intercept: включение — ок, флаг в реестре
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/p1/intercept", Some(&token), host, r#"{"on":true}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // как в оригинале (dpi_gui set_intercept): НЕсконфигурированный, но
+        // существующий канал тоже принимает перехват
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/p2/intercept", Some(&token), host, r#"{"on":true}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/ghost/intercept", Some(&token), host, r#"{"on":true}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // pac: DPI не поддерживает — 400; НЕсконфигурированный paid (p2) — 200
+        // (как в оригинале dpi_gui set_pac: только supports_pac + существование)
+        let r = app
+            .clone()
+            .oneshot(req("PUT", "/api/channels/d1/pac", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = app
+            .clone()
+            .oneshot(req("PUT", "/api/channels/p2/pac", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["pac_instance"], "p2");
+        // чужой id — 404
+        let r = app
+            .clone()
+            .oneshot(req("PUT", "/api/channels/ghost/pac", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // сконфигурированный p1 тоже назначается
+        let r = app
+            .clone()
+            .oneshot(req("PUT", "/api/channels/p1/pac", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app
+            .clone()
+            .oneshot(req("GET", "/api/state", Some(&token), host))
+            .await
+            .unwrap();
+        let v = body_json(r).await;
+        assert_eq!(v["pac_instance"], "p1");
+        // pac-канал не удаляется молча — гвард delete
+        let r = app
+            .clone()
+            .oneshot(req("DELETE", "/api/channels/p1", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// `PUT /api/channels/pac` (тело `{"id":"..."}`): пустой id — штатный
+    /// путь desktop-UI «выключить PAC» (`channel_set_pac { id: "" }`),
+    /// непустой — включить; без Bearer — 401.
+    #[tokio::test]
+    async fn ticket6_pac_body_route_sets_and_clears() {
+        let st = test_state();
+        let app = router(st.clone());
+        let token = format!("Bearer {}", st.token);
+        let host = "127.0.0.1:20141";
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/channels/create",
+                Some(&token),
+                host,
+                r#"{"id":"p1","kind":"paid","name":"p1"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "PUT",
+                "/api/channels/p1/bind_config",
+                Some(&token),
+                host,
+                r#"{"key":"config_yaml","value":"port: 1234\n"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // включить через телo-роут
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "PUT",
+                "/api/channels/pac",
+                Some(&token),
+                host,
+                r#"{"id":"p1"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["pac_instance"], "p1");
+        assert_eq!(v["state"]["pac_instance"], "p1");
+        // выключить: пустой id сбрасывает pac_instance в ""
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "PUT",
+                "/api/channels/pac",
+                Some(&token),
+                host,
+                r#"{"id":""}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["pac_instance"], "");
+        let r = app
+            .clone()
+            .oneshot(req("GET", "/api/state", Some(&token), host))
+            .await
+            .unwrap();
+        let v = body_json(r).await;
+        assert_eq!(v["pac_instance"], "");
+        // сброс сохранён на диск (channels.json)
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(st.data_dir.join("channels.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["pac_instance"], "");
+        // после сброса pac-канал снова удаляется без гварда
+        let r = app
+            .clone()
+            .oneshot(req("DELETE", "/api/channels/p1", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // без Bearer — 401
+        let r = app
+            .clone()
+            .oneshot(req_json("PUT", "/api/channels/pac", None, host, r#"{"id":""}"#))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// reload: подхватывает внешне перенесённый channels.json, идемпотентен,
+    /// битый файл — честная 500 с сообщением, не падение.
+    #[tokio::test]
+    async fn ticket6_reload_registry_from_disk() {
+        let st = test_state();
+        let app = router(st.clone());
+        let token = format!("Bearer {}", st.token);
+        let host = "127.0.0.1:20141";
+        // Внешняя «миграция»: кладём channels.json с новым каналом мимо API.
+        let migrated = serde_json::json!({
+            "version": 2,
+            "instances": {
+                "m1": {
+                    "kind": "warp",
+                    "name": "мигрированный",
+                    "port": 7911,
+                    "config": {}
+                }
+            },
+            "order": ["m1"],
+            "pac_instance": ""
+        });
+        std::fs::write(
+            st.data_dir.join("channels.json"),
+            serde_json::to_string_pretty(&migrated).unwrap(),
+        )
+        .unwrap();
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/reload", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["state"]["order"].as_array().unwrap().len(), 1);
+        // идемпотентность: повторный reload — тот же результат
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/reload", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // битый файл — честная ошибка, не молчание и не паника
+        std::fs::write(st.data_dir.join("channels.json"), "{ не json").unwrap();
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/reload", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let v = body_json(r).await;
+        assert!(v["error"].as_str().unwrap_or("").contains("channels.json"));
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// test/test_all/fix_system/paid: 404 на чужой id, честные ошибки без
+    /// живого движка (никаких фейковых «успехов»).
+    #[tokio::test]
+    async fn ticket6_test_fix_paid_fail_honestly() {
+        let st = test_state();
+        let app = router(st.clone());
+        let token = format!("Bearer {}", st.token);
+        let host = "127.0.0.1:20141";
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/channels/create",
+                Some(&token),
+                host,
+                r#"{"id":"d1","kind":"dpi","name":"d1"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // test: чужой id — 404
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/ghost/test", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // test: DPI-канал — честная ошибка «не тестируется через mihomo»
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/d1/test", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(r).await;
+        assert!(v["error"].as_str().unwrap_or("").contains("DPI"));
+        // test_all: DPI пропускается, пустой реестр — пустой результат
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/test_all", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["total"], 0);
+        // fix_system: чужой id — 404
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/channels/ghost/fix_system", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // paid create: happ:// — честная ошибка «не поддерживается»
+        let r = app
+            .clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/paid/hp/create",
+                Some(&token),
+                host,
+                r#"{"input":"happ://abc"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(r).await;
+        assert!(v["error"].as_str().unwrap_or("").contains("happ"));
+        // paid refresh: чужой id — 404
+        let r = app
+            .clone()
+            .oneshot(req("POST", "/api/paid/ghost/refresh", Some(&token), host))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// 404 — ТОЛЬКО для отсутствующей сущности реестра (каноническое сообщение
+    /// `канал «{id}» не найден`). Провалы операций («mihomo не найден»,
+    /// «MATCH-правило не найдено», пустая подписка) — 400, иначе UI примет их
+    /// за «чужой id» канала.
+    #[test]
+    fn state_err_maps_404_only_for_missing_channel() {
+        assert!(is_channel_missing("канал «ghost» не найден"));
+        assert!(!is_channel_missing(
+            "mihomo не найден в C:\\bin (задай config.engine_path)"
+        ));
+        assert!(!is_channel_missing(
+            "в профиле канала не найдено MATCH-правило — группа не определена"
+        ));
+        assert!(!is_channel_missing("в подписке не найдено ни одного узла"));
+        assert!(!is_channel_missing("системных проблем не найдено"));
+        assert_eq!(
+            map_state_err("канал «ghost» не найден".into()).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_state_err("aether.exe не найден".into()).status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
