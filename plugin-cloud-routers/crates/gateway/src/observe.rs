@@ -106,6 +106,9 @@ pub struct ObserveCtx {
     /// `Arc`, потому что адаптер нужен и циклу попыток (проба, passthrough),
     /// и наблюдателю, который уезжает в тело ответа.
     pub adapter: Arc<dyn crate::protocol::VendorProtocol>,
+    /// Флаг провала доставленного клиенту ответа (только у финального
+    /// потока/тела, ушедшего клиенту; ретраи его не трогают).
+    pub client_flag: Option<crate::client_track::ClientStreamFlag>,
 }
 
 /// Собранное наблюдателем состояние попытки.
@@ -370,9 +373,15 @@ impl<S> AttemptObserver<S> {
         let gen_ms = self
             .first_frame_at
             .map(|first| Instant::now().saturating_duration_since(first).as_millis() as u64);
+        let outcome = self.observed.outcome(self.ctx.inspectable);
+        if outcome.is_fail() {
+            if let Some(flag) = &self.ctx.client_flag {
+                flag.mark_failed();
+            }
+        }
         let record = AttemptRecord {
             at_ms: crate::metrics::now_ms(),
-            outcome: self.observed.outcome(self.ctx.inspectable),
+            outcome,
             ttft_ms,
             gen_ms,
             wall_ms,
@@ -488,9 +497,15 @@ impl ObserveCtx {
         if !self.inspectable || !self.adapter.response_is_empty(content_type, body) {
             state.saw_content = true;
         }
+        let outcome = state.outcome(self.inspectable);
+        if outcome.is_fail() {
+            if let Some(flag) = &self.client_flag {
+                flag.mark_failed();
+            }
+        }
         let record = AttemptRecord {
             at_ms: crate::metrics::now_ms(),
-            outcome: state.outcome(self.inspectable),
+            outcome,
             ttft_ms: None,
             gen_ms: None,
             wall_ms: self.started.elapsed().as_millis() as u64,
@@ -559,6 +574,13 @@ impl ObserveCtx {
     /// до наблюдателя, и без этого якоря генерация получилась бы нулевой.
     pub fn with_initial_ttft(mut self, ttft_ms: Option<u64>) -> Self {
         self.initial_ttft_ms = ttft_ms;
+        self
+    }
+
+    /// Привязать флаг провала доставленного клиенту ответа: если исход этой
+    /// попытки/потока — отказ, входящий запрос будет учтён как `failed`.
+    pub fn with_client_flag(mut self, flag: crate::client_track::ClientStreamFlag) -> Self {
+        self.client_flag = Some(flag);
         self
     }
 
@@ -713,6 +735,7 @@ mod tests {
             wait_ms: 0,
             inspectable: false,
             adapter: Arc::new(OpenAiProtocol),
+            client_flag: None,
         };
         let body = br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"completion_tokens":12,"prompt_tokens":34,"prompt_tokens_details":{"cached_tokens":10}}}"#;
         ctx.record_buffered(body);
@@ -762,6 +785,7 @@ mod tests {
             wait_ms: 0,
             inspectable: true,
             adapter: Arc::new(OpenAiProtocol),
+            client_flag: None,
         };
         let body = br#"{"choices":[{"message":{"content":"","reasoning_content":""},"finish_reason":"length"}],"usage":{"completion_tokens":50,"prompt_tokens":10}}"#;
         ctx.record_buffered(body);
@@ -798,6 +822,7 @@ mod tests {
             wait_ms: 0,
             inspectable: true,
             adapter: Arc::new(OpenAiProtocol),
+            client_flag: None,
         };
         let body = br#"{"choices":[{"message":{"content":"","role":"assistant"},"finish_reason":"stop"}],"usage":{"completion_tokens":0,"prompt_tokens":10}}"#;
         ctx.record_buffered_with_type("application/json", body);

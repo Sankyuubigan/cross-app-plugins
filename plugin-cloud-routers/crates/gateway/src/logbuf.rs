@@ -201,17 +201,10 @@ fn now_ms() -> u64 {
 
 /// Замаскировать секрет для показа в UI и журнале.
 ///
-/// Показывается начало и длина — этого достаточно, чтобы человек узнал свой
-/// ключ в списке, но недостаточно, чтобы использовать его. Токены короче 12
-/// символов показываются целиком-звёздочками: частичное раскрытие короткой
-/// строки опаснее её отсутствия.
+/// SSOT маски — `cloud_routers_core::config::mask_secret` (та же маска нужна
+/// админке для ключей клиентов, без зависимости на лог-буфер).
 pub fn mask_secret(secret: &str) -> String {
-    let s = secret.trim();
-    if s.len() < 12 {
-        return "*".repeat(s.len());
-    }
-    let head: String = s.chars().take(6).collect();
-    format!("{head}{}{}", "*".repeat(8), s.len())
+    cloud_routers_core::config::mask_secret(secret)
 }
 
 #[cfg(test)]

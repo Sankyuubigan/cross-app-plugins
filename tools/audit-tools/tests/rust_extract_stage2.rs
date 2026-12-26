@@ -136,7 +136,7 @@ fn plugin_real_traps() {
     let key = find(&commands.fns, "set_api_key");
     assert_eq!(key.behavior, Behavior::ErrorOnly);
     assert_eq!(key.stub, Some(StubKind::ErrorOnly));
-    assert!(key.span.start_line <= 1056 && key.span.start_line >= 1049, "{:?}", key.span);
+    assert!(key.span.start_line <= 1072 && key.span.start_line >= 1065, "{:?}", key.span);
 
     let config = extract_rust("src/router/config.rs", &plugin("src/router/config.rs"));
     let noop = find(&config.fns, "set_app_data_dir_name");
@@ -214,8 +214,9 @@ fn plugin_inline_tests_counted_as_test_only() {
         }
     }
     assert_eq!(prod_in_test_module, 0, "fn внутри #[cfg(test)] mod обязана быть is_test");
-    // «128» из старого Python-отчёта устарело: фактически 132 #[test]-функции,
-    // а test-only всего 152 (132 + 20 хелперов в тестовых модулях).
-    assert_eq!(marked_tests, 132, "ожидались 132 #[test]-функции, получено {marked_tests}");
-    assert_eq!(test_only, 152, "ожидались 152 test-only функций, получено {test_only}");
+    // «128» из старого Python-отчёта устарело: фактически 134 #[test]-функции
+    // (включая 2 в src/router/host_client.rs), а test-only всего 155 (134 + 21 хелпер
+    // в тестовых модулях).
+    assert_eq!(marked_tests, 134, "ожидались 134 #[test]-функции, получено {marked_tests}");
+    assert_eq!(test_only, 155, "ожидались 155 test-only функций, получено {test_only}");
 }

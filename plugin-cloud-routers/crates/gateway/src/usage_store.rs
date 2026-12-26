@@ -57,6 +57,21 @@ impl UsageStore {
         self.maybe_flush();
     }
 
+    /// Учесть входящий запрос источника за текущие UTC-сутки (тот же RAM +
+    /// throttle-flush + Drop, что и у [`record`](Self::record)).
+    pub fn record_client(&self, client_uid: &str, ok: bool) {
+        self.record_client_at(&today_utc(), client_uid, ok);
+    }
+
+    /// То же за явный день — вход для тестов.
+    pub fn record_client_at(&self, day: &str, client_uid: &str, ok: bool) {
+        {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            ledger.record_client(day, client_uid, ok);
+        }
+        self.maybe_flush();
+    }
+
     /// Снимок книги (для admin API); клонирование под коротким lock.
     pub fn snapshot(&self) -> UsageLedger {
         self.ledger

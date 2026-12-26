@@ -23,6 +23,8 @@
 pub mod admin;
 pub mod app;
 pub mod bodydump;
+pub mod client_id;
+pub mod client_track;
 pub mod comboactivity;
 pub mod combos_admin;
 pub mod eventstream;

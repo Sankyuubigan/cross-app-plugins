@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::app::AppState;
+use crate::client_track::{ClientRequestGuard, ClientStreamFlag};
 use crate::metrics::AttemptOutcomeKind;
 
 /// Максимальный размер тела запроса.
@@ -190,11 +191,25 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    chat_completions_route(state, headers, body).await
+    // Учёт входящего запроса по источнику — ЕДИНСТВЕННАЯ точка счёта
+    // (`UsageDay.clients`): ретраи и перебор участников комбо сюда не попадают.
+    let client_uid = {
+        let config = state.config();
+        crate::client_id::resolve_client_uid(&config, &headers)
+    };
+    let flag = ClientStreamFlag::new();
+    let guard = ClientRequestGuard::new(state.usage(), client_uid);
+    let response = chat_completions_route(state.clone(), headers, body, flag.clone()).await;
+    crate::client_track::finish_response(response, flag, guard)
 }
 
 /// Маршрутизация запроса без учёта drain-состояния (см. [`chat_completions`]).
-async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes) -> Response {
+async fn chat_completions_route(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    client_flag: ClientStreamFlag,
+) -> Response {
     let payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -249,7 +264,15 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         let mut disconnect = DisconnectLogGuard::new(state.clone(), model.clone());
         let response = crate::reqtag::with_tag(
             tag,
-            route_user_combo(&state, &headers, &payload, &shape, &config, combo),
+            route_user_combo(
+                &state,
+                &headers,
+                &payload,
+                &shape,
+                &config,
+                combo,
+                client_flag,
+            ),
         )
         .await;
         // Ответ сформирован — это не обрыв клиента; Drop не должен логировать.
@@ -300,6 +323,7 @@ async fn chat_completions_route(state: AppState, headers: HeaderMap, body: Bytes
         // обычного, но HTTP-успех/транспортный отказ внутри лечат маршрут.
         None,
         None,
+        client_flag,
     );
     // Метка действует и внутри цикла ретрая: его сообщения («пауза 15 с
     // (попытка 2/20)») уходят в gateway.log с `[id задачи]`.
@@ -960,6 +984,7 @@ async fn route_user_combo(
     shape: &RequestShape,
     config: &GatewayConfig,
     combo: &ComboConfig,
+    client_flag: ClientStreamFlag,
 ) -> Response {
     state.events().info(format!(
         "связка «{}»: цепочка {}",
@@ -1435,6 +1460,7 @@ async fn route_user_combo(
                 },
                 probe_guard,
                 Some(ambiguous.clone()),
+                client_flag.clone(),
             )
             .await;
             // «Испробован» — только если участник реально сходил в апстрим:
@@ -1910,6 +1936,7 @@ fn route_provider<'a>(
     budget: RouteBudget,
     probe_guard: ProbeGuardArg,
     ambiguous: Option<Arc<Mutex<AmbiguousDeliveryState>>>,
+    client_flag: ClientStreamFlag,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AttemptOutcome> + Send + 'a>> {
     // Тип future стёрт намеренно: цикл попыток может вернуть SSE keep-alive,
     // который внутри себя снова запускает цикл. Конкретные типы future в такой
@@ -1983,6 +2010,7 @@ fn route_provider<'a>(
                 None,
                 1,
                 ambiguous.clone(),
+                client_flag.clone(),
             )
             .await
             .outcome;
@@ -2099,6 +2127,7 @@ fn route_provider<'a>(
                 Some(combo_name.as_str()),
                 remaining_relay_slots,
                 ambiguous.clone(),
+                client_flag.clone(),
             )
             .await;
             if outcome.relay_switch == RelaySwitch::No {
@@ -2336,6 +2365,7 @@ async fn route_provider_inner(
     relay_combo_name: Option<&str>,
     remaining_relay_slots: usize,
     ambiguous: Arc<Mutex<AmbiguousDeliveryState>>,
+    client_flag: ClientStreamFlag,
 ) -> InnerOutcome {
     let mut deferred_failure = None;
     let outcome = route_provider_inner_impl(
@@ -2358,6 +2388,7 @@ async fn route_provider_inner(
         remaining_relay_slots,
         &mut deferred_failure,
         ambiguous,
+        client_flag,
     )
     .await;
     InnerOutcome {
@@ -2387,6 +2418,7 @@ async fn route_provider_inner_impl(
     remaining_relay_slots: usize,
     deferred_failure: &mut Option<DeferredFailure>,
     ambiguous: Arc<Mutex<AmbiguousDeliveryState>>,
+    client_flag: ClientStreamFlag,
 ) -> AttemptOutcome {
     let adapter = match crate::protocol::adapter_for(provider.protocol) {
         Ok(a) => a,
@@ -2735,6 +2767,7 @@ async fn route_provider_inner_impl(
                             budget,
                             probe_guard,
                             ambiguous.clone(),
+                            client_flag.clone(),
                         )
                         .await;
                     }
@@ -3084,6 +3117,7 @@ async fn route_provider_inner_impl(
                             budget,
                             probe_guard,
                             ambiguous.clone(),
+                            client_flag.clone(),
                         )
                         .await;
                     }
@@ -3260,6 +3294,9 @@ async fn route_provider_inner_impl(
                 crate::protocol::adapter_for(provider.protocol)
                     .unwrap_or_else(|_| Box::new(crate::protocol::OpenAiProtocol)),
             ),
+            // Флаг входящего запроса привязывается только к ответу, который
+            // реально ушёл клиенту (ниже, на точках сборки).
+            client_flag: None,
         };
         let response = match run_with_deadline(
             attempt_deadline,
@@ -4459,7 +4496,10 @@ async fn route_provider_inner_impl(
                                     .with_initial_ttft(
                                         matches!(reason, crate::streamprobe::PassReason::Content)
                                             .then(|| attempt_started.elapsed().as_millis() as u64),
-                                    );
+                                    )
+                                    // Поток уходит клиенту — его провал обязан
+                                    // засчитаться источнику как failed.
+                                    .with_client_flag(client_flag.clone());
                                 build_stream_passthrough(
                                     final_status,
                                     content_type,
@@ -4936,7 +4976,8 @@ async fn route_provider_inner_impl(
                         Some(
                             observed_attempt
                                 .clone()
-                                .with_inspectable(adapter.stream_frames_are_inspectable()),
+                                .with_inspectable(adapter.stream_frames_are_inspectable())
+                                .with_client_flag(client_flag.clone()),
                         ),
                         attempt_deadline,
                         sole_deadline,
@@ -6583,6 +6624,7 @@ async fn keepalive_retry_response(
     budget: RouteBudget,
     probe_guard: ProbeGuardArg,
     ambiguous: Arc<Mutex<AmbiguousDeliveryState>>,
+    client_flag: ClientStreamFlag,
 ) -> AttemptOutcome {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     // Первый комментарий — до спawn'а: заголовки 200 должны уйти клиенту
@@ -6626,6 +6668,7 @@ async fn keepalive_retry_response(
             budget,
             probe_guard,
             Some(ambiguous),
+            client_flag,
         )
         .await;
         let response = outcome.into_response();

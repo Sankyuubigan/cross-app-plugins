@@ -39,6 +39,9 @@ chrono = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 axum = { version = "0.7", features = ["json"] }
+# Трейт `Body` для обёртки тела ответа, считающей исход входящего запроса по
+# источнику (`client_track::TrackedBody`). Версия та же, что тянет axum 0.7.
+http-body = "1"
 # Only the `cors` feature: permissive CORS is a deliberate requirement so local
 # IDE clients (Cursor/Cline/Roo) can talk to the gateway from any origin.
 tower-http = { version = "0.6", default-features = false, features = ["cors"] }

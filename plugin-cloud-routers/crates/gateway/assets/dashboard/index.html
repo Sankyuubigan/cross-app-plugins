@@ -72,6 +72,25 @@
   <div class="gw-hint gw-stats-note">Запросы — все попытки, включая отказы
     (красная часть столбика). День — UTC. История хранится 31 день.</div>
   <div class="gw-stats-day" id="stats-day" hidden></div>
+
+  <!-- Источники запросов: именованные ключи-метки. Шлюз принимает запросы и
+       без ключа («Без подписи»), ключ только подписывает источник в
+       статистике (GET/POST/PATCH/DELETE /api/clients). -->
+  <div class="gw-stats-clients" id="stats-clients">
+    <h3>Источники запросов и ключи</h3>
+    <div class="gw-hint">Ключ — метка источника, а не пароль: шлюз принимает
+      запросы и без него («Без подписи»). Вставьте ключ в настройки
+      приложения — его запросы будут подписаны именем источника.</div>
+    <div class="gw-row gw-clients-add">
+      <input id="client-name" type="text" maxlength="80"
+        placeholder="Имя источника (например, ZCode)" autocomplete="off">
+      <input id="client-key" type="text"
+        placeholder="Свой ключ (необязательно — сгенерируется)" autocomplete="off">
+      <button id="btn-client-add" class="gw-primary">+ Добавить источник</button>
+    </div>
+    <div class="gw-clients-new" id="clients-new" hidden></div>
+    <div class="gw-clients-list" id="clients-list"></div>
+  </div>
 </section>
 
 <!-- ───────────────────────────── Модели ───────────────────────────── -->

@@ -1369,6 +1369,68 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
 .gw-day-row:first-of-type { border-top: 0; }
 .gw-day-provider { color: var(--text); }
 .gw-day-num { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.gw-day-section {
+  margin: 12px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .03em;
+}
+.gw-day-section:first-of-type { margin-top: 4px; }
+
+/* Карточка «Источники запросов и ключи» на вкладке «Статистика». */
+.gw-stats-clients {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.gw-stats-clients h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+.gw-clients-add { margin: 10px 0; }
+.gw-clients-add input { flex: 1 1 180px; min-width: 140px; }
+.gw-clients-new {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--gw-primary);
+  border-radius: 6px;
+  background: var(--bg-hover);
+  font-size: 13px;
+}
+.gw-clients-new-title { margin-bottom: 6px; }
+.gw-clients-new-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.gw-client-secret {
+  flex: 1 1 200px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+  user-select: all;
+}
+.gw-clients-list { display: flex; flex-direction: column; }
+.gw-client-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.gw-client-row:first-child { border-top: 0; }
+.gw-client-row--orphan { color: var(--muted); }
+.gw-client-main { display: flex; align-items: center; gap: 8px; flex: 1 1 220px; min-width: 0; flex-wrap: wrap; }
+.gw-client-name { color: var(--text); font-weight: 600; }
+.gw-client-row--orphan .gw-client-name { color: var(--muted); font-weight: 400; }
+.gw-client-masked { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
+.gw-client-meta { color: var(--muted); font-size: 11.5px; }
+.gw-client-stats { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gw-client-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.gw-client-edit { flex: 1 1 160px; min-width: 120px; }
 
 @media (max-width: 780px) {
   .gw-bar-track { height: 150px; }

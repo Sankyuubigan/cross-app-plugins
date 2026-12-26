@@ -30,9 +30,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use cloud_routers_core::config::{
-    relay_base_url, trim_base_url, validate_relay_id, AccountKey, ProviderConfig,
-    PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5, RELAY_KIND_CLOUDFLARE, RELAY_KIND_PROXY,
-    RELAY_KIND_VERCEL,
+    new_client_key, new_client_uid, relay_base_url, trim_base_url, validate_relay_id,
+    AccountKey, ClientConfig, ProviderConfig, PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5,
+    RELAY_KIND_CLOUDFLARE, RELAY_KIND_PROXY, RELAY_KIND_VERCEL,
 };
 use cloud_routers_core::dangling::{appeared, DanglingKind, DanglingMember};
 use cloud_routers_core::presets;
@@ -3307,6 +3307,15 @@ fn usage_key_json(
     })
 }
 
+/// Счётчик входящих запросов одного источника: успешные отдельно от прочих.
+fn client_totals_json(t: &cloud_routers_core::usage::ClientTotals) -> serde_json::Value {
+    serde_json::json!({
+        "ok": t.ok,
+        "failed": t.failed,
+        "total": t.total(),
+    })
+}
+
 /// Учёт токенов по ключам (`GET /api/usage?days=N[&provider=id]`).
 ///
 /// Только чтение. Окно — последние `N` UTC-дней из персистентной книги
@@ -3340,8 +3349,36 @@ async fn get_usage(
         String,
         std::collections::BTreeMap<String, cloud_routers_core::usage::TokenTotals>,
     > = Default::default();
+    // Входящие запросы по источникам (`UsageDay.clients`): за окно и по дням.
+    // Счёт источников не зависит от фильтра `provider` — это входящий трафик
+    // на шлюз, а не разрез по провайдеру.
+    type ClientMap = std::collections::BTreeMap<String, cloud_routers_core::usage::ClientTotals>;
+    let mut client_aggregated: ClientMap = Default::default();
+    let mut day_clients: std::collections::BTreeMap<String, ClientMap> = Default::default();
+    let mut days_seen: std::collections::BTreeSet<String> = Default::default();
 
     for (day, day_usage) in ledger.recent(days) {
+        // День остаётся в ряду графика, если в книге есть данные (без фильтра)
+        // или у него есть данные по запрошенному провайдеру (с фильтром).
+        let day_matches = match q.provider.as_deref() {
+            Some(want) => day_usage.providers.contains_key(want),
+            None => true,
+        };
+        if day_matches {
+            days_seen.insert(day.clone());
+        }
+        for (uid, totals) in &day_usage.clients {
+            let agg = client_aggregated.entry(uid.clone()).or_default();
+            agg.ok = agg.ok.saturating_add(totals.ok);
+            agg.failed = agg.failed.saturating_add(totals.failed);
+            let per_day = day_clients
+                .entry(day.clone())
+                .or_default()
+                .entry(uid.clone())
+                .or_default();
+            per_day.ok = per_day.ok.saturating_add(totals.ok);
+            per_day.failed = per_day.failed.saturating_add(totals.failed);
+        }
         for (provider_id, provider_usage) in &day_usage.providers {
             if let Some(want) = q.provider.as_deref() {
                 if want != provider_id {
@@ -3439,26 +3476,106 @@ async fn get_usage(
     }
 
     // Ряд для графика: только дни, где в книге есть данные, по возрастанию даты.
-    let daily_json: Vec<serde_json::Value> = day_providers
+    let daily_json: Vec<serde_json::Value> = days_seen
         .iter()
-        .map(|(day, providers)| {
+        .map(|day| {
             let mut totals = cloud_routers_core::usage::TokenTotals::default();
             let mut providers_json = serde_json::Map::new();
-            for (provider_id, provider_totals) in providers {
-                merge_totals(&mut totals, provider_totals);
-                providers_json.insert(
-                    provider_id.clone(),
-                    serde_json::json!({
-                        "totals": usage_totals_json(provider_totals),
-                        "display": usage_display_json(provider_totals),
-                    }),
-                );
+            if let Some(providers) = day_providers.get(day) {
+                for (provider_id, provider_totals) in providers {
+                    merge_totals(&mut totals, provider_totals);
+                    providers_json.insert(
+                        provider_id.clone(),
+                        serde_json::json!({
+                            "totals": usage_totals_json(provider_totals),
+                            "display": usage_display_json(provider_totals),
+                        }),
+                    );
+                }
+            }
+            let empty_clients = ClientMap::new();
+            let clients_map = day_clients.get(day).unwrap_or(&empty_clients);
+            let mut clients_json = serde_json::Map::new();
+            let mut client_totals = cloud_routers_core::usage::ClientTotals::default();
+            for (uid, ct) in clients_map {
+                client_totals.ok = client_totals.ok.saturating_add(ct.ok);
+                client_totals.failed = client_totals.failed.saturating_add(ct.failed);
+                clients_json.insert(uid.clone(), client_totals_json(ct));
             }
             serde_json::json!({
                 "date": day,
                 "totals": usage_totals_json(&totals),
                 "display": usage_display_json(&totals),
                 "providers": providers_json,
+                "clients": clients_json,
+                "client_totals": client_totals_json(&client_totals),
+            })
+        })
+        .collect();
+
+    // Источники за окно: сначала действующие ключи конфига (даже без данных —
+    // строка должна быть видна), затем осиротевшие uid из книги: удалённый
+    // ключ и запросы без подписи. Порядок: действующие → успешных больше →
+    // имя.
+    struct ClientRow {
+        in_config: bool,
+        uid: String,
+        name: String,
+        masked: String,
+        ok: u64,
+        failed: u64,
+    }
+    let mut rows: Vec<ClientRow> = Vec::new();
+    let mut emitted: Vec<&str> = Vec::new();
+    for c in &config.clients {
+        let totals = client_aggregated.get(&c.uid).cloned().unwrap_or_default();
+        rows.push(ClientRow {
+            in_config: true,
+            uid: c.uid.clone(),
+            name: c.name.clone(),
+            masked: mask_secret(&c.key),
+            ok: totals.ok,
+            failed: totals.failed,
+        });
+        emitted.push(c.uid.as_str());
+    }
+    for (uid, totals) in &client_aggregated {
+        if emitted.contains(&uid.as_str()) {
+            continue;
+        }
+        let name = if uid == cloud_routers_core::usage::UNKNOWN_CLIENT_UID {
+            "Без подписи"
+        } else {
+            "Удалённый ключ"
+        };
+        rows.push(ClientRow {
+            in_config: false,
+            uid: uid.clone(),
+            name: name.to_string(),
+            masked: String::new(),
+            ok: totals.ok,
+            failed: totals.failed,
+        });
+    }
+    rows.sort_by(|a, b| {
+        (!a.in_config)
+            .cmp(&(!b.in_config))
+            .then_with(|| b.ok.cmp(&a.ok))
+            .then_with(|| b.failed.cmp(&a.failed))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    let clients_json: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "uid": r.uid,
+                "name": r.name,
+                "masked": r.masked,
+                "in_config": r.in_config,
+                "ok": r.ok,
+                "failed": r.failed,
+                "total": r.ok.saturating_add(r.failed),
             })
         })
         .collect();
@@ -3468,9 +3585,243 @@ async fn get_usage(
         "days": days,
         "daily": daily_json,
         "providers": providers_json,
+        "clients": clients_json,
     }))
     .into_response()
 }
+/// Источник запросов (клиент шлюза) для дашборда. Полный ключ в ответах
+/// никогда не возвращается: только маска и одноразовая выдача при создании.
+#[derive(Debug, Serialize)]
+struct ClientDto {
+    uid: String,
+    name: String,
+    masked: String,
+    created_at_unix: u64,
+}
+
+fn client_dto(c: &ClientConfig) -> ClientDto {
+    ClientDto {
+        uid: c.uid.clone(),
+        name: c.name.clone(),
+        masked: mask_secret(&c.key),
+        created_at_unix: c.created_at_unix,
+    }
+}
+
+fn validate_client_name(raw: &str) -> Result<String, Response> {
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        return Err(bad_request("Имя источника не может быть пустым"));
+    }
+    if name.chars().count() > 80 {
+        return Err(bad_request("Имя источника длиннее 80 символов"));
+    }
+    Ok(name)
+}
+
+fn validate_client_key(raw: &str) -> Result<String, Response> {
+    let key = raw.trim().to_string();
+    if key.len() < 4 {
+        return Err(bad_request(
+            "Ключ источника слишком короткий (минимум 4 символа)",
+        ));
+    }
+    Ok(key)
+}
+
+async fn list_clients(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let config = state.config();
+    let clients: Vec<ClientDto> = config.clients.iter().map(client_dto).collect();
+    Json(serde_json::json!({ "clients": clients }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct NewClient {
+    name: String,
+    /// Если не передан — ключ генерируется шлюзом.
+    key: Option<String>,
+}
+
+async fn add_client(
+    State(state): State<AppState>,
+    Json(body): Json<NewClient>,
+) -> ApiResult<Response> {
+    let name = validate_client_name(&body.name)?;
+    let custom_key = match body.key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(raw) => Some(validate_client_key(raw)?),
+        None => None,
+    };
+    if let Some(key) = &custom_key {
+        let config = state.config();
+        if config.clients.iter().any(|c| c.key == *key) {
+            return Err(conflict(format!(
+                "Ключ {} уже используется другим источником",
+                mask_secret(key)
+            )));
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (client, full_key) = state
+        .update_config(|c| {
+            let key = match &custom_key {
+                Some(k) => {
+                    if c.clients.iter().any(|cl| cl.key == *k) {
+                        return Err(format!(
+                            "Ключ {} уже используется другим источником",
+                            mask_secret(k)
+                        ));
+                    }
+                    k.clone()
+                }
+                None => {
+                    let mut generated = new_client_key();
+                    while c.clients.iter().any(|cl| cl.key == generated) {
+                        generated = new_client_key();
+                    }
+                    generated
+                }
+            };
+            let mut uid = new_client_uid();
+            while c.clients.iter().any(|cl| cl.uid == uid) {
+                uid = new_client_uid();
+            }
+            let client = ClientConfig {
+                uid,
+                name: name.clone(),
+                key: key.clone(),
+                created_at_unix: now,
+            };
+            c.clients.push(client.clone());
+            Ok((client, key))
+        })
+        .map_err(|e| {
+            if e.contains("уже используется") {
+                conflict(e)
+            } else {
+                internal(e)
+            }
+        })?;
+    // Полный ключ отдаётся ровно один раз — в ответе на создание; в журнал
+    // и последующие чтения уходит только маска.
+    state.events().host_info(format!(
+        "добавлен источник запросов «{}» ({})",
+        client.name,
+        mask_secret(&full_key)
+    ));
+    Ok(Json(serde_json::json!({
+        "client": client_dto(&client),
+        "key": full_key,
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ClientPatch {
+    name: Option<String>,
+    key: Option<String>,
+}
+
+async fn patch_client(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(patch): Json<ClientPatch>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if patch.name.is_none() && patch.key.is_none() {
+        return Err(bad_request("Нечего менять: передайте name или key"));
+    }
+    let new_name = match patch.name.as_deref() {
+        Some(raw) => Some(validate_client_name(raw)?),
+        None => None,
+    };
+    let new_key = match patch.key.as_deref() {
+        Some(raw) => Some(validate_client_key(raw)?),
+        None => None,
+    };
+    {
+        let config = state.config();
+        let Some(client) = config.clients.iter().find(|c| c.uid == uid) else {
+            return Err(not_found(format!("Источник «{uid}» не найден")));
+        };
+        if let Some(key) = &new_key {
+            if config.clients.iter().any(|c| c.uid != client.uid && c.key == *key) {
+                return Err(conflict(format!(
+                    "Ключ {} уже используется другим источником",
+                    mask_secret(key)
+                )));
+            }
+        }
+    }
+    let updated = state
+        .update_config(|c| {
+            if let Some(key) = &new_key {
+                if c.clients.iter().any(|cl| cl.uid != uid && cl.key == *key) {
+                    return Err(format!(
+                        "Ключ {} уже используется другим источником",
+                        mask_secret(key)
+                    ));
+                }
+            }
+            let Some(client) = c.clients.iter_mut().find(|cl| cl.uid == uid) else {
+                return Err(format!("Источник «{uid}» исчез между проверкой и записью"));
+            };
+            if let Some(name) = &new_name {
+                client.name = name.clone();
+            }
+            if let Some(key) = &new_key {
+                client.key = key.clone();
+            }
+            Ok(client.clone())
+        })
+        .map_err(|e| {
+            if e.contains("уже используется") {
+                conflict(e)
+            } else {
+                internal(e)
+            }
+        })?;
+    Ok(Json(serde_json::json!({
+        "client": client_dto(&updated),
+    })))
+}
+
+async fn delete_client(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let existing = state
+        .config()
+        .clients
+        .iter()
+        .find(|c| c.uid == uid)
+        .cloned();
+    let Some(existing) = existing else {
+        return Err(not_found(format!("Источник «{uid}» не найден")));
+    };
+    state
+        .update_config(|c| {
+            let before = c.clients.len();
+            c.clients.retain(|cl| cl.uid != uid);
+            if c.clients.len() == before {
+                return Err(format!("Источник «{uid}» исчез между проверкой и записью"));
+            }
+            Ok(())
+        })
+        .map_err(internal)?;
+    state.events().host_info(format!(
+        "удалён источник запросов «{}»; история за окно учёта остаётся в статистике",
+        existing.name
+    ));
+    Ok(Json(serde_json::json!({
+        "deleted": uid,
+        "name": existing.name,
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 struct UiErrorBody {
     /// Где случилось (имя функции или `window.onerror`). Ключевое слово Rust,
@@ -4187,6 +4538,14 @@ pub fn router(state: AppState) -> axum::Router<AppState> {
         .route("/api/events", axum::routing::get(get_events))
         .route("/api/metrics", axum::routing::get(get_metrics))
         .route("/api/usage", axum::routing::get(get_usage))
+        .route(
+            "/api/clients",
+            axum::routing::get(list_clients).post(add_client),
+        )
+        .route(
+            "/api/clients/:uid",
+            axum::routing::patch(patch_client).delete(delete_client),
+        )
         .route("/api/ui-error", axum::routing::post(report_ui_error))
         .route("/api/restart", axum::routing::post(restart))
         .route("/api/shutdown", axum::routing::post(shutdown))
@@ -7571,6 +7930,174 @@ mod tests {
             !state.route_health().is_degraded("relay:vercel"),
             "успешная проверка слота обязана снять деградацию"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clients_crud_returns_full_key_once_and_rejects_duplicate() {
+        let dir = tmp("clients_crud");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let state = AppState::new(&dir).expect("state");
+        let app = crate::server::build(state.clone());
+
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/clients",
+            r#"{"name":"ZCode"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let uid = v["client"]["uid"].as_str().expect("uid").to_string();
+        let key = v["key"].as_str().expect("key").to_string();
+        assert!(uid.starts_with("cli_"), "{uid}");
+        assert!(key.starts_with("crk_"), "{key}");
+        assert!(
+            !v["client"].to_string().contains(&key),
+            "в объекте client полного ключа нет: {v}"
+        );
+        assert_eq!(v["client"]["name"], "ZCode");
+
+        // GET отдаёт только маску, полного ключа нет.
+        let (st, list) = send_json(app.clone(), axum::http::Method::GET, "/api/clients", "").await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let arr = list["clients"].as_array().expect("clients");
+        assert_eq!(arr.len(), 1, "{list}");
+        assert_eq!(arr[0]["uid"], uid);
+        assert!(arr[0].get("key").is_none(), "{list}");
+        assert!(!list.to_string().contains(&key), "ключ не утекает в GET");
+
+        // Дубль ключа → 409.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/clients",
+            &format!(r#"{{"name":"Other","key":"{key}"}}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // Пустое имя → 400.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::POST,
+            "/api/clients",
+            r#"{"name":"   "}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // PATCH имени.
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::PATCH,
+            &format!("/api/clients/{uid}"),
+            r#"{"name":"ZCode 2"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["client"]["name"], "ZCode 2");
+
+        // PATCH неизвестного → 404.
+        let (st, _) = send_json(
+            app.clone(),
+            axum::http::Method::PATCH,
+            "/api/clients/cli_nope",
+            r#"{"name":"X"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // DELETE.
+        let (st, v) = send_json(
+            app.clone(),
+            axum::http::Method::DELETE,
+            &format!("/api/clients/{uid}"),
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["deleted"], uid);
+        let (st, _) = send_json(
+            app,
+            axum::http::Method::DELETE,
+            &format!("/api/clients/{uid}"),
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(cloud_routers_core::load_config(&dir).clients.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usage_reports_clients_per_day_and_orphans() {
+        let dir = tmp("usage_clients_api");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.clients.push(cloud_routers_core::ClientConfig {
+            uid: "cli_a".into(),
+            name: "ZCode".into(),
+            key: "crk_aaaaaaaaaaaaaaaa".into(),
+            created_at_unix: 1,
+        });
+        cfg.clients.push(cloud_routers_core::ClientConfig {
+            uid: "cli_b".into(),
+            name: "King Orch".into(),
+            key: "crk_bbbbbbbbbbbbbbbb".into(),
+            created_at_unix: 1,
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        let today = crate::usage_store::today_utc();
+        state.usage().record_client_at(&today, "cli_a", true);
+        state.usage().record_client_at(&today, "cli_a", true);
+        state.usage().record_client_at(&today, "cli_a", false);
+        state.usage().record_client_at(&today, "cli_b", true);
+        state
+            .usage()
+            .record_client_at(&today, cloud_routers_core::usage::UNKNOWN_CLIENT_UID, false);
+        state.usage().record_client_at(&today, "cli_gone", true);
+        let app = crate::server::build(state.clone());
+
+        let (st, v) = send_json(app, axum::http::Method::GET, "/api/usage?days=7", "").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let rows = v["clients"].as_array().expect("clients");
+        let names: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["ZCode", "King Orch", "Удалённый ключ", "Без подписи"],
+            "порядок: in_config → ok desc, затем осиротевшие: {v}"
+        );
+        assert_eq!(rows[0]["uid"], "cli_a");
+        assert_eq!(rows[0]["ok"], 2);
+        assert_eq!(rows[0]["failed"], 1);
+        assert_eq!(rows[0]["total"], 3);
+        assert_eq!(rows[0]["in_config"], true);
+        assert_eq!(rows[2]["in_config"], false);
+        assert_eq!(rows[2]["ok"], 1);
+        assert_eq!(rows[3]["failed"], 1);
+        assert!(
+            !v.to_string().contains("crk_aaaaaaaaaaaaaaaa"),
+            "полный ключ источника в /api/usage не отдаётся"
+        );
+
+        let day = v["daily"]
+            .as_array()
+            .expect("daily")
+            .iter()
+            .find(|d| d["date"] == today.as_str())
+            .expect("сегодняшний ряд");
+        assert_eq!(day["clients"]["cli_a"]["ok"], 2);
+        assert_eq!(day["clients"]["cli_a"]["failed"], 1);
+        assert_eq!(day["clients"]["cli_a"]["total"], 3);
+        assert_eq!(day["clients"]["cli_b"]["ok"], 1);
+        assert_eq!(day["client_totals"]["ok"], 4);
+        assert_eq!(day["client_totals"]["failed"], 2);
+        assert_eq!(day["client_totals"]["total"], 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

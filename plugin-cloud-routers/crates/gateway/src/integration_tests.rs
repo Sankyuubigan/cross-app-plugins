@@ -9893,3 +9893,182 @@ async fn combo_relays_shape_switches_slots_and_serves_last_vercel_in_stream() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ─────────────── Источники запросов (`UsageDay.clients`) ───────────────
+
+fn add_client(state: &AppState, name: &str) -> (String, String) {
+    let uid = cloud_routers_core::new_client_uid();
+    let secret = cloud_routers_core::new_client_key();
+    state
+        .update_config(|c| {
+            c.clients.push(cloud_routers_core::ClientConfig {
+                uid: uid.clone(),
+                name: name.to_string(),
+                key: secret.clone(),
+                created_at_unix: 1,
+            });
+            Ok(())
+        })
+        .expect("клиент добавлен");
+    (uid, secret)
+}
+
+fn client_totals(state: &AppState, uid: &str) -> (u64, u64) {
+    let snap = state.usage().snapshot();
+    let day = crate::usage_store::today_utc();
+    let t = snap
+        .days
+        .get(&day)
+        .and_then(|d| d.clients.get(uid))
+        .cloned()
+        .unwrap_or_default();
+    (t.ok, t.failed)
+}
+
+async fn post_chat_signed(state: AppState, key: &str, body: serde_json::Value) -> Response {
+    let Some(guard) = state.try_begin_proxy_request() else {
+        return proxy::draining_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {key}")).expect("заголовок"),
+    );
+    let response = proxy::chat_completions(
+        axum::extract::State(state),
+        headers,
+        axum::body::Bytes::from(serde_json::to_vec(&body).expect("serialize")),
+    )
+    .await;
+    proxy::attach_inflight(response, guard)
+}
+
+fn chat_body() -> serde_json::Value {
+    serde_json::json!({
+        "model":"mock/m1",
+        "messages":[{"role":"user","content":"hi"}],
+        "stream":false
+    })
+}
+
+#[tokio::test]
+async fn client_requests_attributed_and_unsigned_go_to_unknown() {
+    let (base, _mock) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+    let (uid, secret) = add_client(&state, "ZCode");
+
+    let r = post_chat_signed(state.clone(), &secret, chat_body()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(client_totals(&state, &uid), (1, 0), "подписанный запрос = ok");
+
+    let r = post_chat(state.clone(), chat_body()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(
+        client_totals(&state, cloud_routers_core::usage::UNKNOWN_CLIENT_UID),
+        (1, 0),
+        "без подписи — отдельный счёт «Без подписи»"
+    );
+    assert_eq!(client_totals(&state, &uid), (1, 0), "чужой счёт не изменился");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_retry_then_success_counts_single_ok() {
+    let (base, mock) = start_mock_with(
+        ok_chat_behavior(),
+        MockBehavior::error(
+            503,
+            r#"{"error":{"message":"temporarily unavailable","type":"server_error"}}"#,
+        ),
+        1,
+    )
+    .await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+    let (uid, secret) = add_client(&state, "ZCode");
+
+    let r = post_chat_signed(state.clone(), &secret, chat_body()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = body_string(r).await;
+    assert_eq!(mock.chat_count(), 2, "апстрим получил ретрай");
+    assert_eq!(
+        client_totals(&state, &uid),
+        (1, 0),
+        "ретрай не раздувает и не портит счёт источника"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_stream_ok_and_error_are_split() {
+    let sse = MockBehavior {
+        chat_status: 200,
+        chat_content_type: "text/event-stream".into(),
+        chat_body: b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+            .to_vec(),
+        models_body: models_body_json(),
+        ..Default::default()
+    };
+    let (base, _mock) = start_mock(sse).await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+    let (uid, secret) = add_client(&state, "King Orch");
+    let body = serde_json::json!({
+        "model":"mock/m1",
+        "messages":[{"role":"user","content":"hi"}],
+        "stream":true
+    });
+    let r = post_chat_signed(state.clone(), &secret, body).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = body_string(r).await;
+    assert!(text.contains("[DONE]"), "{text}");
+    assert_eq!(client_totals(&state, &uid), (1, 0), "целый SSE = ok");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Поток, оборвавшийся чтением тела: ответ доставлен с ошибкой → failed.
+    let (base2, _mock2) = start_mock(body_read_error_behavior()).await;
+    let (state2, dir2) = state_for(&base2, vec![key("k1", "sk-1", true)]);
+    let (uid2, secret2) = add_client(&state2, "King Orch");
+    let r2 = post_chat_signed(state2.clone(), &secret2, chat_body()).await;
+    // Тело может быть уже нечитаемым (ошибка) или не-success — оба исхода failed.
+    let _ = axum::body::to_bytes(r2.into_body(), usize::MAX).await;
+    assert_eq!(client_totals(&state2, &uid2), (0, 1), "обрыв потока = failed");
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn client_early_error_counts_failed_and_models_is_not_counted() {
+    let (base, _mock) = start_mock(ok_chat_behavior()).await;
+    let (state, dir) = state_for(&base, vec![key("k1", "sk-1", true)]);
+    let (uid, secret) = add_client(&state, "fleet-harness");
+
+    let unknown = serde_json::json!({
+        "model":"mock/no-such-model",
+        "messages":[{"role":"user","content":"hi"}],
+        "stream":false
+    });
+    let r = post_chat_signed(state.clone(), &secret, unknown).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let _ = body_string(r).await;
+    assert_eq!(client_totals(&state, &uid), (0, 1), "ранний 404 = failed");
+
+    // /v1/models — не запрос чата и в счёт источников не входит.
+    let app = crate::server::build(state.clone());
+    let r = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/v1/models")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        client_totals(&state, &uid),
+        (0, 1),
+        "/v1/models не добавляет входящих запросов"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
