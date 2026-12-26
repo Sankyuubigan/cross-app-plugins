@@ -144,11 +144,48 @@ pub struct UsageProvider {
     pub keys: BTreeMap<String, TokenTotals>,
 }
 
+/// Псевдо-uid для входящих запросов без опознанного клиентского ключа (нет
+/// заголовка или ключ не совпал ни с одним `GatewayConfig.clients`). В
+/// дашборде показывается как «Без подписи».
+pub const UNKNOWN_CLIENT_UID: &str = "__unknown__";
+
+/// Входящие запросы одного источника за день.
+///
+/// Считается **входящий** запрос (один на вызов `/v1/chat/completions`), а не
+/// попытки апстримов: ретраи и перебор участников комбо сюда не попадают.
+/// `ok` — запрос доставлен клиенту целиком успешно; `failed` — всё остальное
+/// (ошибка до ответа, не-2xx, обрыв/ошибка потока, отмена).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientTotals {
+    #[serde(default)]
+    pub ok: u64,
+    #[serde(default)]
+    pub failed: u64,
+}
+
+impl ClientTotals {
+    pub fn total(&self) -> u64 {
+        self.ok.saturating_add(self.failed)
+    }
+
+    pub fn add(&mut self, ok: bool) {
+        if ok {
+            self.ok = self.ok.saturating_add(1);
+        } else {
+            self.failed = self.failed.saturating_add(1);
+        }
+    }
+}
+
 /// Один день учёта.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageDay {
     #[serde(default)]
     pub providers: BTreeMap<String, UsageProvider>,
+    /// `uid` клиента ([`crate::config::ClientConfig::uid`] или
+    /// [`UNKNOWN_CLIENT_UID`]) → входящие запросы за день.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clients: BTreeMap<String, ClientTotals>,
 }
 
 /// Весь файл: дни с ключом `ГГГГ-ММ-ДД` (UTC).
@@ -187,6 +224,18 @@ impl UsageLedger {
             .entry(key_uid.to_string())
             .or_default()
             .add(sample);
+    }
+
+    /// Учесть входящий запрос от источника: `ok` — доставлен успешно,
+    /// `false` — всё остальное (ошибка/обрыв/отмена).
+    pub fn record_client(&mut self, day: &str, client_uid: &str, ok: bool) {
+        self.days
+            .entry(day.to_string())
+            .or_default()
+            .clients
+            .entry(client_uid.to_string())
+            .or_default()
+            .add(ok);
     }
 
     /// Оставить только последние [`KEEP_DAYS`] дней (ключи отсортированы).
@@ -378,6 +427,61 @@ mod tests {
         let back = load(&dir);
         assert_eq!(back, l);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_counts_split_ok_and_failed_per_day() {
+        let mut l = UsageLedger::default();
+        l.record_client("2026-12-07", "cli_a", true);
+        l.record_client("2026-12-07", "cli_a", true);
+        l.record_client("2026-12-07", "cli_a", false);
+        l.record_client("2026-12-07", UNKNOWN_CLIENT_UID, false);
+        l.record_client("2026-12-08", "cli_a", true);
+
+        let day = &l.days["2026-12-07"].clients["cli_a"];
+        assert_eq!(day.total(), 3);
+        assert_eq!(day.ok, 2);
+        assert_eq!(day.failed, 1);
+        assert_eq!(l.days["2026-12-07"].clients[UNKNOWN_CLIENT_UID].failed, 1);
+        assert_eq!(l.days["2026-12-08"].clients["cli_a"].ok, 1, "дни раздельны");
+    }
+
+    #[test]
+    fn old_usage_json_without_clients_still_loads() {
+        // Файл, записанный до появления поля `clients`: десериализация не
+        // должна терять историю провайдеров.
+        let raw = r#"{
+            "version": 1,
+            "days": {
+                "2026-12-07": {
+                    "providers": {
+                        "zro": { "keys": { "uid1": {
+                            "requests": 2, "prompt_tokens": 100, "completion_tokens": 10,
+                            "cached_tokens": 0, "reasoning_tokens": 0,
+                            "unknown_usage_requests": 0, "failed_requests": 1
+                        } } }
+                    }
+                }
+            }
+        }"#;
+        let l: UsageLedger = serde_json::from_str(raw).expect("десер старого файла");
+        let totals = &l.days["2026-12-07"].providers["zro"].keys["uid1"];
+        assert_eq!(totals.requests, 2);
+        assert!(l.days["2026-12-07"].clients.is_empty(), "клиентов не было");
+    }
+
+    #[test]
+    fn prune_drops_client_history_with_the_day() {
+        let mut l = UsageLedger::default();
+        for d in 1..=(KEEP_DAYS as u32 + 5) {
+            l.record_client(&format!("2026-01-{d:02}"), "cli_a", true);
+        }
+        l.prune();
+        assert_eq!(l.days.len(), KEEP_DAYS);
+        assert!(
+            !l.days.contains_key("2026-01-01"),
+            "клиентская статистика уходит вместе с днём"
+        );
     }
 
     #[test]

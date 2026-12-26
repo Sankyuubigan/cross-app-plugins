@@ -330,6 +330,13 @@ pub struct GatewayConfig {
     /// Пусто у всех старых конфигов — поле читается как пустой список.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub combos: Vec<ComboConfig>,
+    /// Клиентские ключи источников запросов (ZCode, King Orch, сторонние тулы).
+    ///
+    /// Только атрибуция статистики, НЕ авторизация: шлюз не отвечает 401 на
+    /// незнакомый ключ — запрос без подписи попадает в «Без подписи»
+    /// ([`crate::usage::UNKNOWN_CLIENT_UID`]). Пусто у всех старых конфигов.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<ClientConfig>,
     /// Политика повторов при transient-ошибках апстрима.
     ///
     /// Один цикл на весь шлюз (SSOT): клиенты (King Orch, кодинг-харнесс,
@@ -360,6 +367,7 @@ impl Default for GatewayConfig {
             active_relay: None,
             relay_combos: Vec::new(),
             combos: Vec::new(),
+            clients: Vec::new(),
             retry: RetryConfig::default(),
             extra: BTreeMap::new(),
         }
@@ -815,6 +823,88 @@ pub fn new_key_uid() -> String {
     }
 }
 
+/// Клиент шлюза — именованный источник входящих запросов.
+///
+/// Аналог [`AccountKey`] для входящей стороны: у ZCode/King Orch/сторонних
+/// тулов свой ключ, по которому статистика на вкладке «Статистика» делится по
+/// источникам. Авторизации нет (см. [`GatewayConfig::clients`]): ключ нужен,
+/// чтобы подписать график, а не пустить/не пустить запрос.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// Неизменяемая идентичность клиента (для статистики; переименование
+    /// имени историю не обнуляет). Генерируется [`new_client_uid`].
+    pub uid: String,
+    /// Человекочитаемая подпись («ZCode», «King Orch», «Мой парсер»).
+    pub name: String,
+    /// Секрет клиента (`crk_…`), шлётся в `Authorization: Bearer …`,
+    /// `x-api-key` или `x-goog-api-key`. Генерируется [`new_client_key`].
+    pub key: String,
+    /// Unix-время создания (секунды) — только для показа в UI.
+    pub created_at_unix: u64,
+}
+
+/// Сколько байт энтропии в uid/ключе клиента.
+const CLIENT_UID_BYTES: usize = 8;
+const CLIENT_KEY_BYTES: usize = 16;
+
+/// Запасной счётчик на случай недоступного CSPRNG (как [`KEY_UID_FALLBACK`]).
+static CLIENT_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// Hex-строка из CSPRNG; при сбое энтропии — из счётчика и времени
+/// (ключ всё равно уникален, поломка CSPRNG видна в журнале, процесс не падает).
+fn random_hex(prefix: &str, bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    match getrandom::fill(&mut buf) {
+        Ok(()) => {
+            let mut out = String::with_capacity(prefix.len() + bytes * 2);
+            out.push_str(prefix);
+            for b in buf {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
+        Err(e) => {
+            let seq = CLIENT_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            log::error!(
+                "cloud-routers: CSPRNG недоступен ({}), значение «{}» сгенерировано из счётчика",
+                e,
+                prefix
+            );
+            format!("{prefix}{nanos:x}-{seq:x}")
+        }
+    }
+}
+
+/// Новый uid клиента: `cli_` + 16 hex-символов.
+pub fn new_client_uid() -> String {
+    random_hex("cli_", CLIENT_UID_BYTES)
+}
+
+/// Новый ключ клиента: `crk_` + 32 hex-символа (сопоставимо с ключами провайдеров).
+pub fn new_client_key() -> String {
+    random_hex("crk_", CLIENT_KEY_BYTES)
+}
+
+/// Замаскировать секрет для показа в UI и журнале.
+///
+/// Показывается начало и длина — этого достаточно, чтобы человек узнал свой
+/// ключ в списке, но недостаточно, чтобы использовать его. Токены короче 12
+/// символов показываются целиком-звёздочками: частичное раскрытие короткой
+/// строки опаснее её отсутствия.
+pub fn mask_secret(secret: &str) -> String {
+    let s = secret.trim();
+    if s.len() < 12 {
+        return "*".repeat(s.len());
+    }
+    let head: String = s.chars().take(6).collect();
+    format!("{head}{}{}", "*".repeat(8), s.len())
+}
+
 /// Числовой суффикс id ключа: `k4` → 4, `key12` → 12, `mihael` → `None`.
 fn key_id_suffix(id: &str) -> Option<u64> {
     let digits: String = id
@@ -1057,6 +1147,18 @@ pub fn relay_base_url(raw: &str) -> Option<String> {
 }
 
 impl GatewayConfig {
+    /// Клиент по секрету ключа (точное совпадение после trim; пустой — `None`).
+    ///
+    /// Точка входа для атрибуции входящих запросов (`gateway::client_id`):
+    /// незнакомый ключ и его отсутствие дают одинаковый итог — «Без подписи».
+    pub fn client_by_key(&self, key: &str) -> Option<&ClientConfig> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.clients.iter().find(|c| c.key.trim() == key)
+    }
+
     /// Источники каталога с учётом пользовательского списка.
     ///
     /// Пустой `presets_sources` → дефолты из [`crate::presets::sources::DEFAULT_SOURCES`].
@@ -1384,6 +1486,35 @@ impl GatewayConfig {
             }
             seen_combos.push(&c.name);
             problems.extend(c.validate());
+        }
+        let mut seen_client_keys: Vec<&str> = Vec::new();
+        for c in &self.clients {
+            if c.uid.trim().is_empty() {
+                problems.push(format!(
+                    "клиент «{}»: пустой uid (конфиг повреждён)",
+                    if c.name.trim().is_empty() {
+                        "без имени"
+                    } else {
+                        &c.name
+                    }
+                ));
+            }
+            if c.name.trim().is_empty() {
+                problems.push("клиент с пустым именем: подпись источника обязательна".to_string());
+            }
+            let key = c.key.trim();
+            if key.is_empty() {
+                problems.push(format!("клиент «{}»: пустой ключ", c.name));
+            } else if key.len() < 4 {
+                problems.push(format!(
+                    "клиент «{}»: ключ короче 4 символов — его нельзя надёжно отличить от чужого",
+                    c.name
+                ));
+            }
+            if seen_client_keys.contains(&key) && !key.is_empty() {
+                problems.push(format!("дубликат ключа клиента «{}»", c.name));
+            }
+            seen_client_keys.push(key);
         }
         problems
     }
