@@ -114,16 +114,30 @@ fn pick(explicit: Option<&str>, env_key: &str, default: String) -> String {
         .unwrap_or(default)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub path: String,
+    pub mime: String,
+    pub data_base64: String,
+}
+
+impl ImageAttachment {
+    /// Data-URL для мультимодальной части `image_url`.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data_base64)
+    }
+}
+
 #[derive(Debug, Serialize)]
-struct ChatMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+struct ChatMessage {
+    role: &'static str,
+    content: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: Vec<ChatMessage<'a>>,
+    messages: Vec<ChatMessage>,
     stream: bool,
 }
 
@@ -174,26 +188,57 @@ fn warn_if_large_context(system_prompt: &str, report: &str) {
     }
 }
 
-/// Спросить умную модель и вернуть текст ответа.
-pub fn ask(config: &RouterConfig, system_prompt: &str, report: &str) -> Result<String, ApiError> {
-    warn_if_large_context(system_prompt, report);
-    let url = config.chat_url();
-    let body = ChatRequest {
-        model: &config.model,
+/// Содержимое user-сообщения: строка без картинок (как раньше) или массив
+/// частей `text` + `image_url` (data URL base64) в формате OpenAI multimodal.
+fn user_content(report: &str, images: &[ImageAttachment]) -> serde_json::Value {
+    if images.is_empty() {
+        return serde_json::Value::String(report.to_string());
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    parts.push(serde_json::json!({ "type": "text", "text": report }));
+    for image in images {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": image.data_url() }
+        }));
+    }
+    serde_json::Value::Array(parts)
+}
+
+fn build_request<'a>(
+    model: &'a str,
+    system_prompt: &str,
+    report: &str,
+    images: &[ImageAttachment],
+) -> ChatRequest<'a> {
+    ChatRequest {
+        model,
         messages: vec![
             ChatMessage {
                 role: "system",
-                content: system_prompt,
+                content: serde_json::Value::String(system_prompt.to_string()),
             },
             ChatMessage {
                 role: "user",
-                content: report,
+                content: user_content(report, images),
             },
         ],
         // Всегда stream:true: шлюз снимает attempt_deadline после заголовков
         // и первого кадра, и долгий prefill/thinking не режется таймаутом.
         stream: true,
-    };
+    }
+}
+
+/// Спросить умную модель и вернуть текст ответа.
+pub fn ask(
+    config: &RouterConfig,
+    system_prompt: &str,
+    report: &str,
+    images: &[ImageAttachment],
+) -> Result<String, ApiError> {
+    warn_if_large_context(system_prompt, report);
+    let url = config.chat_url();
+    let body = build_request(&config.model, system_prompt, report, images);
 
     let client = reqwest::blocking::Client::builder()
         .timeout(config.timeout)
@@ -470,6 +515,52 @@ mod tests {
         )
         .expect_err("empty response");
         assert!(matches!(err, ApiError::NoContent(_)), "{err:?}");
+    }
+
+    #[test]
+    fn serialized_request_without_images_keeps_string_content() {
+        let body = build_request("consult", "система", "отчёт", &[]);
+        let json = serde_json::to_value(&body).expect("сериализация запроса");
+        assert_eq!(json["model"], "consult");
+        assert_eq!(json["stream"], true);
+        assert_eq!(json["messages"][0]["role"], "system");
+        assert_eq!(json["messages"][0]["content"], "система");
+        assert_eq!(json["messages"][1]["role"], "user");
+        assert_eq!(json["messages"][1]["content"], "отчёт");
+    }
+
+    #[test]
+    fn serialized_request_with_images_uses_multimodal_parts() {
+        let images = vec![
+            ImageAttachment {
+                path: "shot1.png".into(),
+                mime: "image/png".into(),
+                data_base64: "iVBORw0KGgo=".into(),
+            },
+            ImageAttachment {
+                path: "shot2.jpg".into(),
+                mime: "image/jpeg".into(),
+                data_base64: "/9j/4AAQ".into(),
+            },
+        ];
+        let body = build_request("consult", "система", "отчёт", &images);
+        let json = serde_json::to_value(&body).expect("сериализация запроса");
+        let parts = json["messages"][1]["content"]
+            .as_array()
+            .expect("content должен быть массивом частей");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "отчёт");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(parts[2]["type"], "image_url");
+        assert_eq!(
+            parts[2]["image_url"]["url"],
+            "data:image/jpeg;base64,/9j/4AAQ"
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! Явное `-` означает «читать stdin» — привычная для Unix-инструментов форма,
 //! которой удобно пользоваться агенту.
 //!
-//! Ограничений на число вызовов нет: `consult` можно вызывать сколько нужно.
-//! Флаги `--model/--base-url` перекрывают одноимённые переменные окружения.
+//! Флаги `--image` (повторяемый), `--model/--base-url` перекрывают окружение:
+//! картинки уходят вместе с отчётом в мультимодальном `content`.
 
 use clap::{Args, Parser, Subcommand};
 
@@ -31,10 +31,14 @@ pub enum ConsultSub {
 OpenAI-совместимый шлюз cloud-routers (gateway, 127.0.0.1:20131, combo consult). \
 Ограничений на число вызовов нет.\n\n\
 Правила работы с инструментом (обязательны):\n\
-1. До составления отчёта всегда проводи поиск в интернете по задаче, чтобы в отчёт \
-попали актуальные данные.\n\
+1. До составления отчёта всегда проводи поиск в интернете по задаче — как её \
+решают профи и какие есть индустриальные стандарты, чтобы в отчёт попали \
+актуальные данные и было на что опереться. Спец сам решит, брать ли эти подходы \
+или предложить способ лучше.\n\
 2. После получения ответа от Спеца сообщай пользователю в чате простыми словами, \
-какие корректировки от Спеца были получены."
+какие корректировки от Спеца были получены.\n\n\
+Картинки прикладываются повторяемым флагом --image PATH и уходят в запрос как \
+image_url data-URL (base64) рядом с текстом отчёта."
     )]
     Consult(ConsultArgs),
 }
@@ -52,13 +56,20 @@ pub struct ConsultArgs {
     /// Имя умной модели/combo (перекрывает SMART_MODEL_NAME; по умолчанию consult).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    /// Картинка-вложение к отчёту (PNG/JPEG/WebP/GIF; флаг можно повторять).
+    #[arg(long = "image", value_name = "PATH", action = clap::ArgAction::Append)]
+    pub images: Vec<String>,
 }
 
 /// Что должен сделать вызов: отправить отчёт к модели.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
-    /// Отправить отчёт умной модели.
-    Ask { report: Option<String> },
+    /// Отправить отчёт (и, возможно, картинки) умной модели.
+    Ask {
+        report: Option<String>,
+        images: Vec<String>,
+    },
 }
 
 impl ConsultArgs {
@@ -66,6 +77,7 @@ impl ConsultArgs {
     pub fn intent(&self) -> Intent {
         Intent::Ask {
             report: self.report.clone(),
+            images: self.images.clone(),
         }
     }
 }
@@ -92,7 +104,8 @@ mod tests {
         assert_eq!(
             args.intent(),
             Intent::Ask {
-                report: Some("report.md".into())
+                report: Some("report.md".into()),
+                images: Vec::new(),
             }
         );
     }
@@ -100,7 +113,32 @@ mod tests {
     #[test]
     fn without_report_asks_stdin() {
         let args = parse(&[]).expect("разбор без отчёта");
-        assert_eq!(args.intent(), Intent::Ask { report: None });
+        assert_eq!(
+            args.intent(),
+            Intent::Ask {
+                report: None,
+                images: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn images_are_repeatable_and_keep_order() {
+        let args = parse(&[
+            "--image",
+            "layout.png",
+            "report.md",
+            "--image",
+            "chat.png",
+        ])
+        .expect("разбор картинок");
+        assert_eq!(
+            args.intent(),
+            Intent::Ask {
+                report: Some("report.md".into()),
+                images: vec!["layout.png".into(), "chat.png".into()],
+            }
+        );
     }
 
     #[test]
