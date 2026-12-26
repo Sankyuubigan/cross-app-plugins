@@ -23,6 +23,12 @@ const MAGIC: &[u8; 8] = b"KOPT001\0";
 pub const IP_TIMEOUT: Duration = Duration::from_secs(1);
 /// TTL выдачи по умолчанию (03-ответ: 2 минуты).
 pub const DEFAULT_TTL_SEC: u64 = 120;
+/// Схема QR-ссылки King Orch (поведение по умолчанию, обратная совместимость).
+pub const KINGORCH_SCHEME: &str = "kingorch";
+/// Нейтральная схема для ProxyHydra: не привязана к бренду King Orch.
+pub const NEUTRAL_SCHEME: &str = "localpair";
+/// Синоним [`NEUTRAL_SCHEME`] для вызывающего кода ProxyHydra.
+pub const PROXY_HYDRA_SCHEME: &str = NEUTRAL_SCHEME;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransferError {
@@ -42,6 +48,8 @@ pub enum TransferError {
     Gone,
     #[error("неверная QR-ссылка: {0}")]
     BadUri(String),
+    #[error("недопустимая схема URI «{0}»: нужна непустая строка только из [a-z0-9]")]
+    BadScheme(String),
     #[error("не удалось запустить сервер: {0}")]
     Setup(String),
 }
@@ -51,7 +59,7 @@ pub enum TransferError {
 /// Рантайм сервера живёт ВНУТРИ сессии: `Drop` (или вызов [`PairingSession::cancel`])
 /// гасит сервер. `cancel_handle` — явная отмена без ожидания TTL.
 pub struct PairingSession {
-    /// Ссылка `kingorch://pair?...` для QR (без ключей провайдеров).
+    /// Ссылка `<scheme>://pair?...` для QR (без ключей провайдеров).
     pub qr_uri: String,
     /// PIN для визуального подтверждения на втором устройстве (не секрет).
     pub pin: String,
@@ -196,9 +204,13 @@ pub fn lan_ips() -> Vec<IpAddr> {
             }
         }
     }
-    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
-    if let Ok(addrs) = (hostname.as_str(), 0u16).to_socket_addrs() {
-        ips.extend(addrs.map(|a| a.ip()));
+    for name in hostname_candidates(
+        std::env::var("HOSTNAME").ok(),
+        std::env::var("COMPUTERNAME").ok(),
+    ) {
+        if let Ok(addrs) = (name.as_str(), 0u16).to_socket_addrs() {
+            ips.extend(addrs.map(|a| a.ip()));
+        }
     }
     ips.retain(|ip| ip.is_ipv4() && !ip.is_unspecified() && !ip.is_loopback());
     ips.sort_by_key(|ip| {
@@ -213,6 +225,41 @@ pub fn lan_ips() -> Vec<IpAddr> {
     });
     ips.dedup();
     ips
+}
+
+/// Кандидаты в имя хоста для резолва LAN-адресов: `HOSTNAME` (Unix), затем
+/// `COMPUTERNAME` (Windows). На Windows `HOSTNAME` обычно не задан, поэтому
+/// без второго кандидата имя хоста не резолвилось и оставался только
+/// UDP-трюк. Пустые значения игнорируются; если нет ни одной переменной —
+/// прежнее поведение (`localhost`).
+fn hostname_candidates(hostname: Option<String>, computername: Option<String>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for raw in [hostname, computername].into_iter().flatten() {
+        let name = raw.trim().to_string();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        names.push("localhost".to_string());
+    }
+    names
+}
+
+/// Проверка схемы URI: непустая, только `[a-z0-9]`.
+///
+/// Схема попадает и в сборку QR-ссылки, и в префикс разбора, поэтому
+/// проверяется в одном месте — до сборки/разбора. `://`, пробелы, верхний
+/// регистр и любые разделители отклоняются конструктивно.
+fn validate_scheme(scheme: &str) -> Result<(), TransferError> {
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(TransferError::BadScheme(scheme.to_string()));
+    }
+    Ok(())
 }
 
 fn urlenc(s: &str) -> String {
@@ -264,9 +311,21 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, TransferError> {
         .map_err(|e| TransferError::Setup(format!("tokio runtime: {}", e)))
 }
 
-/// Поднять временный axum-сервер на `0.0.0.0:0`, вернуть QR-ссылку.
+/// Поднять временный axum-сервер на `0.0.0.0:0`, вернуть QR-ссылку со схемой
+/// `kingorch` (обратная совместимость King Orch).
 /// Сервер отдаёт данные РОВНО один раз (atomic swap), затем гаснет по TTL/отмене.
 pub fn start_lan_handoff(data: Vec<u8>, ttl_sec: u64) -> Result<PairingSession, TransferError> {
+    start_lan_handoff_with_scheme(data, ttl_sec, KINGORCH_SCHEME)
+}
+
+/// То же, но схема QR-ссылки задаётся вызывающим (`kingorch`, `localpair`, …).
+/// Схема валидируется ДО подъёма сервера: невалидная ссылка не родится.
+pub fn start_lan_handoff_with_scheme(
+    data: Vec<u8>,
+    ttl_sec: u64,
+    scheme: &str,
+) -> Result<PairingSession, TransferError> {
+    validate_scheme(scheme)?;
     use axum::extract::Path;
     use axum::http::StatusCode;
     use axum::routing::get;
@@ -348,7 +407,7 @@ pub fn start_lan_handoff(data: Vec<u8>, ttl_sec: u64) -> Result<PairingSession, 
         .map(|b| (b'0' + (b % 10)) as char)
         .collect();
     let ips = lan_ips();
-    let qr_uri = build_pair_uri(&ips, bound_addr.port(), &nonce_id, &key_b64);
+    let qr_uri = build_pair_uri(scheme, &ips, bound_addr.port(), &nonce_id, &key_b64)?;
     Ok(PairingSession {
         qr_uri,
         pin,
@@ -358,19 +417,27 @@ pub fn start_lan_handoff(data: Vec<u8>, ttl_sec: u64) -> Result<PairingSession, 
     })
 }
 
-fn build_pair_uri(ips: &[IpAddr], port: u16, id: &str, key_b64: &str) -> String {
+fn build_pair_uri(
+    scheme: &str,
+    ips: &[IpAddr],
+    port: u16,
+    id: &str,
+    key_b64: &str,
+) -> Result<String, TransferError> {
+    validate_scheme(scheme)?;
     let ip_list = ips
         .iter()
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    format!(
-        "kingorch://pair?ips={}&port={}&id={}&k={}",
+    Ok(format!(
+        "{}://pair?ips={}&port={}&id={}&k={}",
+        scheme,
         urlenc(&ip_list),
         port,
         urlenc(id),
         urlenc(key_b64),
-    )
+    ))
 }
 
 /// Разобранная QR-ссылка: кандидаты адресов, порт, nonce и одноразовый ключ.
@@ -382,11 +449,23 @@ pub struct PairUri {
     pub key: [u8; 32],
 }
 
-/// Разбор QR-ссылки. Ключей провайдеров здесь быть не может по формату.
+/// Разбор QR-ссылки со схемой `kingorch` (обратная совместимость).
+/// Ключей провайдеров здесь быть не может по формату.
 pub fn parse_pair_uri(uri: &str) -> Result<PairUri, TransferError> {
+    parse_pair_uri_with_scheme(uri, KINGORCH_SCHEME)
+}
+
+/// Разбор QR-ссылки с ожидаемой схемой. Ссылка с чужой схемой отклоняется:
+/// `kingorch://…` не примется при `expected_scheme = "localpair"` и наоборот.
+pub fn parse_pair_uri_with_scheme(
+    uri: &str,
+    expected_scheme: &str,
+) -> Result<PairUri, TransferError> {
+    validate_scheme(expected_scheme)?;
+    let prefix = format!("{}://pair?", expected_scheme);
     let rest = uri
-        .strip_prefix("kingorch://pair?")
-        .ok_or_else(|| TransferError::BadUri("нет схемы kingorch://pair".into()))?;
+        .strip_prefix(&prefix)
+        .ok_or_else(|| TransferError::BadUri(format!("нет схемы {}://pair", expected_scheme)))?;
     let mut ips = Vec::new();
     let mut port = None;
     let mut id = None;
@@ -429,14 +508,23 @@ pub fn parse_pair_uri(uri: &str) -> Result<PairUri, TransferError> {
 /// создаётся в отдельном потоке, а не внутри вызывающего — вложенный рантайм
 /// невозможен конструктивно.
 pub fn fetch_lan_handoff(qr_uri: &str) -> Result<Vec<u8>, TransferError> {
+    fetch_lan_handoff_with_scheme(qr_uri, KINGORCH_SCHEME)
+}
+
+/// То же, но ссылка разбирается с ожидаемой схемой (`localpair` для ProxyHydra).
+pub fn fetch_lan_handoff_with_scheme(
+    qr_uri: &str,
+    scheme: &str,
+) -> Result<Vec<u8>, TransferError> {
     let uri = qr_uri.to_string();
-    std::thread::spawn(move || fetch_blocking(&uri))
+    let scheme = scheme.to_string();
+    std::thread::spawn(move || fetch_blocking(&uri, &scheme))
         .join()
         .map_err(|_| TransferError::Network("поток загрузки профиля упал".into()))?
 }
 
-fn fetch_blocking(qr_uri: &str) -> Result<Vec<u8>, TransferError> {
-    let parsed = parse_pair_uri(qr_uri)?;
+fn fetch_blocking(qr_uri: &str, scheme: &str) -> Result<Vec<u8>, TransferError> {
+    let parsed = parse_pair_uri_with_scheme(qr_uri, scheme)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -524,11 +612,13 @@ mod tests {
         let key = [7u8; 32];
         let key_b64 = URL_SAFE_NO_PAD.encode(key);
         let uri = build_pair_uri(
+            KINGORCH_SCHEME,
             &[IpAddr::from([192, 168, 1, 237])],
             45454,
             "abcDEF",
             &key_b64,
-        );
+        )
+        .unwrap();
         let parsed = parse_pair_uri(&uri).unwrap();
         assert_eq!(parsed.ips, vec![IpAddr::from([192, 168, 1, 237])]);
         assert_eq!(parsed.port, 45454);
@@ -566,11 +656,13 @@ mod tests {
         let session = start_lan_handoff(PROFILE.to_vec(), 30).unwrap();
         let parsed = parse_pair_uri(&session.qr_uri).unwrap();
         let local = build_pair_uri(
+            KINGORCH_SCHEME,
             &[IpAddr::from([127, 0, 0, 1])],
             parsed.port,
             &parsed.id,
             &URL_SAFE_NO_PAD.encode(parsed.key),
-        );
+        )
+        .unwrap();
         let data = fetch_lan_handoff(&local).unwrap();
         assert_eq!(data, PROFILE);
         // Второй GET — сервер уже выдал данные, ссылка мёртва.
@@ -585,13 +677,154 @@ mod tests {
         let session = start_lan_handoff(PROFILE.to_vec(), 1).unwrap();
         let parsed = parse_pair_uri(&session.qr_uri).unwrap();
         let local = build_pair_uri(
+            KINGORCH_SCHEME,
             &[IpAddr::from([127, 0, 0, 1])],
             parsed.port,
             &parsed.id,
             &URL_SAFE_NO_PAD.encode(parsed.key),
-        );
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(2200));
         assert!(fetch_lan_handoff(&local).is_err());
+    }
+
+    #[test]
+    fn scheme_roundtrip_for_both_schemes() {
+        for scheme in [NEUTRAL_SCHEME, KINGORCH_SCHEME] {
+            let session = start_lan_handoff_with_scheme(PROFILE.to_vec(), 30, scheme).unwrap();
+            assert!(
+                session.qr_uri.starts_with(&format!("{}://pair?", scheme)),
+                "ссылка не той схемы: {}",
+                session.qr_uri
+            );
+            assert!(!session.qr_uri.contains("sk-test"));
+            assert!(!session.qr_uri.contains("SECRET123"));
+            let parsed = parse_pair_uri_with_scheme(&session.qr_uri, scheme).unwrap();
+            assert_eq!(parsed.port, session.bound_addr.port());
+            assert_eq!(parsed.key.len(), 32);
+            assert!(!parsed.id.is_empty());
+            assert!(!parsed.ips.is_empty());
+        }
+    }
+
+    #[test]
+    fn foreign_scheme_is_rejected() {
+        // localpair-ссылка не принимается как kingorch и наоборот.
+        let neutral = start_lan_handoff_with_scheme(PROFILE.to_vec(), 30, NEUTRAL_SCHEME).unwrap();
+        assert!(matches!(
+            parse_pair_uri(&neutral.qr_uri),
+            Err(TransferError::BadUri(_))
+        ));
+        assert!(matches!(
+            parse_pair_uri_with_scheme(&neutral.qr_uri, KINGORCH_SCHEME),
+            Err(TransferError::BadUri(_))
+        ));
+
+        let legacy = start_lan_handoff(PROFILE.to_vec(), 30).unwrap();
+        assert!(matches!(
+            parse_pair_uri_with_scheme(&legacy.qr_uri, NEUTRAL_SCHEME),
+            Err(TransferError::BadUri(_))
+        ));
+        // Старый путь по-прежнему разбирает kingorch-ссылку.
+        assert!(parse_pair_uri(&legacy.qr_uri).is_ok());
+    }
+
+    #[test]
+    fn invalid_scheme_is_rejected() {
+        let bad_schemes = [
+            "",
+            "local pair",
+            "localpair://",
+            "LOCALPAIR",
+            "local-pair",
+            "local_pair",
+            "localpair?x",
+            " localpair",
+        ];
+        for bad in bad_schemes {
+            assert!(
+                matches!(validate_scheme(bad), Err(TransferError::BadScheme(_))),
+                "схема {:?} должна быть отклонена",
+                bad
+            );
+            assert!(matches!(
+                start_lan_handoff_with_scheme(PROFILE.to_vec(), 30, bad),
+                Err(TransferError::BadScheme(_))
+            ));
+            assert!(matches!(
+                parse_pair_uri_with_scheme("localpair://pair?port=1&id=x&k=y", bad),
+                Err(TransferError::BadScheme(_))
+            ));
+            assert!(matches!(
+                build_pair_uri(
+                    bad,
+                    &[IpAddr::from([127, 0, 0, 1])],
+                    1,
+                    "id",
+                    "k"
+                ),
+                Err(TransferError::BadScheme(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn neutral_scheme_handoff_fetches_end_to_end() {
+        let session = start_lan_handoff_with_scheme(PROFILE.to_vec(), 30, NEUTRAL_SCHEME).unwrap();
+        let parsed = parse_pair_uri_with_scheme(&session.qr_uri, NEUTRAL_SCHEME).unwrap();
+        let local = build_pair_uri(
+            NEUTRAL_SCHEME,
+            &[IpAddr::from([127, 0, 0, 1])],
+            parsed.port,
+            &parsed.id,
+            &URL_SAFE_NO_PAD.encode(parsed.key),
+        )
+        .unwrap();
+        // Старый kingorch-путь такую ссылку не возьмёт (и не сожжёт one-shot).
+        assert!(matches!(
+            fetch_lan_handoff(&local),
+            Err(TransferError::BadUri(_))
+        ));
+        let data = fetch_lan_handoff_with_scheme(&local, NEUTRAL_SCHEME).unwrap();
+        assert_eq!(data, PROFILE);
+        // One-shot остаётся one-shot и для нейтральной схемы.
+        assert!(matches!(
+            fetch_lan_handoff_with_scheme(&local, NEUTRAL_SCHEME),
+            Err(TransferError::Gone)
+        ));
+    }
+
+    #[test]
+    fn hostname_candidates_prefers_hostname_then_computername() {
+        assert_eq!(
+            hostname_candidates(Some("unix-host".into()), Some("WIN-PC".into())),
+            vec!["unix-host".to_string(), "WIN-PC".to_string()]
+        );
+        assert_eq!(
+            hostname_candidates(None, Some("WIN-PC".into())),
+            vec!["WIN-PC".to_string()]
+        );
+        assert_eq!(
+            hostname_candidates(Some("   ".into()), Some("WIN-PC".into())),
+            vec!["WIN-PC".to_string()]
+        );
+        assert_eq!(
+            hostname_candidates(Some("same".into()), Some("same".into())),
+            vec!["same".to_string()]
+        );
+        assert_eq!(
+            hostname_candidates(None, None),
+            vec!["localhost".to_string()]
+        );
+    }
+
+    #[test]
+    fn lan_ips_returns_only_usable_ipv4() {
+        for ip in lan_ips() {
+            assert!(ip.is_ipv4(), "не IPv4: {}", ip);
+            assert!(!ip.is_loopback(), "loopback в QR: {}", ip);
+            assert!(!ip.is_unspecified(), "0.0.0.0 в QR: {}", ip);
+        }
     }
 
     #[test]
