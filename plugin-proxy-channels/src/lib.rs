@@ -28,6 +28,10 @@ mod commands;
 
 const DEFAULT_PORT: u16 = 20141;
 
+/// Пакет приложения-хоста, у которого спрашиваем сессию по signature-AIDL.
+/// Нейтральное имя (SSOT): `org.localnote.helper`.
+pub const DEFAULT_PROVIDER_PACKAGE: &str = "org.localnote.helper";
+
 /// Конфиг плагина (`plugins.proxy-channels` в tauri.conf.json хоста).
 /// Устойчив к отсутствию секции (`null` → default).
 #[derive(Clone, Default)]
@@ -36,6 +40,18 @@ pub struct Config {
     pub data_dir: Option<String>,
     pub port: Option<u16>,
     pub start_on_launch: Option<bool>,
+    /// Пакет внешнего провайдера сессии (signature-AIDL).
+    pub provider_package: Option<String>,
+}
+
+impl Config {
+    /// Пакет провайдера сессии; пустое/отсутствующее значение → дефолт.
+    pub fn provider_package(&self) -> &str {
+        match self.provider_package.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => p,
+            _ => DEFAULT_PROVIDER_PACKAGE,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -48,6 +64,8 @@ struct ConfigInner {
     port: Option<u16>,
     #[serde(alias = "startOnLaunch")]
     start_on_launch: Option<bool>,
+    #[serde(alias = "providerPackage")]
+    provider_package: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -61,6 +79,7 @@ impl<'de> Deserialize<'de> for Config {
                 data_dir: c.data_dir,
                 port: c.port,
                 start_on_launch: c.start_on_launch,
+                provider_package: c.provider_package,
             })
             .unwrap_or_default())
     }
@@ -81,6 +100,8 @@ pub struct ChannelsStatus {
     pub daemon_pid: Option<u32>,
     pub combo: Option<serde_json::Value>,
     pub message: String,
+    /// Явное предупреждение о границах режима (например, DPI-обход).
+    pub warning: Option<String>,
 }
 
 struct StartupLatch(AtomicBool);
@@ -504,7 +525,7 @@ pub struct MobileProxySession {
     pub user: String,
     pub password: String,
     pub active_channel: String,
-    /// `"proxyhydra"` — сессия чужого хоста по signature-AIDL,
+    /// `"external"` — сессия внешнего провайдера по signature-AIDL,
     /// `"local"` — собственная proxy-only сессия этого приложения.
     pub source: &'static str,
 }
@@ -541,6 +562,11 @@ fn parse_mobile_full_session(raw: &str, source: &'static str) -> Option<MobilePr
 pub(crate) const BYEDPI_NO_GATEWAY_AUTH: &str =
     "Android: активный канал — DPI (ByeDPI, HostlistDesync) без SOCKS5-auth; встроенный gateway требует mihomo-канал";
 
+/// Честное предупреждение о границах DPI-обхода (возвращается в статусе).
+#[cfg(any(mobile, test))]
+pub(crate) const BYEDPI_WARNING: &str =
+    "DPI-обход не скрывает IP, не работает при белых списках и запускается без SOCKS5-пароля";
+
 #[cfg(any(mobile, test))]
 fn session_is_byedpi(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw)
@@ -552,27 +578,15 @@ fn session_is_byedpi(raw: &str) -> bool {
 #[cfg(target_os = "android")]
 fn wait_active_session_json(timeout: Duration) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
-    let mut seen = false;
     loop {
         match android::active_session_json() {
-            Ok(Some(raw)) => {
-                if !seen {
-                    seen = true;
-                    // Даём mihomo шанс упасть на старте: сессия ставится до
-                    // ProxyNative.startMihomoProxyOnly, при отказе FGS её сбрасывает.
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-                if seen {
-                    return Ok(raw);
-                }
-            }
+            // Сессия публикуется FGS только ПОСЛЕ живого старта движка
+            // (currentSession ставится после startMihomoProxyOnly == true),
+            // поэтому первое же Ok(Some) — валидная сессия; хак с повторным
+            // чтением после sleep(250ms) больше не нужен.
+            Ok(Some(raw)) => return Ok(raw),
             Ok(None) => {
-                if seen {
-                    return Err(
-                        "Android: proxy-only ядро завершилось сразу после старта (см. logcat ProxyChannels/ProxyNative)".to_string(),
-                    );
-                }
+                // FGS ещё стартует (или честно отказался и погасит сервис).
             }
             Err(e) => return Err(e),
         }
@@ -588,9 +602,9 @@ fn wait_active_session_json(timeout: Duration) -> Result<String, String> {
 }
 
 /// Сессия локального прокси для встроенного gateway Android (ТЗ §3.3):
-/// 1) если ProxyHydra Android установлена и активна — берём её loopback-порт
-///    и сессионный auth по signature-AIDL (один mihomo и один набор каналов
-///    на телефоне);
+/// 1) если внешнее приложение-провайдер (пакет из `providerPackage`)
+///    установлено и активно — берём его loopback-порт и сессионный auth
+///    по signature-AIDL (один mihomo и один набор каналов на телефоне);
 /// 2) иначе используем собственную proxy-only сессию (FGS), а если она не
 ///    запущена — поднимаем её из активного mihomo-профиля.
 #[cfg(mobile)]
@@ -599,9 +613,16 @@ pub fn mobile_gateway_session<R: Runtime>(
 ) -> Result<MobileProxySession, String> {
     #[cfg(target_os = "android")]
     {
-        if let Some(raw) = android::query_external_session("org.hydrachannels.app", 1500)? {
-            return parse_mobile_full_session(&raw, "proxyhydra").ok_or_else(|| {
-                "ProxyHydra AIDL вернула некорректную сессию (ожидались port/user/pass)".to_string()
+        // Пакет внешнего провайдера сессии — из конфига хоста
+        // (`plugins.proxy-channels.providerPackage`), дефолт — нейтральный SSOT.
+        let provider = app
+            .state::<PluginState>()
+            .config
+            .provider_package()
+            .to_string();
+        if let Some(raw) = android::query_external_session(&provider, 1500)? {
+            return parse_mobile_full_session(&raw, "external").ok_or_else(|| {
+                "AIDL внешнего провайдера вернул некорректную сессию (ожидались port/user/pass)".to_string()
             });
         }
         if let Some(raw) = android::active_session_json()? {
@@ -655,6 +676,12 @@ pub(crate) fn status_mobile<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
                     } else {
                         format!("Android proxy-only активен на 127.0.0.1:{port} (канал {channel})")
                     },
+                    // DPI-обход имеет принципиальные границы — говорим об этом явно.
+                    warning: if session_is_byedpi(&raw) {
+                        Some(BYEDPI_WARNING.to_string())
+                    } else {
+                        None
+                    },
                 },
                 None => ChannelsStatus {
                     supported: true,
@@ -666,6 +693,7 @@ pub(crate) fn status_mobile<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
                     daemon_pid: None,
                     combo: None,
                     message: "Android: активная сессия вернула некорректный JSON".to_string(),
+                    warning: None,
                 },
             },
             Ok(None) => ChannelsStatus {
@@ -678,6 +706,7 @@ pub(crate) fn status_mobile<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
                 daemon_pid: None,
                 combo: None,
                 message: "Android proxy-only не запущен".to_string(),
+                warning: None,
             },
             Err(e) => ChannelsStatus {
                 supported: true,
@@ -689,6 +718,7 @@ pub(crate) fn status_mobile<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
                 daemon_pid: None,
                 combo: None,
                 message: format!("Android JNI: {e}"),
+                warning: None,
             },
         }
     }
@@ -704,6 +734,7 @@ pub(crate) fn status_mobile<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
             daemon_pid: None,
             combo: None,
             message: "in-process ядро каналов поддерживается только на Android".to_string(),
+            warning: None,
         }
     }
 }
@@ -782,6 +813,7 @@ pub(crate) fn status_desktop<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
                 daemon_pid: Some(pid),
                 combo,
                 message: "Демон каналов активен".to_string(),
+                warning: None,
             }
         }
         None => ChannelsStatus {
@@ -798,6 +830,7 @@ pub(crate) fn status_desktop<R: Runtime>(app: &AppHandle<R>) -> ChannelsStatus {
             } else {
                 "proxy-channels-daemon.exe не найден".to_string()
             },
+            warning: None,
         },
     }
 }
@@ -878,6 +911,31 @@ mod tests {
         assert_eq!(cfg.daemon_path.as_deref(), Some("C:/x/proxy-channels-daemon.exe"));
         assert_eq!(cfg.port, Some(20200));
         assert_eq!(cfg.start_on_launch, Some(true));
+    }
+
+    #[test]
+    fn provider_package_defaults_to_neutral_and_reads_camelcase() {
+        // Дефолт — нейтральный SSOT-пакет, а не захардкоженный бренд.
+        assert_eq!(Config::default().provider_package(), DEFAULT_PROVIDER_PACKAGE);
+        assert_eq!(DEFAULT_PROVIDER_PACKAGE, "org.localnote.helper");
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "providerPackage": "com.example.other"
+        }))
+        .unwrap();
+        assert_eq!(cfg.provider_package(), "com.example.other");
+        // Пустая строка = не задан → дефолт.
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "providerPackage": "   "
+        }))
+        .unwrap();
+        assert_eq!(cfg.provider_package(), DEFAULT_PROVIDER_PACKAGE);
+    }
+
+    #[test]
+    fn byedpi_warning_is_explicit() {
+        assert!(BYEDPI_WARNING.contains("не скрывает IP"));
+        assert!(BYEDPI_WARNING.contains("белых списках"));
+        assert!(BYEDPI_WARNING.contains("SOCKS5-пароля"));
     }
 
     #[test]

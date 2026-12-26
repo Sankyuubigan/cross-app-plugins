@@ -19,7 +19,13 @@ import kotlin.coroutines.resume
  * Никогда не логирует user/pass.
  */
 object ChannelsAidlClient {
-    const val ACTION_BIND = "org.proxychannels.ChannelsAidlService"
+    const val ACTION_BIND = "org.localnote.helper.SERVICE_BIND"
+
+    /** Таймауты без сна потоков: один общий daemon-планировщик на все запросы. */
+    private val scheduler =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "aidl-timeout").apply { isDaemon = true }
+        }
 
     suspend fun querySession(context: Context, hostPackage: String, timeoutMs: Long = 1500): ChannelSession? =
         withContext(Dispatchers.IO) {
@@ -68,13 +74,12 @@ object ChannelsAidlClient {
                 }
 
                 cont.invokeOnCancellation { finish(null) }
-                // Таймаут без зависимости от корутинных таймеров хоста.
-                val t = Thread {
-                    try { Thread.sleep(timeoutMs) } catch (_: InterruptedException) {}
+                // Таймаут без зависимости от корутинных таймеров хоста и без сна потоков.
+                try {
+                    scheduler.schedule({ finish(null) }, timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
                     finish(null)
                 }
-                t.isDaemon = true
-                t.start()
             }
         }
 
@@ -125,12 +130,11 @@ object ChannelsAidlClient {
             finish(null)
             return
         }
-        val t = Thread {
-            try { Thread.sleep(timeoutMs) } catch (_: InterruptedException) {}
+        try {
+            scheduler.schedule({ finish(null) }, timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
             finish(null)
         }
-        t.isDaemon = true
-        t.start()
     }
 
     internal fun parseSession(raw: String?): ChannelSession? {

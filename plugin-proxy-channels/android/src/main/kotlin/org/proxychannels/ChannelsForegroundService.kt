@@ -74,6 +74,9 @@ class ChannelsForegroundService : Service() {
                     ?: ChannelsConfigStore.configFile(this).absolutePath
                 // FGS обязан показать уведомление в течение 5с после startForegroundService.
                 startForeground(1, buildNotification())
+                // Повторный/сменный ACTION_START: прежний движок обязан умереть ДО
+                // старта нового, иначе два mihomo/ciadpi делят loopback и порт.
+                stopEngines()
                 if (intent?.getStringExtra(EXTRA_ENGINE) == "byedpi") {
                     val args = (intent.getStringExtra(EXTRA_ARGS) ?: "")
                         .split('\n').map { it.trim() }.filter { it.isNotEmpty() }
@@ -97,7 +100,6 @@ class ChannelsForegroundService : Service() {
                     return START_NOT_STICKY
                 }
                 val session = ChannelSessionFactory.newSession(active)
-                currentSession = session
                 val ok = ProxyNative.startMihomoProxyOnly(configPath, session.port, session.user, session.pass)
                 if (!ok) {
                     // Честный отказ: не притворяемся, что канал работает.
@@ -106,6 +108,9 @@ class ChannelsForegroundService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                // Сессия публикуется ТОЛЬКО после живого старта движка
+                // (иначе wait_active_session_json в Rust ловит пустой порт).
+                currentSession = session
                 Log.i(TAG, "proxy-only started on loopback port ${session.port}") // user/pass НЕ логируем
             }
         }
@@ -113,16 +118,21 @@ class ChannelsForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        stopEngines()
+        super.onDestroy()
+    }
+
+    /** Полный сброс движков и сессии: единая точка для рестарта и onDestroy. */
+    private fun stopEngines() {
         currentSession = null
         ByedpiProcess.stop()
         ProxyNative.stopMihomo()
-        super.onDestroy()
     }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val mgr = getSystemService(NotificationManager::class.java)
-            val ch = NotificationChannel(CHANNEL_ID, "Channels", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL_ID, "Служба", NotificationManager.IMPORTANCE_LOW)
             mgr.createNotificationChannel(ch)
         }
     }
@@ -130,8 +140,8 @@ class ChannelsForegroundService : Service() {
     private fun buildNotification(): Notification {
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             Notification.Builder(this, CHANNEL_ID) else @Suppress("DEPRECATION") Notification.Builder(this)
-        return b.setContentTitle("Channels")
-            .setContentText("Local proxy active")
+        return b.setContentTitle("Фоновая служба")
+            .setContentText("Служба работает")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .build()
     }
