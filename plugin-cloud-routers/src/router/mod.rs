@@ -9,6 +9,7 @@ pub mod gateway_installer;
 pub mod gateway_process;
 pub mod gateway_supervisor;
 pub mod gateway_versions;
+pub mod host_client;
 pub mod installer;
 pub mod process;
 pub mod sse;

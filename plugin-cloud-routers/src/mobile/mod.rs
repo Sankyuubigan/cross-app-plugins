@@ -133,6 +133,13 @@ pub fn gateway_endpoint(app: &tauri::AppHandle) -> Result<(String, Option<String
     // она асинхронная и требует runtime. Старт синхронный, через поток-
     // владелец in_process, и безопасен из любого контекста хоста.
     let data_dir = crate::router::config::router_data_dir(app, router_id);
+    if let Err(e) = crate::router::host_client::provision_host_client(app, router_id) {
+        log::warn!(
+            "cloud-routers: не удалось подготовить источник «{}» ({}); запросы уйдут без подписи",
+            crate::router::host_client::HOST_CLIENT_NAME,
+            e
+        );
+    }
     prepare_local_proxy(&data_dir)?;
     let (base_url, _port) = in_process::ensure_started(&data_dir)?;
     let config = crate::router::config::load_config(app, router_id);

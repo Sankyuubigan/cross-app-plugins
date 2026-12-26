@@ -322,6 +322,18 @@ pub fn start_server(
     let data_dir = config::router_data_dir(app, router_id);
     let base_url = cfg.base_url(router_id);
 
+    // Подпись запросов хоста (King Orch): источник в gateway.json + ключ в
+    // конфиге плагина. Идемпотентно и не блокирует старт: подпись — атрибуция,
+    // а не авторизация.
+    if let Err(e) = crate::router::host_client::provision_host_client(app, router_id) {
+        log::warn!(
+            "{}: не удалось подготовить источник «{}» ({}); запросы уйдут без подписи",
+            router_id,
+            crate::router::host_client::HOST_CLIENT_NAME,
+            e
+        );
+    }
+
     if port_open(port, Duration::from_millis(400)) {
         if gateway_answers(&base_url) {
             log::info!("🟢 {} уже запущен на порту {}", router_id, port);

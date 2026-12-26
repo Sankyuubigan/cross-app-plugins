@@ -291,6 +291,14 @@ pub async fn ensure_started(app: AppHandle, router: String) -> Result<RouterStat
     #[cfg(mobile)]
     {
         let data_dir = config::router_data_dir(&app, router_id);
+        if let Err(e) = crate::router::host_client::provision_host_client(&app, router_id) {
+            log::warn!(
+                "{}: не удалось подготовить источник «{}» ({}); запросы уйдут без подписи",
+                router_id,
+                crate::router::host_client::HOST_CLIENT_NAME,
+                e
+            );
+        }
         tauri::async_runtime::spawn_blocking(move || {
             crate::mobile::prepare_local_proxy(&data_dir)?;
             crate::mobile::in_process::ensure_started(&data_dir)?;
@@ -347,6 +355,14 @@ pub(crate) fn start_for_host(app: &AppHandle, router_id: RouterId) -> Result<(),
     #[cfg(mobile)]
     {
         let data_dir = config::router_data_dir(app, router_id);
+        if let Err(e) = crate::router::host_client::provision_host_client(app, router_id) {
+            log::warn!(
+                "{}: не удалось подготовить источник «{}» ({}); запросы уйдут без подписи",
+                router_id,
+                crate::router::host_client::HOST_CLIENT_NAME,
+                e
+            );
+        }
         crate::mobile::prepare_local_proxy(&data_dir)?;
         crate::mobile::in_process::ensure_started(&data_dir)?;
         Ok(())
