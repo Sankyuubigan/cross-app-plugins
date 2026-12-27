@@ -1152,8 +1152,9 @@ impl DaemonState {
     }
 
     pub fn combo_status(&self) -> Option<Value> {
-        let guard = self.combo.lock().ok()?;
-        let srv = guard.as_ref()?;
+        // Arc клонируем под коротким локом и отпускаем его: методы сервера
+        // берут собственные локи (policy/last_active) — не держим вложенно.
+        let srv = self.combo.lock().ok()?.clone()?;
         if !srv.is_alive() {
             return Some(json!({"alive": false, "fatal": srv.fatal_error()}));
         }

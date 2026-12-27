@@ -351,7 +351,10 @@ async fn set_members(
         }
         drop(reg);
         state.save_registry()?;
-        if let Some(srv) = state.combo.lock().ok().and_then(|g| g.clone()) {
+        // Гард `combo` отпускаем до set_members: он берёт policy/last_active
+        // локи ComboServer — не держим чужие локи вложенно.
+        let srv = state.combo.lock().ok().and_then(|g| g.clone());
+        if let Some(srv) = srv {
             srv.set_members(members.clone());
         }
         Ok(json!({"ok": true, "id": id, "members": members}))
