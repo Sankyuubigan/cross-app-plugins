@@ -22,6 +22,11 @@ use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+mod uid_filter;
+
+/// C-сигнатура фильтра из `hev-socks5-tunnel.h` (патч `hev-uid-drop.patch`).
+type UidFilterFn = extern "C" fn(c_int, *const c_char, u16, *const c_char, u16) -> c_int;
+
 static VM_PTR: AtomicUsize = AtomicUsize::new(0);
 static TUNNEL: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -42,6 +47,7 @@ mod native {
             tun_fd: c_int,
         ) -> c_int;
         pub fn hev_socks5_tunnel_quit();
+        pub fn hev_socks5_tunnel_set_uid_filter(cb: Option<UidFilterFn>);
     }
 }
 
@@ -70,6 +76,7 @@ mod native {
         -1
     }
     pub unsafe fn hev_socks5_tunnel_quit() {}
+    pub unsafe fn hev_socks5_tunnel_set_uid_filter(_cb: Option<UidFilterFn>) {}
 }
 
 /// Патч proxy-only инвариантов + порт/аутентификация (чистая функция, тестируема).
@@ -211,7 +218,21 @@ extern "C" fn proxy_protect_fd(fd: c_int) -> c_int {
 #[no_mangle]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
     VM_PTR.store(vm.get_java_vm_pointer() as usize, Ordering::SeqCst);
+    // Класс сервиса кэшируем здесь: FindClass с привязанного нативного потока
+    // (hev task) классы приложения не видит.
+    if let Err(e) = uid_filter::on_load(&vm) {
+        log_line("UidFilter", &format!("on_load failed: {e}"));
+    }
     jni::sys::JNI_VERSION_1_6
+}
+
+/// Сброс TTL-кэша вердиктов UID-фильтра (вызывает `refreshAllowedUids()`).
+#[no_mangle]
+pub extern "system" fn Java_org_proxychannels_ProxyNative_invalidateUidCache(
+    _env: JNIEnv,
+    _this: JObject,
+) {
+    uid_filter::invalidate_verdicts();
 }
 
 fn mihomo_err(prefix: &str) -> String {
@@ -356,6 +377,10 @@ pub extern "system" fn Java_org_proxychannels_ProxyNative_startVpnTunnel(
         }
     };
     stop_tunnel();
+    // Антислежка слой 1: per-flow UID-DROP. Фильтр ставим ДО старта туннеля;
+    // без него hev-socks5-tunnel работает fail-closed и не пропустит ни одного
+    // потока.
+    unsafe { native::hev_socks5_tunnel_set_uid_filter(Some(uid_filter::uid_filter_cb)) };
     unsafe {
         native::mihomo_set_protect_cb(proxy_protect_fd as *mut c_void);
     }
@@ -378,6 +403,7 @@ pub extern "system" fn Java_org_proxychannels_ProxyNative_startVpnTunnel(
         Ok(h) => h,
         Err(e) => {
             unsafe { native::mihomo_set_protect_cb(std::ptr::null_mut()) };
+            unsafe { native::hev_socks5_tunnel_set_uid_filter(None) };
             log_error(&mut env, &format!("startVpnTunnel: spawn failed: {e}"));
             return JNI_FALSE;
         }
@@ -390,12 +416,14 @@ pub extern "system" fn Java_org_proxychannels_ProxyNative_startVpnTunnel(
         }
         Ok(res) => {
             unsafe { native::mihomo_set_protect_cb(std::ptr::null_mut()) };
+            unsafe { native::hev_socks5_tunnel_set_uid_filter(None) };
             let _ = handle.join();
             log_error(&mut env, &format!("startVpnTunnel: hev exited immediately (code {res})"));
             JNI_FALSE
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             unsafe { native::mihomo_set_protect_cb(std::ptr::null_mut()) };
+            unsafe { native::hev_socks5_tunnel_set_uid_filter(None) };
             log_error(&mut env, "startVpnTunnel: hev thread disconnected");
             JNI_FALSE
         }
@@ -408,6 +436,10 @@ fn stop_tunnel() {
         unsafe { native::hev_socks5_tunnel_quit() };
         let _ = h.join();
     }
+    // Сбрасываем callback и TTL-кэш вердиктов: от остановленного туннеля
+    // в нативной части не должно остаться ссылки на Java-метод.
+    unsafe { native::hev_socks5_tunnel_set_uid_filter(None) };
+    uid_filter::invalidate_verdicts();
     unsafe { native::mihomo_set_protect_cb(std::ptr::null_mut()) };
 }
 

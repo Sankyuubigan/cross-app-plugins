@@ -127,10 +127,17 @@ object ByedpiProcess {
         }
         proc.set(p)
         // PID-файл: если сервис убьют, следующий start()/stop() добьёт сироту.
+        // `Process.pid()` — Java 9 API: на Android есть с API 26, но Kotlin
+        // компилирует под jvmTarget 1.8 (JDK 8 API), поэтому зовём рефлексией.
         try {
-            pidFile(context).writeText(p.pid().toString())
+            val pid = p.javaClass.getMethod("pid").invoke(p) as? Long
+            if (pid != null) {
+                pidFile(context).writeText(pid.toString())
+            } else {
+                Log.w(TAG, "cannot read byedpi pid: null")
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "cannot write pid file: ${e.message}")
+            Log.w(TAG, "cannot write pid file: ${e.javaClass.simpleName}: ${e.message}")
         }
         // Слив вывода: полный пайп блокирует ciadpi после заполнения буфера.
         val t = Thread {

@@ -158,4 +158,7 @@ object ProxyNative {
     external fun startVpnTunnel(fd: Int, socksPort: Int, user: String, pass: String): Boolean
     external fun stopVpnTunnel()
     external fun protectSocket(fd: Int): Boolean
+
+    /** Сброс TTL-кэша вердиктов UID-фильтра в libproxy_jni.so. */
+    external fun invalidateUidCache()
 }
