@@ -15,7 +15,7 @@
 //! постоянный `crash_dump.log` (см. `crate::flight`).
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -473,20 +473,76 @@ pub fn install_standalone(last_logs: bool, log_file_name: Option<&str>) {
 /// truncate. `None` — соответствующий приёмник не настраивается вовсе
 /// (например, в релизе dev-зеркало не нужно).
 pub fn install_standalone_at(log_file: Option<&Path>, last_logs: Option<&Path>) {
+    apply_explicit_paths(&GlobalSlots, log_file, last_logs);
+    install_panic_hook();
+    install_logger();
+}
+
+/// Слоты приёмников лога (`LOG_FILE` — exe-файл, `LAST_LOGS` — dev-зеркало).
+///
+/// В проде это process-wide `OnceLock`-и (`GlobalSlots`): приёмник занимается
+/// один раз за процесс. В тестах — локальные слоты (`LocalSlots`), чтобы
+/// проверка явных путей не зависела от того, какой соседний тест первым занял
+/// глобальные приёмники (флак `explicit_paths_are_used_verbatim_and_truncated`:
+/// сосед `install_standalone_is_idempotent_and_sets_level` звал
+/// `install_standalone(true, ..)` → `ensure_last_logs()` → занимал `LAST_LOGS`
+/// реальным `<cwd>/test/last_logs.txt`, после чего явный вызов становился
+/// no-op и зеркало оставалось нетронутым).
+pub trait SinkSlots {
+    /// Занять слот лог-файла; `false` — слот уже занят кем-то раньше.
+    fn claim_log_file(&self, path: &Path) -> bool;
+    /// Занять слот dev-зеркала; `false` — слот уже занят кем-то раньше.
+    fn claim_last_logs(&self, path: &Path) -> bool;
+}
+
+/// Продакшен-слоты: process-wide `OnceLock`-и модуля.
+struct GlobalSlots;
+
+impl SinkSlots for GlobalSlots {
+    fn claim_log_file(&self, path: &Path) -> bool {
+        LOG_FILE.get().is_none() && LOG_FILE.set(path.to_path_buf()).is_ok()
+    }
+
+    fn claim_last_logs(&self, path: &Path) -> bool {
+        LAST_LOGS.get().is_none() && LAST_LOGS.set(path.to_path_buf()).is_ok()
+    }
+}
+
+/// Приёмники, реально занятые вызовом `apply_explicit_paths`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Sinks {
+    pub log_file: Option<PathBuf>,
+    pub last_logs: Option<PathBuf>,
+}
+
+/// Ядро `install_standalone_at`: занимает слоты приёмников по явным путям и
+/// обнуляет соответствующие файлы. Порядок прежний: сначала зеркало
+/// (truncate), затем лог-файл (прошлая сессия уезжает в `.prev.log` с
+/// анализом обрыва — `session::prepare_log_session`). Уже занятый слот
+/// (повторный вызов или авто-резолв успел раньше) не трогается: файл остаётся
+/// как есть. Инъекция слотов делает поведение проверяемым без захвата
+/// process-wide `OnceLock`-ов.
+pub fn apply_explicit_paths(
+    slots: &dyn SinkSlots,
+    log_file: Option<&Path>,
+    last_logs: Option<&Path>,
+) -> Sinks {
+    let mut sinks = Sinks::default();
     if let Some(path) = last_logs {
-        if LAST_LOGS.get().is_none() && LAST_LOGS.set(path.to_path_buf()).is_ok() {
+        if slots.claim_last_logs(path) {
             fresh_file(path);
+            sinks.last_logs = Some(path.to_path_buf());
         }
     }
     if let Some(path) = log_file {
-        if LOG_FILE.get().is_none() && LOG_FILE.set(path.to_path_buf()).is_ok() {
+        if slots.claim_log_file(path) {
             let report = crate::session::prepare_log_session(path);
             fresh_file(path);
             crate::session::report_previous_session(&report);
+            sinks.log_file = Some(path.to_path_buf());
         }
     }
-    install_panic_hook();
-    install_logger();
+    sinks
 }
 
 pub fn install_panic_hook() {
@@ -734,8 +790,11 @@ mod tests {
     fn install_standalone_is_idempotent_and_sets_level() {
         // Двойной вызов не паникует: повторный set_logger возвращает Err (no-op).
         // После установки единый маршрут log:: активен (уровень Debug).
-        install_standalone(true, None);
-        install_standalone(true, None);
+        // last_logs=false: авто-резолв зеркала занял бы process-wide LAST_LOGS
+        // реальным `<cwd>/test/last_logs.txt` и обнулил файл в репозитории, а
+        // соседний тест явных путей получил бы no-op вместо своего зеркала.
+        install_standalone(false, None);
+        install_standalone(false, None);
         assert_eq!(log::max_level(), LevelFilter::Debug);
     }
 
@@ -753,18 +812,61 @@ mod tests {
         assert!(!is_gateway_mirror(""));
     }
 
+    /// Локальные слоты для герметичного теста явных путей: не трогают
+    /// process-wide `LOG_FILE`/`LAST_LOGS` и не зависят от порядка тестов.
+    #[derive(Default)]
+    struct LocalSlots {
+        log_file: std::cell::RefCell<Option<PathBuf>>,
+        last_logs: std::cell::RefCell<Option<PathBuf>>,
+    }
+
+    impl SinkSlots for LocalSlots {
+        fn claim_log_file(&self, path: &Path) -> bool {
+            let mut slot = self.log_file.borrow_mut();
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(path.to_path_buf());
+            true
+        }
+
+        fn claim_last_logs(&self, path: &Path) -> bool {
+            let mut slot = self.last_logs.borrow_mut();
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(path.to_path_buf());
+            true
+        }
+    }
+
     #[test]
     fn explicit_paths_are_used_verbatim_and_truncated() {
         // Явные пути (кейс quant-bot): файлы создаются ровно там, где сказал
         // хост, и старт сессии обнуляет их — даже если exe в общем target-dir.
+        // Тест герметичен: свой temp-dir, свои слоты (не process-wide
+        // LAST_LOGS/LOG_FILE), никаких дескрипторов дольше вызова — fresh_file
+        // закрывает файл сразу, поэтому чтение видит уже сброшенное на диск
+        // содержимое.
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("nested").join("app.log");
         let mirror = tmp.path().join("test").join("last_logs.txt");
         std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
         std::fs::write(&mirror, "прошлая сессия\n").unwrap();
 
-        install_standalone_at(Some(&log), Some(&mirror));
+        let slots = LocalSlots::default();
+        let sinks = apply_explicit_paths(&slots, Some(&log), Some(&mirror));
 
+        assert_eq!(
+            sinks.log_file.as_deref(),
+            Some(log.as_path()),
+            "лог-файл занят ровно по явному пути"
+        );
+        assert_eq!(
+            sinks.last_logs.as_deref(),
+            Some(mirror.as_path()),
+            "зеркало занято ровно по явному пути"
+        );
         assert!(
             log.exists(),
             "файл лога создан по явному пути (с каталогами)"
@@ -773,6 +875,16 @@ mod tests {
             std::fs::read_to_string(&mirror).unwrap(),
             "",
             "зеркало обнулено на старте"
+        );
+
+        // Повторный вызов: слоты уже заняты — файлы не трогаются.
+        std::fs::write(&mirror, "сессия идёт\n").unwrap();
+        let again = apply_explicit_paths(&slots, Some(&log), Some(&mirror));
+        assert_eq!(again, Sinks::default(), "повторный вызов — no-op");
+        assert_eq!(
+            std::fs::read_to_string(&mirror).unwrap(),
+            "сессия идёт\n",
+            "занятое зеркало повторно не обнуляется"
         );
     }
 }

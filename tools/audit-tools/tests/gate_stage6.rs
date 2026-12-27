@@ -17,18 +17,50 @@ fn policy_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/code-audit/policy.toml")
 }
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "audit_gate_test_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    std::fs::create_dir_all(&dir).expect("tmp dir");
-    dir
+/// Изолированный временный каталог с гарантированной очисткой (Drop).
+///
+/// Имя уникально: pid + атомарный счётчик + наносы — параллельные прогоны
+/// и повторные запуски не пересекаются; каталог удаляется даже при панике теста.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "audit_gate_test_{tag}_{}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Ошибка очистки не должна глотаться молча — но и не должна
+        // подменять результат теста.
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("audit_gate_test: не удалён {}: {e}", self.0.display());
+        }
+    }
+}
+
+fn tmp_dir(tag: &str) -> TempDir {
+    TempDir::new(tag)
 }
 
 fn gate_opts(root: &Path, baseline: &Path) -> GateOptions {
@@ -199,6 +231,15 @@ fn skip_goes_to_unchecked_and_unknown_missing_is_regression() {
     let repo = dir.join("mini_nolock");
     copy_dir(&fixture(), &repo);
     std::fs::remove_file(repo.join("Cargo.lock")).expect("удалить Cargo.lock");
+    // Регрессия изоляции: в родительском каталоге (как в %TEMP%) лежит ЧУЖОЙ
+    // Cargo.lock — и даже Cargo.toml с [workspace], НЕ включающим mini_nolock.
+    // Раньше find_up цеплял его, и M9 считал версии постороннего проекта.
+    std::fs::write(dir.join("Cargo.lock"), "# чужой lock\n").expect("decoy lock");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"other\"]\n",
+    )
+    .expect("decoy manifest");
     let baseline = dir.join("baseline.json");
 
     // Норма для репо без Cargo.lock (M9 и M4 не измеряются).

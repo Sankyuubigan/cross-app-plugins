@@ -89,17 +89,13 @@ impl RouterConfig {
     }
 
     /// Полный URL чата. База с `/v1` и без него дают один и тот же адрес —
-    /// в репозитории базы роутеров хранятся без `/v1`, в ТЗ — с ним.
+    /// сборка пути живёт в SSOT [`crate::openai_url`].
     pub fn chat_url(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
+        let base = self.base_url.trim();
         if base.is_empty() {
-            return format!("{DEFAULT_BASE_URL}/chat/completions");
+            return crate::openai_url::chat_completions_url(DEFAULT_BASE_URL);
         }
-        if base.ends_with("/v1") {
-            format!("{}/chat/completions", base)
-        } else {
-            format!("{}/v1/chat/completions", base)
-        }
+        crate::openai_url::chat_completions_url(base)
     }
 }
 
