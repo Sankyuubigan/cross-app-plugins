@@ -1627,14 +1627,47 @@ jobs = 12
         assert!(err.contains("no-such-binary-xyz.exe"), "{err}");
     }
 
+    /// Fake-шлюз для проб: `.cmd`, который стартует и падает с кодом 1.
+    ///
+    /// Именно `.cmd`, а НЕ `.exe` с мусорными байтами: запуск невалидного PE в
+    /// интерактивной сессии Windows поднимает системное окно «Это приложение не
+    /// может быть запущено» и ждёт клика — процесс не завершается, и тест висел
+    /// до таймаута post-merge прогона. `.cmd` детерминированно завершается кодом
+    /// 1 без окон (`run_with_timeout` ставит CREATE_NO_WINDOW).
+    ///
+    /// Только Windows: fake — батник, а сам шлюз (`cloud-routers-gateway.exe`) —
+    /// Windows-бинарь, на других ОС эти пробы смысла не имеют.
+    #[cfg(windows)]
+    fn write_failing_gateway(dir: &Path) -> PathBuf {
+        let fake = dir.join("cloud-routers-gateway.cmd");
+        fs::write(&fake, "@echo off\r\nexit /b 1\r\n").expect("fake-шлюз");
+        fake
+    }
+
+    #[cfg(windows)]
     #[test]
     fn probe_version_fails_loudly_for_non_executable_file() {
         // Файл, который не отвечает, обязан дать ошибку с его путём.
         let tmp = TempDir::new("notexec");
-        let fake = tmp.path().join("cloud-routers-gateway.exe");
-        fs::write(&fake, b"not a pe file").unwrap();
+        let fake = write_failing_gateway(tmp.path());
+        let started = Instant::now();
         let err = probe_version(&fake).expect_err("запуск обязан провалиться");
-        assert!(!err.is_empty());
+        let elapsed = started.elapsed();
+        // Имя в ошибке — базовое: расширение fake-файла (.cmd) не совпадает с
+        // боевым (.exe), поэтому проверяем именно имя шлюза.
+        assert!(err.contains("cloud-routers-gateway"), "{err}");
+        // Процесс обязан РЕАЛЬНО стартовать и упасть, а не «не запуститься»:
+        // иначе тест зеленел бы на отказе CreateProcess, ничего не проверив.
+        assert!(
+            err.contains("завершился с кодом"),
+            "fake-шлюз не стартовал: {err}"
+        );
+        // Падающий fake обязан падать сразу, а не дотягивать до PROBE_TIMEOUT
+        // (5 с): иначе зависание снова замаскируется зелёным тестом.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "проба падающего файла ждала {elapsed:?} — fake-процесс не упал сразу"
+        );
     }
 
     /// Сборка для тестов: `built_at` — `None` у эпох 0/1.
@@ -1780,13 +1813,24 @@ jobs = 12
         assert_eq!(hashed.host_base.as_deref(), Some("dev"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn probe_info_rejects_non_executable_file() {
         let tmp = TempDir::new("probe_notexec");
-        let fake = tmp.path().join("cloud-routers-gateway.exe");
-        fs::write(&fake, b"not a pe file").unwrap();
+        let fake = write_failing_gateway(tmp.path());
+        let started = Instant::now();
         let err = probe_info(&fake).expect_err("запуск обязан провалиться");
-        assert!(err.contains("cloud-routers-gateway.exe"), "{err}");
+        let elapsed = started.elapsed();
+        // Базовое имя шлюза, без расширения: fake — `.cmd`, боевой файл — `.exe`.
+        assert!(err.contains("cloud-routers-gateway"), "{err}");
+        assert!(
+            err.contains("завершился с кодом"),
+            "fake-шлюз не стартовал: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "проба падающего файла ждала {elapsed:?} — fake-процесс не упал сразу"
+        );
     }
 
     #[cfg(windows)]
@@ -1808,26 +1852,60 @@ jobs = 12
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn probe_info_cached_invalidates_on_file_change() {
-        let Ok(source) = find_source("cloud-routers-gateway") else {
-            eprintln!("skip: cloud-routers-gateway не собран");
-            return;
-        };
         let tmp = TempDir::new("probe_cache");
-        let copy = tmp.path().join("cloud-routers-gateway.exe");
-        fs::copy(&source, &copy).expect("копия бинаря");
-        let first = probe_info_cached(&copy).expect("первая проба");
+
+        // 1. Настоящий бинарь (если собран): проба Ok и повторная проба из кэша.
+        if let Ok(source) = find_source("cloud-routers-gateway") {
+            let copy = tmp.path().join("cloud-routers-gateway.exe");
+            fs::copy(&source, &copy).expect("копия бинаря");
+            let first = probe_info_cached(&copy).expect("первая проба");
+            assert_eq!(
+                probe_info_cached(&copy).expect("проба из кэша"),
+                first,
+                "неизменённый файл отдаётся из кэша"
+            );
+        } else {
+            eprintln!("skip: cloud-routers-gateway не собран — проверяем кэш на fake-шлюзе");
+        }
+
+        // 2. Сброс кэша на изменении файла. Путь ОДИН и тот же (иначе ключ кэша
+        //    сменился бы и проверка стала бы пустой), поэтому fake — `.cmd`:
+        //    сначала он отвечает валидным `--build-info`, потом падает кодом 1.
+        //    Перезаписать настоящий `.exe` мусором нельзя — невалидный PE
+        //    поднимает системное окно и вешает тест (см. write_failing_gateway).
+        let fake = tmp.path().join("cloud-routers-gateway.cmd");
+        fs::write(
+            &fake,
+            concat!(
+                "@echo off\r\n",
+                "echo {\"version\":\"dev+aaaaaaaa\",\"content_id\":\"aaaaaaaa\",",
+                "\"built_at_unix\":1,\"profile\":\"release\"}\r\n",
+                "exit /b 0\r\n"
+            ),
+        )
+        .expect("fake-шлюз с валидным --build-info");
+        let first = probe_info_cached(&fake).expect("первая проба fake-шлюза");
+        assert_eq!(first.content_id, "aaaaaaaa", "{first:?}");
         assert_eq!(
-            probe_info_cached(&copy).expect("проба из кэша"),
+            probe_info_cached(&fake).expect("проба из кэша"),
             first,
             "неизменённый файл отдаётся из кэша"
         );
-        // Размер изменился → кэш обязан сброситься и перепроверить файл.
-        fs::write(&copy, b"broken").unwrap();
+
+        // Содержимое изменилось (размер и mtime) → кэш обязан сброситься и
+        // перепроверить файл, а не отдать прежние метаданные.
+        fs::write(&fake, "@echo off\r\nexit /b 1\r\n").expect("fake-шлюз, который падает");
+        let started = Instant::now();
+        let err = probe_info_cached(&fake)
+            .expect_err("изменённый файл перепроверяется, а не отдаётся из кэша");
+        let elapsed = started.elapsed();
+        assert!(err.contains("cloud-routers-gateway"), "{err}");
         assert!(
-            probe_info_cached(&copy).is_err(),
-            "изменённый файл перепроверяется, а не отдаётся из кэша"
+            elapsed < Duration::from_secs(5),
+            "проба падающего файла ждала {elapsed:?} — fake-процесс не упал сразу"
         );
     }
 
