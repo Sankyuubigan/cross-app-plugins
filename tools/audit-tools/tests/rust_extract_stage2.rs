@@ -215,8 +215,10 @@ fn plugin_inline_tests_counted_as_test_only() {
     }
     assert_eq!(prod_in_test_module, 0, "fn внутри #[cfg(test)] mod обязана быть is_test");
     // «128» из старого Python-отчёта устарело: фактически 134 #[test]-функции
-    // (включая 2 в src/router/host_client.rs), а test-only всего 155 (134 + 21 хелпер
-    // в тестовых модулях).
+    // (включая 2 в src/router/host_client.rs), а test-only всего 156 (134 + 22 хелпера
+    // в тестовых модулях). 22-й хелпер — write_failing_gateway в
+    // plugin-cloud-routers/src/router/gateway_installer.rs (фикс флака t_0199:
+    // .cmd вместо невалидного PE).
     assert_eq!(marked_tests, 134, "ожидались 134 #[test]-функции, получено {marked_tests}");
-    assert_eq!(test_only, 155, "ожидались 155 test-only функций, получено {test_only}");
+    assert_eq!(test_only, 156, "ожидались 156 test-only функций, получено {test_only}");
 }
