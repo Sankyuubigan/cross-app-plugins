@@ -569,6 +569,14 @@ impl QuotaCheckCoordinator {
             let last_error = result.as_ref().err().cloned();
             guard.finish(last_error);
             drop(sink);
+            // Warm-start (фаза B): серия завершилась — снимки уже в
+            // `KeyRotation.quota`, сбрасываем их на диск. Ошибка не валит
+            // шлюз: следующая успешная серия перепишет файл целиком.
+            if let Err(e) = save_quota_snapshots(&state_owned) {
+                state_owned
+                    .events()
+                    .host_warn(format!("снимки квот не записаны на диск: {e}"));
+            }
         });
         CheckSubscription {
             attached: false,
@@ -678,6 +686,122 @@ pub async fn await_series(sub: CheckSubscription) -> Result<KeyCheckSummary, Str
             }
         }
     }
+}
+
+// ── Фаза B: персистентность снимков квот (warm-start) ───────────────────
+//
+// Снимки живут в `KeyRotation.quota` (runtime-SSOT), а на диск сбрасываются
+// в ОТДЕЛЬНЫЙ runtime-файл `<data_dir>/quota-snapshots.json` — не в
+// `gateway.json`: конфиг — ручная правка пользователя, снимки — ephemera
+// платформы. Запись атомарная (tmp → fsync → rename через
+// `core::store::write_atomic`), формат версионированный. При загрузке записи
+// удалённых провайдеров/ключей молча отбрасываются, битый файл не валит старт.
+
+/// Имя runtime-файла снимков (в `data_dir`, рядом с метриками и usage).
+const QUOTA_SNAPSHOTS_FILE: &str = "quota-snapshots.json";
+/// Версия формата: несовпадающая версия — warn и пустая карта, а не мусор.
+const QUOTA_SNAPSHOTS_VERSION: u32 = 1;
+
+/// Одна запись файла: снимок ключа провайдера.
+#[derive(Debug, Serialize, Deserialize)]
+struct QuotaSnapshotEntry {
+    provider_id: String,
+    key_uid: String,
+    quota: KeyQuotaSnapshot,
+}
+
+/// Корневой формат `<quota-snapshots.json>`.
+#[derive(Debug, Serialize, Deserialize)]
+struct QuotaSnapshotsFile {
+    version: u32,
+    snapshots: Vec<QuotaSnapshotEntry>,
+}
+
+/// Путь runtime-файла снимков квот.
+pub fn quota_snapshots_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(QUOTA_SNAPSHOTS_FILE)
+}
+
+/// Warm-start: прочитать снимки с диска в `KeyRotation.quota`. Отсутствие
+/// файла — норма (первый запуск); битый/чужой версии — warn и пусто. Записи
+/// пар `(provider_id, key_uid)`, которых больше нет в конфиге, отбрасываются.
+pub fn load_quota_snapshots(state: &crate::app::AppState) {
+    let path = quota_snapshots_path(state.data_dir());
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log::warn!(
+                "снимки квот не прочитаны ({}): {}",
+                path.display(),
+                e
+            );
+            return;
+        }
+    };
+    let file: QuotaSnapshotsFile = match serde_json::from_str(&raw) {
+        Ok(file) => file,
+        Err(e) => {
+            log::warn!(
+                "снимки квот не прочитаны ({}): файл повреждён ({e}); начинаем с пустых",
+                path.display()
+            );
+            return;
+        }
+    };
+    if file.version != QUOTA_SNAPSHOTS_VERSION {
+        log::warn!(
+            "снимки квот не прочитаны ({}): версия формата {} не поддерживается",
+            path.display(),
+            file.version
+        );
+        return;
+    }
+    let config = state.config();
+    let known: HashSet<(String, String)> = config
+        .providers
+        .iter()
+        .flat_map(|p| {
+            p.keys
+                .iter()
+                .map(move |k| (p.id.clone(), k.uid.clone()))
+        })
+        .collect();
+    let entries = file
+        .snapshots
+        .into_iter()
+        .filter(|e| known.contains(&(e.provider_id.clone(), e.key_uid.clone())));
+    state
+        .rotation()
+        .restore_quota_snapshots(entries.map(|e| (e.provider_id, e.key_uid, e.quota)));
+}
+
+/// Сбросить снимки квот TokenHarbor на диск (после завершения серии).
+/// Только TokenHarbor-провайдеры: другие рода проверок снимков не пишут.
+pub fn save_quota_snapshots(state: &crate::app::AppState) -> Result<(), String> {
+    let config = state.config();
+    let mut snapshots = Vec::new();
+    for p in config.providers.iter() {
+        if crate::key_check::key_check_kind(p) != Some(KeyCheckKind::TokenHarborAllowance) {
+            continue;
+        }
+        for (uid, quota) in state.rotation().provider_quota_snapshots(&p.id) {
+            snapshots.push(QuotaSnapshotEntry {
+                provider_id: p.id.clone(),
+                key_uid: uid,
+                quota,
+            });
+        }
+    }
+    let file = QuotaSnapshotsFile {
+        version: QUOTA_SNAPSHOTS_VERSION,
+        snapshots,
+    };
+    let json = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("сериализация снимков квот: {e}"))?;
+    let path = quota_snapshots_path(state.data_dir());
+    cloud_routers_core::store::write_atomic(&path, &json)
+        .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))
 }
 
 /// NDJSON-событие серии проверки TokenHarbor (ТЗ спеца, вариант б).

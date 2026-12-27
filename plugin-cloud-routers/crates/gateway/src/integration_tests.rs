@@ -7714,6 +7714,175 @@ async fn tokenharbor_stream_cancel_releases_lock_and_keeps_server_wait() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ── Фаза B: персистентность снимков квот (`quota-snapshots.json`) ──
+
+fn quota_snapshot_fixture(used_pct: u8, observed_secs: u64) -> cloud_routers_core::keys::KeyQuotaSnapshot {
+    cloud_routers_core::keys::KeyQuotaSnapshot {
+        reset_at: Some(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(observed_secs + 86_400),
+        ),
+        exhausted: false,
+        models_enabled: true,
+        used_pct: Some(used_pct),
+        observed_at: std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(observed_secs),
+    }
+}
+
+/// Round-trip: снимки в `KeyRotation.quota` → `quota-snapshots.json` (отдельный
+/// runtime-файл, gateway.json не тронут, .tmp не остаётся) → новый AppState
+/// поднимает снимки с диска тем же `observed_at` (warm-start).
+#[tokio::test]
+async fn quota_snapshots_persist_and_warm_start_roundtrip() {
+    let (state, dir) = tokenharbor_state_for(
+        "http://127.0.0.1:9",
+        vec![key("k1", "th-warm-1", true), key("k2", "th-warm-2", true)],
+    );
+    let gateway_before =
+        std::fs::read(cloud_routers_core::store::config_path(&dir)).expect("gateway.json до");
+    let s1 = quota_snapshot_fixture(30, 1_900_000_000);
+    let s2 = quota_snapshot_fixture(70, 1_900_000_100);
+    state.rotation().record_key_quota("mock", "uid-k1", s1.clone());
+    state.rotation().record_key_quota("mock", "uid-k2", s2.clone());
+    crate::tokenharbor_check::save_quota_snapshots(&state).expect("save snapshots");
+
+    let path = crate::tokenharbor_check::quota_snapshots_path(&dir);
+    assert!(path.exists(), "файл снимков создан: {}", path.display());
+    let raw = std::fs::read_to_string(&path).expect("read snapshots");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("snapshots json");
+    assert_eq!(parsed["version"], 1, "версия формата в файле");
+    assert_eq!(
+        parsed["snapshots"].as_array().map(|a| a.len()),
+        Some(2),
+        "две записи по ключам: {raw}"
+    );
+    let gateway_after =
+        std::fs::read(cloud_routers_core::store::config_path(&dir)).expect("gateway.json после");
+    assert_eq!(
+        gateway_before, gateway_after,
+        "снимки не пишутся в gateway.json (SSOT конфига не тронут)"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp") || name.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "атомарная запись не оставляет .tmp: {leftovers:?}");
+
+    // Новый процесс на том же каталоге: warm-start читает файл при старте.
+    let fresh = AppState::new(&dir).expect("fresh state");
+    assert_eq!(
+        fresh.rotation().quota_snapshot("mock", "uid-k1"),
+        Some(s1),
+        "снимок k1 восстановлен с тем же observed_at"
+    );
+    assert_eq!(
+        fresh.rotation().quota_snapshot("mock", "uid-k2"),
+        Some(s2),
+        "снимок k2 восстановлен"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Загрузка отбрасывает записи удалённых провайдеров/ключей; битый JSON и
+/// чужая версия формата не валят старт — снимков просто нет.
+#[tokio::test]
+async fn quota_snapshots_load_filters_deleted_keys_and_tolerates_broken_file() {
+    let (state, dir) = tokenharbor_state_for(
+        "http://127.0.0.1:9",
+        vec![key("k1", "th-filter-1", true), key("k2", "th-filter-2", true)],
+    );
+    state
+        .rotation()
+        .record_key_quota("mock", "uid-k1", quota_snapshot_fixture(10, 1_900_000_000));
+    state
+        .rotation()
+        .record_key_quota("mock", "uid-k2", quota_snapshot_fixture(20, 1_900_000_010));
+    crate::tokenharbor_check::save_quota_snapshots(&state).expect("save snapshots");
+    let path = crate::tokenharbor_check::quota_snapshots_path(&dir);
+
+    // Дописываем в файл записи несуществующих ключа и провайдера.
+    let mut parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    let template = parsed["snapshots"][0].clone();
+    for (pid, uid) in [("mock", "uid-ghost"), ("vanished", "uid-k1")] {
+        let mut entry = template.clone();
+        entry["provider_id"] = serde_json::Value::String(pid.into());
+        entry["key_uid"] = serde_json::Value::String(uid.into());
+        parsed["snapshots"]
+            .as_array_mut()
+            .expect("array")
+            .push(entry);
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&parsed).expect("to json"))
+        .expect("write patched");
+
+    let fresh = AppState::new(&dir).expect("fresh state");
+    assert!(fresh.rotation().quota_snapshot("mock", "uid-k1").is_some(), "живой ключ восстановлен");
+    assert_eq!(
+        fresh.rotation().quota_snapshot("mock", "uid-ghost"),
+        None,
+        "неизвестный key_uid отброшен"
+    );
+    assert_eq!(
+        fresh.rotation().quota_snapshot("vanished", "uid-k1"),
+        None,
+        "неизвестный provider_id отброшен"
+    );
+
+    // Битый JSON → старт без паники, снимков нет.
+    std::fs::write(&path, "{not a json").expect("write broken");
+    let broken = AppState::new(&dir).expect("state on broken file");
+    assert_eq!(broken.rotation().quota_snapshot("mock", "uid-k1"), None);
+
+    // Чужая версия формата → warn и пусто.
+    std::fs::write(&path, r#"{"version":999,"snapshots":[]}"#).expect("write bad version");
+    let foreign = AppState::new(&dir).expect("state on foreign version");
+    assert_eq!(foreign.rotation().quota_snapshot("mock", "uid-k1"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Завершение серверной серии само сбрасывает снимки на диск: после
+/// `await_series` файл `quota-snapshots.json` уже содержит все ключи серии.
+#[tokio::test]
+async fn quota_check_series_finish_writes_snapshots_file() {
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = tokenharbor_state_for(
+        &base,
+        vec![key("k1", "th-save-1", true), key("k2", "th-save-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let sub = state.quota_checks().start_or_attach(
+        &state,
+        &provider,
+        crate::tokenharbor_check::CheckTrigger::Manual,
+    );
+    let summary = crate::tokenharbor_check::await_series(sub)
+        .await
+        .expect("серия");
+    assert_eq!(summary.results.len(), 2);
+    let path = crate::tokenharbor_check::quota_snapshots_path(&dir);
+    let raw = std::fs::read_to_string(&path).expect("снимки записаны после серии");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(
+        parsed["snapshots"].as_array().map(|a| a.len()),
+        Some(2),
+        "в файле снимки обоих ключей: {raw}"
+    );
+    let fresh = AppState::new(&dir).expect("fresh state");
+    for uid in ["uid-k1", "uid-k2"] {
+        assert!(
+            fresh.rotation().quota_snapshot("mock", uid).is_some(),
+            "warm-start видит снимок {uid}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ──────────────── остаток free-запросов ключей SandBase ────────────────
 
 /// 200 с историей за сутки → DTO: used = `total`, лимит Bronze 200, остаток,
