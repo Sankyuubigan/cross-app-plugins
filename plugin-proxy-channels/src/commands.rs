@@ -339,3 +339,24 @@ pub fn logs_clear() -> usize {
     logs::clear()
 }
 
+/// `profile_import_uri(uri)`: забрать бандл переноса по QR-ссылке и влить в реестр.
+#[tauri::command(rename_all = "snake_case")]
+pub fn profile_import_uri<R: Runtime>(
+    app: AppHandle<R>,
+    uri: String,
+) -> Result<serde_json::Value, String> {
+    let dir = data_dir(&app);
+    crate::profile_import::import_uri(&dir, &uri)
+}
+
+/// `profile_import_file_b64(b64, password)`: импорт base64-файла переноса (лимит 64 КБ).
+#[tauri::command(rename_all = "snake_case")]
+pub fn profile_import_file_b64<R: Runtime>(
+    app: AppHandle<R>,
+    b64: String,
+    password: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let dir = data_dir(&app);
+    crate::profile_import::import_file_b64(&dir, &b64, password.as_deref())
+}
+

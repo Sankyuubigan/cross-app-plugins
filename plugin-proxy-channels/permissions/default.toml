@@ -46,6 +46,16 @@ description = "Allow updating ciadpi arguments and hostlist of a DPI channel."
 commands.allow = ["channel_set_byedpi_profile"]
 
 [[permission]]
+identifier = "allow-profile-import-uri"
+description = "Allow importing a settings-transfer bundle from a QR link."
+commands.allow = ["profile_import_uri"]
+
+[[permission]]
+identifier = "allow-profile-import-file-b64"
+description = "Allow importing a settings-transfer bundle from a base64 file."
+commands.allow = ["profile_import_file_b64"]
+
+[[permission]]
 identifier = "allow-vpn-get-state"
 description = "Allow reading VPN, proxy-only session, allowlist and autostart state."
 commands.allow = ["vpn_get_state"]
@@ -97,6 +107,8 @@ permissions = [
   "allow-channel-enable-mobile",
   "allow-channel-delete-mobile",
   "allow-channel-set-byedpi-profile",
+  "allow-profile-import-uri",
+  "allow-profile-import-file-b64",
   "allow-vpn-get-state",
   "allow-vpn-start",
   "allow-vpn-stop",

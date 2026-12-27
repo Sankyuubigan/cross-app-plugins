@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-profile-import-file-b64"
+description = "Enables the profile_import_file_b64 command without any pre-configured scope."
+commands.allow = ["profile_import_file_b64"]
+
+[[permission]]
+identifier = "deny-profile-import-file-b64"
+description = "Denies the profile_import_file_b64 command without any pre-configured scope."
+commands.deny = ["profile_import_file_b64"]

@@ -13,6 +13,8 @@ Default permissions for the proxy-channels plugin.
 - `allow-channel-enable-mobile`
 - `allow-channel-delete-mobile`
 - `allow-channel-set-byedpi-profile`
+- `allow-profile-import-uri`
+- `allow-profile-import-file-b64`
 - `allow-vpn-get-state`
 - `allow-vpn-start`
 - `allow-vpn-stop`
@@ -320,6 +322,58 @@ Denies the open_dashboard command without any pre-configured scope.
 <tr>
 <td>
 
+`plugin-proxy-channels:allow-profile-import-file-b64`
+
+</td>
+<td>
+
+Enables the profile_import_file_b64 command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-proxy-channels:deny-profile-import-file-b64`
+
+</td>
+<td>
+
+Denies the profile_import_file_b64 command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-proxy-channels:allow-profile-import-uri`
+
+</td>
+<td>
+
+Enables the profile_import_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-proxy-channels:deny-profile-import-uri`
+
+</td>
+<td>
+
+Denies the profile_import_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `plugin-proxy-channels:allow-request-battery-exemption`
 
 </td>
@@ -586,6 +640,32 @@ Allow deleting a channel and its files from the app data dir.
 <td>
 
 Allow updating ciadpi arguments and hostlist of a DPI channel.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-proxy-channels:allow-profile-import-uri`
+
+</td>
+<td>
+
+Allow importing a settings-transfer bundle from a QR link.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`plugin-proxy-channels:allow-profile-import-file-b64`
+
+</td>
+<td>
+
+Allow importing a settings-transfer bundle from a base64 file.
 
 </td>
 </tr>

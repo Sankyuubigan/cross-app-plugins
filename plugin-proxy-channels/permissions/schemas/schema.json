@@ -427,6 +427,30 @@
           "markdownDescription": "Denies the open_dashboard command without any pre-configured scope."
         },
         {
+          "description": "Enables the profile_import_file_b64 command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-profile-import-file-b64",
+          "markdownDescription": "Enables the profile_import_file_b64 command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the profile_import_file_b64 command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-profile-import-file-b64",
+          "markdownDescription": "Denies the profile_import_file_b64 command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the profile_import_uri command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-profile-import-uri",
+          "markdownDescription": "Enables the profile_import_uri command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the profile_import_uri command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-profile-import-uri",
+          "markdownDescription": "Denies the profile_import_uri command without any pre-configured scope."
+        },
+        {
           "description": "Enables the request_battery_exemption command without any pre-configured scope.",
           "type": "string",
           "const": "allow-request-battery-exemption",
@@ -499,10 +523,10 @@
           "markdownDescription": "Denies the vpn_stop command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`\n- `allow-channels-list`\n- `allow-channel-import-profile`\n- `allow-channel-enable-mobile`\n- `allow-channel-delete-mobile`\n- `allow-channel-set-byedpi-profile`\n- `allow-vpn-get-state`\n- `allow-vpn-start`\n- `allow-vpn-stop`\n- `allow-installed-apps-list`\n- `allow-request-battery-exemption`\n- `allow-mobile-autostart-set`\n- `allow-logs-tail`\n- `allow-logs-clear`",
+          "description": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`\n- `allow-channels-list`\n- `allow-channel-import-profile`\n- `allow-channel-enable-mobile`\n- `allow-channel-delete-mobile`\n- `allow-channel-set-byedpi-profile`\n- `allow-profile-import-uri`\n- `allow-profile-import-file-b64`\n- `allow-vpn-get-state`\n- `allow-vpn-start`\n- `allow-vpn-stop`\n- `allow-installed-apps-list`\n- `allow-request-battery-exemption`\n- `allow-mobile-autostart-set`\n- `allow-logs-tail`\n- `allow-logs-clear`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`\n- `allow-channels-list`\n- `allow-channel-import-profile`\n- `allow-channel-enable-mobile`\n- `allow-channel-delete-mobile`\n- `allow-channel-set-byedpi-profile`\n- `allow-vpn-get-state`\n- `allow-vpn-start`\n- `allow-vpn-stop`\n- `allow-installed-apps-list`\n- `allow-request-battery-exemption`\n- `allow-mobile-autostart-set`\n- `allow-logs-tail`\n- `allow-logs-clear`"
+          "markdownDescription": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`\n- `allow-channels-list`\n- `allow-channel-import-profile`\n- `allow-channel-enable-mobile`\n- `allow-channel-delete-mobile`\n- `allow-channel-set-byedpi-profile`\n- `allow-profile-import-uri`\n- `allow-profile-import-file-b64`\n- `allow-vpn-get-state`\n- `allow-vpn-start`\n- `allow-vpn-stop`\n- `allow-installed-apps-list`\n- `allow-request-battery-exemption`\n- `allow-mobile-autostart-set`\n- `allow-logs-tail`\n- `allow-logs-clear`"
         },
         {
           "description": "Allow reading proxy-channels daemon status.",
@@ -557,6 +581,18 @@
           "type": "string",
           "const": "allow-channel-set-byedpi-profile",
           "markdownDescription": "Allow updating ciadpi arguments and hostlist of a DPI channel."
+        },
+        {
+          "description": "Allow importing a settings-transfer bundle from a QR link.",
+          "type": "string",
+          "const": "allow-profile-import-uri",
+          "markdownDescription": "Allow importing a settings-transfer bundle from a QR link."
+        },
+        {
+          "description": "Allow importing a settings-transfer bundle from a base64 file.",
+          "type": "string",
+          "const": "allow-profile-import-file-b64",
+          "markdownDescription": "Allow importing a settings-transfer bundle from a base64 file."
         },
         {
           "description": "Allow reading VPN, proxy-only session, allowlist and autostart state.",
