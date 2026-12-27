@@ -59,6 +59,9 @@ chrono = { workspace = true }
 # Тул зрения (vision): переиспользует ядро движка llama.cpp (мультимодалка уже
 # там — generate_chat_multimodal). Ядро чистое, без Tauri (как code-tools/web-tools).
 llama-engine-core = { path = "../../plugin-llama-engine/core" }
+# Тул анимаций (anim): ядро kimodo.cpp (конфиг, preflight, staging, пул процессов).
+# Плагин стадия core-only — фасад в plugin-anim-engine/ появится с GUI-хостом.
+anim-engine-core = { path = "../../plugin-anim-engine/core" }
 # Декод/ресайз картинки (magic-bytes-валидация, приведение к PNG/JPEG, --max-dim).
 # Без тяжёлых кодеков (exr/avif/tiff) — только форматы 3D-движков и скриншотов.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tga"] }

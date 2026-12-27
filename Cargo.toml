@@ -25,6 +25,10 @@ members = [
     "engine-proc-util",
     "plugin-mesh-engine",
     "plugin-mesh-engine/core",
+    # Анимации (kimodo.cpp, SOMA30): ядро без фасада (стадия core-only,
+    # PLUGIN_STANDARD §0.1). Фасад Tauri/GPUI дописывается в эту же папку
+    # при появлении GUI-хоста; тонкий CLI — tools/agent-tools anim.
+    "plugin-anim-engine/core",
     "plugin-audio-gen-engine",
     "plugin-audio-gen-engine/core",
     "plugin-ytdlp-wrapper",

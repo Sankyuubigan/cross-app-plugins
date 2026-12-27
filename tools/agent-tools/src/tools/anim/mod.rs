@@ -1,46 +1,117 @@
-//! anim — «сделать анимацию» одной командой (обёртка пайплайна kimodo.cpp).
+//! anim — тонкий CLI-адаптер ядра `anim-engine-core` (kimodo.cpp).
 //!
-//! ССОТ пайплайна: docs/animation_generation.md в проекте 3d_game (§0–§2).
-//! Тул закрывает шаги 1–4: промпт → генерация сидов kmd-generate → численный
-//! гейт probe_hand_path.gd → установка победителя в neuro_soma. Ретаргет,
-//! тесты и смоук остаются явными командами Godot — тул печатает их как
-//! next steps, чтобы мусорная генерация не доезжала до игры молча.
+//! Вся логика движка (конфиг, preflight, staging, пул процессов с таймаутами
+//! и отменой) живёт в `plugin-anim-engine/core`. Здесь — только argv, коды
+//! возврата, Ctrl+C → cancel, хост-хук `--gate-cmd` и атомарная установка
+//! `--out-dir`. Игровые правила (Godot-гейт, ретаргет, имена клипов игры) —
+//! зона игрового проекта, не этого тула.
 
 use crate::exit::Exit;
+use anim_engine_core::{AnimConfig, AnimError, ConfigOverrides, GenerateRequest, SeedResult};
+use cli::{AnimCommand, CleanArgs, GenerateArgs, ParseOutcome, StatusArgs};
 use std::fs;
+use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod cli;
-pub use self::cli::AnimArgs;
 
-/// Параметры запуска kmd-generate (см. docs/animation_generation.md §1).
-struct KmdSpec {
-    kimodo: PathBuf,
-    motion: PathBuf,
-    text: PathBuf,
-    prompt: PathBuf,
-    frames: u32,
-    steps: u32,
-    seed: u64,
-    out_dir: PathBuf,
+/// Точка входа тула `agent-tools anim`.
+pub fn run(args: Vec<String>) -> Exit {
+    match cli::parse(&args) {
+        Ok(ParseOutcome::Help(txt)) => {
+            println!("{}", txt);
+            Exit::Ok
+        }
+        Ok(ParseOutcome::Args(AnimCommand::Status(a))) => cmd_status(&a),
+        Ok(ParseOutcome::Args(AnimCommand::Generate(a))) => cmd_generate(&a),
+        Ok(ParseOutcome::Args(AnimCommand::Clean(a))) => cmd_clean(&a),
+        Err(e) => {
+            eprintln!("anim: {}\n(справка: agent-tools anim --help)", e);
+            Exit::Input
+        }
+    }
 }
 
-pub fn run(args: Vec<String>) -> Exit {
-    let parsed = cli::parse(&args);
-    let a = match parsed {
-        Ok(v) => v,
-        Err(help) => {
-            if help.is_empty() {
-                return Exit::Input;
-            }
-            println!("{}", help);
-            return Exit::Ok;
+fn resolve_cfg(kimodo: Option<PathBuf>, work_dir: Option<PathBuf>) -> Result<AnimConfig, AnimError> {
+    let ov = ConfigOverrides {
+        kimodo_dir: kimodo,
+        work_dir,
+        config_path: None,
+    };
+    anim_engine_core::config::resolve(&ov)
+}
+
+fn cmd_status(a: &StatusArgs) -> Exit {
+    let cfg = match resolve_cfg(a.kimodo.clone(), a.work_dir.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("anim FAIL: {}", e);
+            return Exit::Internal;
         }
     };
-    match execute(&a) {
-        Ok(report) => {
-            println!("{}", report);
+    let rep = anim_engine_core::preflight(&cfg);
+    if a.json {
+        match serde_json::to_string_pretty(&rep) {
+            Ok(s) => println!("{}", s),
+            Err(e) => {
+                eprintln!("anim FAIL: json: {}", e);
+                return Exit::Internal;
+            }
+        }
+    } else {
+        println!("anim status: {}", if rep.ready { "READY" } else { "NOT READY" });
+        println!("  kimodo_dir: {}", rep.kimodo_dir.display());
+        println!("  work_dir:   {}", rep.work_dir.display());
+        println!("  exe:        {}", rep.exe_path.display());
+        println!("  motion:     {}", rep.motion_path.display());
+        println!("  text:       {}", rep.text_path.display());
+        for m in &rep.missing {
+            println!("  НЕТ: {}", m);
+        }
+    }
+    if rep.ready {
+        Exit::Ok
+    } else {
+        Exit::Internal
+    }
+}
+
+fn cmd_clean(a: &CleanArgs) -> Exit {
+    let cfg = match resolve_cfg(a.kimodo.clone(), a.work_dir.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("anim FAIL: {}", e);
+            return Exit::Internal;
+        }
+    };
+    let work_dir = cfg.resolved_work_dir();
+    match anim_engine_core::staging::clean_work_dir(&work_dir, a.keep) {
+        Ok(removed) => {
+            if a.json {
+                match serde_json::to_string_pretty(&serde_json::json!({
+                    "work_dir": work_dir,
+                    "removed": removed,
+                    "kept": a.keep,
+                })) {
+                    Ok(s) => println!("{}", s),
+                    Err(e) => {
+                        eprintln!("anim FAIL: json: {}", e);
+                        return Exit::Internal;
+                    }
+                }
+            } else {
+                println!(
+                    "anim clean: удалено прогонов {} в {} (оставлено до {} на клип)",
+                    removed,
+                    work_dir.display(),
+                    a.keep
+                );
+            }
             Exit::Ok
         }
         Err(e) => {
@@ -50,117 +121,9 @@ pub fn run(args: Vec<String>) -> Exit {
     }
 }
 
-fn execute(a: &AnimArgs) -> Result<String, String> {
-    // 1) Промпт → prompts/<clip>.txt
-    let prompt_text = resolve_prompt(a)?;
-    let prompts_dir = a.kimodo.join("prompts");
-    fs::create_dir_all(&prompts_dir).map_err(|e| format!("prompts/: {}", e))?;
-    let prompt_path = prompts_dir.join(format!("{}.txt", a.name));
-    fs::write(&prompt_path, &prompt_text).map_err(|e| format!("write prompt: {}", e))?;
-
-    // 2) Генерация сидов (параллельно, процессы kimodo тяжёлые по RAM ~8ГБ)
-    let out_root = a.kimodo.join("out");
-    fs::create_dir_all(&out_root).map_err(|e| format!("out/: {}", e))?;
-    let mut children: Vec<(u64, PathBuf, std::process::Child)> = Vec::new();
-    for i in 0..a.seeds {
-        let seed = a.seed_base + i as u64;
-        let dir = out_root.join(format!("{}__s{}", a.name, seed));
-        let spec = KmdSpec {
-            kimodo: a.kimodo.clone(),
-            motion: a.kimodo.join("weights/kimodo-soma-rp-v1.1-f32.gguf"),
-            text: a.kimodo.join("weights/Llama-3-Kimodo-Q6_K.gguf"),
-            prompt: prompt_path.clone(),
-            frames: a.frames,
-            steps: a.steps,
-            seed,
-            out_dir: dir.clone(),
-        };
-        let child = spawn_kmd(&spec).map_err(|e| format!("seed {}: {}", seed, e))?;
-        children.push((seed, dir, child));
-    }
-    let mut ok_dirs: Vec<(u64, PathBuf)> = Vec::new();
-    for (seed, dir, mut child) in children {
-        let st = child
-            .wait()
-            .map_err(|e| format!("wait seed {}: {}", seed, e))?;
-        if st.success() && data_files_present(&dir) {
-            println!("anim: seed {} готов → {}", seed, dir.display());
-            ok_dirs.push((seed, dir));
-        } else {
-            println!("anim: seed {} ПРОВАЛ (exit={:?})", seed, st.code());
-        }
-    }
-    if ok_dirs.is_empty() {
-        return Err("ни один сид не сгенерировался".into());
-    }
-
-    // 3) Численный гейт хореографии (ДО ретаргета)
-    let mut winner: Option<(u64, PathBuf)> = None;
-    if a.gate_type != "none" {
-        for (seed, dir) in &ok_dirs {
-            let pass = run_gate(a, &a.gate_type, dir)?;
-            println!(
-                "anim: гейт {} seed {} → {}",
-                a.gate_type,
-                seed,
-                if pass { "PASS" } else { "FAIL" }
-            );
-            if pass {
-                winner = Some((*seed, dir.clone()));
-                break;
-            }
-        }
-        if winner.is_none() {
-            return Err(format!(
-                "все сиды провалили гейт {} — смените промпт/сиды (мусор не доезжает до игры)",
-                a.gate_type
-            ));
-        }
-    } else {
-        winner = Some(ok_dirs[0].clone());
-        println!("anim: гейт пропущен (--type none), победитель — первый успешный сид");
-    }
-    let (seed, dir) = winner.unwrap();
-
-    // 4) Установка победителя в neuro_soma (без перезаписи без --force)
-    let dest = a
-        .project
-        .join("Graphics/Animations/neuro_soma")
-        .join(&a.name);
-    if dest.exists() && !a.force {
-        return Err(format!(
-            "{} уже существует — укажите --force для перезаписи",
-            dest.display()
-        ));
-    }
-    fs::create_dir_all(&dest).map_err(|e| format!("neuro_soma: {}", e))?;
-    for f in ["root_positions.f32", "local_rotations_xyzw.f32"] {
-        fs::copy(dir.join(f), dest.join(f)).map_err(|e| format!("copy {}: {}", f, e))?;
-    }
-    fs::write(dest.join("prompt.txt"), &prompt_text).map_err(|e| format!("prompt.txt: {}", e))?;
-
-    // 5) Отчёт + next steps (этапы 5–7 ССОТ — явные команды Godot)
-    let godot = a.godot.display();
-    Ok(format!(
-        "anim: '{}' установлен (seed {}, источник {})\n\
-         Далее (ССОТ docs/animation_generation.md §2):\n\
-         \x20 \"{}\" --headless -s res://Generators/retarget_soma_anims.gd\n\
-         \x20 \"{}\" --headless -s res://Generators/test_soma_invariants.gd\n\
-         \x20 \"{}\" --headless -s res://Generators/test_cast_anims.gd\n\
-         \x20 timeout 40 \"{}\" --headless res://Scenes/MainArena.tscn --quit-after 300",
-        a.name,
-        seed,
-        dir.display(),
-        godot,
-        godot,
-        godot,
-        godot
-    ))
-}
-
-fn resolve_prompt(a: &AnimArgs) -> Result<String, String> {
+fn resolve_prompt(a: &GenerateArgs) -> Result<String, String> {
     if let Some(f) = &a.prompt_file {
-        return fs::read_to_string(f).map_err(|e| format!("prompt-file: {}", e));
+        return fs::read_to_string(f).map_err(|e| format!("prompt-file {}: {}", f.display(), e));
     }
     match &a.prompt {
         Some(p) if !p.trim().is_empty() => Ok(p.clone()),
@@ -168,57 +131,344 @@ fn resolve_prompt(a: &AnimArgs) -> Result<String, String> {
     }
 }
 
-fn data_files_present(dir: &Path) -> bool {
-    dir.join("root_positions.f32").is_file() && dir.join("local_rotations_xyzw.f32").is_file()
+fn cmd_generate(a: &GenerateArgs) -> Exit {
+    // Fail-fast ДО генерации: целевая папка уже есть, а --force не указан.
+    if let Some(out) = &a.out_dir {
+        if out.exists() && !a.force {
+            eprintln!(
+                "anim: {} уже существует — укажите --force для перезаписи",
+                out.display()
+            );
+            return Exit::Input;
+        }
+    }
+    let prompt_text = match resolve_prompt(a) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("anim: {}", e);
+            return Exit::Input;
+        }
+    };
+    let cfg = match resolve_cfg(a.kimodo.clone(), a.work_dir.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("anim FAIL: {}", e);
+            return Exit::Internal;
+        }
+    };
+    let seeds: Vec<u64> = (0..a.seeds).map(|i| a.seed_base + i as u64).collect();
+    let req = GenerateRequest {
+        clip: a.name.clone(),
+        prompt: prompt_text,
+        frames: a.frames,
+        steps: a.steps,
+        seeds,
+        jobs: a.jobs.unwrap_or(cfg.max_parallel),
+        timeout_secs: a.timeout.unwrap_or(cfg.seed_timeout_secs),
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_clone = cancel.clone();
+    // Ctrl+C → cancel: ядро гасит дерево процессов без зомби.
+    let _ = ctrlc::set_handler(move || {
+        cancel_clone.store(true, Ordering::SeqCst);
+    });
+
+    let mut winner: Option<(u64, PathBuf)> = None;
+    let gate_cmd = a.gate_cmd.clone();
+    let gate_timeout = a.gate_timeout;
+
+    let report = {
+        let mut on_done = |res: &SeedResult| -> ControlFlow<()> {
+            if !res.ok {
+                println!(
+                    "anim: seed {} ПРОВАЛ ({})",
+                    res.seed,
+                    res.error.as_deref().unwrap_or("?")
+                );
+                return ControlFlow::Continue(());
+            }
+            println!("anim: seed {} готов → {}", res.seed, res.out_dir.display());
+            match &gate_cmd {
+                Some(cmd) => match run_gate_command(cmd, &res.out_dir, gate_timeout) {
+                    Ok(true) => {
+                        println!("anim: гейт PASS на seed {}", res.seed);
+                        winner = Some((res.seed, res.out_dir.clone()));
+                        ControlFlow::Break(())
+                    }
+                    Ok(false) => {
+                        println!("anim: гейт FAIL на seed {}", res.seed);
+                        ControlFlow::Continue(())
+                    }
+                    Err(e) => {
+                        eprintln!("anim: гейт ошибка на seed {}: {}", res.seed, e);
+                        ControlFlow::Continue(())
+                    }
+                },
+                None => {
+                    if winner.is_none() {
+                        winner = Some((res.seed, res.out_dir.clone()));
+                    }
+                    ControlFlow::Continue(())
+                }
+            }
+        };
+        anim_engine_core::generate(&cfg, &req, &cancel, &mut on_done)
+    };
+
+    let report = match report {
+        Ok(r) => r,
+        Err(AnimError::Cancelled) => {
+            eprintln!("anim: отменено пользователем (Ctrl+C)");
+            return Exit::Internal;
+        }
+        Err(e) => {
+            eprintln!("anim FAIL: {}", e);
+            return Exit::Internal;
+        }
+    };
+
+    let ok_count = report.outcomes.iter().filter(|o| o.ok).count();
+    if ok_count == 0 {
+        eprintln!("anim FAIL: ни один сид не сгенерировался (run_dir {})", report.run_dir.display());
+        return Exit::Internal;
+    }
+    let Some((seed, src_dir)) = winner else {
+        if gate_cmd.is_some() {
+            eprintln!(
+                "anim FAIL: все {} готовых сидов провалили --gate-cmd (кандидаты в {})",
+                ok_count,
+                report.run_dir.display()
+            );
+        } else {
+            eprintln!("anim FAIL: победитель не выбран");
+        }
+        return Exit::Internal;
+    };
+
+    if let Some(out_dir) = &a.out_dir {
+        if let Err(e) = install_out_dir(out_dir, &src_dir, &report.prompt_path, &report.meta_path) {
+            eprintln!("anim FAIL: установка в {}: {}", out_dir.display(), e);
+            return Exit::Internal;
+        }
+    }
+
+    if a.json {
+        let val = serde_json::json!({
+            "clip": a.name,
+            "winner_seed": seed,
+            "source_dir": src_dir,
+            "out_dir": a.out_dir,
+            "run_dir": report.run_dir,
+            "prompt_path": report.prompt_path,
+            "meta_path": report.meta_path,
+            "ok_seeds": ok_count,
+        });
+        match serde_json::to_string_pretty(&val) {
+            Ok(s) => println!("{}", s),
+            Err(e) => {
+                eprintln!("anim FAIL: json: {}", e);
+                return Exit::Internal;
+            }
+        }
+    } else {
+        println!("anim: '{}' готов (seed {}, источник {})", a.name, seed, src_dir.display());
+        if let Some(out) = &a.out_dir {
+            println!("anim: установлен в {}", out.display());
+        }
+        println!("anim: прогон {}", report.run_dir.display());
+        println!("anim: кандидаты остаются в work_dir; старые прогоны чистит `agent-tools anim clean`");
+    }
+    Exit::Ok
 }
 
-/// kmd-generate: PATH-квирик (bin/ содержит только DLL, exe и dll-зависимости
-/// разнесены по build/cpu и build/cpu/bin) + cwd=<kimodo>.
-fn spawn_kmd(s: &KmdSpec) -> Result<std::process::Child, String> {
-    let exe = s.kimodo.join("build/cpu/kmd-generate.exe");
-    if !exe.is_file() {
-        return Err(format!("нет {}", exe.display()));
+/// Атомарная установка победителя: копия в `<out>.tmp` → замена целевой папки.
+fn install_out_dir(out: &Path, src_dir: &Path, prompt_path: &Path, meta_path: &Path) -> Result<(), String> {
+    let mut tmp_os = out.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    if tmp.exists() {
+        fs::remove_dir_all(&tmp).map_err(|e| format!("clean {}: {}", tmp.display(), e))?;
     }
-    let bin = s.kimodo.join("build/cpu/bin");
-    let cpu = s.kimodo.join("build/cpu");
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    let new_path = format!("{};{};{}", bin.display(), cpu.display(), old_path);
-    Command::new(&exe)
-        .args([
-            s.motion.to_string_lossy().as_ref(),
-            s.text.to_string_lossy().as_ref(),
-            s.prompt.to_string_lossy().as_ref(),
-            &s.frames.to_string(),
-            &s.steps.to_string(),
-            &s.seed.to_string(),
-            s.out_dir.to_string_lossy().as_ref(),
-        ])
-        .current_dir(&s.kimodo)
-        .env("PATH", new_path)
+    fs::create_dir_all(&tmp).map_err(|e| format!("mkdir {}: {}", tmp.display(), e))?;
+    let result = (|| -> Result<(), String> {
+        for f in anim_engine_core::staging::DATA_FILES {
+            fs::copy(src_dir.join(f), tmp.join(f))
+                .map_err(|e| format!("copy {}: {}", f, e))?;
+        }
+        fs::copy(prompt_path, tmp.join("prompt.txt")).map_err(|e| format!("copy prompt: {}", e))?;
+        fs::copy(meta_path, tmp.join("meta.json")).map_err(|e| format!("copy meta: {}", e))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    if out.exists() {
+        fs::remove_dir_all(out).map_err(|e| format!("remove {}: {}", out.display(), e))?;
+    }
+    fs::rename(&tmp, out).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp);
+        format!("rename {} → {}: {}", tmp.display(), out.display(), e)
+    })
+}
+
+/// Хост-хук гейта: `--gate-cmd` с подстановкой `{dir}` и env
+/// `ANIM_CANDIDATE_DIR`, таймаут с убийством дерева; строки `GATE*`/`PATH*`
+/// из stdout печатаются, stderr печатается при ненулевом коде возврата.
+fn run_gate_command(template: &str, candidate: &Path, timeout_secs: u64) -> Result<bool, String> {
+    let cmd_str = template.replace("{dir}", &candidate.to_string_lossy());
+    let mut command = build_shell_command(&cmd_str);
+    command.env("ANIM_CANDIDATE_DIR", candidate);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
         .spawn()
-        .map_err(|e| format!("spawn kmd-generate: {}", e))
+        .map_err(|e| format!("spawn гейта: {}", e))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    engine_proc_util::kill_process_tree(&mut child);
+                    return Err(format!("таймаут гейта {} с", timeout_secs));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                engine_proc_util::kill_process_tree(&mut child);
+                return Err(format!("wait гейта: {}", e));
+            }
+        }
+    };
+    let mut out = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    let mut err = String::new();
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut err);
+    }
+    for line in out.lines() {
+        if line.starts_with("GATE") || line.starts_with("PATH") {
+            println!("anim: {}", line);
+        }
+    }
+    if !status.success() {
+        if !err.trim().is_empty() {
+            for line in err.lines().take(40) {
+                eprintln!("anim(gate stderr): {}", line);
+            }
+        }
+    }
+    Ok(status.success())
 }
 
-/// Гейт хореографии: godot --headless -s probe_hand_path.gd -- <type> <dir>.
-/// EXIT=0 = PASS (контракт зонда).
-fn run_gate(a: &AnimArgs, gate_type: &str, dir: &Path) -> Result<bool, String> {
-    let st = Command::new(&a.godot)
-        .args([
-            "--headless",
-            "--path",
-            a.project.to_string_lossy().as_ref(),
-            "-s",
-            "res://Generators/probe_hand_path.gd",
-            "--",
-            gate_type,
-            dir.to_string_lossy().as_ref(),
-        ])
-        .output()
-        .map_err(|e| format!("spawn godot (gate): {}", e))?;
-    // Лог зонда — на экран агенту (верdict-строки PASS/FAIL с метриками)
-    let out = String::from_utf8_lossy(&st.stdout);
-    for line in out.lines().filter(|l| l.starts_with("GATE")) {
-        println!("anim: {}", line);
+#[cfg(windows)]
+fn build_shell_command(cmd_str: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new("cmd.exe");
+    c.arg("/C");
+    c.raw_arg(cmd_str);
+    c
+}
+
+#[cfg(not(windows))]
+fn build_shell_command(cmd_str: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd_str]);
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        let mut v = vec!["agent-tools".to_string(), "anim".to_string()];
+        v.extend(items.iter().map(|s| s.to_string()));
+        v
     }
-    Ok(st.status.success())
+
+    #[test]
+    fn help_exits_ok() {
+        assert_eq!(run(argv(&["--help"])), Exit::Ok);
+        assert_eq!(run(argv(&["generate", "--help"])), Exit::Ok);
+    }
+
+    #[test]
+    fn bad_input_exits_2() {
+        assert_eq!(run(argv(&[])), Exit::Input);
+        assert_eq!(run(argv(&["--name", "clip", "--prompt", "x"])), Exit::Input);
+        assert_eq!(run(argv(&["generate", "--name", "clip", "--prompt", "x", "--seeds", "0"])), Exit::Input);
+        assert_eq!(run(argv(&["generate", "--name", "", "--prompt", "x"])), Exit::Input);
+        assert_eq!(run(argv(&["generate", "--name", "clip", "--prompt", "x", "--bogus"])), Exit::Input);
+    }
+
+    #[test]
+    fn status_on_empty_kimodo_dir_is_not_zero() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kimodo = tmp.path().join("empty_kimodo");
+        fs::create_dir_all(&kimodo).expect("mkdir");
+        let exit = run(argv(&[
+            "status",
+            "--kimodo",
+            &kimodo.to_string_lossy(),
+            "--work-dir",
+            &tmp.path().join("work").to_string_lossy(),
+        ]));
+        assert_ne!(exit, Exit::Ok, "неготовый движок обязан давать ненулевой код");
+        assert_eq!(exit, Exit::Internal);
+    }
+
+    #[test]
+    fn generate_existing_out_dir_without_force_fails_fast_input() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("existing_clip");
+        fs::create_dir_all(&out).expect("mkdir");
+        let exit = run(argv(&[
+            "generate",
+            "--name",
+            "clip",
+            "--prompt",
+            "x",
+            "--out-dir",
+            &out.to_string_lossy(),
+        ]));
+        assert_eq!(exit, Exit::Input, "конфликт --out-dir без --force обязан отсекаться до генерации");
+    }
+
+    #[test]
+    fn gate_command_prints_and_checks_exit_code() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let candidate = tmp.path();
+        let ok = if cfg!(windows) {
+            "echo GATE PASS & echo PATH k0 & exit 0"
+        } else {
+            "echo GATE PASS; echo PATH k0; exit 0"
+        };
+        let pass = run_gate_command(ok, candidate, 10).expect("gate run");
+        assert!(pass, "exit 0 обязан дать PASS");
+        let fail = if cfg!(windows) {
+            "echo GATE FAIL & echo oops 1>&2 & exit 1"
+        } else {
+            "echo GATE FAIL; echo oops >&2; exit 1"
+        };
+        let pass2 = run_gate_command(fail, candidate, 10).expect("gate run fail");
+        assert!(!pass2, "exit 1 обязан дать FAIL");
+    }
+
+    #[test]
+    fn gate_timeout_kills_command() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let t0 = Instant::now();
+        let err = run_gate_command(slow, tmp.path(), 1).expect_err("таймаут обязан вернуть Err");
+        assert!(err.contains("таймаут"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
 }
