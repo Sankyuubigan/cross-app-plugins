@@ -12,10 +12,12 @@
 mod awg;
 mod guards;
 mod mihomo;
+mod ops;
 mod ports_check;
 mod psiphon;
 mod server;
 mod state;
+mod test_stand;
 mod win;
 
 use std::net::SocketAddr;
