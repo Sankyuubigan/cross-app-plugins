@@ -182,6 +182,10 @@ struct ProviderDto {
     key_check: Option<String>,
     /// Остаток кулдауна по каждому ключу, секунды.
     cooldowns: Vec<KeyCooldownDto>,
+    /// Статус серии проверки квот (SSOT — координатор шлюза); только у
+    /// TokenHarbor. `None` у прочих провайдеров (поле не сериализуется).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_check: Option<crate::tokenharbor_check::QuotaCheckStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -210,6 +214,21 @@ struct KeyDto {
     name: Option<String>,
     masked: String,
     is_active: bool,
+    /// Последний снимок квоты ключа (SSOT — `KeyRotation.quota` ядра);
+    /// `null` — квота ещё не получена.
+    quota: Option<KeyQuotaDto>,
+}
+
+/// Снимок квоты ключа в API (аддитивно для дашборда; времена — RFC 3339 UTC).
+#[derive(Debug, Serialize)]
+struct KeyQuotaDto {
+    /// Когда сбросится окно квоты; `null` — окно ещё не начато/неизвестно.
+    reset_at: Option<String>,
+    exhausted: bool,
+    models_enabled: bool,
+    used_pct: Option<u8>,
+    /// Когда снимок фактически наблюдался (время проверки).
+    observed_at: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -264,6 +283,14 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
             }
         }
     };
+    let quota_snapshots = state.rotation().provider_quota_snapshots(&p.id);
+    let quota_check = if key_check::key_check_kind(p)
+        == Some(key_check::KeyCheckKind::TokenHarborAllowance)
+    {
+        Some(state.quota_checks().status(&p.id))
+    } else {
+        None
+    };
     ProviderDto {
         id: p.id.clone(),
         name: p.name.clone(),
@@ -282,6 +309,16 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
                 name: k.name.clone(),
                 masked: mask_secret(&k.key),
                 is_active: k.is_active,
+                quota: quota_snapshots.get(&k.uid).map(|snapshot| KeyQuotaDto {
+                    reset_at: snapshot
+                        .reset_at
+                        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
+                    exhausted: snapshot.exhausted,
+                    models_enabled: snapshot.models_enabled,
+                    used_pct: snapshot.used_pct,
+                    observed_at: chrono::DateTime::<chrono::Utc>::from(snapshot.observed_at)
+                        .to_rfc3339(),
+                }),
             })
             .collect(),
         models: p.models.iter().map(|m| m.id.clone()).collect(),
@@ -309,6 +346,7 @@ fn provider_dto(state: &AppState, p: &ProviderConfig) -> ProviderDto {
             })
             .filter(|c| c.remaining_sec > 0)
             .collect(),
+        quota_check,
     }
 }
 
@@ -4052,11 +4090,15 @@ struct CheckKeysBody {
 /// С `?stream=1` (или `Accept: application/x-ndjson`) в ответ идёт NDJSON:
 /// по одному подписанному событию серии на строку (см.
 /// [`crate::tokenharbor_check::CheckStreamEvent`]). Дашборд рисует результат
-/// по каждому ключу СРАЗУ в `key_done`, не дожидаясь конца серии. Задачу
-/// ведём внутри стрима (future в unfold-state): клиент оборвал чтение —
-/// future уронили, `TokenHarborSeries` снял замок серии, серверный
-/// `not_before` при этом СОХРАНИЛСЯ (см. TokenHarborPacer). Без стрима —
-/// прежний `KeyCheckSummary` JSON байт-в-байт (обратная совместимость).
+/// по каждому ключу СРАЗУ в `key_done`, не дожидаясь конца серии.
+///
+/// TokenHarbor: серия живёт в [`crate::tokenharbor_check::QuotaCheckCoordinator`]
+/// (одна на провайдера, отдельная серверная задача). Повторный клик/вкладка —
+/// attach к идущей серии (`series_started.attached=true` + replay `key_done`);
+/// обрыв чтения лишь отписывает подписчика и НЕ отменяет серию. Без стрима —
+/// тот же координатор + `await_series`, ответ — `KeyCheckSummary` JSON.
+/// Прочие провайдеры (не TokenHarbor): прежний `stream_key_check` (future в
+/// unfold) и `check_provider_keys` без изменений.
 ///
 /// Ошибки ПОДГОТОВКИ выше стрима (нет провайдера, тело не для этого рода
 /// проверки) остаются обычными HTTP-кодами — стрим стартует только когда
@@ -4101,10 +4143,31 @@ async fn check_provider_keys(
             )));
         }
     }
-    if want_stream(&query, &headers) {
-        return Ok(stream_key_check(state, provider, requested));
+    let tokenharbor = key_check::key_check_kind(&provider)
+        == Some(key_check::KeyCheckKind::TokenHarborAllowance);
+    if !tokenharbor {
+        if want_stream(&query, &headers) {
+            return Ok(stream_key_check(state, provider, requested));
+        }
+        let summary = key_check::check_provider_keys(&state, &provider, requested.as_deref())
+            .await
+            .map_err(bad_request)?;
+        return Ok(
+            Json(serde_json::to_value(&summary).expect("сводка проверки сериализуется"))
+                .into_response(),
+        );
     }
-    let summary = key_check::check_provider_keys(&state, &provider, requested.as_deref())
+    // TokenHarbor: SSOT владения серией — QuotaCheckCoordinator. Ручной клик
+    // запускает серию либо подключается к идущей (attach, без ошибки «уже идёт»).
+    if want_stream(&query, &headers) {
+        return Ok(stream_tokenharbor_check(state, provider));
+    }
+    let subscription = state.quota_checks().start_or_attach(
+        &state,
+        &provider,
+        crate::tokenharbor_check::CheckTrigger::Manual,
+    );
+    let summary = crate::tokenharbor_check::await_series(subscription)
         .await
         .map_err(bad_request)?;
     Ok(
@@ -4164,11 +4227,107 @@ impl crate::tokenharbor_check::CheckEventSink for NdjsonCheckSink {
     }
 }
 
+/// NDJSON-ответ проверки ключей TokenHarbor: ТОЛЬКО подписка на серию
+/// координатора (`QuotaCheckCoordinator`). Сначала идут replay-события
+/// (для подключения к идущей серии — `series_started` с `attached:true` +
+/// уже готовые `key_done`), затем живые события до `series_done`/`series_error`.
+/// Обрыв чтения клиентом роняет лишь приёмник подписки — серия доживает в
+/// серверной задаче и пишет снимки в `KeyRotation.quota` (SSOT ядра).
+fn stream_tokenharbor_check(state: AppState, provider: ProviderConfig) -> Response {
+    use crate::tokenharbor_check::{CheckStreamEvent, CheckTrigger};
+    let subscription = state.quota_checks().start_or_attach(
+        &state,
+        &provider,
+        CheckTrigger::Manual,
+    );
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let provider_id = provider.id.clone();
+    tokio::spawn(async move {
+        let send = |tx: &tokio::sync::mpsc::UnboundedSender<String>,
+                    event: &CheckStreamEvent|
+         -> bool {
+            match serde_json::to_string(event) {
+                Ok(line) => tx.send(format!("{line}\n")).is_ok(),
+                Err(_) => true,
+            }
+        };
+        let is_terminal = |event: &CheckStreamEvent| {
+            matches!(
+                event,
+                CheckStreamEvent::SeriesDone { .. } | CheckStreamEvent::SeriesError { .. }
+            )
+        };
+        let mut ended = false;
+        for event in &subscription.replay {
+            if is_terminal(event) {
+                ended = true;
+            }
+            if !send(&tx, event) {
+                return;
+            }
+        }
+        if ended {
+            return;
+        }
+        let mut events = subscription.rx;
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    let terminal = is_terminal(&event);
+                    if !send(&tx, &event) || terminal {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    state.events().host_warn(format!(
+                        "подписчик проверки квот TokenHarbor «{}» отстал на {} событий",
+                        provider_id, skipped
+                    ));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    let _ = send(
+                        &tx,
+                        &CheckStreamEvent::SeriesError {
+                            error: "серия проверки завершилась без результата".to_string(),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(
+        rx,
+        |mut rx: tokio::sync::mpsc::UnboundedReceiver<String>| async move {
+            rx.recv().await.map(|line| {
+                (
+                    Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(line)),
+                    rx,
+                )
+            })
+        },
+    ));
+    match Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-ndjson")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(body)
+    {
+        Ok(response) => response,
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Не удалось собрать поток проверки ключей",
+        ),
+    }
+}
+
 /// NDJSON-ответ проверки ключей. Задача серии живёт ВНУТРИ состояния
 /// unfold-стрима: пока клиент читает — серия идёт; клиент оборвал чтение —
 /// Hyper сносит стрим, future серии падает, TokenHarborSeries снимает замок,
 /// серверный not_before сохраняется. Отдельный spawn здесь НЕЛЬЗЯ: оборванный
 /// клиент оставлял бы «сиротскую» серию, удерживающую замок маршрута.
+/// (Только для не-TokenHarbor провайдеров; TokenHarbor — выше, через координатор.)
 fn stream_key_check(
     state: AppState,
     provider: ProviderConfig,
@@ -4933,6 +5092,92 @@ mod tests {
             text.contains("config_path"),
             "путь к конфигу должен быть виден"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SSOT квот: снимок в `KeyRotation.quota` ядра сразу виден в
+    /// `GET /api/config` (per-key `quota`), а у TokenHarbor есть статус серии
+    /// `quota_check`; ключ без снимка отдаёт `quota: null`.
+    #[tokio::test]
+    async fn get_config_exposes_tokenharbor_quota_snapshots_and_status() {
+        let dir = tmp("th_quota_ssot");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = GatewayConfig::default();
+        cfg.providers.push(ProviderConfig {
+            id: "th".into(),
+            name: "TokenHarbor".into(),
+            base_url: "https://tokenharbor.ai/v1".into(),
+            keys: vec![
+                AccountKey {
+                    uid: "uid-1".into(),
+                    id: "k1".into(),
+                    key: "sk-th-secret1".into(),
+                    is_active: true,
+                    name: None,
+                },
+                AccountKey {
+                    uid: "uid-2".into(),
+                    id: "k2".into(),
+                    key: "sk-th-secret2".into(),
+                    is_active: true,
+                    name: None,
+                },
+            ],
+            ..Default::default()
+        });
+        core_store::save(&dir, &cfg).expect("save");
+        let state = AppState::new(&dir).expect("state");
+        let observed =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        let reset = observed + std::time::Duration::from_secs(86_400);
+        state.rotation().record_key_quota(
+            "th",
+            "uid-1",
+            cloud_routers_core::keys::KeyQuotaSnapshot {
+                reset_at: Some(reset),
+                exhausted: false,
+                models_enabled: true,
+                used_pct: Some(12),
+                observed_at: observed,
+            },
+        );
+        let r = get_config(State(state)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let p = &v["providers"][0];
+        assert_eq!(p["key_check"], "tokenharbor");
+        let k1 = &p["keys"][0];
+        assert_eq!(k1["uid"], "uid-1");
+        assert_eq!(k1["quota"]["used_pct"], 12);
+        assert_eq!(k1["quota"]["exhausted"], false);
+        assert_eq!(k1["quota"]["models_enabled"], true);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(
+                k1["quota"]["observed_at"].as_str().expect("observed_at")
+            )
+            .is_ok(),
+            "observed_at — RFC3339: {}",
+            k1["quota"]["observed_at"]
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(
+                k1["quota"]["reset_at"].as_str().expect("reset_at")
+            )
+            .is_ok(),
+            "reset_at — RFC3339: {}",
+            k1["quota"]["reset_at"]
+        );
+        let k2 = &p["keys"][1];
+        assert!(k2["quota"].is_null(), "без снимка quota = null: {}", k2["quota"]);
+        let qc = &p["quota_check"];
+        assert_eq!(qc["running"], false);
+        assert_eq!(qc["done"], 0);
+        assert_eq!(qc["total"], 0);
+        let text = v.to_string();
+        assert!(!text.contains("sk-th-secret1"), "секрет не утёк: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

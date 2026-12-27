@@ -473,23 +473,17 @@ pub async fn check_provider_keys_streamed(
     run_plan_inner_sink(state, provider, plan, minimum, sink, false).await
 }
 
-/// Тихая проверка TokenHarbor для фонового обновления снимков квот:
+/// Тихая проверка TokenHarbor для фоновой серии обновления снимков квот:
 /// те же запросы и пейсер, но без построчных host_info в журнале.
+/// События идут в `sink` координатора (подписчики получают прогресс фона).
 pub(crate) async fn check_tokenharbor_provider_quiet(
     state: &AppState,
     provider: &ProviderConfig,
+    sink: &mut dyn crate::tokenharbor_check::CheckEventSink,
 ) -> Result<KeyCheckSummary, String> {
     let plan = build_check_plan(provider, &state.config(), None)?;
     let minimum = crate::tokenharbor_check::MIN_ALLOWANCE_INTERVAL;
-    run_plan_inner_sink(
-        state,
-        provider,
-        plan,
-        minimum,
-        &mut crate::tokenharbor_check::NoopSink,
-        true,
-    )
-    .await
+    run_plan_inner_sink(state, provider, plan, minimum, sink, true).await
 }
 
 async fn run_plan_inner_sink(
@@ -992,8 +986,10 @@ pub(crate) fn build_check_candidates(
     )?;
     let mut out = Vec::with_capacity(routes.len());
     for route in routes {
+        // Проверка — одноразовая проба: короткие таймауты (connect 5с, общий
+        // 12с), чтобы мёртвый прокси-слот не растягивал проверку на минуты.
         let client = match route.proxy() {
-            Some(spec) => crate::app::build_proxy_client(spec)?,
+            Some(spec) => crate::app::build_check_proxy_client(spec)?,
             None => default_client.clone(),
         };
         let route_key = route.route_key();

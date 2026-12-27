@@ -104,9 +104,12 @@ struct Inner {
     /// Кеш выделенных прокси-клиентов (слоты вида proxy). Ключ — полная спека
     /// «тип|хост|порт|логин|пароль»: пул соединений живёт между запросами.
     proxy_clients: Mutex<std::collections::BTreeMap<String, reqwest::Client>>,
-    /// Серийность и адресный пейсинг allowance-проверок TokenHarbor. RAM-only:
+    /// Пейсинг allowance-проверок TokenHarbor (только срок 429). RAM-only:
     /// этот диагностический таймер не расширяет схему файла конфигурации.
     tokenharbor_pacer: std::sync::Arc<crate::tokenharbor_check::TokenHarborPacer>,
+    /// Владение сериями проверки квот TokenHarbor (одна серия на провайдера,
+    /// attach подписчиков). RAM-only.
+    quota_checks: std::sync::Arc<crate::tokenharbor_check::QuotaCheckCoordinator>,
     /// Здоровье маршрутов (транспорт до апстрима): Degraded-паузы и half-open
     /// пробы. RAM-only, как карантины участников.
     route_health: std::sync::Arc<crate::route_health::RouteHealth>,
@@ -249,6 +252,9 @@ impl AppState {
                 proxy_clients: Mutex::new(std::collections::BTreeMap::new()),
                 tokenharbor_pacer: std::sync::Arc::new(
                     crate::tokenharbor_check::TokenHarborPacer::default(),
+                ),
+                quota_checks: std::sync::Arc::new(
+                    crate::tokenharbor_check::QuotaCheckCoordinator::default(),
                 ),
                 route_health: crate::route_health::RouteHealth::new(),
                 events: EventLog::new(),
@@ -481,6 +487,11 @@ impl AppState {
     /// Общий RAM-only пейсер TokenHarbor для всех обработчиков этого процесса.
     pub fn tokenharbor_pacer(&self) -> std::sync::Arc<crate::tokenharbor_check::TokenHarborPacer> {
         std::sync::Arc::clone(&self.inner.tokenharbor_pacer)
+    }
+
+    /// Координатор серий проверки квот TokenHarbor (SSOT владения сериями).
+    pub fn quota_checks(&self) -> std::sync::Arc<crate::tokenharbor_check::QuotaCheckCoordinator> {
+        std::sync::Arc::clone(&self.inner.quota_checks)
     }
 
     /// Здоровье маршрутов (транспорт): Degraded-паузы и half-open пробы.
@@ -728,6 +739,51 @@ pub(crate) fn build_proxy_client(
         .map_err(|e| {
             format!(
                 "Не удалось создать прокси-клиент {}: {}",
+                spec.describe(),
+                crate::neterr::chain_text(&e)
+            )
+        })
+}
+
+/// Short-timeout прокси-клиент для квотных проверок: connect 5с и общий 12с —
+/// мёртвый SOCKS5-слот (handshake виснет) не должен растягивать серию.
+pub(crate) fn build_check_proxy_client(
+    spec: &crate::upstream::ProxySpec,
+) -> Result<reqwest::Client, String> {
+    use cloud_routers_core::config::{PROXY_TYPE_HTTP, PROXY_TYPE_SOCKS5};
+    let scheme = match spec.kind.as_str() {
+        PROXY_TYPE_SOCKS5 => "socks5h",
+        PROXY_TYPE_HTTP => "http",
+        other => {
+            return Err(format!(
+                "Неизвестный тип прокси «{other}» (ожидали socks5 или http)"
+            ));
+        }
+    };
+    let mut proxy = reqwest::Proxy::all(format!("{}://{}:{}", scheme, spec.host, spec.port))
+        .map_err(|e| {
+            format!(
+                "Прокси «{}» не собрался: {}",
+                spec.describe(),
+                crate::neterr::chain_text(&e)
+            )
+        })?;
+    if let Some(user) = spec.user.as_deref().filter(|u| !u.trim().is_empty()) {
+        proxy = proxy.basic_auth(user, spec.password.as_deref().unwrap_or(""));
+    }
+    reqwest::Client::builder()
+        .proxy(proxy)
+        .connect_timeout(crate::tokenharbor_check::QUOTA_CHECK_CONNECT_TIMEOUT)
+        .timeout(crate::tokenharbor_check::QUOTA_CHECK_TOTAL_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .user_agent(format!(
+            "cloud-routers-gateway/{}",
+            cloud_routers_core::VERSION
+        ))
+        .build()
+        .map_err(|e| {
+            format!(
+                "Не удалось создать прокси-клиент проверки {}: {}",
                 spec.describe(),
                 crate::neterr::chain_text(&e)
             )

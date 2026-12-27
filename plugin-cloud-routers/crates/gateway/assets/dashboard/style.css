@@ -344,6 +344,14 @@ label.gw-badge.gw-prov-enable input.gw-prov-toggle {
 .gw-quota-countdown--err { color: var(--gw-danger); }
 .gw-quota-countdown--idle { font-weight: 400; color: var(--muted); }
 .gw-th-note { color: var(--muted); }
+/* Статус серверной серии проверки TokenHarbor (`quota_check.running`):
+ * спиннер + «Проверка: 3/7 (авто)» в блоке под карточкой. */
+.gw-th-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
 /* Спиннер проверяемого ключа (стрим NDJSON): стоит СПРАВА в строке ключа,
  * заменяется плашкой при key_done. Вращение крутится только пока ключ в
  * работе; подпись рядом — «проверяется…» или тикающий отсчёт ретрая. */

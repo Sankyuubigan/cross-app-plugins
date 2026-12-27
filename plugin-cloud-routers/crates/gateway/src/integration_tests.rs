@@ -6710,6 +6710,9 @@ struct AllowanceEcho {
     hit_times: Mutex<Vec<tokio::time::Instant>>,
     reply: Mutex<(u16, String)>,
     scripted: Mutex<std::collections::VecDeque<(u16, Option<String>, String)>>,
+    /// Искусственная задержка ответа: нужна тестам attach/disconnect, чтобы
+    /// серия гарантированно шла в момент второго клика/отписки.
+    delay_ms: Mutex<u64>,
 }
 
 impl AllowanceEcho {
@@ -6719,7 +6722,13 @@ impl AllowanceEcho {
             hit_times: Mutex::new(Vec::new()),
             reply: Mutex::new((status, body.to_string())),
             scripted: Mutex::new(std::collections::VecDeque::new()),
+            delay_ms: Mutex::new(0),
         }
+    }
+
+    fn with_delay_ms(self, ms: u64) -> Self {
+        *self.delay_ms.lock().unwrap_or_else(|p| p.into_inner()) = ms;
+        self
     }
 
     fn scripted(replies: Vec<(u16, Option<&str>, String)>) -> Self {
@@ -6772,6 +6781,10 @@ async fn allowance_echo(
         uri.path().to_string(),
         auth,
     ));
+    let delay = *s.delay_ms.lock().unwrap_or_else(|p| p.into_inner());
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let mut response = (
         StatusCode::from_u16(status).expect("статус"),
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -6948,51 +6961,457 @@ async fn tokenharbor_key_check_zero_interval_burst_without_preventive_wait() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Одновременные запуски не делают два независимых адресных залпа. После
-/// завершения первой серии вторая серия стартует ТОЛЬКО по серверному сроку
-/// 429; успешная серия срок не ставит — вторая серия идёт сразу.
+/// Состояние с провайдером, который распознаётся как TokenHarbor по host'у
+/// (`tokenharbor.ai` в base_url), но реально ходит в локальный эхо-мок:
+/// путь `/tokenharbor.ai/v1`, fallback-эхо отвечает на любой путь. Это
+/// позволяет прогонять боевой путь `key_check_kind` → координатор → attach.
+fn tokenharbor_state_for(base: &str, keys: Vec<AccountKey>) -> (AppState, std::path::PathBuf) {
+    state_for(&format!("{base}/tokenharbor.ai/v1"), keys)
+}
+
+/// Поднятый TCP-порт, который принимает соединения и МОЛЧИТ (не отвечает):
+/// имитация мёртвого SOCKS5/relay-слота, который «слушает, но виснет».
+async fn start_hang_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hang listener");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), count)
+}
+
+/// Single-flight attach: второй ручной клик во время идущей серии не получает
+/// ошибку и не запускает второй залп — подключается к текущей серии (replay
+/// `series_started{attached:true}` + уже готовые `key_done`), обе подписки
+/// получают один финал, upstream видит ровно 1 запрос на ключ.
 #[tokio::test]
-async fn tokenharbor_key_check_rejects_parallel_series_and_preserves_pace() {
-    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+async fn tokenharbor_quota_check_second_click_attaches_to_running_series() {
+    use crate::tokenharbor_check::{CheckStreamEvent as Ev, CheckTrigger};
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()).with_delay_ms(120));
     let base = allowance_echo_serve(echo.clone()).await;
-    let (state, dir) = state_for(
+    let (state, dir) = tokenharbor_state_for(
         &base,
         vec![
-            key("k1", "th-concurrent-1", true),
-            key("k2", "th-concurrent-2", true),
+            key("k1", "th-att-1", true),
+            key("k2", "th-att-2", true),
+            key("k3", "th-att-3", true),
         ],
     );
     let provider = state.config().provider("mock").expect("provider").clone();
-    let plan =
-        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
-    let interval = std::time::Duration::from_millis(50);
-    let (first, second) = tokio::join!(
-        crate::key_check::run_plan_with_interval(&state, &provider, plan.clone(), interval),
-        crate::key_check::run_plan_with_interval(&state, &provider, plan.clone(), interval),
+    assert_eq!(
+        crate::key_check::key_check_kind(&provider),
+        Some(crate::key_check::KeyCheckKind::TokenHarborAllowance)
     );
-    let successes = [&first, &second]
+    let mut first = state
+        .quota_checks()
+        .start_or_attach(&state, &provider, CheckTrigger::Manual);
+    assert!(!first.attached, "первый вызов стартует серию");
+    // Дождаться первого key_done — серия точно идёт.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, first.rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if matches!(ev, Ev::KeyDone { .. }) {
+                    break;
+                }
+            }
+            other => panic!("не дождались key_done: {other:?}"),
+        }
+    }
+    // Второй клик: attach, без ошибки «уже идёт».
+    let second = state
+        .quota_checks()
+        .start_or_attach(&state, &provider, CheckTrigger::Manual);
+    assert!(second.attached, "второй клик обязан подключиться к идущей серии");
+    assert!(
+        matches!(
+            &second.replay[0],
+            Ev::SeriesStarted {
+                total: 3,
+                attached: Some(true),
+                trigger: Some(CheckTrigger::Manual),
+                done: Some(1),
+                ..
+            }
+        ),
+        "replay начинается с series_started(attached=true): {:?}",
+        second.replay
+    );
+    assert_eq!(
+        second
+            .replay
+            .iter()
+            .filter(|e| matches!(e, Ev::KeyDone { .. }))
+            .count(),
+        1,
+        "replay содержит уже готовый key_done"
+    );
+    let status = state.quota_checks().status("mock");
+    assert!(status.running);
+    assert_eq!(status.total, 3);
+    assert_eq!(status.done, 1);
+    assert_eq!(status.trigger, Some(CheckTrigger::Manual));
+    // Обе подписки получают один и тот же финал.
+    let summary = crate::tokenharbor_check::await_series(second)
+        .await
+        .expect("серия");
+    assert_eq!(summary.results.len(), 3);
+    let mut first_done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Ok(Ok(ev)) = tokio::time::timeout_at(deadline, first.rx.recv()).await {
+        if matches!(ev, Ev::SeriesDone { .. }) {
+            first_done = true;
+            break;
+        }
+    }
+    assert!(first_done, "первая подписка тоже получает series_done");
+    assert_eq!(echo.hits().len(), 3, "upstream получил ровно 1 запрос на ключ");
+    let status = state.quota_checks().status("mock");
+    assert!(!status.running);
+    assert!(status.last_finished_at.is_some());
+    assert_eq!(status.last_error, None);
+    for uid in ["uid-k1", "uid-k2", "uid-k3"] {
+        assert!(
+            state.rotation().quota_snapshot("mock", uid).is_some(),
+            "снимок {uid} записан в KeyRotation.quota"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Отписка (вкладка закрыта / стрим оборван) НЕ отменяет серверную серию:
+/// серия дозавершается, все снимки квот записаны, running становится false.
+#[tokio::test]
+async fn tokenharbor_quota_check_disconnect_does_not_cancel_server_series() {
+    use crate::tokenharbor_check::CheckTrigger;
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()).with_delay_ms(80));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = tokenharbor_state_for(
+        &base,
+        vec![
+            key("k1", "th-dc-1", true),
+            key("k2", "th-dc-2", true),
+            key("k3", "th-dc-3", true),
+        ],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let sub = state
+        .quota_checks()
+        .start_or_attach(&state, &provider, CheckTrigger::Manual);
+    assert!(!sub.attached);
+    drop(sub); // подписчик ушёл
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !state.quota_checks().status("mock").running {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "серия не завершилась после отписки подписчика"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let status = state.quota_checks().status("mock");
+    assert!(status.last_finished_at.is_some());
+    assert_eq!(status.last_error, None);
+    assert_eq!(echo.hits().len(), 3);
+    for uid in ["uid-k1", "uid-k2", "uid-k3"] {
+        assert!(
+            state.rotation().quota_snapshot("mock", uid).is_some(),
+            "снимок {uid} обязан записаться ядром"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Фон при активной серии молча пропускается (try_start_background=false),
+/// повторных запросов нет; после завершения серии фон снова может стартовать.
+#[tokio::test]
+async fn tokenharbor_quota_check_background_skips_running_series() {
+    use crate::tokenharbor_check::CheckTrigger;
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()).with_delay_ms(100));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = tokenharbor_state_for(
+        &base,
+        vec![key("k1", "th-bg-1", true), key("k2", "th-bg-2", true)],
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let sub = state
+        .quota_checks()
+        .start_or_attach(&state, &provider, CheckTrigger::Manual);
+    assert!(!sub.attached);
+    assert!(
+        !state.quota_checks().try_start_background(&state, &provider),
+        "фон обязан молча пропустить идущую ручную серию"
+    );
+    let summary = crate::tokenharbor_check::await_series(sub)
+        .await
+        .expect("серия");
+    assert_eq!(summary.results.len(), 2);
+    assert_eq!(echo.hits().len(), 2, "повторных фоновых запросов нет");
+    assert!(
+        state.quota_checks().try_start_background(&state, &provider),
+        "после завершения фон снова запускается"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !state.quota_checks().status("mock").running {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "фоновая серия не завершилась");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(echo.hits().len(), 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Во время сна после 429 статус серии и `GET /api/config` отвечают мгновенно
+/// (running:true, trigger:manual, total/done) — Mutex не держится через сон.
+#[tokio::test]
+async fn tokenharbor_quota_check_status_nonblocking_during_429_sleep() {
+    use crate::tokenharbor_check::{CheckStreamEvent as Ev, CheckTrigger};
+    let rate_limited =
+        r#"{"error":"rate_limited","message":"try again in 1 s."}"#.to_string();
+    let echo = Arc::new(AllowanceEcho::scripted(vec![
+        (429, Some("0"), rate_limited),
+        (200, None, tokenharbor_allowance_body()),
+    ]));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = tokenharbor_state_for(&base, vec![key("k1", "th-sleep-1", true)]);
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let mut sub = state
+        .quota_checks()
+        .start_or_attach(&state, &provider, CheckTrigger::Manual);
+    // Ждём key_retry_wait: серия ушла в сон на 1 с.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, sub.rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if matches!(ev, Ev::KeyRetryWait { .. }) {
+                    break;
+                }
+            }
+            other => panic!("не дождались key_retry_wait: {other:?}"),
+        }
+    }
+    let started = std::time::Instant::now();
+    let status = state.quota_checks().status("mock");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "status() мгновенный: {:?}",
+        started.elapsed()
+    );
+    assert!(status.running);
+    assert_eq!(status.trigger, Some(CheckTrigger::Manual));
+    assert_eq!(status.total, 1);
+    assert_eq!(status.done, 0);
+    // GET /api/config тоже не ждёт сна серии.
+    let app = crate::server::build(state.clone());
+    let started = std::time::Instant::now();
+    let r = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/config")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("response");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "GET /api/config не ждёт сна 429: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    let th = v["providers"]
+        .as_array()
+        .expect("providers")
         .iter()
-        .filter(|result| result.is_ok())
-        .count();
-    let errors = [&first, &second]
-        .iter()
-        .filter_map(|result| result.as_ref().err())
-        .collect::<Vec<_>>();
-    assert_eq!(successes, 1, "одновременно один исполнитель: {errors:?}");
-    assert_eq!(errors.len(), 1);
-    assert!(errors[0].contains("уже идёт"), "{}", errors[0]);
+        .find(|p| p["id"] == "mock")
+        .expect("mock provider");
+    assert_eq!(th["quota_check"]["running"], true);
+    assert_eq!(th["quota_check"]["trigger"], "manual");
+    assert_eq!(th["quota_check"]["total"], 1);
+    // Серия дозавершается после сна.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !state.quota_checks().status("mock").running {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "серия не завершилась после сна");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(state.rotation().quota_snapshot("mock", "uid-k1").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Мёртвый слот (порт принимает и молчит) дёргается по транспорту ОДИН раз
+/// (ключ #1, обрезается общим таймаутом ~12с), остальные ключи серии сразу
+/// идут через живой слот; upstream живого слота получает 3 запроса.
+#[tokio::test]
+async fn tokenharbor_dead_slot_tried_once_then_live_slot_serves_rest() {
+    use crate::tokenharbor_check::CheckTrigger;
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+    let live = allowance_echo_serve(echo.clone()).await;
+    let (hang, hang_conns) = start_hang_listener().await;
+    let base_url = format!("{live}/tokenharbor.ai/v1");
+    let (state, dir) = state_for_relay_ref(
+        &base_url,
+        vec![
+            key("k1", "th-dead-1", true),
+            key("k2", "th-dead-2", true),
+            key("k3", "th-dead-3", true),
+        ],
+        vec![worker_slot("s-dead", &hang), worker_slot("s-live", &live)],
+        "chain",
+        Some(vec!["s-dead".into(), "s-live".into()]),
+        combo_retry(),
+    );
+    let provider = state.config().provider("mock").expect("provider").clone();
+    assert_eq!(
+        crate::key_check::key_check_kind(&provider),
+        Some(crate::key_check::KeyCheckKind::TokenHarborAllowance)
+    );
+    let started = std::time::Instant::now();
+    let sub = state
+        .quota_checks()
+        .start_or_attach(&state, &provider, CheckTrigger::Manual);
+    let summary = crate::tokenharbor_check::await_series(sub)
+        .await
+        .expect("серия");
+    let elapsed = started.elapsed();
+    assert_eq!(summary.results.len(), 3);
+    assert!(
+        summary
+            .results
+            .iter()
+            .all(|r| r.verdict == crate::key_check::CheckVerdict::Valid),
+        "все ключи прочитаны живым слотом: {:?}",
+        summary
+            .results
+            .iter()
+            .map(|r| (r.verdict.clone(), r.detail.clone()))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         echo.hits().len(),
-        2,
-        "второй залп не создан: {:?}",
-        echo.hits()
+        3,
+        "живой слот получил по запросу на каждый ключ"
     );
+    assert_eq!(
+        hang_conns.load(Ordering::SeqCst),
+        1,
+        "мёртвый слот дёрнут ровно один раз за серию"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(16),
+        "серия обрезана короткими таймаутами, а не растянута на минуты: {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    crate::key_check::run_plan_with_interval(&state, &provider, plan, interval)
-        .await
-        .expect("следующая серия после drop guard");
-    // Успешная серия серверного срока не поставила: третья серия не спит.
-    assert!(echo.interval_between_requests(1, 2) < std::time::Duration::from_millis(900));
+/// HTTP-ответы (401/403/429) означают ЖИВОЙ слот: переключения на резервный
+/// слот нет, слот не помечается мёртвым.
+#[tokio::test]
+async fn tokenharbor_http_errors_do_not_mark_slot_dead() {
+    for (status, body) in [
+        (401u16, r#"{"error":"unauthorized"}"#),
+        (403u16, r#"{"error":"forbidden"}"#),
+        (
+            429u16,
+            r#"{"error":"rate_limited","message":"try again in 0 s."}"#,
+        ),
+    ] {
+        let failing = Arc::new(AllowanceEcho::new(status, body));
+        let fail_base = allowance_echo_serve(failing.clone()).await;
+        let live_echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+        let live = allowance_echo_serve(live_echo.clone()).await;
+        let base_url = format!("{live}/tokenharbor.ai/v1");
+        let (state, dir) = state_for_relay_ref(
+            &base_url,
+            vec![
+                key("k1", "th-http-1", true),
+                key("k2", "th-http-2", true),
+            ],
+            vec![worker_slot("s-http", &fail_base), worker_slot("s-live", &live)],
+            "chain",
+            Some(vec!["s-http".into(), "s-live".into()]),
+            combo_retry(),
+        );
+        let provider = state.config().provider("mock").expect("provider").clone();
+        let sub = state.quota_checks().start_or_attach(
+            &state,
+            &provider,
+            crate::tokenharbor_check::CheckTrigger::Manual,
+        );
+        let _ = crate::tokenharbor_check::await_series(sub).await;
+        assert!(
+            failing.hits().len() >= 1,
+            "HTTP {status}: слот обязан получить запрос"
+        );
+        assert_eq!(
+            live_echo.hits().len(),
+            0,
+            "HTTP {status} — слот живой, переключения на резервный нет"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Все слоты деградированы в route_health: fallback пробует наименее давно
+/// упавший слот (без guard), получает ответ и восстанавливает маршрут.
+#[tokio::test]
+async fn tokenharbor_all_degraded_slots_fallback_attempts_oldest() {
+    let echo = Arc::new(AllowanceEcho::new(200, &tokenharbor_allowance_body()));
+    let base = allowance_echo_serve(echo.clone()).await;
+    let (state, dir) = tokenharbor_state_for(&base, vec![key("k1", "th-degr-1", true)]);
+    let provider = state.config().provider("mock").expect("provider").clone();
+    let plan =
+        crate::tokenharbor_check::build_tokenharbor_plan(&provider, &state.config()).expect("план");
+    let route_key = "direct".to_string();
+    // Два разных провайдера уронили маршрут → Degraded (SSOT route_health).
+    state
+        .route_health()
+        .note_transport_error(&route_key, "other-a", "транспорт");
+    state
+        .route_health()
+        .note_transport_error(&route_key, "other-b", "транспорт");
+    assert!(state.route_health().is_degraded(&route_key));
+    let mut sink = RecordingSink { events: Vec::new() };
+    let summary = crate::tokenharbor_check::run_paced_plan_events(
+        &state,
+        &provider,
+        plan,
+        std::time::Duration::ZERO,
+        &mut sink,
+        false,
+    )
+    .await
+    .expect("fallback-серия");
+    assert_eq!(
+        summary.results[0].verdict,
+        crate::key_check::CheckVerdict::Valid,
+        "fallback обязан попробовать наименее давно упавший слот"
+    );
+    assert_eq!(echo.hits().len(), 1, "запрос ушёл через деградированный слот");
+    assert!(
+        !state.route_health().is_degraded(&route_key),
+        "успешный ответ восстановил маршрут"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

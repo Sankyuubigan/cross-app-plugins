@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{KeyMode, RetryConfig};
 
 /// Тип отказа апстрима и выведенная из него длительность кулдауна.
@@ -1794,7 +1796,7 @@ const SESSION_BINDINGS_MAX: usize = 512;
 /// Ядро не зависит от `chrono`: время хранится как [`SystemTime`]. Снимок
 /// используется режимом [`KeyMode::NearestReset`] для приоритета ключей по
 /// времени до сброса окна.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyQuotaSnapshot {
     /// Конец текущего окна; `None` — окно ещё не начато или неизвестно.
     pub reset_at: Option<SystemTime>,
@@ -2163,6 +2165,38 @@ impl KeyRotation {
             .quota
             .get(&(provider_id.to_string(), key_uid.to_string()))
             .cloned()
+    }
+
+    /// Все снимки квот одного провайдера (`key.uid → снимок`) под коротким
+    /// lock: API отдаёт их дашборду прямо в ответе провайдеров (SSOT ядра).
+    pub fn provider_quota_snapshots(
+        &self,
+        provider_id: &str,
+    ) -> HashMap<String, KeyQuotaSnapshot> {
+        self.lock()
+            .quota
+            .iter()
+            .filter(|((pid, _), _)| pid == provider_id)
+            .map(|((_, uid), snapshot)| (uid.clone(), snapshot.clone()))
+            .collect()
+    }
+
+    /// Восстановить снимки квот из персистентного runtime-файла (warm-start
+    /// после рестарта шлюза). Принимает только записи непустых провайдера и
+    /// ключа; остальные отбрасывает.
+    pub fn restore_quota_snapshots(
+        &self,
+        entries: impl IntoIterator<Item = (String, String, KeyQuotaSnapshot)>,
+    ) {
+        let mut state = self.lock();
+        for (provider_id, key_uid, snapshot) in entries {
+            if provider_id.trim().is_empty() || key_uid.trim().is_empty() {
+                continue;
+            }
+            state
+                .quota
+                .insert((provider_id, key_uid), snapshot);
+        }
     }
 
     /// Успех ключа: сбрасывает серию провалов и подтверждает активность.

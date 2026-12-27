@@ -80,11 +80,15 @@ function keyLine(p, k, cd, u) {
   const usage = u && u.totals && u.totals.requests
     ? `<span class="gw-usage" data-usage-uid="${esc(k.uid)}" title="${esc(usageTitle(u))}">${esc(u.display.line)}</span>`
     : '';
+  // Снимок квоты TokenHarbor — из серверного конфига (`keys[].quota`):
+  // SSOT — `KeyRotation.quota`, дашборд ничего не кэширует.
+  const quota = p.key_check === 'tokenharbor' ? tokenharborKeyQuotaHtml(k) : '';
   return (
     `<div class="gw-key ${k.is_active ? '' : 'gw-off'}" data-uid="${esc(k.uid)}">` +
     label +
     badges +
     usage +
+    quota +
     `<span class="gw-spacer"></span>` +
     `<button class="gw-ghost gw-btn-key-reset" data-provider="${esc(p.id)}" data-key="${esc(k.uid)}"` +
     `${k.is_active && !cd ? ' hidden' : ''}>${k.is_active ? 'Снять паузу' : 'Включить'}</button>` +
@@ -1059,64 +1063,152 @@ function startThTicker() {
   }, 30000);
 }
 
-/**
- * Нарисовать результат проверки TokenHarbor — свежий или восстановленный из
- * кэша. `at` — когда снят снимок: от него считаются возраст countdown и
- * подпись «проверено в ЧЧ:ММ».
- */
-function applyTokenHarborResult(id, r, at) {
-  const out = $(`#check-results-${CSS.escape(id)}`);
-  const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
-  const byUid = new Map(r.results.map(x => [x.uid, x]));
-  let placed = 0;
-  if (card) {
-    card.querySelectorAll('.gw-key[data-uid]').forEach((row) => {
-      const x = byUid.get(row.dataset.uid);
-      if (!x) return;
-      shiftSnapshot(x, at);
-      // Разметку отдаёт tokenharborInlineHtml — вставляем сам узел плашки.
-      if (setInlineQuota(row, tokenharborInlineHtml(x))) placed += 1;
-    });
-  }
-  startThTicker();
-  if (out) {
-    out.hidden = false;
-    const orphans = r.results.filter(x => !placed || !card
-      || !card.querySelector(`.gw-key[data-uid="${CSS.escape(x.uid)}"]`));
-    out.innerHTML =
-      `<div class="gw-row"><span class="gw-hint">Квота привязана к аккаунту ключа: ` +
-      `у ключей одного аккаунта показания совпадают, у разных аккаунтов — разные. ` +
-      `Проверено в ${esc(checkTime(at))}.</span><span class="gw-spacer"></span>` +
-      `<button class="gw-ghost gw-btn-th-refresh" data-provider="${esc(id)}">Обновить</button></div>` +
-      (placed ? '' : '<div class="gw-hint">Проверять было нечего — активных ключей нет.</div>') +
-      orphans.map(checkRowHtml).join('');
-    const rb = out.querySelector('.gw-btn-th-refresh');
-    if (rb) rb.addEventListener('click', () => void runTokenHarborCheck(id));
-  }
-  return placed;
+/** Возраст снимка по observed_at: «только что», «5 мин назад», «2 ч назад». */
+function checkAge(at) {
+  const ms = Date.parse(at);
+  if (!Number.isFinite(ms)) return 'время неизвестно';
+  const age = Math.max(0, Date.now() - ms);
+  if (age < 60000) return 'только что';
+  const mins = Math.floor(age / 60000);
+  if (mins < 60) return `${mins} мин назад`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} ч назад`;
+  return `${Math.floor(hours / 24)} дн назад`;
 }
+
+/**
+ * Инлайн-плашка ключа TokenHarbor по СЕРВЕРНОМУ снимку
+ * (`provider.keys[i].quota`, SSOT — `KeyRotation.quota`):
+ * `{reset_at, exhausted, models_enabled, used_pct, observed_at}`.
+ * `observed_at` — одновременно серверное «сейчас» для обратного отсчёта
+ * (`reset_at − observed_at`, как в живом ответе) и подпись времени снимка
+ * «обновлено N мин назад (ЧЧ:ММ)».
+ */
+function tokenharborQuotaInlineHtml(q) {
+  const usedRaw = q.used_pct == null ? null : Number(q.used_pct);
+  const used = usedRaw == null || !Number.isFinite(usedRaw)
+    ? null
+    : Math.max(0, Math.min(100, usedRaw));
+  const at = checkTime(q.observed_at);
+  const age = checkAge(q.observed_at);
+  const ageHtml = `<span class="gw-th-note gw-th-age"` +
+    ` title="снимок наблюдён ${esc(q.observed_at || '')}">` +
+    `обновлено ${esc(age)} (${esc(at)})</span>`;
+  const countdown = quotaCountdownHtml(
+    q.reset_at,
+    q.observed_at,
+    !!q.exhausted,
+    'окно квоты ещё не начато',
+  );
+  if (used == null) {
+    return `<span class="gw-quota-inline" title="бесплатная квота TokenHarbor: процент не сообщён">` +
+      `<span class="gw-quota-text${q.exhausted ? ' gw-quota-text--err' : ''}">остаток неизвестен</span>` +
+      countdown + ageHtml + `</span>`;
+  }
+  const remaining = Math.max(0, 100 - used);
+  const title = `бесплатная квота TokenHarbor: осталось ${remaining}% из 100%` +
+    (q.models_enabled ? '' : ', :free-модели на аккаунте выключены') +
+    `, снимок в ${at}`;
+  return quotaMeterHtml({
+    remaining,
+    limit: 100,
+    label: `осталось ${remaining}% из 100%`,
+    title,
+    exhausted: !!q.exhausted,
+    countdownHtml: countdown + ageHtml,
+  });
+}
+
+/** Плашка квоты в строке ключа: снимок с сервера или честное «ещё не получена». */
+function tokenharborKeyQuotaHtml(k) {
+  if (k.quota) return tokenharborQuotaInlineHtml(k.quota);
+  return `<span class="gw-quota-inline"><span class="gw-th-note">квота ещё не получена</span></span>`;
+}
+
+/** Статус серии проверки TokenHarbor по серверному `quota_check`. */
+function renderTokenHarborStatus(p) {
+  const out = $(`#check-results-${CSS.escape(p.id)}`);
+  if (!out) return;
+  const qc = p.quota_check;
+  if (!qc) { out.hidden = true; out.innerHTML = ''; return; }
+  const bits = [];
+  if (qc.running) {
+    const done = Number(qc.done) || 0;
+    const total = Number(qc.total) || 0;
+    const trig = qc.trigger === 'background' ? 'авто' : (qc.trigger === 'manual' ? 'вручную' : '');
+    const tail = trig ? ` (${trig})` : '';
+    bits.push(`<span class="gw-th-progress"><span class="gw-th-spin" aria-hidden="true"></span>` +
+      `<span>Проверка: ${done}/${total}${esc(tail)}</span></span>`);
+  }
+  if (qc.last_finished_at) {
+    bits.push(`<span class="gw-hint gw-th-last-finished">последняя проверка ${esc(checkTime(qc.last_finished_at))}</span>`);
+  }
+  if (qc.last_error) {
+    bits.push(`<span class="gw-badge gw-err">ошибка</span>` +
+      `<span class="gw-hint gw-th-last-error">${esc(qc.last_error)}</span>`);
+  }
+  out.hidden = false;
+  out.innerHTML =
+    `<div class="gw-row">${bits.join('')}<span class="gw-spacer"></span>` +
+    `<button class="gw-ghost gw-btn-th-refresh" data-provider="${esc(p.id)}">Обновить</button></div>` +
+    `<div class="gw-hint">Квота привязана к аккаунту ключа: у ключей одного аккаунта показания совпадают, ` +
+    `у разных аккаунтов — разные. Данные — серверный снимок последней проверки.</div>`;
+  const rb = out.querySelector('.gw-btn-th-refresh');
+  if (rb) rb.addEventListener('click', () => void runTokenHarborCheck(p.id));
+}
+
+/** Тихий перезапрос `/api/config` с перерисовкой провайдеров. */
+async function refreshProvidersFromServer() {
+  try {
+    const config = await api('/api/config');
+    state.config = config;
+    renderProviders();
+  } catch { /* сеть/шлюз недоступен: показываем прежний серверный снимок */ }
+}
+
+// ── поллинг статуса серверной серии TokenHarbor ─────────────────────────
+//
+// Пока серия идёт (`quota_check.running`) и вкладка видима — раз в 4 с
+// перечитываем `/api/config`. В idle и на скрытой вкладке таймер не крутится.
+const TH_POLL_MS = 4000;
+let thPollTimer = null;
+
+function anyTokenharborSeriesRunning() {
+  return (state.config?.providers || []).some(p =>
+    p.key_check === 'tokenharbor' && p.quota_check && p.quota_check.running);
+}
+
+function syncTokenharborPolling() {
+  const need = anyTokenharborSeriesRunning() && document.visibilityState === 'visible';
+  if (!need) {
+    if (thPollTimer) { clearInterval(thPollTimer); thPollTimer = null; }
+    return;
+  }
+  if (thPollTimer) return;
+  thPollTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible' || !anyTokenharborSeriesRunning()) {
+      clearInterval(thPollTimer);
+      thPollTimer = null;
+      return;
+    }
+    void refreshProvidersFromServer();
+  }, TH_POLL_MS);
+}
+
+document.addEventListener('visibilitychange', () => syncTokenharborPolling());
 
 /**
  * Проверить квоту ключей TokenHarbor СТРИМОМ: `POST …/keys/check?stream=1`,
  * тело — NDJSON (одно событие на строку, см. CheckStreamEvent на бэкенде).
- * Плашка по ключу появляется СРАЗУ в его `key_done` — серию не ждём; у
- * проверяемого ключа в строке крутится спиннер, при ретрае — тикающий
- * обратный отсчёт серверной паузы. Снимок кэша мержится ПО КЛЮЧАМ
- * (каждый key_done перезаписывает только свою строку с at=now): оборванная
- * серия не затирает уже проверенные ключи заглушкой, а успешные результаты
- * не теряются при обрыве позже.
+ * Серия single-flight на сервере: повторный клик подключается к уже идущей
+ * серии (`series_started.attached === true`) — это не ошибка; завершённые
+ * ключи приходят replay'ем. Кнопка во время серии остаётся кликабельной.
+ * Снимки квот — SSOT на сервере (`GET /api/config` → `keys[].quota`):
+ * после `series_done` перечитываем конфиг и рисуем из серверных данных,
+ * sessionStorage для TokenHarbor не используется.
  */
 async function runTokenHarborCheck(id) {
   const out = $(`#check-results-${CSS.escape(id)}`);
-  const buttons = document.querySelectorAll(
-    `.gw-btn-keys-check[data-provider="${CSS.escape(id)}"], .gw-btn-th-refresh[data-provider="${CSS.escape(id)}"]`,
-  );
-  buttons.forEach((button) => busy(button, true));
-  if (out) {
-    out.hidden = false;
-    out.innerHTML = '<div class="gw-hint">Проверка идёт построчно: результат по каждому ключу появится сразу, ' +
-      'как только платформа ответит. При ограничении частоты этот же ключ повторится после серверной паузы.</div>';
-  }
   // Строка ключа и карточка — по uid (result.uid с бэкенда: «uid-<id>»).
   const card = document.querySelector(`.gw-card[data-provider="${CSS.escape(id)}"]`);
   const rowFor = (uid) => card
@@ -1160,17 +1252,21 @@ async function runTokenHarborCheck(id) {
     tick();
     retryTimers.set(uid, setInterval(tick, 500));
   };
-  // Результаты по ключам — для merge кэша и финальной сводки.
-  const byUid = new Map();
-  const mergeCache = () => {
-    const prev = loadCheckCache(id);
-    const results = byUid.size
-      ? [...byUid.values()]
-      : (prev && prev.kind === 'tokenharbor' ? prev.data.results : []);
-    if (results.length) {
-      saveCheckCache(id, 'tokenharbor', { results, via_relay: false });
+  // Нейтральная заметка о подключении/ходе стрима; серверный статус
+  // (`quota_check`) и уже нарисованные снимки при этом не стираются.
+  const setStreamNote = (text) => {
+    if (!out) return;
+    out.hidden = false;
+    let note = out.querySelector('.gw-th-stream-note');
+    if (!note) {
+      out.innerHTML = '<div class="gw-hint gw-th-stream-note"></div>';
+      note = out.querySelector('.gw-th-stream-note');
     }
+    if (note) note.textContent = text;
   };
+  setStreamNote('Подключаемся к проверке квоты…');
+  // Результаты по ключам — для финальной сводки тоста.
+  const byUid = new Map();
   try {
     const resp = await fetch(
       `/api/providers/${encodeURIComponent(id)}/keys/check?stream=1`,
@@ -1189,6 +1285,22 @@ async function runTokenHarborCheck(id) {
     let seriesError = null;
     const handleEvent = (ev) => {
       switch (ev.event) {
+        case 'series_started': {
+          const total = Number(ev.total) || 0;
+          if (ev.attached === true) {
+            const done = Number(ev.done) || 0;
+            const trig = ev.trigger === 'background'
+              ? 'авто'
+              : (ev.trigger === 'manual' ? 'вручную' : '');
+            const meta = [trig, `${done}/${total}`].filter(Boolean).join(', ');
+            setStreamNote('Проверка уже идёт — подключились к текущему запуску' +
+              (meta ? ` (${meta})` : ''));
+          } else {
+            setStreamNote('Проверка идёт построчно: результат по каждому ключу появится сразу, ' +
+              'как только платформа ответит. При ограничении частоты этот же ключ повторится после серверной паузы.');
+          }
+          break;
+        }
         case 'key_started':
           stopRetryTimer(ev.uid);
           showSpin(ev.uid, `проверяется… (${ev.index + 1}/${ev.total})`);
@@ -1201,7 +1313,6 @@ async function runTokenHarborCheck(id) {
           const row = rowFor(ev.result.uid);
           clearSpin(row);
           byUid.set(ev.result.uid, ev.result);
-          mergeCache();
           setInlineQuota(row, tokenharborInlineHtml(ev.result));
           startThTicker();
           break;
@@ -1213,7 +1324,7 @@ async function runTokenHarborCheck(id) {
           seriesError = ev.error;
           break;
         default:
-          break; // series_started — служебное, UI не трогаем
+          break;
       }
     };
     for (;;) {
@@ -1235,9 +1346,10 @@ async function runTokenHarborCheck(id) {
     retryTimers.forEach((t) => clearInterval(t));
     if (seriesError) throw new Error(seriesError);
     if (!sawDone && !byUid.size) throw new Error('стрим завершился без результата');
-    // Финал — штатная сводка по собранным key_done (кэш уже смержен по ключам).
+    // Сервер уже записал снимки (`KeyRotation.quota`) и статус серии —
+    // перечитываем SSOT и рисуем карточки из `/api/config`.
+    await refreshProvidersFromServer();
     const r = { results: [...byUid.values()] };
-    applyTokenHarborResult(id, r, Date.now());
     const nValid = r.results.filter(x => x.verdict === 'valid').length;
     const nLimited = r.results.filter(x => x.verdict === 'valid_limited').length;
     const nBad = r.results.filter(x => x.verdict === 'invalid').length;
@@ -1251,12 +1363,9 @@ async function runTokenHarborCheck(id) {
     retryTimers.forEach((t) => clearInterval(t));
     card?.querySelectorAll('.gw-th-spinbox').forEach((n) => n.remove());
     fail('Проверка квоты не удалась', e);
-    // Снимок НЕ дропаем целиком: проверенные до обрыва ключи уже в кэше
-    // (merge по ключам в key_done); дропать осмысленно только если серия
-    // оборвалась до первого результата и кэш пуст.
-    if (!byUid.size && !loadCheckCache(id)) dropCheckCache(id);
-    if (out) { out.innerHTML = ''; out.hidden = true; }
-  } finally { buttons.forEach((button) => busy(button, false)); }
+    // Серверный снимок/статус не стираем: перечитываем конфиг, если шлюз доступен.
+    await refreshProvidersFromServer();
+  }
 }
 
 // ─────────────── остаток free-запросов ключей SandBase ───────────────
@@ -1503,14 +1612,18 @@ async function runInfronCheck(id) {
  */
 function restoreQuotaChecks() {
   for (const p of (state.config?.providers || [])) {
+    // TokenHarbor: квоты и статус серии — только из серверного `/api/config`
+    // (`keys[].quota`, `quota_check`); sessionStorage-кэш не читаем.
+    if (p.key_check === 'tokenharbor') {
+      renderTokenHarborStatus(p);
+      continue;
+    }
     const btn = document.querySelector(
       `.gw-btn-keys-check[data-provider="${CSS.escape(p.id)}"]`);
     if (!btn) continue;
     const c = loadCheckCache(p.id);
     if (!c) continue;
-    if (c.kind === 'tokenharbor' && btn.dataset.kind === 'tokenharbor') {
-      applyTokenHarborResult(p.id, c.data, c.at);
-    } else if (c.kind === 'sandbase' && btn.dataset.kind === 'sandbase') {
+    if (c.kind === 'sandbase' && btn.dataset.kind === 'sandbase') {
       applySandBaseResult(p.id, c.data, c.at);
     } else if (c.kind === 'infron' && btn.dataset.kind === 'infron') {
       applyInfronResult(p.id, c.data, c.at);
@@ -1518,6 +1631,8 @@ function restoreQuotaChecks() {
       applyOpenRouterResult(p.id, c.data, c.at);
     }
   }
+  startThTicker();
+  syncTokenharborPolling();
 }
 
 // ─────────────────────── OAuth Kiro ───────────────────────

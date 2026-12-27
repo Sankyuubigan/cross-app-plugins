@@ -32,7 +32,7 @@ use chrono::{DateTime, Utc};
 use cloud_routers_core::config::{AccountKey, GatewayConfig, KeyMode, ProviderConfig};
 use cloud_routers_core::keys::KeyQuotaSnapshot;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -56,51 +56,37 @@ pub(crate) const MAX_ALLOWANCE_RETRIES: usize = 2;
 const NEAREST_RESET_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Снимок моложе этого срока считается свежим: фоновый тик не ходит в сеть.
 const NEAREST_RESET_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
-/// Точный текст ошибки [`TokenHarborPacer::begin`], когда серия уже идёт.
-const SERIES_BUSY_ERROR: &str = "проверка квоты TokenHarbor через этот маршрут уже идёт";
+
+/// Короткий connect-таймаут квотных проб: мёртвый SOCKS5-слот (порт слушает,
+/// handshake виснет) не должен растягивать серию на минуты.
+pub(crate) const QUOTA_CHECK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Общий таймаут одной квотной пробы (connect + handshake + ответ).
+pub(crate) const QUOTA_CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
 struct AllowanceRouteState {
-    running: bool,
     not_before: Option<Instant>,
 }
 
-/// RAM-only пейсер адресного allowance-эндпоинта. Одна активная серия и время
-/// следующего разрешённого запроса принадлежат маршруту, а не отдельному ключу.
+/// RAM-only пейсер адресного allowance-эндпоинта: хранит только серверный
+/// срок следующего разрешённого запроса (`not_before`) на маршрут.
+///
+/// Владение серией (single-flight, «одна проверка на провайдера») живёт в
+/// [`QuotaCheckCoordinator`], а не здесь: пейсер больше не отказывает
+/// «уже идёт» и не держит `Mutex` через `.await`/сон. Замок берётся на
+/// миллисекунды — прочитать/записать `not_before`.
 #[derive(Default)]
 pub struct TokenHarborPacer {
     routes: Mutex<HashMap<String, AllowanceRouteState>>,
 }
 
-/// RAII: даже отменённый HTTP-запрос админки снимает флаг «серия идёт».
-pub(crate) struct TokenHarborSeries {
-    pacer: Arc<TokenHarborPacer>,
-    route: String,
-}
-
 impl TokenHarborPacer {
-    pub(crate) fn begin(self: &Arc<Self>, route: &str) -> Result<TokenHarborSeries, String> {
-        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
-        let state = routes.entry(route.to_string()).or_default();
-        if state.running {
-            return Err(SERIES_BUSY_ERROR.to_string());
-        }
-        state.running = true;
-        Ok(TokenHarborSeries {
-            pacer: Arc::clone(self),
-            route: route.to_string(),
-        })
-    }
-}
-
-impl TokenHarborSeries {
-    /// Подождать серверного срока, если 429 его поставил. Превентивного
-    /// интервала нет: при `minimum == ZERO` успешный запрос следующий не
-    /// задерживает (см. [`MIN_ALLOWANCE_INTERVAL`]).
-    async fn before_attempt(&self, minimum: Duration) {
+    /// Подождать серверного срока 429 (если он есть) или заданного тестовым
+    /// швом минимального интервала. Превентивного интервала в бою нет.
+    async fn wait_turn(&self, route: &str, minimum: Duration) {
         let target = {
-            let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
-            let state = routes.entry(self.route.clone()).or_default();
+            let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+            let state = routes.entry(route.to_string()).or_default();
             let now = Instant::now();
             let target = state.not_before.unwrap_or(now).max(now);
             if target > now {
@@ -118,8 +104,8 @@ impl TokenHarborSeries {
             return;
         };
         tokio::time::sleep_until(target).await;
-        let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = routes.get_mut(&self.route) {
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = routes.get_mut(route) {
             if !minimum.is_zero() {
                 state.not_before = Some(Instant::now() + minimum);
             }
@@ -127,22 +113,12 @@ impl TokenHarborSeries {
     }
 
     /// Срок ответа 429 может быть длиннее обычного интервала. Сохраняем его
-    /// и для ограниченного повтора, и для следующего нажатия «Обновить».
-    fn apply_server_wait(&self, wait: Duration) {
-        let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = routes.get_mut(&self.route) {
-            let target = Instant::now() + wait;
-            state.not_before = Some(state.not_before.map_or(target, |next| next.max(target)));
-        }
-    }
-}
-
-impl Drop for TokenHarborSeries {
-    fn drop(&mut self) {
-        let mut routes = self.pacer.routes.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = routes.get_mut(&self.route) {
-            state.running = false;
-        }
+    /// и для ограниченного повтора, и для следующей серии/нажатия «Обновить».
+    fn apply_server_wait(&self, route: &str, wait: Duration) {
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        let state = routes.entry(route.to_string()).or_default();
+        let target = Instant::now() + wait;
+        state.not_before = Some(state.not_before.map_or(target, |next| next.max(target)));
     }
 }
 
@@ -402,6 +378,308 @@ pub fn build_tokenharbor_plan(
     })
 }
 
+/// Кто запустил серию проверки квот (`quota_check.trigger` в API и
+/// `series_started.trigger` в NDJSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckTrigger {
+    Manual,
+    Background,
+}
+
+/// Наблюдаемый статус серии проверки квот провайдера (`GET /api/config`
+/// → `providers[].quota_check`). Читается мгновенно: не ждёт сеть/сон.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct QuotaCheckStatus {
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<CheckTrigger>,
+    pub done: usize,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Подписка на серию: replay уже случившихся событий + живой канал.
+pub struct CheckSubscription {
+    /// `true` — подключились к идущей серии, новый запуск не создавался.
+    pub attached: bool,
+    pub replay: Vec<CheckStreamEvent>,
+    pub rx: tokio::sync::broadcast::Receiver<CheckStreamEvent>,
+}
+
+struct ActiveSeries {
+    trigger: CheckTrigger,
+    started_at: DateTime<Utc>,
+    done: usize,
+    total: usize,
+    via_relay: bool,
+    /// Только `key_done` текущей серии — replay для подключившихся позже.
+    completed_events: Vec<CheckStreamEvent>,
+    tx: tokio::sync::broadcast::Sender<CheckStreamEvent>,
+}
+
+#[derive(Default)]
+struct ProviderSeriesState {
+    active: Option<ActiveSeries>,
+    last_finished_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+}
+
+/// SSOT владения сериями проверки квот TokenHarbor: одна активная серия на
+/// провайдера, живёт в отдельной серверной задаче (не в HTTP-стриме).
+/// Открытие/закрытие вкладки серию не отменяет; повторный ручной клик
+/// подключается к идущей серии (attach), фон при активной серии пропускается.
+#[derive(Default)]
+pub struct QuotaCheckCoordinator {
+    providers: Mutex<HashMap<String, ProviderSeriesState>>,
+}
+
+impl QuotaCheckCoordinator {
+    /// Мгновенный снимок статуса (без ожидания сети/сна серии).
+    pub fn status(&self, provider_id: &str) -> QuotaCheckStatus {
+        let map = self.providers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(st) = map.get(provider_id) else {
+            return QuotaCheckStatus::default();
+        };
+        match &st.active {
+            Some(active) => QuotaCheckStatus {
+                running: true,
+                trigger: Some(active.trigger),
+                done: active.done,
+                total: active.total,
+                started_at: Some(active.started_at.to_rfc3339()),
+                last_finished_at: st.last_finished_at.map(|t| t.to_rfc3339()),
+                last_error: st.last_error.clone(),
+            },
+            None => QuotaCheckStatus {
+                running: false,
+                trigger: None,
+                done: 0,
+                total: 0,
+                started_at: None,
+                last_finished_at: st.last_finished_at.map(|t| t.to_rfc3339()),
+                last_error: st.last_error.clone(),
+            },
+        }
+    }
+
+    /// Начать серию либо подключиться к идущей (single-flight attach).
+    /// Решение и подписка — под одним lock: события не теряются и не дублируются.
+    pub fn start_or_attach(
+        self: &Arc<Self>,
+        state: &crate::app::AppState,
+        provider: &ProviderConfig,
+        trigger: CheckTrigger,
+    ) -> CheckSubscription {
+        let pid = provider.id.clone();
+        let mut map = self.providers.lock().unwrap_or_else(|p| p.into_inner());
+        let st = map.entry(pid.clone()).or_default();
+        if let Some(active) = st.active.as_ref() {
+            let rx = active.tx.subscribe();
+            let mut replay = Vec::with_capacity(active.completed_events.len() + 1);
+            replay.push(CheckStreamEvent::SeriesStarted {
+                total: active.total,
+                via_relay: active.via_relay,
+                attached: Some(true),
+                trigger: Some(active.trigger),
+                done: Some(active.done),
+            });
+            replay.extend(active.completed_events.iter().cloned());
+            return CheckSubscription {
+                attached: true,
+                replay,
+                rx,
+            };
+        }
+        let total = provider
+            .keys
+            .iter()
+            .filter(|k| k.is_active && !k.key.trim().is_empty())
+            .count();
+        let via_relay = provider.relay_id.is_some();
+        let (tx, rx) = tokio::sync::broadcast::channel(256);
+        st.active = Some(ActiveSeries {
+            trigger,
+            started_at: Utc::now(),
+            done: 0,
+            total,
+            via_relay,
+            completed_events: Vec::new(),
+            tx: tx.clone(),
+        });
+        drop(map);
+        let coord = Arc::clone(self);
+        let state_owned = state.clone();
+        let provider_owned = provider.clone();
+        let pid_owned = pid.clone();
+        tokio::spawn(async move {
+            let guard = SeriesFinalizeGuard {
+                coord: Arc::clone(&coord),
+                provider_id: pid_owned.clone(),
+                finished: false,
+            };
+            let mut sink = CoordSink {
+                coord: Arc::clone(&coord),
+                provider_id: pid_owned.clone(),
+                tx,
+                terminated: false,
+            };
+            let result = match trigger {
+                CheckTrigger::Manual => {
+                    crate::key_check::check_provider_keys_streamed(
+                        &state_owned,
+                        &provider_owned,
+                        None,
+                        &mut sink,
+                    )
+                    .await
+                }
+                CheckTrigger::Background => {
+                    crate::key_check::check_tokenharbor_provider_quiet(
+                        &state_owned,
+                        &provider_owned,
+                        &mut sink,
+                    )
+                    .await
+                }
+            };
+            if !sink.terminated {
+                match &result {
+                    Ok(summary) => sink.emit(CheckStreamEvent::SeriesDone {
+                        summary: summary.clone(),
+                    }),
+                    Err(error) => sink.emit(CheckStreamEvent::SeriesError {
+                        error: error.clone(),
+                    }),
+                }
+            }
+            if trigger == CheckTrigger::Background {
+                if let Err(error) = &result {
+                    state_owned.events().host_warn(format!(
+                        "фоновая проверка квоты TokenHarbor «{}» не удалась: {}",
+                        provider_owned.name, error
+                    ));
+                }
+            }
+            let last_error = result.as_ref().err().cloned();
+            guard.finish(last_error);
+            drop(sink);
+        });
+        CheckSubscription {
+            attached: false,
+            replay: Vec::new(),
+            rx,
+        }
+    }
+
+    /// Запуск фоновой тихой серии, только если серия провайдера не идёт.
+    /// Возвращает `false`, когда уже идёт ручная/фоновая (молчаливый пропуск).
+    pub fn try_start_background(
+        self: &Arc<Self>,
+        state: &crate::app::AppState,
+        provider: &ProviderConfig,
+    ) -> bool {
+        let sub = self.start_or_attach(state, provider, CheckTrigger::Background);
+        !sub.attached
+    }
+}
+
+/// Финализация серии при обычном завершении ИЛИ панике задачи: `active`
+/// обязан сброситься, иначе провайдер навсегда останется «running».
+struct SeriesFinalizeGuard {
+    coord: Arc<QuotaCheckCoordinator>,
+    provider_id: String,
+    finished: bool,
+}
+
+impl SeriesFinalizeGuard {
+    fn finish(mut self, last_error: Option<String>) {
+        self.finished = true;
+        self.apply(last_error);
+    }
+
+    fn apply(&self, last_error: Option<String>) {
+        let mut map = self.coord.providers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(st) = map.get_mut(&self.provider_id) {
+            st.last_finished_at = Some(Utc::now());
+            st.last_error = last_error;
+            st.active = None;
+        }
+    }
+}
+
+impl Drop for SeriesFinalizeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.apply(Some("серия проверки прервана".to_string()));
+        }
+    }
+}
+
+/// Sink серии: под ОДНИМ lock обновляет прогресс координатора и рассылает
+/// событие подписчикам (broadcast::send синхронен и не блокирует).
+struct CoordSink {
+    coord: Arc<QuotaCheckCoordinator>,
+    provider_id: String,
+    tx: tokio::sync::broadcast::Sender<CheckStreamEvent>,
+    terminated: bool,
+}
+
+impl CheckEventSink for CoordSink {
+    fn emit(&mut self, event: CheckStreamEvent) {
+        if matches!(
+            event,
+            CheckStreamEvent::SeriesDone { .. } | CheckStreamEvent::SeriesError { .. }
+        ) {
+            self.terminated = true;
+        }
+        let mut map = self.coord.providers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(st) = map.get_mut(&self.provider_id) {
+            if let Some(active) = st.active.as_mut() {
+                if matches!(event, CheckStreamEvent::KeyDone { .. }) {
+                    active.done += 1;
+                    active.completed_events.push(event.clone());
+                }
+            }
+        }
+        let _ = self.tx.send(event);
+    }
+}
+
+/// Дождаться завершения серии по подписке (нестриминговый API): replay
+/// пропускаем, читаем живой канал до `series_done`/`series_error`/закрытия.
+pub async fn await_series(sub: CheckSubscription) -> Result<KeyCheckSummary, String> {
+    let CheckSubscription {
+        mut replay,
+        mut rx,
+        ..
+    } = sub;
+    for event in replay.drain(..) {
+        if let CheckStreamEvent::SeriesDone { summary } = event {
+            return Ok(summary);
+        }
+        if let CheckStreamEvent::SeriesError { error } = event {
+            return Err(error);
+        }
+    }
+    loop {
+        match rx.recv().await {
+            Ok(CheckStreamEvent::SeriesDone { summary }) => return Ok(summary),
+            Ok(CheckStreamEvent::SeriesError { error }) => return Err(error),
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return Err("серия проверки завершилась без результата".to_string());
+            }
+        }
+    }
+}
+
 /// NDJSON-событие серии проверки TokenHarbor (ТЗ спеца, вариант б).
 ///
 /// Транспорт — `POST /api/providers/:id/keys/check?stream=1`, тело — NDJSON
@@ -411,7 +689,20 @@ pub fn build_tokenharbor_plan(
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum CheckStreamEvent {
     /// Серия началась: сколько ключей предстоит проверить.
-    SeriesStarted { total: usize, via_relay: bool },
+    ///
+    /// Поля `attached`/`trigger`/`done` заполнены только в replay-событии
+    /// подписчика, подключившегося к уже идущей серии (single-flight attach):
+    /// `attached: true` — это подключение к чужому запуску, а не старт нового.
+    SeriesStarted {
+        total: usize,
+        via_relay: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attached: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trigger: Option<CheckTrigger>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        done: Option<usize>,
+    },
     /// Началась работа по ключу (0-based index в серии).
     KeyStarted {
         uid: String,
@@ -472,10 +763,10 @@ pub(crate) async fn run_paced_plan(
     .await
 }
 
-/// Та же серия, но с публикацией NDJSON-событий в `sink` (стриминговый путь).
-/// Отмена вызывающей future (клиент закрыл чтение) просто роняет её: Drop
-/// [`TokenHarborSeries`] снимает замок серии, а серверный `not_before` при
-/// этом СОХРАНЯЕТСЯ (пауза после 429 не сбрасывается обрывом чтения).
+/// Та же серия, но с публикацией NDJSON-событий в `sink`.
+///
+/// Пейсер только вежлив к upstream (`not_before`); владение серией —
+/// в [`QuotaCheckCoordinator`], отмена стрима подписчика серию не убивает.
 pub(crate) async fn run_paced_plan_events(
     state: &crate::app::AppState,
     provider: &ProviderConfig,
@@ -491,7 +782,8 @@ pub(crate) async fn run_paced_plan_events(
         .ok_or_else(|| "TokenHarbor: в плане нет allowance-эндпоинта".to_string())?;
     let config = state.config();
     let default_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(QUOTA_CHECK_CONNECT_TIMEOUT)
+        .timeout(QUOTA_CHECK_TOTAL_TIMEOUT)
         .build()
         .map_err(|e| {
             format!(
@@ -516,13 +808,35 @@ pub(crate) async fn run_paced_plan_events(
                         proxy: spec.clone(),
                     },
                 };
-                first.client = crate::app::build_proxy_client(spec)?;
+                first.client = crate::app::build_check_proxy_client(spec)?;
                 first.route_key = first.route.route_key();
             }
         }
     }
-    // Пейсер — на фактический маршрут кандидата; при смене слота комбо
-    // серия переоткрывается на новом ключе, прежний замок снимается Drop.
+    // Сортировка по SSOT деградации (route_health): здоровые слоты первыми,
+    // деградированные — в конце, менее давно упавшие раньше (остаток паузы
+    // меньше). Стабильно: равные сохраняют исходный порядок.
+    let mut keyed: Vec<(u8, u64, usize, crate::key_check::CheckCandidate)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| match state.route_health().degraded_info(&candidate.route_key) {
+            Some((remaining, _)) => (1u8, remaining.as_millis() as u64, index, candidate),
+            None => (0u8, 0u64, index, candidate),
+        })
+        .collect();
+    keyed.sort_by_key(|(rank, remaining_ms, index, _)| (*rank, *remaining_ms, *index));
+    let candidates: Vec<crate::key_check::CheckCandidate> = keyed
+        .into_iter()
+        .map(|(_, _, _, candidate)| candidate)
+        .collect();
+    // Мёртвые по транспорту слоты (порт слушает, соединение виснет): на
+    // остальных ключах серии их не дёргаем. HTTP-ответ (401/403/429/5xx)
+    // означает живой слот и сюда не попадает.
+    let mut dead_slots: HashSet<String> = HashSet::new();
+    // Порядок падений: первый элемент — наименее давно упавший (fallback,
+    // когда мертвы все слоты).
+    let mut dead_order: Vec<String> = Vec::new();
+    // Пейсер — на фактический маршрут кандидата (только срок 429).
     let pacer_key = |route_key: &str| {
         format!(
             "{target}|{}|{:?}|{route_key}",
@@ -530,7 +844,6 @@ pub(crate) async fn run_paced_plan_events(
             plan.proxy.as_ref().map(|p| p.describe()),
         )
     };
-    let mut active_series: Option<(usize, TokenHarborSeries)> = None;
     let mut candidate_idx: usize = 0;
     let keys: Vec<AccountKey> = provider
         .keys
@@ -552,11 +865,15 @@ pub(crate) async fn run_paced_plan_events(
     sink.emit(CheckStreamEvent::SeriesStarted {
         total,
         via_relay: plan.via_relay,
+        attached: None,
+        trigger: None,
+        done: None,
     });
 
     let mut results = Vec::with_capacity(keys.len());
     let mut halted = false;
     let mut changed = false;
+    let mut warned_all_degraded = false;
     for (index, item) in keys.iter().enumerate() {
         sink.emit(CheckStreamEvent::KeyStarted {
             uid: item.uid.clone(),
@@ -587,38 +904,73 @@ pub(crate) async fn run_paced_plan_events(
         }
         let mut retries = 0;
         let response = loop {
+            // Текущий слот мёртв по транспорту — уводим на живой; если живых
+            // нет, пробуем наименее давно упавший (fallback, без дальнейших
+            // переключений на этом ключе).
+            let mut forced_fallback = false;
+            if dead_slots.contains(&candidates[candidate_idx].route_key) {
+                if let Some(next) = (0..candidates.len())
+                    .find(|&i| !dead_slots.contains(&candidates[i].route_key))
+                {
+                    candidate_idx = next;
+                } else if let Some(oldest) = dead_order.first().cloned() {
+                    if let Some(pos) =
+                        candidates.iter().position(|c| c.route_key == oldest)
+                    {
+                        candidate_idx = pos;
+                    }
+                    forced_fallback = true;
+                }
+            }
             let candidate = &candidates[candidate_idx];
             let guard = match state.route_health().try_acquire_route(&candidate.route_key) {
                 crate::route_health::RoutePick::Ready(g) => g,
                 crate::route_health::RoutePick::Degraded { remaining, reason } => {
                     if candidate_idx + 1 < candidates.len() {
-                        active_series = None;
                         candidate_idx += 1;
                         continue;
                     }
-                    break crate::key_check::CheckResponse {
-                        status: None,
-                        body: format!(
-                            "маршрут «{}» временно недоступен: {reason} (пауза {} с)",
-                            candidate.route_key,
-                            remaining.as_secs()
-                        ),
-                        retry_after: None,
-                        transport: true,
-                    };
+                    // Все слоты деградированы: одна попытка через наименее
+                    // давно упавший (он первый в отсортированном списке
+                    // деградированных) — без half-open guard, чтобы не
+                    // оставить серию без единого запроса.
+                    let first_degraded = (0..candidates.len())
+                        .find(|&i| state.route_health().is_degraded(&candidates[i].route_key));
+                    match first_degraded {
+                        Some(index) if candidate_idx != index => {
+                            candidate_idx = index;
+                            continue;
+                        }
+                        Some(_) => {
+                            if !warned_all_degraded {
+                                warned_all_degraded = true;
+                                state.events().host_warn(format!(
+                                    "проверка квоты TokenHarbor: все слоты деградированы, пробую «{}» (пауза {} с, {reason})",
+                                    candidate.route_key,
+                                    remaining.as_secs()
+                                ));
+                            }
+                            None
+                        }
+                        None => {
+                            break crate::key_check::CheckResponse {
+                                status: None,
+                                body: format!(
+                                    "маршрут «{}» временно недоступен: {reason} (пауза {} с)",
+                                    candidate.route_key,
+                                    remaining.as_secs()
+                                ),
+                                retry_after: None,
+                                transport: true,
+                            };
+                        }
+                    }
                 }
             };
-            if active_series.as_ref().map(|(i, _)| *i) != Some(candidate_idx) {
-                active_series = None;
-                let key = pacer_key(&candidate.route_key);
-                let series = state.tokenharbor_pacer().begin(&key)?;
-                active_series = Some((candidate_idx, series));
-            }
-            active_series
-                .as_ref()
-                .expect("серия только что открыта")
-                .1
-                .before_attempt(minimum_interval)
+            let pace_key = pacer_key(&candidate.route_key);
+            state
+                .tokenharbor_pacer()
+                .wait_turn(&pace_key, minimum_interval)
                 .await;
             let response = crate::key_check::send_one(
                 &candidate.client,
@@ -685,18 +1037,28 @@ pub(crate) async fn run_paced_plan_events(
                         );
                     }
                 }
+                // Транспортный отказ (без HTTP-ответа) — слот мёртв для
+                // остальных ключей серии; HTTP-ответ (401/403/429/5xx)
+                // сюда не попадает: слот живой.
+                if response.status.is_none() {
+                    dead_slots.insert(candidate.route_key.clone());
+                    dead_order.retain(|r| r != &candidate.route_key);
+                    dead_order.push(candidate.route_key.clone());
+                }
             }
             let switchable = channel_down || response.transport || response.status.is_none();
-            if switchable && candidate_idx + 1 < candidates.len() {
-                active_series = None;
+            if switchable
+                && candidate_idx + 1 < candidates.len()
+                && !forced_fallback
+                && !warned_all_degraded
+            {
                 candidate_idx += 1;
                 continue;
             }
             if response.status == Some(429) && is_check_rate_limited(&response.body) {
                 let wait = allowance_wait(response.retry_after.as_deref(), &response.body);
-                if let Some((_, series)) = active_series.as_ref() {
-                    series.apply_server_wait(wait);
-                }
+                let pace_key = pacer_key(&candidate.route_key);
+                state.tokenharbor_pacer().apply_server_wait(&pace_key, wait);
                 if retries < MAX_ALLOWANCE_RETRIES {
                     retries += 1;
                     if !quiet {
@@ -878,18 +1240,8 @@ async fn refresh_nearest_reset_providers_once(state: &crate::app::AppState) {
         if !has_stale_nearest_reset_snapshot(state, &provider) {
             continue;
         }
-        if let Err(error) =
-            crate::key_check::check_tokenharbor_provider_quiet(state, &provider).await
-        {
-            if error == SERIES_BUSY_ERROR {
-                // Ручная проверка или предыдущий тик уже идёт — тихо пропускаем.
-                continue;
-            }
-            state.events().host_warn(format!(
-                "фоновая проверка квоты TokenHarbor «{}» не удалась: {}",
-                provider.name, error
-            ));
-        }
+        // Одна серия на провайдера: идёт ручная/фоновая — молча пропускаем тик.
+        state.quota_checks().try_start_background(state, &provider);
     }
 }
 
@@ -1172,17 +1524,26 @@ mod tests {
         assert!(!is_check_rate_limited(r#"{"error":"quota_exhausted"}"#));
     }
 
-    #[test]
-    fn pacer_rejects_parallel_series_but_releases_route_on_drop() {
+    #[tokio::test]
+    async fn pacer_waits_server_wait_and_keeps_it_for_next_series() {
         let pacer = Arc::new(TokenHarborPacer::default());
-        let first = pacer.begin("origin|proxy").expect("первая серия");
-        assert!(pacer.begin("origin|proxy").is_err());
-        let other = pacer.begin("origin|other").expect("другой маршрут");
-        drop(other);
-        drop(first);
-        let again = pacer
-            .begin("origin|proxy")
-            .expect("после drop маршрут свободен");
-        drop(again);
+        let started = Instant::now();
+        pacer.apply_server_wait("origin|proxy", Duration::from_millis(120));
+        pacer.wait_turn("origin|proxy", Duration::ZERO).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "wait_turn обязан спать серверный срок, прошло {elapsed:?}"
+        );
+        // Другой маршрут срок 429 не наследует.
+        let started_other = Instant::now();
+        pacer.wait_turn("origin|other", Duration::ZERO).await;
+        assert!(started_other.elapsed() < Duration::from_millis(50));
+        // Повторный 429 не укорачивает уже назначенный срок.
+        pacer.apply_server_wait("origin|proxy2", Duration::from_millis(200));
+        pacer.apply_server_wait("origin|proxy2", Duration::from_millis(10));
+        let started_p2 = Instant::now();
+        pacer.wait_turn("origin|proxy2", Duration::ZERO).await;
+        assert!(started_p2.elapsed() >= Duration::from_millis(150));
     }
 }
