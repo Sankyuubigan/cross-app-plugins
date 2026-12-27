@@ -325,7 +325,7 @@ impl Index {
             index.warnings.push(e);
         }
 
-        index.cargo_lock = find_up(&root, "Cargo.lock").map(|p| p.display().to_string());
+        index.cargo_lock = find_cargo_lock(&root).map(|p| p.display().to_string());
         index.collect_configs();
         index
     }
@@ -430,10 +430,55 @@ fn rel_path(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn find_up(root: &Path, name: &str) -> Option<PathBuf> {
-    root.ancestors()
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+/// `Cargo.lock`, относящийся именно к анализируемому пакету.
+///
+/// Сначала ищем в самом `root`. Подниматься выше можно только к настоящему
+/// workspace-корню: у предка должен быть `Cargo.toml` с секцией `[workspace]`,
+/// в `members` которого входит `root` (и не входит в `exclude`). Голый `find_up`
+/// цеплял чужой `Cargo.lock` из `%TEMP%`/домашнего каталога/соседнего проекта,
+/// и метрика версий считала зависимости постороннего репозитория.
+fn find_cargo_lock(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("Cargo.lock");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for ancestor in root.ancestors().skip(1) {
+        let lock = ancestor.join("Cargo.lock");
+        if !lock.is_file() {
+            continue;
+        }
+        if workspace_includes(ancestor, root) {
+            return Some(lock);
+        }
+        log::debug!(
+            "audit: Cargo.lock {} проигнорирован — {} не workspace-корень, включающий {}",
+            lock.display(),
+            ancestor.display(),
+            root.display()
+        );
+    }
+    None
+}
+
+/// Является ли `ancestor` workspace-корнем, в `members` которого входит `root`.
+fn workspace_includes(ancestor: &Path, root: &Path) -> bool {
+    let Ok(manifest) = cargo_toml::Manifest::from_path(ancestor.join("Cargo.toml")) else {
+        return false;
+    };
+    let Some(ws) = manifest.workspace else {
+        return false;
+    };
+    let Ok(rel) = root.strip_prefix(ancestor) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() {
+        return false;
+    }
+    if build_globset(&ws.exclude).is_match(&rel) {
+        return false;
+    }
+    build_globset(&ws.members).is_match(&rel)
 }
 
 fn build_globset(patterns: &[String]) -> GlobSet {
@@ -546,5 +591,76 @@ fn hex_sha256(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Временное дерево с гарантированной очисткой.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "audit_index_lock_{tag}_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            std::fs::create_dir_all(&dir).expect("tmp dir");
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, text: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent");
+            }
+            std::fs::write(&path, text).expect("write");
+            path
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn own_cargo_lock_wins() {
+        let tree = Tree::new("own");
+        let lock = tree.write("pkg/Cargo.lock", "# свой\n");
+        tree.write("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n");
+        assert_eq!(find_cargo_lock(&tree.0.join("pkg")), Some(lock));
+    }
+
+    #[test]
+    fn foreign_lock_in_parent_without_workspace_is_ignored() {
+        let tree = Tree::new("foreign");
+        tree.write("Cargo.lock", "# чужой\n");
+        tree.write("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n");
+        assert_eq!(find_cargo_lock(&tree.0.join("pkg")), None);
+    }
+
+    #[test]
+    fn workspace_lock_is_used_only_when_root_is_a_member() {
+        let tree = Tree::new("ws");
+        let lock = tree.write("Cargo.lock", "# workspace\n");
+        tree.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n",
+        );
+        tree.write("crates/foo/Cargo.toml", "[package]\nname = \"foo\"\n");
+        tree.write("crates/skip/Cargo.toml", "[package]\nname = \"skip\"\n");
+        tree.write("other/Cargo.toml", "[package]\nname = \"other\"\n");
+        assert_eq!(find_cargo_lock(&tree.0.join("crates/foo")), Some(lock));
+        assert_eq!(find_cargo_lock(&tree.0.join("crates/skip")), None);
+        assert_eq!(find_cargo_lock(&tree.0.join("other")), None);
+    }
 }
 

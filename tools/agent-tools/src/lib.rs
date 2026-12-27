@@ -13,4 +13,5 @@
 
 pub mod exit;
 pub mod logging;
+pub mod openai_url;
 pub mod tools;

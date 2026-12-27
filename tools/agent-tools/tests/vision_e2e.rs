@@ -6,7 +6,7 @@
 //! Сеть наружу не используется. Живой прогон с реальным llama-server — `#[ignore]`.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +34,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
 struct Captured {
     method: String,
     path: String,
+    version: String,
     body: String,
 }
 
@@ -46,49 +47,49 @@ impl Captured {
 struct Stub {
     base_url: String,
     requests: Arc<Mutex<Vec<Captured>>>,
+    /// Нарушения протокола со стороны клиента (чужой путь/метод) — тест обязан
+    /// упасть, а не молча принять запрос на `/v1/v1/...`.
+    violations: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Stub {
-    /// Стаб: /health → 200, /v1/chat/completions → 200 с текстом `reply`.
+    /// Стаб: `/health` → 200, `POST /v1/chat/completions` → 200 с текстом `reply`.
+    /// Любой другой путь → 404 + запись в `violations`.
     fn start(reply: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         listener.set_nonblocking(true).expect("nonblock");
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let violations = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let requests = Arc::clone(&requests);
+            let violations = Arc::clone(&violations);
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            if let Some(cap) = read_request(&mut stream) {
-                                let is_health = cap.method == "GET" && cap.path.contains("/health");
-                                let body = if is_health {
-                                    "{\"status\":\"ok\"}".to_string()
-                                } else {
-                                    // SSE-стрим (движок читает `data: {...}` построчно).
-                                    // Один чанк с content + финальный [DONE].
-                                    format!(
-                                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
-                                    )
-                                };
-                                requests.lock().expect("reqs").push(cap);
-                                let ctype = if is_health {
-                                    "application/json"
-                                } else {
-                                    "text/event-stream"
-                                };
-                                let response = format!(
-                                    "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                let _ = stream.write_all(response.as_bytes());
-                                let _ = stream.flush();
+                        Ok((stream, _)) => {
+                            // Windows: accepted-сокет НАСЛЕДУЕТ non-blocking от
+                            // listener'а. С ним `read_line` сразу отдавал WouldBlock,
+                            // стаб бросал сокет без ответа, клиент получал RST
+                            // (WSAECONNABORTED 10053). Возвращаем блокирующий режим
+                            // и обслуживаем соединение в своём потоке, чтобы медленный
+                            // клиент не тормозил accept.
+                            if let Err(e) = stream.set_nonblocking(false) {
+                                violations
+                                    .lock()
+                                    .expect("violations")
+                                    .push(format!("set_nonblocking(false): {e}"));
+                                continue;
                             }
+                            let requests = Arc::clone(&requests);
+                            let violations = Arc::clone(&violations);
+                            std::thread::spawn(move || {
+                                serve(stream, reply, &requests, &violations);
+                            });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -101,6 +102,7 @@ impl Stub {
         Self {
             base_url: format!("http://{addr}/v1"),
             requests,
+            violations,
             stop,
             worker: Some(worker),
         }
@@ -108,6 +110,76 @@ impl Stub {
 
     fn requests(&self) -> Vec<Captured> {
         self.requests.lock().expect("reqs").clone()
+    }
+
+    /// Ни одного запроса мимо `/health` и `/v1/chat/completions`.
+    fn assert_protocol_clean(&self) {
+        let v = self.violations.lock().expect("violations").clone();
+        assert!(v.is_empty(), "стаб получил неожиданные запросы: {v:?}");
+    }
+}
+
+/// Обслужить одно соединение: прочитать запрос ЦЕЛИКОМ, ответить, аккуратно закрыть.
+fn serve(
+    mut stream: TcpStream,
+    reply: &'static str,
+    requests: &Arc<Mutex<Vec<Captured>>>,
+    violations: &Arc<Mutex<Vec<String>>>,
+) {
+    let Some(cap) = read_request(&mut stream) else {
+        return;
+    };
+    let is_health = cap.method == "GET" && cap.path == "/health";
+    let is_chat = cap.method == "POST" && cap.path == "/v1/chat/completions";
+    let (status, ctype, body) = if is_health {
+        (
+            "200 OK",
+            "application/json",
+            "{\"status\":\"ok\"}".to_string(),
+        )
+    } else if is_chat {
+        // SSE-стрим (движок читает `data: {...}` построчно).
+        // Один чанк с content + финальный [DONE].
+        (
+            "200 OK",
+            "text/event-stream",
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            ),
+        )
+    } else {
+        violations
+            .lock()
+            .expect("violations")
+            .push(format!("{} {} {}", cap.method, cap.path, cap.version));
+        (
+            "404 Not Found",
+            "application/json",
+            format!(
+                "{{\"error\":\"неожиданный путь {} {}\"}}",
+                cap.method, cap.path
+            ),
+        )
+    };
+    requests.lock().expect("reqs").push(cap);
+    let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+    // Windows: close() с непрочитанными данными в приёмном буфере шлёт RST →
+    // у клиента WSAECONNABORTED (10053). Поэтому сначала FIN (shutdown Write),
+    // затем дочитываем до EOF с коротким таймаутом — буфер пуст, закрытие чистое.
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    loop {
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -120,6 +192,9 @@ impl Drop for Stub {
     }
 }
 
+/// Прочитать запрос ЦЕЛИКОМ (заголовки + тело по Content-Length или chunked).
+/// Пока тело не вычитано, отвечать нельзя: закрытие сокета с непрочитанными
+/// данными даёт RST и WSAECONNABORTED у клиента.
 fn read_request(stream: &mut TcpStream) -> Option<Captured> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut request_line = String::new();
@@ -129,7 +204,9 @@ fn read_request(stream: &mut TcpStream) -> Option<Captured> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let mut content_length = 0usize;
+    let version = parts.next().unwrap_or("").to_string();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -140,20 +217,64 @@ fn read_request(stream: &mut TcpStream) -> Option<Captured> {
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(value.parse().ok()?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
             }
         }
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).ok()?;
-    }
+    let body = if chunked {
+        read_chunked(&mut reader)?
+    } else {
+        let len = content_length.unwrap_or(0);
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut buf).ok()?;
+        }
+        buf
+    };
     Some(Captured {
         method,
         path,
+        version,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
+}
+
+/// Тело в `Transfer-Encoding: chunked` — до нулевого чанка и трейлеров.
+fn read_chunked(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line).ok()? == 0 {
+            return None;
+        }
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer).ok()? == 0 {
+                    break;
+                }
+                if trailer.trim_end().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        let mut chunk = vec![0u8; size];
+        reader.read_exact(&mut chunk).ok()?;
+        body.extend_from_slice(&chunk);
+        let mut crlf = String::new();
+        reader.read_line(&mut crlf).ok()?;
+    }
+    Some(body)
 }
 
 struct Run {
@@ -238,8 +359,13 @@ fn image_request_carries_base64_and_prints_answer() {
     let reqs = stub.requests();
     let chat = reqs
         .iter()
-        .find(|r| r.path.contains("/v1/chat/completions"))
+        .find(|r| r.method == "POST")
         .expect("был POST /v1/chat/completions");
+    // Строго: путь ровно `/v1/chat/completions` (база уже содержит `/v1`),
+    // а не `/v1/v1/chat/completions`.
+    assert_eq!(chat.path, "/v1/chat/completions", "путь запроса чата");
+    assert_eq!(chat.version, "HTTP/1.1", "версия запроса чата");
+    stub.assert_protocol_clean();
     let json = chat.json();
     let content = &json["messages"][0]["content"];
     // content — массив частей: text + image_url (data URL base64).
@@ -374,8 +500,11 @@ fn video_request_sends_multiple_frames() {
     let chat = stub
         .requests()
         .into_iter()
-        .find(|r| r.path.contains("/v1/chat/completions"))
+        .find(|r| r.method == "POST")
         .expect("POST /v1/chat/completions");
+    assert_eq!(chat.path, "/v1/chat/completions", "путь запроса чата");
+    assert_eq!(chat.version, "HTTP/1.1", "версия запроса чата");
+    stub.assert_protocol_clean();
     let json = chat.json();
     let content = json["messages"][0]["content"].to_string();
     // 4 кадра → 4 вхождения `"image_url":{` (ключа url; `type:image_url` не считаем).

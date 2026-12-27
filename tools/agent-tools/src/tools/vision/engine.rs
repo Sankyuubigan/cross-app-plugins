@@ -59,12 +59,16 @@ pub fn resolve_paths(
     mmproj: Option<&str>,
     cfg: &llama_engine_core::engine::EngineConfig,
 ) -> ResolvedPaths {
-    // 1. Внешний сервер: флаг > env.
+    // 1. Внешний сервер: флаг > env. База сразу приводится к каноническому виду
+    // SSOT-функцией: ядро (`plugin-llama-engine`) клеит "/v1/chat/completions"
+    // к base_url как есть, поэтому база "host/v1" дала бы "/v1/v1/chat/completions".
     let server = server_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .or_else(|| env_nonempty("AGENT_TOOLS_VISION_URL"));
+        .or_else(|| env_nonempty("AGENT_TOOLS_VISION_URL"))
+        .map(|raw| crate::openai_url::normalize_base_url(&raw))
+        .filter(|s| !s.is_empty());
 
     // 2. Движок/модель/mmproj: флаг > env > app_config.
     let engine = engine_dir
@@ -245,8 +249,12 @@ impl LlamaCoreRunner {
         log_cb: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<String, VisionError> {
         let result = if let Some(url) = &self.paths.server_url {
+            // Последняя миля: ядро склеивает base_url + "/v1/chat/completions",
+            // поэтому даже ResolvedPaths, собранный в обход resolve_paths,
+            // не отправит запрос на "/v1/v1/...".
+            let base = crate::openai_url::normalize_base_url(url);
             let engine = LlamaEngine::connect_external(
-                url,
+                &base,
                 None,
                 self.paths.model.as_deref().unwrap_or(DEFAULT_VLM),
                 self.paths.mmproj.as_deref(),
@@ -382,6 +390,26 @@ mod tests {
         assert_eq!(r.engine_dir, Some(PathBuf::from("/eng")));
         assert_eq!(r.model.as_deref(), Some("m.gguf"));
         assert_eq!(r.mmproj.as_deref(), Some("mm.gguf"));
+    }
+
+    #[test]
+    fn server_url_is_normalized_to_api_root() {
+        let cfg = EngineConfig::default();
+        for raw in [
+            "http://127.0.0.1:1234",
+            "http://127.0.0.1:1234/",
+            "http://127.0.0.1:1234/v1",
+            "http://127.0.0.1:1234/v1/",
+        ] {
+            let r = resolve_paths(Some(raw), None, None, None, &cfg);
+            assert_eq!(
+                r.server_url.as_deref(),
+                Some("http://127.0.0.1:1234"),
+                "база {raw:?}"
+            );
+            let url = crate::openai_url::chat_completions_url(r.server_url.as_deref().unwrap());
+            assert_eq!(url, "http://127.0.0.1:1234/v1/chat/completions");
+        }
     }
 
     #[test]
