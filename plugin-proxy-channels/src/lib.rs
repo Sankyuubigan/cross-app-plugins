@@ -25,6 +25,10 @@ use tauri::{AppHandle, Manager, Runtime};
 #[cfg(target_os = "android")]
 mod android;
 mod commands;
+mod logs;
+mod registry;
+mod store;
+mod vpn;
 
 const DEFAULT_PORT: u16 = 20141;
 
@@ -322,7 +326,6 @@ pub(crate) fn ensure_daemon<R: Runtime>(app: &AppHandle<R>, wait: Duration) -> R
 
 /// Кандидаты mihomo-профиля активного канала на Android (тот же порядок, что
 /// у desktop-демона, но без генераторов ProxyHydra: ANdroid берёт готовый YAML).
-#[cfg(any(mobile, test))]
 pub(crate) fn mobile_profile_candidates(data_dir: &Path, id: &str, kind: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     match kind {
@@ -862,6 +865,7 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     let startup = Arc::new(StartupLatch::new());
     tauri::plugin::Builder::new("proxy-channels")
         .setup(|app, _api| {
+            logs::install_logger();
             let cfg = app
                 .config()
                 .plugins
@@ -888,7 +892,20 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             commands::get_status,
             commands::start,
             commands::stop,
-            commands::open_dashboard
+            commands::open_dashboard,
+            commands::channels_list,
+            commands::channel_import_profile,
+            commands::channel_enable_mobile,
+            commands::channel_delete_mobile,
+            commands::channel_set_byedpi_profile,
+            commands::vpn_get_state,
+            commands::vpn_start,
+            commands::vpn_stop,
+            commands::installed_apps_list,
+            commands::request_battery_exemption,
+            commands::mobile_autostart_set,
+            commands::logs_tail,
+            commands::logs_clear
         ])
         .build()
 }
