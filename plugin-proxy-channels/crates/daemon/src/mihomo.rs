@@ -68,34 +68,81 @@ pub fn profile_candidates(data_dir: &Path, id: &str, kind: &str) -> Vec<std::pat
     out
 }
 
-/// Путь к mihomo: config.engine_path → env → data_dir/bin/mihomo(.exe).
+/// Путь к mihomo (инцидент 28.12): config.engine_path → env PROXY_CHANNELS_MIHOMO →
+/// data_dir/bin/mihomo(.exe) → data_dir/mihomo(.exe) → рядом с exe демона
+/// (exe_dir/bin, exe_dir) → %LOCALAPPDATA%\DPI_GUI\runtime\mihomo(.exe) → PATH.
+/// Первый существующий файл выигрывает; если ничего не нашли — ошибка
+/// перечисляет все проверенные пути.
 pub fn resolve_engine(data_dir: &Path, config: &serde_json::Value) -> Result<std::path::PathBuf, String> {
-    if let Some(p) = config.get("engine_path").and_then(|v| v.as_str()) {
-        let path = std::path::PathBuf::from(p);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!("config.engine_path не найден: {}", p));
-    }
-    if let Ok(p) = std::env::var("PROXY_CHANNELS_MIHOMO") {
-        if !p.trim().is_empty() {
-            let path = std::path::PathBuf::from(&p);
-            if path.is_file() {
-                return Ok(path);
-            }
-            return Err(format!("PROXY_CHANNELS_MIHOMO не найден: {}", p));
-        }
-    }
+    let env_mihomo = std::env::var("PROXY_CHANNELS_MIHOMO")
+        .ok()
+        .filter(|p| !p.trim().is_empty());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let local_appdata = std::env::var("LOCALAPPDATA").ok();
+    let path_dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    resolve_engine_in(
+        data_dir,
+        config,
+        env_mihomo.as_deref(),
+        exe_dir.as_deref(),
+        local_appdata.as_deref(),
+        &path_dirs,
+    )
+}
+
+/// Чистое ядро поиска mihomo с инъекцией окружения (для тестов без реальной
+/// машины). `path_dirs` — каталоги PATH (последняя надежда).
+pub fn resolve_engine_in(
+    data_dir: &Path,
+    config: &serde_json::Value,
+    env_mihomo: Option<&str>,
+    exe_dir: Option<&Path>,
+    local_appdata: Option<&str>,
+    path_dirs: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
     let name = if cfg!(windows) { "mihomo.exe" } else { "mihomo" };
-    let cands = [data_dir.join("bin").join(name), data_dir.join(name)];
-    for c in cands {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = config
+        .get("engine_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cands.push(std::path::PathBuf::from(p));
+    }
+    if let Some(p) = env_mihomo {
+        cands.push(std::path::PathBuf::from(p));
+    }
+    cands.push(data_dir.join("bin").join(name));
+    cands.push(data_dir.join(name));
+    if let Some(d) = exe_dir {
+        cands.push(d.join("bin").join(name));
+        cands.push(d.join(name));
+    }
+    if let Some(la) = local_appdata.filter(|s| !s.trim().is_empty()) {
+        cands.push(Path::new(la).join("DPI_GUI").join("runtime").join(name));
+    }
+    for c in &cands {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+    for d in path_dirs {
+        let c = d.join(name);
         if c.is_file() {
             return Ok(c);
         }
     }
+    let mut checked: Vec<String> = cands.iter().map(|p| p.display().to_string()).collect();
+    if !path_dirs.is_empty() {
+        checked.push("PATH".into());
+    }
     Err(format!(
-        "mihomo не найден в {} (задай config.engine_path или PROXY_CHANNELS_MIHOMO)",
-        data_dir.join("bin").display()
+        "mihomo не найден; проверенные пути: {} (задайте config.engine_path или PROXY_CHANNELS_MIHOMO)",
+        checked.join(", ")
     ))
 }
 
@@ -137,5 +184,116 @@ mod tests {
         assert!(legacy.contains(&dir.join("paid_source.yaml")));
         let pawg = profile_candidates(dir, "pawg", "pawg");
         assert_eq!(pawg[0], dir.join("pawg_profile.yaml"));
+    }
+
+    fn touch(p: &Path) -> std::path::PathBuf {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(p, b"fake").unwrap();
+        p.to_path_buf()
+    }
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "mihomo-resolve-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Порядок поиска (инцидент 28.12): engine_path → env → data_dir/bin →
+    /// data_dir → exe_dir/bin → exe_dir → DPI_GUI runtime → PATH.
+    #[test]
+    fn engine_search_order_falls_through_all_candidates() {
+        let data = tmp("order");
+        let exe = tmp("order-exe");
+        let la = tmp("order-la");
+        let pathd = tmp("order-path");
+        let name = if cfg!(windows) { "mihomo.exe" } else { "mihomo" };
+        // Ничего нет — ошибка перечисляет все проверенные пути.
+        let err = resolve_engine_in(&data, &serde_json::json!({}), None, Some(&exe), Some(&la.to_string_lossy()), &[])
+            .unwrap_err();
+        assert!(err.contains("mihomo не найден"), "нет префикса: {err}");
+        assert!(err.contains("PROXY_CHANNELS_MIHOMO"), "нет подсказки env: {err}");
+        assert!(err.contains(&data.join("bin").join(name).display().to_string()), "нет data_dir/bin: {err}");
+        assert!(err.contains(&data.join(name).display().to_string()), "нет data_dir: {err}");
+        assert!(err.contains(&exe.join("bin").join(name).display().to_string()), "нет exe_dir/bin: {err}");
+        assert!(err.contains(&exe.join(name).display().to_string()), "нет exe_dir: {err}");
+        assert!(
+            err.contains(&la.join("DPI_GUI").join("runtime").join(name).display().to_string()),
+            "нет DPI_GUI runtime: {err}"
+        );
+        assert!(!err.contains("PATH"), "пустой PATH не должен попадать в список: {err}");
+
+        // PATH — последний: находится, только если раньше ничего нет.
+        let in_path = touch(&pathd.join(name));
+        let got = resolve_engine_in(&data, &serde_json::json!({}), None, Some(&exe), Some(&la.to_string_lossy()), &[pathd.clone()])
+            .unwrap();
+        assert_eq!(got, in_path);
+
+        // DPI_GUI runtime бьёт PATH.
+        let dpi_gui = touch(&la.join("DPI_GUI").join("runtime").join(name));
+        let got = resolve_engine_in(&data, &serde_json::json!({}), None, Some(&exe), Some(&la.to_string_lossy()), &[pathd.clone()])
+            .unwrap();
+        assert_eq!(got, dpi_gui);
+
+        // exe_dir/mihomo.exe бьёт DPI_GUI.
+        let beside_exe = touch(&exe.join(name));
+        let got = resolve_engine_in(&data, &serde_json::json!({}), None, Some(&exe), Some(&la.to_string_lossy()), &[])
+            .unwrap();
+        assert_eq!(got, beside_exe);
+
+        // data_dir/bin бьёт exe_dir.
+        let in_bin = touch(&data.join("bin").join(name));
+        let got = resolve_engine_in(&data, &serde_json::json!({}), None, Some(&exe), Some(&la.to_string_lossy()), &[])
+            .unwrap();
+        assert_eq!(got, in_bin);
+
+        // env бьёт data_dir/bin; engine_path бьёт env.
+        let env_p = touch(&data.join("env-mihomo.exe"));
+        let got = resolve_engine_in(
+            &data,
+            &serde_json::json!({}),
+            Some(env_p.to_str().unwrap()),
+            Some(&exe),
+            Some(&la.to_string_lossy()),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got, env_p);
+        let cfg_p = touch(&data.join("cfg-mihomo.exe"));
+        let got = resolve_engine_in(
+            &data,
+            &serde_json::json!({ "engine_path": cfg_p.to_str().unwrap() }),
+            Some(env_p.to_str().unwrap()),
+            Some(&exe),
+            Some(&la.to_string_lossy()),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got, cfg_p);
+
+        // Несуществующий engine_path не роняет поиск: fallback на data_dir/bin.
+        let got = resolve_engine_in(
+            &data,
+            &serde_json::json!({ "engine_path": data.join("no-such.exe").to_str().unwrap() }),
+            None,
+            Some(&exe),
+            Some(&la.to_string_lossy()),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got, in_bin);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&exe);
+        let _ = std::fs::remove_dir_all(&la);
+        let _ = std::fs::remove_dir_all(&pathd);
     }
 }
