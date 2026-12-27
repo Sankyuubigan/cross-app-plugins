@@ -176,7 +176,10 @@ fs2 = "0.4"
 # System-1 рантайм (tauri-plugin-system1): ONNX Runtime грузится динамически,
 # поэтому статической линковки нет и CUDA/DirectML не тянутся в бинарь хоста.
 # Версия DLL — ONNX Runtime >= 1.27 (ORT_API_VERSION у ort 2.0.0-rc.13 = 27).
-ort = { version = "2.0.0-rc.9", features = ["load-dynamic", "ndarray"] }
+# Версия ЗАКРЕПЛЕНА точно (=2.0.0-rc.13): Cargo.lock в .gitignore, поэтому в свежем
+# worktree/CI caret-диапазон "2.0.0-rc.9" резолвился в 2.0.0-rc.15, где API ort
+# изменился и tauri-plugin-system1 не собирался (E0061/E0599 в inference.rs/runtime.rs).
+ort = { version = "=2.0.0-rc.13", features = ["load-dynamic", "ndarray"] }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 ndarray = "0.16"
 
