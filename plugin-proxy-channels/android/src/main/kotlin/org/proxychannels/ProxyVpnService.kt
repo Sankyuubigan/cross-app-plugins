@@ -32,6 +32,12 @@ class ProxyVpnService : VpnService() {
             private set
         @Volatile private var activeInstance: ProxyVpnService? = null
 
+        /**
+         * Снимок allowlist-UID для нативного per-flow фильтра hev-socks5-tunnel.
+         * Отсортирован (binarySearch). Пустой массив = DROP всего (fail-closed).
+         */
+        @Volatile private var allowedUidsStatic: IntArray = IntArray(0)
+
         /** JNI-callback из libmihomo.so: protect(fd) для каждого outbound-сокета. */
         @JvmStatic
         fun protectFd(fd: Int): Boolean {
@@ -40,6 +46,60 @@ class ProxyVpnService : VpnService() {
                 svc.protect(fd)
             } catch (e: Exception) {
                 false
+            }
+        }
+
+        /**
+         * JNI-callback из libhev-socks5-tunnel.so (через libproxy_jni.so):
+         * вызывается ОДИН раз на новое соединение/поток (TCP — до открытия
+         * SOCKS5-upstream, UDP — при создании новой UDP-сессии).
+         * Fail-closed: нет активного VPN, нет владельца сокета (INVALID_UID)
+         * или UID вне allowlist → false (нативный слой делает DROP).
+         */
+        @JvmStatic
+        fun isUidAllowedStatic(
+            protocol: Int,
+            srcIp: String,
+            srcPort: Int,
+            dstIp: String,
+            dstPort: Int,
+        ): Boolean {
+            val svc = activeInstance ?: return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+            val cm = svc.getSystemService(ConnectivityManager::class.java) ?: return false
+            val uid = try {
+                val local = java.net.InetSocketAddress(java.net.InetAddress.getByName(srcIp), srcPort)
+                val remote = java.net.InetSocketAddress(java.net.InetAddress.getByName(dstIp), dstPort)
+                cm.getConnectionOwnerUid(protocol, local, remote)
+            } catch (e: Exception) {
+                android.os.Process.INVALID_UID
+            }
+            if (uid == android.os.Process.INVALID_UID) return false
+            return allowedUidsStatic.binarySearch(uid) >= 0
+        }
+
+        /**
+         * Перечитать allowlist-пакеты из SharedPreferences, пересобрать
+         * отсортированный массив UID и сбросить TTL-кэш вердиктов в нативном слое.
+         * Без активного VPN — только очистка (fail-closed).
+         */
+        @JvmStatic
+        fun refreshAllowedUids() {
+            val svc = activeInstance
+            if (svc == null) {
+                allowedUidsStatic = IntArray(0)
+                invalidateNativeUidCache()
+                return
+            }
+            svc.refreshAllowedUids(svc.allowlistedPackages())
+        }
+
+        /** Сброс TTL-кэша вердиктов в libproxy_jni.so (ошибка — только лог). */
+        private fun invalidateNativeUidCache() {
+            try {
+                ProxyNative.invalidateUidCache()
+            } catch (e: Throwable) {
+                Log.w(TAG, "invalidateUidCache failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -158,19 +218,8 @@ class ProxyVpnService : VpnService() {
 
     /** Пакетный фильтр UID: вызывается нативным TUN-циклом (hev-socks5-tunnel). */
     @Suppress("unused")
-    fun isUidAllowed(protocol: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
-        val uid = try {
-            val local = java.net.InetSocketAddress(java.net.InetAddress.getByName(srcIp), srcPort)
-            val remote = java.net.InetSocketAddress(java.net.InetAddress.getByName(dstIp), dstPort)
-            cm.getConnectionOwnerUid(protocol, local, remote)
-        } catch (e: Exception) {
-            android.os.Process.INVALID_UID
-        }
-        if (uid == android.os.Process.INVALID_UID) return false
-        return allowedUids.binarySearch(uid) >= 0
-    }
+    fun isUidAllowed(protocol: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): Boolean =
+        isUidAllowedStatic(protocol, srcIp, srcPort, dstIp, dstPort)
 
     /** Хост пишет allowlist в SharedPreferences("proxy_channels", allowed_packages CSV). */
     private fun allowlistedPackages(): Set<String> {
@@ -198,6 +247,9 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun refreshAllowedUids(packages: Set<String>) {
+        // Сначала чистим: если резолв упадёт на середине, старый allowlist не должен жить.
+        allowedUids = IntArray(0)
+        allowedUidsStatic = IntArray(0)
         val uids = ArrayList<Int>(packages.size)
         for (pkg in packages) {
             try {
@@ -208,7 +260,11 @@ class ProxyVpnService : VpnService() {
                 Log.w(TAG, "cannot resolve allowlist uid for $pkg")
             }
         }
-        allowedUids = uids.distinct().sorted().toIntArray()
+        val sorted = uids.distinct().sorted().toIntArray()
+        allowedUids = sorted
+        allowedUidsStatic = sorted
+        // Вердикты, закэшированные по старому allowlist, больше не валидны.
+        invalidateNativeUidCache()
     }
 
     private fun registerNetworkCallback() {
@@ -268,6 +324,11 @@ class ProxyVpnService : VpnService() {
             try { stopForeground(true) } catch (_: Exception) {}
             ProxyNative.stopVpnTunnel()
             activeInstance = null
+            // Нативный callback уже снят (stopVpnTunnel → set_uid_filter(NULL));
+            // чистим и Kotlin-снимок allowlist, чтобы вердикты не пережили VPN.
+            allowedUids = IntArray(0)
+            allowedUidsStatic = IntArray(0)
+            invalidateNativeUidCache()
             networkCallback?.let {
                 try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } catch (_: Exception) {}
             }

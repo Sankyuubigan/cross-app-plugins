@@ -1,0 +1,110 @@
+diff --git a/src/hev-socks5-tunnel.c b/src/hev-socks5-tunnel.c
+index 79cd5fd..0cd1bb3 100644
+--- a/src/hev-socks5-tunnel.c
++++ b/src/hev-socks5-tunnel.c
+@@ -79,6 +79,51 @@ static HevTask *task_lwip_io;
+ static HevTask *task_lwip_timer;
+ static HevList session_set;
+ 
++static HevUidFilterCb uid_filter_cb;
++
++void
++hev_socks5_tunnel_set_uid_filter (HevUidFilterCb cb)
++{
++    WRITE_ONCE (uid_filter_cb, cb);
++}
++
++/*
++ * Anti-tracking layer 1 (new-flow UID DROP).
++ *
++ * Asked once per new flow: TCP - before the SOCKS5 upstream is opened, UDP -
++ * when a new UDP session is created for the (src, dst) tuple. The callback is
++ * a JNI bridge to the app allowlist, it fails closed: no callback or a
++ * negative verdict drops the flow.
++ */
++static int
++tunnel_flow_allowed (int proto, const ip_addr_t *src_ip, u16_t src_port,
++                     const ip_addr_t *dst_ip, u16_t dst_port)
++{
++    char src[IPADDR_STRLEN_MAX];
++    char dst[IPADDR_STRLEN_MAX];
++    HevUidFilterCb cb;
++
++    cb = uid_filter_cb;
++    if (!cb) {
++        LOG_W ("socks5 tunnel uid filter is not set, drop proto %d", proto);
++        return 0;
++    }
++
++    if (!ipaddr_ntoa_r (src_ip, src, sizeof (src)) ||
++        !ipaddr_ntoa_r (dst_ip, dst, sizeof (dst))) {
++        LOG_W ("socks5 tunnel uid filter bad address, drop proto %d", proto);
++        return 0;
++    }
++
++    if (!cb (proto, src, src_port, dst, dst_port)) {
++        LOG_W ("socks5 tunnel uid drop proto %d %s:%u -> %s:%u", proto, src,
++               src_port, dst, dst_port);
++        return 0;
++    }
++
++    return 1;
++}
++
+ static int
+ task_io_yielder (HevTaskYieldType type, void *data)
+ {
+@@ -250,6 +295,12 @@ tcp_accept_handler (void *arg, struct tcp_pcb *pcb, err_t err)
+     if (!READ_ONCE (run))
+         return ERR_RST;
+ 
++    if (!tunnel_flow_allowed (IP_PROTO_TCP, &pcb->remote_ip, pcb->remote_port,
++                              &pcb->local_ip, pcb->local_port)) {
++        tcp_abort (pcb);
++        return ERR_ABRT;
++    }
++
+     /*
+      * The task goes first: the session can't be destroyed here, its destructor
+      * takes the mutex that is held while lwIP calls us.
+@@ -336,6 +387,12 @@ udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
+         return;
+     }
+ 
++    if (!tunnel_flow_allowed (IP_PROTO_UDP, addr, port, &pcb->local_ip,
++                              pcb->local_port)) {
++        udp_recv (pcb, udp_drop_handler, NULL);
++        return;
++    }
++
+     dns = hev_mapped_dns_get ();
+     if (dns && addr->type == IPADDR_TYPE_V4) {
+         int faddr = hev_config_get_mapdns_address ();
+diff --git a/src/hev-socks5-tunnel.h b/src/hev-socks5-tunnel.h
+index a79a39a..dc8a155 100644
+--- a/src/hev-socks5-tunnel.h
++++ b/src/hev-socks5-tunnel.h
+@@ -10,8 +10,23 @@
+ #ifndef __HEV_SOCKS5_TUNNEL_H__
+ #define __HEV_SOCKS5_TUNNEL_H__
+ 
++#include <stdint.h>
++
+ #include "hev-list.h"
+ 
++/*
++ * Per-flow UID filter (anti-tracking layer 1).
++ *
++ * Called once per new flow: TCP - before the SOCKS5 upstream is opened,
++ * UDP - when a new UDP session is created for the (src, dst) tuple.
++ * Returns non-zero to allow the flow, zero to drop it.
++ * Fail-closed: a NULL callback drops every flow.
++ */
++typedef int (*HevUidFilterCb) (int proto, const char *src_ip, uint16_t src_port,
++                               const char *dst_ip, uint16_t dst_port);
++
++void hev_socks5_tunnel_set_uid_filter (HevUidFilterCb cb);
++
+ int hev_socks5_tunnel_init (int tun_fd);
+ void hev_socks5_tunnel_fini (void);
+ 

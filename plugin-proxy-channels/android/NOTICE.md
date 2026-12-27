@@ -15,7 +15,12 @@ No GPL code from romanvht/ByeByeDPI is used; Kotlin glue is written in-house.
    License: MIT
    Copyright (c) heiher and contributors
    Source: https://github.com/heiher/hev-socks5-tunnel
-   Built from upstream sources in WSL/Linux CI.
+   Upstream commit: c6e985795197a32c0371b266963b94b278811fd5
+   Local patch: plugin-proxy-channels/android/native/hev-uid-drop.patch
+     (per-flow UID-DROP: HevUidFilterCb + hev_socks5_tunnel_set_uid_filter(),
+      called once per new TCP connection / UDP session, fail-closed).
+   Build: plugin-proxy-channels/android/native/build-hev.sh
+     (NDK 28.2.13676358, ndk-build, APP_ABI=arm64-v8a).
 
 3. lwip (bundled by hev-socks5-tunnel)
    License: BSD-3-Clause
