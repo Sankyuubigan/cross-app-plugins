@@ -9,18 +9,20 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Клиентская сторона signature-AIDL: без явного uses-permission bindService
          к экспортированному сервису с signature-permission отклоняется. -->
-    <uses-permission android:name="org.proxychannels.permission.BIND_CHANNELS" />
+    <uses-permission android:name="org.localnote.helper.permission.BIND_SERVICE" />
+    <!-- Android 14+: FGS-тип systemExempted для VpnService. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
 
     <!-- signature-permission: только приложения того же release-сертификата -->
     <permission
-        android:name="org.proxychannels.permission.BIND_CHANNELS"
+        android:name="org.localnote.helper.permission.BIND_SERVICE"
         android:protectionLevel="signature" />
 
-    <!-- Android 11+ package visibility: хост должен видеть ProxyHydra Android
+    <!-- Android 11+ package visibility: хост должен видеть приложение-хост
          для signature-AIDL (bindService с action). -->
     <queries>
         <intent>
-            <action android:name="org.proxychannels.ChannelsAidlService" />
+            <action android:name="org.localnote.helper.SERVICE_BIND" />
         </intent>
     </queries>
 
@@ -32,7 +34,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="local proxy tunnel" />
+                android:value="background network service" />
         </service>
 
         <!-- VPN-режим: allowlist + UID DROP + protect(fd) -->
@@ -40,10 +42,10 @@
             android:name=".ProxyVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="systemExempted">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="vpn tunnel" />
+                android:value="background network service" />
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
@@ -53,9 +55,9 @@
         <service
             android:name=".ChannelsAidlService"
             android:exported="true"
-            android:permission="org.proxychannels.permission.BIND_CHANNELS">
+            android:permission="org.localnote.helper.permission.BIND_SERVICE">
             <intent-filter>
-                <action android:name="org.proxychannels.ChannelsAidlService" />
+                <action android:name="org.localnote.helper.SERVICE_BIND" />
             </intent-filter>
         </service>
 

@@ -11,9 +11,16 @@ data class ChannelSession(
     /** "mihomo" — SOCKS5 с auth; "byedpi" — ciadpi без auth (user/pass пустые). */
     val engine: String = "mihomo"
 ) {
-    fun toJson(): String =
-        "{\"port\":$port,\"user\":\"$user\",\"pass\":\"$pass\"," +
-            "\"active_channel\":\"$activeChannel\",\"engine\":\"$engine\"}"
+    fun toJson(): String {
+        // Экранирование делает org.json (ручная склейка ломалась на кавычках/юникоде).
+        return org.json.JSONObject()
+            .put("port", port)
+            .put("user", user)
+            .put("pass", pass)
+            .put("active_channel", activeChannel)
+            .put("engine", engine)
+            .toString()
+    }
 }
 
 /**
@@ -32,10 +39,19 @@ object ChannelSessionFactory {
     fun newByedpiSession(activeChannel: String): ChannelSession =
         ChannelSession(freeLoopbackPort(), "", "", activeChannel, engine = "byedpi")
 
+    /** До 3 попыток: между release пробного сокета и bind движка порт может занять другой процесс (TOCTOU). */
     private fun freeLoopbackPort(): Int {
-        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use {
-            return it.localPort
+        var last: Exception? = null
+        repeat(3) {
+            try {
+                java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use {
+                    return it.localPort
+                }
+            } catch (e: Exception) {
+                last = e
+            }
         }
+        throw IllegalStateException("cannot allocate free loopback port after 3 attempts", last)
     }
 
     private fun hex(bytes: Int): String {

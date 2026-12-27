@@ -1,6 +1,8 @@
 package org.proxychannels
 
+import android.app.Notification
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
@@ -9,8 +11,8 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
-import java.util.Collections
 
 /**
  * VPN-режим (антислежка, приоритет №1):
@@ -19,11 +21,12 @@ import java.util.Collections
  *  - UID каждого входящего пакета проверяется через
  *    ConnectivityManager.getConnectionOwnerUid() (API 29+); пакеты от UID вне
  *    allowlist и INVALID_UID молча DROP;
- *  - все outbound-сокеты mihomo/byedpi/aether проходят protect(fd) через JNI.
+ *  - все outbound-сокеты mihomo/byedpi/aether проходят protect(fd) через JNI;
+ *  - IPv6 тоже заводится в TUN (иначе allowlist-трафик по IPv6 шёл бы мимо VPN).
  */
 class ProxyVpnService : VpnService() {
     companion object {
-        private const val TAG = "HydraVpn"
+        private const val TAG = "ProxyChannelsVpn"
         const val ACTION_STOP = "org.proxychannels.STOP_VPN"
         @Volatile var active: Boolean = false
             private set
@@ -41,26 +44,59 @@ class ProxyVpnService : VpnService() {
         }
     }
 
+    private val lock = Any()
     private var tun: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var allowedUids: IntArray = IntArray(0)
+    /** Последняя обработанная сеть: первичный onAvailable при старте VPN — не повод пересобирать TUN. */
+    private var lastNetwork: Network? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopVpn()
             return START_NOT_STICKY
         }
+        // FGS-уведомление обязано появиться в первые 5с, ДО allowlist/establish:
+        // иначе при медленном packageManager/пустом allowlist — RemoteServiceException.
+        promoteToForeground()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             Log.e(TAG, "VPN mode requires API 29+ (getConnectionOwnerUid)")
             stopSelf()
             return START_NOT_STICKY
         }
-        startVpn()
+        synchronized(lock) {
+            startVpnLocked()
+        }
         registerNetworkCallback()
         return START_STICKY
     }
 
-    private fun startVpn() {
+    private fun buildVpnNotification(): Notification {
+        ensureNotificationChannel()
+        return Notification.Builder(this, ChannelsForegroundService.CHANNEL_ID)
+            .setContentTitle("Фоновая служба")
+            .setContentText("Служба работает")
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .build()
+    }
+
+    /** systemExempted — официальный FGS-тип Android 14+ для VpnService. */
+    private fun promoteToForeground() {
+        val notification = buildVpnNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                2,
+                notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED,
+            )
+        } else {
+            // До API 34 тип systemExempted не существует — обычный startForeground.
+            startForeground(2, notification)
+        }
+    }
+
+    /** Вызывается ТОЛЬКО под synchronized(lock). */
+    private fun startVpnLocked() {
         val session = ChannelsForegroundService.currentSession
         if (session == null) {
             Log.e(TAG, "no active proxy-only session; refusing to build VPN without SOCKS upstream")
@@ -68,12 +104,19 @@ class ProxyVpnService : VpnService() {
             return
         }
         val builder = Builder()
-            .setSession("Channels")
+            .setSession("Network")
             .setMtu(1500)
             .addAddress("10.111.222.1", 30)
             .addRoute("0.0.0.0", 0)
+            // IPv6 заводится в TUN: иначе allowlist-приложения с IPv6 шли бы
+            // мимо VPN (утечка). hev-socks5-tunnel форвардит IPv6 в SOCKS5
+            // (ATYP=4), mihomo проксирует; если у апстрима нет IPv6 — соединение
+            // падает закрыто (fail-closed), а не утекает напрямую.
+            .addAddress("fdfe:dcba:9876::1", 126)
+            .addRoute("::", 0)
             .addDnsServer("1.1.1.1")
-            // Loopback и собственный пакет исключены из TUN.
+            // Loopback и собственный пакет исключены из TUN: mihomo/ciadpi
+            // продолжают слушать loopback-порт сессии (proxy-only не ломается).
             .addDisallowedApplication(packageName)
         // Allowlist: перечисление разрешённых пакетов передаётся из настроек хоста.
         // Fail-closed: пустой allowlist нельзя трактовать как «весь трафик в VPN».
@@ -105,23 +148,12 @@ class ProxyVpnService : VpnService() {
         }
         active = true
         activeInstance = this
-        // startForegroundService() на API 26+ требует startForeground() за 5с,
-        // иначе RemoteServiceException (VpnService — обычный Service).
-        ensureNotificationChannel()
-        val notification = android.app.Notification.Builder(this, ChannelsForegroundService.CHANNEL_ID)
-            .setContentTitle("Hydra VPN")
-            .setContentText("Allowlist tunnel active")
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(2, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(2, notification)
-        }
         if (!ProxyNative.startVpnTunnel(tun!!.fd, session.port, session.user, session.pass)) {
             Log.e(TAG, "native tunnel failed to start")
             stopVpn()
+            return
         }
+        requestTileRefresh()
     }
 
     /** Пакетный фильтр UID: вызывается нативным TUN-циклом (hev-socks5-tunnel). */
@@ -157,7 +189,7 @@ class ProxyVpnService : VpnService() {
                 mgr.createNotificationChannel(
                     android.app.NotificationChannel(
                         ChannelsForegroundService.CHANNEL_ID,
-                        "Channels",
+                        "Служба",
                         android.app.NotificationManager.IMPORTANCE_LOW,
                     )
                 )
@@ -183,9 +215,24 @@ class ProxyVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // Wi-Fi <-> LTE: пересобрать TUN, не оставляя утечек.
-                Log.i(TAG, "network changed -> rebuild VPN")
-                rebuildTun()
+                synchronized(lock) {
+                    val prev = lastNetwork
+                    if (prev == null) {
+                        // Первичный onAvailable той же сети, на которой поднят VPN:
+                        // TUN уже собран, пересборка не нужна (двойной рестарт).
+                        lastNetwork = network
+                        Log.i(TAG, "network callback: initial network recorded")
+                        return
+                    }
+                    if (prev == network) {
+                        Log.i(TAG, "network callback: duplicate onAvailable ignored")
+                        return
+                    }
+                    lastNetwork = network
+                    // Wi-Fi <-> LTE: пересобрать TUN, не оставляя утечек.
+                    Log.i(TAG, "network changed -> rebuild VPN")
+                    rebuildTunLocked()
+                }
             }
         }
         val req = NetworkRequest.Builder()
@@ -195,16 +242,17 @@ class ProxyVpnService : VpnService() {
         networkCallback = cb
     }
 
-    private fun rebuildTun() {
+    /** Вызывается ТОЛЬКО под synchronized(lock). */
+    private fun rebuildTunLocked() {
         val session = ChannelsForegroundService.currentSession ?: return
         val old = tun
         // Меняется только TUN (Wi-Fi <-> LTE); proxy-only mihomo остаётся жив
         // и продолжает слушать loopback-порт сессии. Перезапускаем лишь hev-туннель.
         ProxyNative.stopVpnTunnel()
-        old?.close()
+        try { old?.close() } catch (_: Exception) {}
         tun = null
         active = false
-        startVpn()
+        startVpnLocked()
         if (active) Log.i(TAG, "VPN rebuilt on ${session.port}")
     }
 
@@ -215,17 +263,33 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun stopVpn() {
-        active = false
-        try { stopForeground(true) } catch (_: Exception) {}
-        ProxyNative.stopVpnTunnel()
-        activeInstance = null
-        networkCallback?.let {
-            try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } catch (_: Exception) {}
+        synchronized(lock) {
+            active = false
+            try { stopForeground(true) } catch (_: Exception) {}
+            ProxyNative.stopVpnTunnel()
+            activeInstance = null
+            networkCallback?.let {
+                try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } catch (_: Exception) {}
+            }
+            networkCallback = null
+            lastNetwork = null
+            try { tun?.close() } catch (_: Exception) {}
+            tun = null
         }
-        networkCallback = null
-        try { tun?.close() } catch (_: Exception) {}
-        tun = null
+        requestTileRefresh()
         stopSelf()
+    }
+
+    /** Обновить плитку «Чистый режим» сразу после старта/остановки VPN. */
+    private fun requestTileRefresh() {
+        try {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, CleanModeTileService::class.java),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "tile refresh failed: ${e.message}")
+        }
     }
 
     override fun onDestroy() {
