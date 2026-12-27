@@ -26,6 +26,7 @@ use tauri::{AppHandle, Manager, Runtime};
 mod android;
 mod commands;
 mod logs;
+mod profile_import;
 mod registry;
 mod store;
 mod vpn;
@@ -898,6 +899,8 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             commands::channel_enable_mobile,
             commands::channel_delete_mobile,
             commands::channel_set_byedpi_profile,
+            commands::profile_import_uri,
+            commands::profile_import_file_b64,
             commands::vpn_get_state,
             commands::vpn_start,
             commands::vpn_stop,

@@ -8,6 +8,8 @@ const COMMANDS: &[&str] = &[
     "channel_enable_mobile",
     "channel_delete_mobile",
     "channel_set_byedpi_profile",
+    "profile_import_uri",
+    "profile_import_file_b64",
     "vpn_get_state",
     "vpn_start",
     "vpn_stop",

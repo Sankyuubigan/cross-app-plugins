@@ -16,6 +16,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 proxy-channels-core = { path = "crates/core" }
+profile-transfer-core = { path = "../profile-transfer-core" }
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
