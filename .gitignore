@@ -52,6 +52,13 @@ bin/
 !plugin-cloud-routers/crates/gateway/src/bin/
 !plugin-cloud-routers/crates/gateway/src/bin/**
 
+# То же исключение для инструментального крейта `tools/audit-tools`: его
+# единственный бинарь объявлен в Cargo.toml как `src/bin/audit-tools.rs`.
+# Без этих строк исходник не попадал в git, и свежий worktree не собирал
+# `cargo test -p audit-tools` (бинарь есть в манифесте, а файла нет).
+!tools/audit-tools/src/bin/
+!tools/audit-tools/src/bin/**
+
 # Сборочный мусор КАЖДОГО крейта воркспейса.
 #
 # `/target` покрывает только корень репозитория: в git ведущий слэш — якорь,
