@@ -1,6 +1,6 @@
 # plugin-audio-gen-engine
 
-Переиспользуемый Tauri-плагин **локальной генерации звуков и музыки** через движок
+Переиспользуемый **плагин локальной генерации звуков и музыки** (ядро `audio-gen-core` без Tauri + тонкий Tauri-фасад) через движок
 [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) (Apache-2.0) — без Python,
 без облака. Назначение в проекте: генерация SFX и фоновых лупов для игры 3d_game
 (Godot), но плагин универсален (PLUGIN_STANDARD §0.1).
@@ -18,7 +18,7 @@
 ## Архитектура
 
 ```
-src/       фасад tauri-плагина (init<R:Runtime>, null-safe Config, event-мост audio-gen-event)
+src/       Tauri-фасад (init<R:Runtime>, null-safe Config, event-мост audio-gen-event)
 core/      audio-gen-core — ЧИСТОЕ ядро без tauri (ССОТ):
            config.rs (audio_gen_settings.json через json-store)
            models.rs (вшитый реестр + детект установки .gguf)

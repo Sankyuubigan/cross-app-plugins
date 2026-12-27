@@ -1,8 +1,8 @@
 # plugin-mesh-engine
 
-Переиспользуемый Tauri-плагин **локальной 3D-генерации** (изображение → текстурированная
+Переиспользуемый **плагин локальной 3D-генерации** (изображение → текстурированная
 GLB-модель) через движок [pwilkin/trellis.cpp](https://github.com/pwilkin/trellis.cpp)
-— без Python, без облака. Назначение в проекте: тул `generate_mesh` + плашка «Движок
+— без Python, без облака. Ядро `mesh-gen-core` (без Tauri) + тонкий Tauri-фасад. Назначение в проекте: тул `generate_mesh` + плашка «Движок
 3D-генерации» в King Orch, но плагин универсален (PLUGIN_STANDARD §0.1).
 
 ## Модели
@@ -85,7 +85,7 @@ SSOT промпт-шаблонов концепт-изображений — **�
 ## Архитектура
 
 ```
-src/       фасад tauri-плагина (init<R:Runtime>, 4 команды, Err → log::error!)
+src/       Tauri-фасад (init<R:Runtime>, 4 команды, Err → log::error!)
 core/      mesh-gen-core — ЧИСТОЕ ядро без tauri (ССОТ):
            presets.rs   (MeshPreset Trellis|Pixal3d, MeshQuant q4|q8|f16, каноническая
                          раскладка weights_dir = engine_dir/models/<quant>)

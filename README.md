@@ -1,6 +1,6 @@
 # cross-app-plugins
 
-Репозиторий переиспользуемых **Tauri-плагинов** (Rust-крейт + npm-пакет + Web Component).
+Репозиторий переиспользуемых **плагинов и модулей** для хост-приложений (Tauri, GPUI и др.): Rust-крейт с ядром без привязки к фронтенду + UI-носители хостов (Web Component для Tauri-хостов, карточка `gpui-kit` для GPUI).
 Один плагин = один workspace-member = один модуль «улучшил раз — обновилось везде».
 
 ## ⚖️ Нейтральность репозитория (главное правило)
@@ -38,6 +38,7 @@
 | `plugin-media-gen-engine` | `image-engine` | Движок stable-diffusion.cpp: установка/обновление `sd-server.exe`, наборы моделей изображений, VRAM-preflight, генерация/редактирование по HTTP | да |
 | `plugin-audio-gen-engine` | `audio-gen` | Локальная генерация SFX и музыки через audio.cpp (SA3 / MOSS / ACE-Step) | да |
 | `plugin-mesh-engine` | `mesh-engine` | Локальная 3D-генерация «изображение → текстурированная GLB-модель» через trellis.cpp (TRELLIS.2 / Pixal3D) | да |
+| `plugin-anim-engine` | `anim-engine` | Ядро генерации анимаций (kimodo.cpp, SOMA30): конфиг, preflight, staging в рабочей папке, пул процессов. Стадия core-only (§0.1 п.7): фасад появится с первым GUI-хостом; тонкий CLI — `agent-tools anim` | — |
 | `plugin-downloader` | `downloader` | Единый движок скачивания файлов (reqwest multi-chunk + curl + process-fallback) с событиями прогресса/скорости/ETA | да |
 | `plugin-ytdlp-wrapper` | `ytdlp` | Движок yt-dlp: установка/обновление бинарника, скачивание видео YouTube с прогрессом | да |
 | `plugin-ffmpeg-wrapper` | `ffmpeg` | Движок FFmpeg: автоскачивание официальной сборки, запуск `ffmpeg`/`ffprobe` подпроцессом (без shell) | — |
