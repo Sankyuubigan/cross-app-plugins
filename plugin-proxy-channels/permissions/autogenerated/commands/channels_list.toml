@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-channels-list"
+description = "Enables the channels_list command without any pre-configured scope."
+commands.allow = ["channels_list"]
+
+[[permission]]
+identifier = "deny-channels-list"
+description = "Denies the channels_list command without any pre-configured scope."
+commands.deny = ["channels_list"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-installed-apps-list"
+description = "Enables the installed_apps_list command without any pre-configured scope."
+commands.allow = ["installed_apps_list"]
+
+[[permission]]
+identifier = "deny-installed-apps-list"
+description = "Denies the installed_apps_list command without any pre-configured scope."
+commands.deny = ["installed_apps_list"]
