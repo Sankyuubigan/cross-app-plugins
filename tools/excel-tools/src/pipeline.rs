@@ -463,11 +463,18 @@ mod tests {
     fn audit_with_broken_soffice_leaves_no_leftover_copy() {
         // T-B3: recalc падает (неисполняемый fake-soffice) → честный note,
         // копия удалена. Раньше `open_workbook(...)?` перепрыгивал remove_file.
+        //
+        // Fake — именно .cmd с `exit /b 1`, а НЕ .exe с мусорными байтами:
+        // запуск невалидного PE в интерактивной сессии Windows поднимает
+        // системное окно «Это приложение не может быть запущено» и ждёт клика
+        // — тест висел до таймаута post-merge прогона. .cmd детерминированно
+        // завершается кодом 1 без окон (см. spawn_with_timeout: CREATE_NO_WINDOW).
         let dir = tmp_dir("audit_broken_soffice");
         let source = create_source(&dir);
         let temp = dir.join("audit_tmp");
-        let fake = dir.join("fake_soffice.exe");
-        std::fs::write(&fake, b"not a real soffice").unwrap();
+        let fake = dir.join("fake_soffice.cmd");
+        std::fs::write(&fake, "@echo off\r\nexit /b 1\r\n").unwrap();
+        let started = std::time::Instant::now();
         let result = audit(
             &source,
             &temp,
@@ -475,9 +482,16 @@ mod tests {
             std::time::Duration::from_secs(10),
         )
         .unwrap();
+        let elapsed = started.elapsed();
         assert_eq!(result["recalculated"], false);
         let note = result["note"].as_str().unwrap_or("");
         assert!(note.contains("Пересчёт не удался"), "{note}");
+        // Падающий soffice обязан падать сразу, а не дотягивать до таймаута
+        // пересчёта (10 с): иначе зависание снова замаскируется зелёным тестом.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "аудит с падающим soffice ждал {elapsed:?} — fake-процесс не упал сразу"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(&temp)
             .unwrap()
             .filter_map(|e| e.ok())
