@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-channel-set-byedpi-profile"
+description = "Enables the channel_set_byedpi_profile command without any pre-configured scope."
+commands.allow = ["channel_set_byedpi_profile"]
+
+[[permission]]
+identifier = "deny-channel-set-byedpi-profile"
+description = "Denies the channel_set_byedpi_profile command without any pre-configured scope."
+commands.deny = ["channel_set_byedpi_profile"]

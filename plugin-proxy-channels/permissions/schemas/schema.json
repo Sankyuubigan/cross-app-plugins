@@ -295,6 +295,66 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the channel_delete_mobile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-channel-delete-mobile",
+          "markdownDescription": "Enables the channel_delete_mobile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the channel_delete_mobile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-channel-delete-mobile",
+          "markdownDescription": "Denies the channel_delete_mobile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the channel_enable_mobile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-channel-enable-mobile",
+          "markdownDescription": "Enables the channel_enable_mobile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the channel_enable_mobile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-channel-enable-mobile",
+          "markdownDescription": "Denies the channel_enable_mobile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the channel_import_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-channel-import-profile",
+          "markdownDescription": "Enables the channel_import_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the channel_import_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-channel-import-profile",
+          "markdownDescription": "Denies the channel_import_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the channel_set_byedpi_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-channel-set-byedpi-profile",
+          "markdownDescription": "Enables the channel_set_byedpi_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the channel_set_byedpi_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-channel-set-byedpi-profile",
+          "markdownDescription": "Denies the channel_set_byedpi_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the channels_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-channels-list",
+          "markdownDescription": "Enables the channels_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the channels_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-channels-list",
+          "markdownDescription": "Denies the channels_list command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-status",
@@ -307,6 +367,54 @@
           "markdownDescription": "Denies the get_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the installed_apps_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-installed-apps-list",
+          "markdownDescription": "Enables the installed_apps_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the installed_apps_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-installed-apps-list",
+          "markdownDescription": "Denies the installed_apps_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the logs_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-logs-clear",
+          "markdownDescription": "Enables the logs_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the logs_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-logs-clear",
+          "markdownDescription": "Denies the logs_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the logs_tail command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-logs-tail",
+          "markdownDescription": "Enables the logs_tail command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the logs_tail command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-logs-tail",
+          "markdownDescription": "Denies the logs_tail command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the mobile_autostart_set command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mobile-autostart-set",
+          "markdownDescription": "Enables the mobile_autostart_set command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mobile_autostart_set command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mobile-autostart-set",
+          "markdownDescription": "Denies the mobile_autostart_set command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_dashboard command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-dashboard",
@@ -317,6 +425,18 @@
           "type": "string",
           "const": "deny-open-dashboard",
           "markdownDescription": "Denies the open_dashboard command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the request_battery_exemption command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-request-battery-exemption",
+          "markdownDescription": "Enables the request_battery_exemption command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the request_battery_exemption command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-request-battery-exemption",
+          "markdownDescription": "Denies the request_battery_exemption command without any pre-configured scope."
         },
         {
           "description": "Enables the start command without any pre-configured scope.",
@@ -343,10 +463,46 @@
           "markdownDescription": "Denies the stop command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`",
+          "description": "Enables the vpn_get_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vpn-get-state",
+          "markdownDescription": "Enables the vpn_get_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vpn_get_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vpn-get-state",
+          "markdownDescription": "Denies the vpn_get_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vpn_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vpn-start",
+          "markdownDescription": "Enables the vpn_start command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vpn_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vpn-start",
+          "markdownDescription": "Denies the vpn_start command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the vpn_stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-vpn-stop",
+          "markdownDescription": "Enables the vpn_stop command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the vpn_stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-vpn-stop",
+          "markdownDescription": "Denies the vpn_stop command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`\n- `allow-channels-list`\n- `allow-channel-import-profile`\n- `allow-channel-enable-mobile`\n- `allow-channel-delete-mobile`\n- `allow-channel-set-byedpi-profile`\n- `allow-vpn-get-state`\n- `allow-vpn-start`\n- `allow-vpn-stop`\n- `allow-installed-apps-list`\n- `allow-request-battery-exemption`\n- `allow-mobile-autostart-set`\n- `allow-logs-tail`\n- `allow-logs-clear`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`"
+          "markdownDescription": "Default permissions for the proxy-channels plugin.\n#### This default permission set includes:\n\n- `allow-get-status`\n- `allow-start`\n- `allow-stop`\n- `allow-open-dashboard`\n- `allow-channels-list`\n- `allow-channel-import-profile`\n- `allow-channel-enable-mobile`\n- `allow-channel-delete-mobile`\n- `allow-channel-set-byedpi-profile`\n- `allow-vpn-get-state`\n- `allow-vpn-start`\n- `allow-vpn-stop`\n- `allow-installed-apps-list`\n- `allow-request-battery-exemption`\n- `allow-mobile-autostart-set`\n- `allow-logs-tail`\n- `allow-logs-clear`"
         },
         {
           "description": "Allow reading proxy-channels daemon status.",
@@ -371,6 +527,84 @@
           "type": "string",
           "const": "allow-open-dashboard",
           "markdownDescription": "Allow requesting the daemon dashboard URL."
+        },
+        {
+          "description": "Allow listing the channel registry (no secrets or URLs).",
+          "type": "string",
+          "const": "allow-channels-list",
+          "markdownDescription": "Allow listing the channel registry (no secrets or URLs)."
+        },
+        {
+          "description": "Allow importing a channel profile (YAML/URI/base64/link) or a DPI channel.",
+          "type": "string",
+          "const": "allow-channel-import-profile",
+          "markdownDescription": "Allow importing a channel profile (YAML/URI/base64/link) or a DPI channel."
+        },
+        {
+          "description": "Allow making a channel active or inactive on mobile.",
+          "type": "string",
+          "const": "allow-channel-enable-mobile",
+          "markdownDescription": "Allow making a channel active or inactive on mobile."
+        },
+        {
+          "description": "Allow deleting a channel and its files from the app data dir.",
+          "type": "string",
+          "const": "allow-channel-delete-mobile",
+          "markdownDescription": "Allow deleting a channel and its files from the app data dir."
+        },
+        {
+          "description": "Allow updating ciadpi arguments and hostlist of a DPI channel.",
+          "type": "string",
+          "const": "allow-channel-set-byedpi-profile",
+          "markdownDescription": "Allow updating ciadpi arguments and hostlist of a DPI channel."
+        },
+        {
+          "description": "Allow reading VPN, proxy-only session, allowlist and autostart state.",
+          "type": "string",
+          "const": "allow-vpn-get-state",
+          "markdownDescription": "Allow reading VPN, proxy-only session, allowlist and autostart state."
+        },
+        {
+          "description": "Allow starting the VPN for the selected applications.",
+          "type": "string",
+          "const": "allow-vpn-start",
+          "markdownDescription": "Allow starting the VPN for the selected applications."
+        },
+        {
+          "description": "Allow stopping the VPN service.",
+          "type": "string",
+          "const": "allow-vpn-stop",
+          "markdownDescription": "Allow stopping the VPN service."
+        },
+        {
+          "description": "Allow listing installed applications for the VPN allowlist.",
+          "type": "string",
+          "const": "allow-installed-apps-list",
+          "markdownDescription": "Allow listing installed applications for the VPN allowlist."
+        },
+        {
+          "description": "Allow requesting battery optimization exemption.",
+          "type": "string",
+          "const": "allow-request-battery-exemption",
+          "markdownDescription": "Allow requesting battery optimization exemption."
+        },
+        {
+          "description": "Allow enabling or disabling autostart after reboot.",
+          "type": "string",
+          "const": "allow-mobile-autostart-set",
+          "markdownDescription": "Allow enabling or disabling autostart after reboot."
+        },
+        {
+          "description": "Allow reading the last lines of the in-memory log ring buffer (secrets masked).",
+          "type": "string",
+          "const": "allow-logs-tail",
+          "markdownDescription": "Allow reading the last lines of the in-memory log ring buffer (secrets masked)."
+        },
+        {
+          "description": "Allow clearing the in-memory log ring buffer.",
+          "type": "string",
+          "const": "allow-logs-clear",
+          "markdownDescription": "Allow clearing the in-memory log ring buffer."
         }
       ]
     }

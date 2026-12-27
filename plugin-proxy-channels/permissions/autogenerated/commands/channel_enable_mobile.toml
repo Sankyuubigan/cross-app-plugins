@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-channel-enable-mobile"
+description = "Enables the channel_enable_mobile command without any pre-configured scope."
+commands.allow = ["channel_enable_mobile"]
+
+[[permission]]
+identifier = "deny-channel-enable-mobile"
+description = "Denies the channel_enable_mobile command without any pre-configured scope."
+commands.deny = ["channel_enable_mobile"]

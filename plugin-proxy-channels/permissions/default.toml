@@ -20,6 +20,89 @@ identifier = "allow-open-dashboard"
 description = "Allow requesting the daemon dashboard URL."
 commands.allow = ["open_dashboard"]
 
+[[permission]]
+identifier = "allow-channels-list"
+description = "Allow listing the channel registry (no secrets or URLs)."
+commands.allow = ["channels_list"]
+
+[[permission]]
+identifier = "allow-channel-import-profile"
+description = "Allow importing a channel profile (YAML/URI/base64/link) or a DPI channel."
+commands.allow = ["channel_import_profile"]
+
+[[permission]]
+identifier = "allow-channel-enable-mobile"
+description = "Allow making a channel active or inactive on mobile."
+commands.allow = ["channel_enable_mobile"]
+
+[[permission]]
+identifier = "allow-channel-delete-mobile"
+description = "Allow deleting a channel and its files from the app data dir."
+commands.allow = ["channel_delete_mobile"]
+
+[[permission]]
+identifier = "allow-channel-set-byedpi-profile"
+description = "Allow updating ciadpi arguments and hostlist of a DPI channel."
+commands.allow = ["channel_set_byedpi_profile"]
+
+[[permission]]
+identifier = "allow-vpn-get-state"
+description = "Allow reading VPN, proxy-only session, allowlist and autostart state."
+commands.allow = ["vpn_get_state"]
+
+[[permission]]
+identifier = "allow-vpn-start"
+description = "Allow starting the VPN for the selected applications."
+commands.allow = ["vpn_start"]
+
+[[permission]]
+identifier = "allow-vpn-stop"
+description = "Allow stopping the VPN service."
+commands.allow = ["vpn_stop"]
+
+[[permission]]
+identifier = "allow-installed-apps-list"
+description = "Allow listing installed applications for the VPN allowlist."
+commands.allow = ["installed_apps_list"]
+
+[[permission]]
+identifier = "allow-request-battery-exemption"
+description = "Allow requesting battery optimization exemption."
+commands.allow = ["request_battery_exemption"]
+
+[[permission]]
+identifier = "allow-mobile-autostart-set"
+description = "Allow enabling or disabling autostart after reboot."
+commands.allow = ["mobile_autostart_set"]
+
+[[permission]]
+identifier = "allow-logs-tail"
+description = "Allow reading the last lines of the in-memory log ring buffer (secrets masked)."
+commands.allow = ["logs_tail"]
+
+[[permission]]
+identifier = "allow-logs-clear"
+description = "Allow clearing the in-memory log ring buffer."
+commands.allow = ["logs_clear"]
+
 [default]
 description = "Default permissions for the proxy-channels plugin."
-permissions = ["allow-get-status", "allow-start", "allow-stop", "allow-open-dashboard"]
+permissions = [
+  "allow-get-status",
+  "allow-start",
+  "allow-stop",
+  "allow-open-dashboard",
+  "allow-channels-list",
+  "allow-channel-import-profile",
+  "allow-channel-enable-mobile",
+  "allow-channel-delete-mobile",
+  "allow-channel-set-byedpi-profile",
+  "allow-vpn-get-state",
+  "allow-vpn-start",
+  "allow-vpn-stop",
+  "allow-installed-apps-list",
+  "allow-request-battery-exemption",
+  "allow-mobile-autostart-set",
+  "allow-logs-tail",
+  "allow-logs-clear",
+]

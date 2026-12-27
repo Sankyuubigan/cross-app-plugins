@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mobile-autostart-set"
+description = "Enables the mobile_autostart_set command without any pre-configured scope."
+commands.allow = ["mobile_autostart_set"]
+
+[[permission]]
+identifier = "deny-mobile-autostart-set"
+description = "Denies the mobile_autostart_set command without any pre-configured scope."
+commands.deny = ["mobile_autostart_set"]
