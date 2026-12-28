@@ -1,6 +1,8 @@
 //! proxy-channels-daemon — не-elevated фоновый владелец каналов (Windows).
 //! Аргументы: `--data-dir <path>` (по умолчанию `%LOCALAPPDATA%\proxy-channels`),
-//! `--port <n>` (по умолчанию 20141), `--print-token` (для хоста/отладки).
+//! `--port <n>` (по умолчанию 20141), `--print-token` (для хоста/отладки),
+//! `--no-restore` (не поднимать enabled-каналы при старте; то же — env
+//! PROXY_CHANNELS_NO_RESTORE).
 
 // Windows: GUI-subsystem, чтобы демон НИКОГДА не показывал консольное окно.
 // Хост поднимает нас через explorer.exe (де-элевация из elevated-процесса), а
@@ -33,6 +35,7 @@ struct Args {
     data_dir: Option<PathBuf>,
     port: Option<u16>,
     print_token: bool,
+    no_restore: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -53,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
                 args.port = Some(p);
             }
             "--print-token" => args.print_token = true,
+            "--no-restore" => args.no_restore = true,
             other => return Err(format!("неизвестный аргумент «{}»", other)),
         }
     }
@@ -69,6 +73,13 @@ fn parse_args() -> Result<Args, String> {
                 if p > 0 {
                     args.port = Some(p);
                 }
+            }
+        }
+    }
+    if !args.no_restore {
+        if let Ok(v) = std::env::var("PROXY_CHANNELS_NO_RESTORE") {
+            if !v.trim().is_empty() && v.trim() != "0" {
+                args.no_restore = true;
             }
         }
     }
@@ -127,6 +138,18 @@ async fn run() -> Result<(), String> {
         state.data_dir.display(),
         std::process::id()
     );
+    // Автоподъём enabled-каналов mihomo-семейства (paid/pawg/wg/warp/awg):
+    // стартуем в фоне, чтобы HTTP отвечал сразу; ошибки каналов логируются
+    // и не роняют демон. dpi пропускается (его запускает desktop-приложение).
+    if args.no_restore {
+        log::info!("[RESTORE] автоподъём отключён (--no-restore/PROXY_CHANNELS_NO_RESTORE)");
+    } else {
+        let st = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || {
+            let report = st.restore_enabled_channels();
+            log::info!("[RESTORE] автоподъём завершён: {}", report);
+        });
+    }
     let app = server::router(Arc::clone(&state));
     let res = axum::serve(listener, app)
         .with_graceful_shutdown(async {

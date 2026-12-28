@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxy_channels_core::channels::{Registry, COMBO, DPI, PAID, PSIPHON};
+use proxy_channels_core::channels::{Registry, AWG, COMBO, DPI, PAID, PAWG, PSIPHON, WG, WARP};
 use proxy_channels_core::combo_socks::ComboServer;
 use crate::guards::GuardRuntime;
 use crate::win::win::TreeChild;
@@ -26,6 +26,11 @@ use proxy_channels_core::state;
 use proxy_channels_core::update::{install_with_bak, rollback_from_bak};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// Каналы автоподъёма при старте демона: mihomo-семейство с enabled=true.
+/// dpi не входит (его запускает desktop-приложение), psiphon требует
+/// aether sidecar, combo собирается из участников.
+pub const RESTORE_KINDS: [&str; 5] = [PAID, PAWG, WG, WARP, AWG];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1141,6 +1146,51 @@ impl DaemonState {
         }
     }
 
+    /// Кандидаты автоподъёма при старте демона: enabled=true + kind из
+    /// mihomo-семейства (RESTORE_KINDS). dpi/combo/psiphon не выбираются.
+    pub fn restore_targets(&self) -> Vec<(String, String)> {
+        let reg = match self.registry.lock() {
+            Ok(r) => r.clone(),
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for id in &reg.order {
+            let Some(inst) = reg.instances.get(id) else { continue };
+            let enabled = inst.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let kind = inst.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if enabled && RESTORE_KINDS.contains(&kind.as_str()) {
+                out.push((id.clone(), kind));
+            }
+        }
+        out
+    }
+
+    /// Автоподъём enabled-каналов после старта демона: каждый стартует
+    /// независимо, ошибка канала логируется и не роняет демон. dpi
+    /// пропускается (его запускает desktop-приложение).
+    pub fn restore_enabled_channels(&self) -> Value {
+        let targets = self.restore_targets();
+        let mut started: Vec<Value> = Vec::new();
+        let mut failed: Vec<Value> = Vec::new();
+        for (id, kind) in &targets {
+            match self.start_mihomo_instance(id) {
+                Ok(_) => {
+                    log::info!("[RESTORE] канал «{}» (kind {}) поднят", id, kind);
+                    started.push(json!({ "id": id, "kind": kind }));
+                }
+                Err(e) => {
+                    log::warn!("[RESTORE] канал «{}» (kind {}) не поднят: {}", id, kind, e);
+                    failed.push(json!({ "id": id, "kind": kind, "error": e }));
+                }
+            }
+        }
+        json!({
+            "attempted": targets.len(),
+            "started": started,
+            "failed": failed,
+        })
+    }
+
     fn set_instance_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
         {
             let mut reg = self.registry.lock().map_err(|_| "registry lock poisoned".to_string())?;
@@ -1449,5 +1499,138 @@ mod tests {
     fn public_config_strips_secrets() {
         let cfg = json!({"members":["paid"],"uuid":"secret","url":"https://sub?token=x"});
         assert_eq!(public_config(Some(&cfg)), json!({"members":["paid"]}));
+    }
+
+    fn restore_state(tag: &str) -> (Arc<DaemonState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "proxy-channels-daemon-restore-{}-{}-{}",
+            tag,
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("control.token"), "c".repeat(64)).unwrap();
+        std::fs::write(dir.join(".migrated-from-dpi-gui"), "schema=2\n").unwrap();
+        let st = DaemonState::new(dir.clone(), 20141).unwrap();
+        (st, dir)
+    }
+
+    /// Автоподъём выбирает только enabled-каналы mihomo-семейства:
+    /// dpi/combo/psiphon и выключенные каналы пропускаются.
+    #[test]
+    fn restore_targets_selects_enabled_mihomo_family_only() {
+        let (st, dir) = restore_state("targets");
+        {
+            let mut reg = st.registry.lock().unwrap();
+            reg.order = vec![
+                "paid".into(),
+                "pawg".into(),
+                "wg".into(),
+                "dpi".into(),
+                "combo".into(),
+                "psiphon".into(),
+            ];
+            reg.instances.insert("paid".into(), json!({"kind":"paid","port":6546,"enabled":true,"config":{}}));
+            reg.instances.insert("pawg".into(), json!({"kind":"pawg","port":7897,"enabled":true,"config":{}}));
+            reg.instances.insert("wg".into(), json!({"kind":"wg","port":7904,"enabled":false,"config":{}}));
+            reg.instances.insert("dpi".into(), json!({"kind":"dpi","port":7903,"enabled":true,"config":{}}));
+            reg.instances.insert("combo".into(), json!({"kind":"combo","port":44619,"enabled":true,"config":{}}));
+            reg.instances.insert("psiphon".into(), json!({"kind":"psiphon","port":7905,"enabled":true,"config":{}}));
+        }
+        let targets = st.restore_targets();
+        let ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["paid", "pawg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Полный автоподъём без реального mihomo: фейковый engine_path (.bat) +
+    /// порт, уже поднятый тестом. paid поднимается, dpi не трогается.
+    #[test]
+    fn restore_starts_enabled_paid_and_skips_dpi() {
+        let (st, dir) = restore_state("run");
+        // Порт держит сам тест: заглушке mihomo не нужно реально слушать.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = dir.join("fake_mihomo.bat");
+        std::fs::write(&fake, "@echo off\r\nexit /b 0\r\n").unwrap();
+        {
+            let mut reg = st.registry.lock().unwrap();
+            reg.order = vec!["paid".into(), "dpi".into()];
+            reg.instances.insert(
+                "paid".into(),
+                json!({
+                    "kind": "paid",
+                    "port": port,
+                    "enabled": true,
+                    "config": {
+                        "engine_path": fake.to_string_lossy(),
+                        "config_yaml": "proxies: []\n"
+                    }
+                }),
+            );
+            reg.instances.insert(
+                "dpi".into(),
+                json!({"kind":"dpi","port":7903,"enabled":true,"config":{}}),
+            );
+        }
+        let report = st.restore_enabled_channels();
+        assert_eq!(report["attempted"], 1, "отчёт: {}", report);
+        assert_eq!(report["started"].as_array().unwrap().len(), 1, "отчёт: {}", report);
+        assert_eq!(report["started"][0]["id"], "paid");
+        assert!(report["failed"].as_array().unwrap().is_empty(), "отчёт: {}", report);
+        assert!(!report.to_string().contains("dpi"), "dpi не должен подниматься: {}", report);
+        // enabled-флаг канала сохранён.
+        let enabled = st
+            .registry
+            .lock()
+            .unwrap()
+            .instances
+            .get("paid")
+            .and_then(|i| i.get("enabled"))
+            .and_then(|v| v.as_bool());
+        assert_eq!(enabled, Some(true));
+        let _ = st.stop_all_mihomo();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ошибка одного канала не роняет автоподъём: остальные всё равно стартуют.
+    #[test]
+    fn restore_logs_failure_and_continues() {
+        let (st, dir) = restore_state("fail");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = dir.join("fake_mihomo.bat");
+        std::fs::write(&fake, "@echo off\r\nexit /b 0\r\n").unwrap();
+        {
+            let mut reg = st.registry.lock().unwrap();
+            reg.order = vec!["broken".into(), "paid".into()];
+            // У broken нет ни профиля, ни engine_path — старт обязан упасть.
+            reg.instances.insert(
+                "broken".into(),
+                json!({"kind":"paid","port":6546,"enabled":true,"config":{}}),
+            );
+            reg.instances.insert(
+                "paid".into(),
+                json!({
+                    "kind": "paid",
+                    "port": port,
+                    "enabled": true,
+                    "config": {
+                        "engine_path": fake.to_string_lossy(),
+                        "config_yaml": "proxies: []\n"
+                    }
+                }),
+            );
+        }
+        let report = st.restore_enabled_channels();
+        assert_eq!(report["attempted"], 2, "отчёт: {}", report);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "отчёт: {}", report);
+        assert_eq!(report["failed"][0]["id"], "broken");
+        assert_eq!(report["started"].as_array().unwrap().len(), 1, "отчёт: {}", report);
+        assert_eq!(report["started"][0]["id"], "paid");
+        let _ = st.stop_all_mihomo();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
