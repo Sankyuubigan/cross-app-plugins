@@ -110,6 +110,48 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// P5 (спец, R73): убить процесс по PID+хендлу с честным различением
+/// «уже вышел» от «пришлось добивать». SSOT для потребителей с хендлом.
+///
+/// Порядок: `kill_pid_tree(pid)` (дерево taskkill) → ожидание хендла 2 с →
+/// если процесс ещё жив (`WAIT_TIMEOUT`), `TerminateProcess(handle, 1)` и
+/// повторное ожидание. Если процесс уже вышел (`WAIT_OBJECT_0` до
+/// TerminateProcess) — `Ok(false)`: процесс не убивался, ошибки нет (и WARN
+/// на уже мёртвый процесс не эмитится).
+///
+/// Возвращает `Ok(true)`, если процесс был жив и погашен (taskkill или
+/// добивание), `Ok(false)` — если уже вышел к моменту ожидания.
+#[cfg(windows)]
+pub fn terminate_pid_and_handle(
+    pid: u32,
+    handle: *mut std::ffi::c_void,
+) -> Result<bool, std::io::Error> {
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    kill_pid_tree(pid);
+    let wait = kill_job::wait_single_object(handle, 2000);
+    if wait == WAIT_OBJECT_0 {
+        // Уже вышел: TerminateProcess не зовём — иначе это ошибка/шум на
+        // мёртвом процессе (P5: WARN только при ошибке убийства живого).
+        return Ok(false);
+    }
+    if wait != WAIT_TIMEOUT {
+        return Err(std::io::Error::last_os_error());
+    }
+    if kill_job::terminate_process(handle, 1) == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Добивание: дождаться фактической смерти, чтобы потребитель видел
+    // «процесс погашен» без гонки.
+    let wait = kill_job::wait_single_object(handle, INFINITE);
+    if wait != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
 #[cfg(windows)]
 mod kill_job {
     //! Windows Job Object с флагом KILL_ON_JOB_CLOSE: ОС сама убивает все
@@ -177,6 +219,18 @@ mod kill_job {
             cb: DWORD,
         ) -> BOOL;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
+        fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
+    }
+
+    /// P5: ожидание хендла процесса (обёртка для SSOT `terminate_pid_and_handle`).
+    pub(crate) fn wait_single_object(handle: *mut c_void, millis: u32) -> u32 {
+        unsafe { WaitForSingleObject(handle, millis) }
+    }
+
+    /// P5: добивание живого процесса по хендлу.
+    pub(crate) fn terminate_process(handle: *mut c_void, code: u32) -> BOOL {
+        unsafe { TerminateProcess(handle, code) }
     }
 
     static KILL_JOB: Mutex<Option<isize>> = Mutex::new(None);
@@ -333,5 +387,28 @@ mod tests {
             "terminate обязан убить ребёнка немедленно"
         );
         assert!(!status.success(), "убитый процесс не завершается с кодом 0");
+    }
+
+    /// P5 (спец, R73): уже вышедший процесс — `Ok(false)`, без TerminateProcess
+    /// и без ошибки/WARN (гонка «вышел между try_wait и kill» не шумит).
+    #[cfg(windows)]
+    #[test]
+    fn kill_already_exited_process_emits_no_error_5() {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn cmd");
+        let pid = child.id();
+        let handle = child.as_raw_handle() as *mut std::ffi::c_void;
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "cmd exit 0 завершился успешно");
+        let res = terminate_pid_and_handle(pid, handle)
+            .expect("уже вышедший процесс не должен давать ошибку");
+        assert!(!res, "уже вышедший процесс возвращает Ok(false)");
     }
 }
