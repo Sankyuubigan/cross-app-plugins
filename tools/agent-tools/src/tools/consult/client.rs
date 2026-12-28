@@ -8,16 +8,18 @@
 //!
 //! Клиент блокирующий (`reqwest::blocking`): инструмент работает как процесс
 //! «спросил — получил ответ — вышел», асинхронный рантайм здесь не нужен.
-//! Таймаут 300 с — с запасом к требуемым 180 с: промпт на 250k токенов умная
-//! модель считает долго.
+//! Таймаут 360 с — запас сверх бюджета связки `consult` (300 с), чтобы клиент
+//! получал честный структурированный 504 от гейтвея, а не обрыв соединения на
+//! своей стороне (F29, спец B23 WP4); ТЗ требует не менее 180 с.
 
 use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Таймаут HTTP-запроса, секунды (ТЗ требует не менее 180).
-pub const TIMEOUT_SECS: u64 = 300;
+/// Таймаут HTTP-запроса, секунды (ТЗ требует не меньше 180; F29, спец B23
+/// WP4: 360 с — запас сверх 300-секундного бюджета связки `consult`).
+pub const TIMEOUT_SECS: u64 = 360;
 
 /// Порог предупреждения о размере контекста (символов), не блокирующий запрос.
 pub const CONTEXT_WARN_CHARS: usize = 400_000;
@@ -324,6 +326,7 @@ fn append_sse_content(value: &serde_json::Value, out: &mut String) -> bool {
 fn parse_sse_response<R: BufRead>(reader: R, url: &str) -> Result<String, ApiError> {
     let mut text = String::new();
     let mut raw_preview = String::new();
+    let mut saw_done = false;
     for line in reader.lines() {
         let line = line.map_err(|e| ApiError::Decode(format!("ошибка чтения SSE: {e}")))?;
         let trimmed = line.trim();
@@ -337,6 +340,7 @@ fn parse_sse_response<R: BufRead>(reader: R, url: &str) -> Result<String, ApiErr
         };
         let data = data.trim_start();
         if data == "[DONE]" {
+            saw_done = true;
             break;
         }
         if raw_preview.len() < 600 {
@@ -368,6 +372,12 @@ fn parse_sse_response<R: BufRead>(reader: R, url: &str) -> Result<String, ApiErr
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err(ApiError::NoContent(first_chars(&raw_preview)));
+    }
+    if !saw_done {
+        // Поток оборвался по EOF без [DONE]: текст может быть неполным, но он
+        // есть — отдаём лучшее, что пришло, с честным предупреждением в stderr
+        // (F29, спец B23 WP4).
+        eprintln!("[consult] предупреждение: поток завершился без [DONE] — ответ мог быть обрезан");
     }
     Ok(text)
 }
@@ -453,6 +463,28 @@ mod tests {
     #[test]
     fn timeout_is_not_below_the_required_180s() {
         assert!(RouterConfig::default().timeout >= Duration::from_secs(180));
+        // F29 (спец B23 WP4): запас сверх 300-секундного бюджета связки consult.
+        assert_eq!(TIMEOUT_SECS, 360);
+        assert_eq!(
+            RouterConfig::default().timeout,
+            Duration::from_secs(360)
+        );
+    }
+
+    #[test]
+    fn sse_without_done_returns_text() {
+        // F29 (спец B23 WP4): EOF без [DONE] при непустом тексте — не ошибка:
+        // отдаём пришедший текст (предупреждение уходит в stderr).
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"частичный\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" ответ\"}}]}\n\n",
+        );
+        let text = parse_sse_response(
+            std::io::Cursor::new(sse.as_bytes()),
+            "http://127.0.0.1:20131/v1/chat/completions",
+        )
+        .expect("поток без [DONE] возвращает текст");
+        assert_eq!(text, "частичный ответ");
     }
 
     #[test]

@@ -113,14 +113,20 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
 /// P5 (спец, R73): убить процесс по PID+хендлу с честным различением
 /// «уже вышел» от «пришлось добивать». SSOT для потребителей с хендлом.
 ///
-/// Порядок: `kill_pid_tree(pid)` (дерево taskkill) → ожидание хендла 2 с →
+/// Порядок (P5, спец B23 WP4): сначала неблокирующая проверка хендла
+/// (`wait_single_object(handle, 0) == WAIT_OBJECT_0` → сразу `Ok(false)`:
+/// не спавним taskkill на мёртвый процесс — лишний процесс и риск PID reuse).
+/// Затем `kill_pid_tree(pid)` (дерево taskkill) → ожидание хендла 2 с →
 /// если процесс ещё жив (`WAIT_TIMEOUT`), `TerminateProcess(handle, 1)` и
-/// повторное ожидание. Если процесс уже вышел (`WAIT_OBJECT_0` до
-/// TerminateProcess) — `Ok(false)`: процесс не убивался, ошибки нет (и WARN
-/// на уже мёртвый процесс не эмитится).
+/// повторное ожидание. Если `TerminateProcess` вернул 0, но процесс умер
+/// между ожиданием и добиванием (`wait_single_object(handle, 0)` →
+/// `WAIT_OBJECT_0`) — `Ok(false)`: гонка `ERROR_ACCESS_DENIED / os error 5`
+/// не ошибка (умер сам), а иначе — честная ошибка с сохранённым кодом.
 ///
-/// Возвращает `Ok(true)`, если процесс был жив и погашен (taskkill или
-/// добивание), `Ok(false)` — если уже вышел к моменту ожидания.
+/// Возвращает `Ok(true)`, только если понадобилось прямое добивание
+/// `TerminateProcess`; `Ok(false)` — если процесс умер до добивания (вышел
+/// сам или дерево успел погасить `taskkill`). Вызывающие значение не
+/// используют — важен только успех/ошибка.
 #[cfg(windows)]
 pub fn terminate_pid_and_handle(
     pid: u32,
@@ -130,6 +136,10 @@ pub fn terminate_pid_and_handle(
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const INFINITE: u32 = 0xFFFF_FFFF;
 
+    // P5 (B23 WP4): не спавнить taskkill на уже вышедший процесс.
+    if kill_job::wait_single_object(handle, 0) == WAIT_OBJECT_0 {
+        return Ok(false);
+    }
     kill_pid_tree(pid);
     let wait = kill_job::wait_single_object(handle, 2000);
     if wait == WAIT_OBJECT_0 {
@@ -141,7 +151,13 @@ pub fn terminate_pid_and_handle(
         return Err(std::io::Error::last_os_error());
     }
     if kill_job::terminate_process(handle, 1) == 0 {
-        return Err(std::io::Error::last_os_error());
+        let err = std::io::Error::last_os_error();
+        // Гонка: процесс умер между ожиданием и добиванием — ACCESS_DENIED
+        // на мёртвом хендле означает «уже вышел», а не ошибку убийства.
+        if kill_job::wait_single_object(handle, 0) == WAIT_OBJECT_0 {
+            return Ok(false);
+        }
+        return Err(err);
     }
     // Добивание: дождаться фактической смерти, чтобы потребитель видел
     // «процесс погашен» без гонки.
@@ -410,5 +426,34 @@ mod tests {
         let res = terminate_pid_and_handle(pid, handle)
             .expect("уже вышедший процесс не должен давать ошибку");
         assert!(!res, "уже вышедший процесс возвращает Ok(false)");
+    }
+
+    /// P5 (спец B23 WP4): живой процесс гасится без ошибки и к возврату
+    /// функции он уже мёртв. Bool-исход («успел ли taskkill за 2 с» vs
+    /// «добивание TerminateProcess») не фиксируем: он зависит от тайминга.
+    #[cfg(windows)]
+    #[test]
+    fn terminate_live_process_kills_it_without_error() {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn ping");
+        let pid = child.id();
+        let handle = child.as_raw_handle() as *mut std::ffi::c_void;
+        let t0 = std::time::Instant::now();
+        let killed = terminate_pid_and_handle(pid, handle)
+            .expect("живой процесс гасится без ошибки");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "гашение живого процесса должно быть быстрым"
+        );
+        eprintln!("terminate_pid_and_handle: killed={killed}");
+        let status = child.wait().expect("wait after terminate");
+        assert!(!status.success(), "погашенный ping не завершается с кодом 0");
     }
 }

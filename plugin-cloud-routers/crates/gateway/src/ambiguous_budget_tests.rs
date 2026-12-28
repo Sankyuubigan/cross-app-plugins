@@ -27,6 +27,60 @@ use crate::integration_tests::{
 use crate::proxy;
 use crate::upstream::ProxySpec;
 
+#[tokio::test]
+async fn sole_ambiguous_504_reports_sole_budget_and_null_left_without_limit() {
+    // P0 (спец B23 WP4): у одиночного пути потолок — sole_max_total_secs
+    // (0 — без лимита), а не COMBO_ATTEMPT_HARD_CAP; budget_left_secs при
+    // выключенном лимите — null («без лимита»), не путать с «исчерпан».
+    let mut config = cloud_routers_core::config::GatewayConfig::default();
+    config.retry.sole_max_total_secs = 0;
+    let budget = proxy::RouteBudget::Sole { deadline: None };
+    let r = proxy::ambiguous_timeout_response(
+        "solo",
+        "ожидание заголовков",
+        Duration::from_secs(12),
+        budget,
+        &["k1".to_string()],
+        "исчерпан лимит ожидания одиночного пути (`sole_max_total_secs` = 0 с)",
+        &config,
+    );
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    let text = body_string(r).await;
+    let body: Value = serde_json::from_str(&text).expect("структурированный JSON");
+    let err = &body["error"];
+    assert_eq!(err["code"], "request_timeout");
+    assert_eq!(err["delivery_status"], "ambiguous");
+    assert_eq!(
+        err["attempt_cap_secs"], 0,
+        "Sole: потолок = sole_max_total_secs (0), а не 60: {text}"
+    );
+    assert!(
+        err["budget_left_secs"].is_null(),
+        "без лимита — null, а не 0: {text}"
+    );
+
+    // С живым лимитом остаток отдаётся числом секунд (не null).
+    config.retry.sole_max_total_secs = 600;
+    let budget = proxy::RouteBudget::Sole {
+        deadline: Some(Instant::now() + Duration::from_secs(200)),
+    };
+    let r = proxy::ambiguous_timeout_response(
+        "solo",
+        "ожидание заголовков",
+        Duration::from_secs(12),
+        budget,
+        &["k1".to_string()],
+        "причина",
+        &config,
+    );
+    let text = body_string(r).await;
+    let body: Value = serde_json::from_str(&text).expect("структурированный JSON");
+    let err = &body["error"];
+    assert_eq!(err["attempt_cap_secs"], 600, "Sole: потолок = sole_max_total_secs");
+    let left = err["budget_left_secs"].as_u64().expect("остаток числом");
+    assert!((190..=200).contains(&left), "остаток ~200 с: {left}");
+}
+
 #[test]
 fn combo_override_raises_attempt_cap_above_60s_without_touching_global() {
     // Глобальный бюджет не трогается: per-combo потолок попытки — отдельный

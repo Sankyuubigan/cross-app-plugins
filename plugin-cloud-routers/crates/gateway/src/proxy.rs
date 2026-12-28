@@ -127,10 +127,9 @@ const ROUTE_DEGRADED_WAITS: u32 = 1;
 const COMBO_ATTEMPT_HARD_CAP: Duration = Duration::from_secs(60);
 /// Нижняя осмысленная граница попытки (всегда дополнительно режется по остатку бюджета).
 const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Порог «тяжёлого» тела запроса (P0, спец B37/R73): при неоднозначной
-/// доставке такой запрос не повторяется (риск двойной оплаты/прогона).
-/// Явный 0 в `ComboRetryOverrides` выключает порог.
-const DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES: usize = 200_000;
+// Порог «тяжёлого» тела запроса для одиночного пути (`RouteBudget::Sole`) —
+// SSOT в `RetryConfig::ambiguous_no_retry_above_bytes` (P0, спец B23 WP4);
+// у связки своё per-combo переопределение в `ComboRetryOverrides`.
 
 /// Тело ошибки в формате OpenAI API.
 ///
@@ -742,7 +741,7 @@ impl EffectiveRetryBudget {
             probe_hard_cap_secs: None,
             attempt_cap_explicit: false,
             ambiguous_retry: AmbiguousRetryPolicy::AllowOtherKey,
-            ambiguous_no_retry_above_bytes: DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES,
+            ambiguous_no_retry_above_bytes: global.ambiguous_no_retry_above_bytes,
         }
     }
 }
@@ -1041,12 +1040,13 @@ fn ambiguous_fail_fast_reason(
                     config.retry.sole_max_total_secs
                 ));
             }
-            if DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES > 0
-                && payload_len >= DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES
-            {
+            // P0 (спец B23 WP4): порог — из глобального `RetryConfig`, а не
+            // хардкод константы: единый SSOT для одиночного пути.
+            let threshold = config.retry.ambiguous_no_retry_above_bytes;
+            if threshold > 0 && payload_len >= threshold {
                 return Some(format!(
                     "тело запроса {} байт >= порога {} байт — повтор после неоднозначной доставки запрещён",
-                    payload_len, DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES
+                    payload_len, threshold
                 ));
             }
             None
@@ -1057,27 +1057,37 @@ fn ambiguous_fail_fast_reason(
 /// Структурированный 504 при неоднозначной доставке и запрете повтора
 /// (P0, спец B37/R73): клиент видит, что тело могло дойти до апстрима и
 /// что повтор не отправлялся.
-fn ambiguous_timeout_response(
+pub(crate) fn ambiguous_timeout_response(
     provider_id: &str,
     phase: &str,
     waited: Duration,
     budget: RouteBudget,
     keys_tried: &[String],
     reason: &str,
+    config: &GatewayConfig,
 ) -> Response {
     let waited_secs = (waited.as_secs_f64() * 10.0).round() / 10.0;
+    // P0 (спец B23 WP4): у одиночного пути нет «потолка попытки связки» —
+    // его потолок и есть `sole_max_total_secs` (0 — без лимита). Не подменяем
+    // его константой COMBO_ATTEMPT_HARD_CAP: клиент 504 видит честную цифру.
     let attempt_cap_secs = match budget {
         RouteBudget::ComboMember { retry, .. } => retry.attempt_hard_cap_secs,
-        RouteBudget::Sole { .. } => COMBO_ATTEMPT_HARD_CAP.as_secs(),
+        RouteBudget::Sole { .. } => config.retry.sole_max_total_secs,
     };
-    let budget_left_secs = budget.remaining().map(|left| left.as_secs()).unwrap_or(0);
+    // `None` (null в JSON) — бюджета без лимита (`deadline = None`), а не
+    // «осталось 0 с»: клиент обязан различать «без лимита» и «исчерпан».
+    let budget_left_secs: Option<u64> = budget.remaining().map(|left| left.as_secs());
+    let budget_left_text = match budget_left_secs {
+        Some(secs) => format!("{secs} с"),
+        None => "без лимита".to_string(),
+    };
     let message = format!(
-        "Провайдер «{}» не ответил за {:.1} с (фаза «{}», потолок попытки {} с, остаток бюджета {} с): {}. Доставка запроса неоднозначна — повтор не отправляется, чтобы не выполнить запрос дважды.",
+        "Провайдер «{}» не ответил за {:.1} с (фаза «{}», потолок попытки {} с, остаток бюджета {}): {}. Доставка запроса неоднозначна — повтор не отправляется, чтобы не выполнить запрос дважды.",
         provider_id,
         waited.as_secs_f64(),
         phase,
         attempt_cap_secs,
-        budget_left_secs,
+        budget_left_text,
         reason
     );
     let body = json!({
@@ -2153,6 +2163,7 @@ fn handle_pre_response_error(
                 budget,
                 keys_tried,
                 &reason,
+                config,
             ))
             .with_relay_switch(
                 RelaySwitch::AmbiguousFailFast,
@@ -2175,20 +2186,15 @@ fn handle_pre_response_error(
         } else {
             MemberFailure::ProviderTransient
         };
+        // P0 (спец B23 WP4): вырожденной ветки «в связке ? relay_switch :
+        // relay_switch» больше нет — исход-переключение один для обоих путей
+        // (для одиночного пути внутренний цикл обязан увидеть неоднозначность
+        // и выбрать другой ключ).
         let out = AttemptOutcome::exhausted_by(
             class,
             openai_error(status, response_message, code),
         );
-        return Some(out.with_relay_switch(
-            if budget.in_combo() || in_relay_chain {
-                relay_switch
-            } else {
-                // Для одиночного пути исхода-переключения нет, но внутренний
-                // цикл обязан увидеть неоднозначность и выбрать другой ключ.
-                relay_switch
-            },
-            switch_reason,
-        ));
+        return Some(out.with_relay_switch(relay_switch, switch_reason));
     }
     None
 }

@@ -38,6 +38,14 @@ pub(crate) const UNSUPPORTED_PARAM_WHITELIST: &[&str] = &[
     "thinking",
 ];
 
+/// Критичные поля запроса (P11, спец B23 WP4): снимать их нельзя НИКОГДА —
+/// ни по выученному из 400, ни по статическому списку провайдера из конфига.
+///
+/// Снять `model`/`messages`/`tools`/`stream` значило бы молча отправить
+/// другой запрос (без модели, без текста, без инструментов, без стрима) и
+/// получить «успешный» ответ не на тот вопрос.
+pub(crate) const PROTECTED_PARAMS: &[&str] = &["model", "messages", "tools", "stream"];
+
 /// Вытащить имена параметров из тела `400` вида
 /// `Validation: Unsupported parameter(s): `enable_thinking`, `reasoning``.
 ///
@@ -106,6 +114,10 @@ pub(crate) fn strip_known_unsupported(
 
 /// Общий шаг снятия: копия объекта без названных полей (порядок — как в
 /// запросе, стабильный для журнала).
+///
+/// Инвариант: входной список `names` обязан быть **lowercase** (OpenAI
+/// JSON-поля приходят в lowercase; `known_for`/`extract_unsupported_parameters`
+/// нормализуют перед вызовом).
 fn strip_named_fields(
     payload: &serde_json::Value,
     names: &[String],
@@ -142,17 +154,32 @@ impl ParamCapabilityCache {
 
     /// Известные на сейчас неподдерживаемые поля пары: неистёкший кэш плюс
     /// статический список провайдера из конфига (`ProviderConfig::unsupported_params`).
+    ///
+    /// Критичные поля ([`PROTECTED_PARAMS`]) фильтруются из статического
+    /// списка всегда (P11, спец B23 WP4): конфиг — данные владельца, но снять
+    /// `model`/`messages`/`tools`/`stream` нельзя и по его просьбе.
     pub fn known_for(
         &self,
         provider_id: &str,
         model_id: &str,
         static_list: &[String],
     ) -> HashSet<String> {
-        let mut out: HashSet<String> = static_list
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut out: HashSet<String> = HashSet::new();
+        for raw in static_list {
+            let name = raw.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if PROTECTED_PARAMS.contains(&name.as_str()) {
+                log::warn!(
+                    "провайдер «{provider_id}»/{model_id}: статический список \
+                     unsupported_params просит снять критичное поле `{name}` — игнорирую \
+                     (снять model/messages/tools/stream нельзя)"
+                );
+                continue;
+            }
+            out.insert(name);
+        }
         let key = (provider_id.to_string(), model_id.to_string());
         let Ok(mut entries) = self.entries.lock() else {
             // Отравленный лок: кэш — оптимизация, не истина; работаем без него.
@@ -244,6 +271,29 @@ mod tests {
         let added = cache.learn("p", "m", ["thinking".to_string()]);
         assert_eq!(added, vec!["thinking".to_string()]);
         assert!(cache.known_for("p", "m", &[]).contains("thinking"));
+    }
+
+    #[test]
+    fn static_list_cannot_strip_protected_fields() {
+        // P11 (спец B23 WP4): даже явный статический список провайдера не
+        // имеет права снимать критичные поля запроса.
+        let cache = ParamCapabilityCache::new();
+        let static_list = ["model".to_string(), "messages".to_string(), "tools".to_string(),
+            "stream".to_string(), "REASONING".to_string(), String::new()];
+        let known = cache.known_for("p", "m", &static_list);
+        assert_eq!(
+            known,
+            std::iter::once("reasoning".to_string()).collect(),
+            "критичные поля отфильтрованы, reasoning остался"
+        );
+        // Выученные из живого 400 поля whitelist тоже не пробивают защиту:
+        // whitelist не содержит критичных, но защита одна на оба источника.
+        let payload = serde_json::json!({"model": "m", "stream": true, "reasoning": {}});
+        let (cleaned, removed) =
+            strip_known_unsupported(&payload, &known).expect("reasoning снят");
+        assert_eq!(removed, vec!["reasoning".to_string()]);
+        assert!(cleaned.get("model").is_some());
+        assert!(cleaned.get("stream").is_some());
     }
 
     #[test]

@@ -256,6 +256,13 @@ pub struct RetryConfig {
     /// Пользовательские фразы «квота/баланс кончились» (без пересборки).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_error_markers: Vec<String>,
+    /// Порог «тяжёлого» тела запроса, байт (P0, спец B23 WP4): на одиночном
+    /// пути (`RouteBudget::Sole`) тело `>=` порога при неоднозначной доставке
+    /// не повторяется (риск двойной оплаты/прогона). `0` — порог выключен.
+    /// Единый SSOT вместо хардкода в `proxy.rs`; у связки своё переопределение
+    /// `ComboRetryOverrides::ambiguous_no_retry_above_bytes`.
+    #[serde(default)]
+    pub ambiguous_no_retry_above_bytes: usize,
 }
 
 impl Default for RetryConfig {
@@ -278,6 +285,7 @@ impl Default for RetryConfig {
             probe_hard_cap_secs: 180,
             probe_hard_cap_by_provider: BTreeMap::new(),
             quota_error_markers: Vec::new(),
+            ambiguous_no_retry_above_bytes: 200_000,
         }
     }
 }
