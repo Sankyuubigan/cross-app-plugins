@@ -103,43 +103,189 @@ fn resolve_executable(program: &str) -> String {
     program.to_string()
 }
 
-/// Один поток чтения: читает трубу сразу после spawn, держит голову+хвост
-/// до `COND_CAP_BYTES`, ошибки чтения возвращает (никаких `let _ =`, C1).
-/// Результат — сырые байты (декодирование — в `decode_output`).
-fn spawn_reader<R: Read + Send + 'static>(
+/// Голова+хвост вывода, обновляемые в реальном времени: если потомок держит
+/// трубу после выхода прямого ребёнка, главный поток всё равно сможет забрать
+/// уже накопленный частичный вывод (P4 спеца 28.12).
+#[derive(Default)]
+struct CondBuffer {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl CondBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        if self.head.len() < HEAD_BYTES {
+            let take = (HEAD_BYTES - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                self.tail.extend_from_slice(&chunk[take..]);
+            }
+        } else {
+            self.tail.extend_from_slice(chunk);
+        }
+        let over = self.tail.len().saturating_sub(HEAD_BYTES);
+        if over > 0 {
+            self.tail.drain(..over);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out = self.head.clone();
+        out.extend_from_slice(&self.tail);
+        out
+    }
+}
+
+fn read_capped<R: Read>(
     mut reader: R,
-) -> thread::JoinHandle<Result<Vec<u8>, std::io::Error>> {
-    thread::spawn(move || {
-        let mut head: Vec<u8> = Vec::new();
-        let mut tail: Vec<u8> = Vec::new();
-        let mut buf = [0u8; CHUNK_BYTES];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let chunk = &buf[..n];
-                    if head.len() < HEAD_BYTES {
-                        let take = (HEAD_BYTES - head.len()).min(n);
-                        head.extend_from_slice(&chunk[..take]);
-                        // Остаток чанка после головы — в хвост.
-                        if take < n {
-                            tail.extend_from_slice(&chunk[take..]);
-                        }
-                    } else {
-                        tail.extend_from_slice(chunk);
-                    }
-                    let over = tail.len().saturating_sub(HEAD_BYTES);
-                    if over > 0 {
-                        tail.drain(..over);
+    shared: std::sync::Arc<std::sync::Mutex<CondBuffer>>,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut buf = [0u8; CHUNK_BYTES];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                match shared.lock() {
+                    Ok(mut b) => b.push(chunk),
+                    Err(poisoned) => {
+                        log::warn!("[shell_run] буфер вывода был отравлен — продолжаем с восстановленным замком");
+                        poisoned.into_inner().push(chunk);
                     }
                 }
-                Err(e) => return Err(e),
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match shared.lock() {
+        Ok(b) => Ok(b.snapshot()),
+        Err(poisoned) => Ok(poisoned.into_inner().snapshot()),
+    }
+}
+
+/// Окно ожидания EOF труб после выхода прямого ребёнка: потомки вроде
+/// gradle/kotlin `java.exe` держат хэндл записи, и без этого окна (и без
+/// `job.terminate()` ниже) `join()` висел бы вечно (P4 спеца 28.12).
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Окно после `job.terminate()`: обычно дерево умирает мгновенно.
+const POST_KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// Поток чтения трубы с каналом результата и общим буфером частичного вывода.
+/// Никогда не блокируется на `join()`: ожидание — только через `recv_timeout`.
+struct PipeReader {
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    shared: std::sync::Arc<std::sync::Mutex<CondBuffer>>,
+    thread: Option<thread::JoinHandle<()>>,
+    result: Option<Result<Vec<u8>, std::io::Error>>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(reader: R) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(CondBuffer::default()));
+        let shared_bg = shared.clone();
+        let thread = thread::spawn(move || {
+            let result = read_capped(reader, shared_bg);
+            if tx.send(result).is_err() {
+                log::warn!("[shell_run] приёмник вывода закрыт — результат потока чтения отброшен");
+            }
+        });
+        Self {
+            rx,
+            shared,
+            thread: Some(thread),
+            result: None,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.result.is_some()
+    }
+
+    /// Подождать завершения потока чтения не позже `deadline`.
+    fn wait(&mut self, deadline: Instant) {
+        if self.result.is_some() {
+            return;
+        }
+        if let Some(res) = recv_pipe(&mut self.rx, deadline) {
+            if let Some(handle) = self.thread.take() {
+                match handle.join() {
+                    Ok(()) => self.result = Some(res),
+                    Err(_) => {
+                        self.result = Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "поток чтения трубы запаниковал",
+                        )));
+                    }
+                }
+            } else {
+                self.result = Some(res);
             }
         }
-        let mut out = head;
-        out.extend_from_slice(&tail);
-        Ok(out)
-    })
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        match self.shared.lock() {
+            Ok(b) => b.snapshot(),
+            Err(poisoned) => poisoned.into_inner().snapshot(),
+        }
+    }
+
+    /// Итоговый вывод: полный результат потока, а если труба ещё открыта —
+    /// частичный снимок общего буфера.
+    fn output(&mut self) -> Result<Vec<u8>, std::io::Error> {
+        match self.result.take() {
+            Some(res) => res,
+            None => Ok(self.snapshot()),
+        }
+    }
+}
+
+/// Дождаться результата потока чтения не позже `deadline`, не вызывая `join`.
+/// `None` — канал не закрылся в срок (потомок держит трубу).
+fn recv_pipe(
+    rx: &mut std::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    deadline: Instant,
+) -> Option<Result<Vec<u8>, std::io::Error>> {
+    match rx.try_recv() {
+        Ok(bytes) => return Some(bytes),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            // Поток запаниковал без отправки.
+            return Some(Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "поток чтения трубы завершился без результата",
+            )));
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    match rx.recv_timeout(left) {
+        Ok(bytes) => Some(bytes),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "поток чтения трубы завершился без результата",
+        ))),
+    }
+}
+
+fn take_partial(pipe: &mut Option<PipeReader>, deadline: Instant) -> Vec<u8> {
+    let Some(reader) = pipe.as_mut() else {
+        return Vec::new();
+    };
+    if !reader.is_finished() {
+        reader.wait(deadline);
+    }
+    match reader.output() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log::warn!("[shell_run] ошибка чтения частичного вывода: {}", e);
+            Vec::new()
+        }
+    }
 }
 
 /// Декодирование вывода: сначала UTF-8 (git/cargo/godot/python — он и есть),
@@ -305,22 +451,40 @@ fn run_command_impl(
 
     // Потоки чтения — СРАЗУ (C1): иначе процесс, пишущий больше буфера трубы
     // (~64 КБ), блокируется на записи и никогда не завершается → таймаут.
-    let stdout_thread = child.stdout.take().map(spawn_reader);
-    let stderr_thread = child.stderr.take().map(spawn_reader);
+    let mut stdout_reader = child.stdout.take().map(PipeReader::spawn);
+    let mut stderr_reader = child.stderr.take().map(PipeReader::spawn);
 
     let start = Instant::now();
+    let deadline = start + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if Instant::now() >= deadline {
                     if let Some(job) = &job {
                         job.terminate();
                     }
                     engine_proc_util::kill_process_tree(&mut child);
+                    // Забрать доступный частичный вывод (≤500 мс): диагностика
+                    // зависшей команды важнее пустого сообщения о таймауте.
+                    let partial_deadline = Instant::now() + Duration::from_millis(500);
+                    let mut partial = String::new();
+                    let stdout_bytes = take_partial(&mut stdout_reader, partial_deadline);
+                    partial.push_str(&decode_output(&stdout_bytes));
+                    let stderr_bytes = take_partial(&mut stderr_reader, partial_deadline);
+                    let stderr = decode_output(&stderr_bytes);
+                    if !stderr.trim().is_empty() {
+                        partial.push_str(&format!("\n[stderr]\n{}", stderr));
+                    }
+                    let detail = if partial.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n[вывод к моменту таймаута]\n{}", partial)
+                    };
                     return Err(ToolError::Timeout(format!(
-                        "команда превысила таймаут {} сек",
-                        timeout.as_secs()
+                        "команда превысила таймаут {} сек{}",
+                        timeout.as_secs(),
+                        detail
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -329,23 +493,66 @@ fn run_command_impl(
         }
     };
 
+    // Прямой ребёнок вышел, но фоновые потомки (gradle/kotlin daemon) могут
+    // держать хэндлы труб. Ждём EOF не дольше DRAIN_GRACE и не позже общего
+    // дедлайна; если канал не закрылся — гасим дерево через job ДО drop(job)
+    // и не вызываем join() (P4 спеца 28.12 — дедлок drop(job) после join).
+    let drain_deadline = (Instant::now() + DRAIN_GRACE).min(deadline);
+    for reader in [stdout_reader.as_mut(), stderr_reader.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        if !reader.is_finished() {
+            reader.wait(drain_deadline);
+        }
+    }
+    let still_open = [stdout_reader.as_ref(), stderr_reader.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|r| !r.is_finished());
+    if still_open {
+        if let Some(job) = &job {
+            job.terminate();
+        }
+        let kill_deadline = Instant::now() + POST_KILL_GRACE;
+        for reader in [stdout_reader.as_mut(), stderr_reader.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if !reader.is_finished() {
+                reader.wait(kill_deadline);
+            }
+        }
+    }
+    let truncated = [stdout_reader.as_ref(), stderr_reader.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|r| !r.is_finished());
+
     let mut output = String::new();
-    if let Some(handle) = stdout_thread {
-        let bytes = handle
-            .join()
-            .map_err(|_| ToolError::Io("поток чтения stdout запаниковал".to_string()))?
+    if let Some(mut reader) = stdout_reader.take() {
+        let bytes = reader
+            .output()
             .map_err(|e| ToolError::Io(format!("чтение stdout: {}", e)))?;
         output.push_str(&decode_output(&bytes));
     }
-    if let Some(handle) = stderr_thread {
-        let bytes = handle
-            .join()
-            .map_err(|_| ToolError::Io("поток чтения stderr запаниковал".to_string()))?
+    if let Some(mut reader) = stderr_reader.take() {
+        let bytes = reader
+            .output()
             .map_err(|e| ToolError::Io(format!("чтение stderr: {}", e)))?;
         let stderr = decode_output(&bytes);
         if !stderr.trim().is_empty() {
             output.push_str(&format!("\n[stderr]\n{}", stderr));
         }
+    }
+    if truncated {
+        log::warn!(
+            "[shell_run] {}: вывод оборван — фоновые потомки держали канал после выхода процесса",
+            resolved
+        );
+        output.push_str(
+            "\n[shell_run] вывод оборван: фоновые потомки держали канал после выхода процесса",
+        );
     }
 
     let code = status.code().unwrap_or(-1);
@@ -386,11 +593,39 @@ mod tests {
     #[test]
     fn reader_keeps_head_and_tail_under_cap() {
         let data: Vec<u8> = (0..300_000u32).map(|i| b'a' + (i % 26) as u8).collect();
-        let handle = spawn_reader(std::io::Cursor::new(data.clone()));
-        let out = handle.join().unwrap().unwrap();
+        let mut pipe = PipeReader::spawn(std::io::Cursor::new(data.clone()));
+        pipe.wait(Instant::now() + Duration::from_secs(2));
+        assert!(pipe.is_finished(), "Cursor должен дочитать до EOF");
+        let out = pipe.output().expect("результат чтения");
         assert!(out.len() <= COND_CAP_BYTES, "len={}", out.len());
         assert!(out.starts_with(&data[..1024]));
         assert!(out.ends_with(&data[data.len() - 1024..]));
+    }
+
+    /// P4 спеца 28.12: фоновый потомок (start /b ping) держит хэндл stdout
+    /// после выхода прямого ребёнка (cmd). Раньше join() висел вечно, а
+    /// JobGuard оставался в стеке позади join и не мог убить дерево.
+    #[cfg(windows)]
+    #[test]
+    fn orphan_grandchild_holding_stdout_does_not_hang() {
+        let cwd = std::env::temp_dir();
+        let raw = [
+            "/D".to_string(),
+            "/S".to_string(),
+            "/C".to_string(),
+            "\"start /b ping -n 60 127.0.0.1 >nul & echo done\"".to_string(),
+        ];
+        let started = Instant::now();
+        let result = run_command_raw("cmd", &raw, &cwd, Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= Duration::from_secs(7),
+            "команда с фоновым потомком зависла: {:?}",
+            elapsed
+        );
+        let (output, code) = result.expect("команда должна завершиться без таймаута/ошибки");
+        assert_eq!(code, 0, "output={output:?}");
+        assert!(output.contains("done"), "output={output:?}");
     }
 
     #[test]
