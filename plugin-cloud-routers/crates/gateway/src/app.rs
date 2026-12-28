@@ -152,6 +152,12 @@ struct Inner {
     /// Один `record`, а не два независимых, чтобы ветка прокси физически не
     /// могла записать исход в статистику, но забыть бухгалтерию.
     observe_sink: std::sync::Arc<crate::observe::ObserveSink>,
+    /// Кэш неподдерживаемых параметров пары (провайдер, модель) — P11
+    /// (спец B37, D2). RAM-only с TTL: выученное из живых
+    /// `400 Unsupported parameter(s)` срезается ДО отправки следующего
+    /// запроса. Перезапуск не переживает — первый запрос снова спросит
+    /// у апстрима, это цена RAM-only без миграций схемы конфига.
+    param_cache: std::sync::Arc<crate::param_cache::ParamCapabilityCache>,
     /// Сколько прокси-запросов сейчас активно (включая чтение тела ответа).
     ///
     /// Нужен graceful-обновлению: шлюз обязан дождаться текущих вызовов, а не
@@ -270,6 +276,7 @@ impl AppState {
                 metrics,
                 usage,
                 observe_sink,
+                param_cache: std::sync::Arc::new(crate::param_cache::ParamCapabilityCache::new()),
                 combo_activity: std::sync::Arc::new(crate::comboactivity::ComboActivity::new()),
                 relay_activity: std::sync::Arc::new(crate::comboactivity::RelayActivity::new()),
                 proxy_inflight: AtomicUsize::new(0),
@@ -562,6 +569,12 @@ impl AppState {
     /// Воронка наблюдения попытки: ровно те же метрики и учёт, что в [`Inner`].
     pub fn observe_sink(&self) -> std::sync::Arc<crate::observe::ObserveSink> {
         std::sync::Arc::clone(&self.inner.observe_sink)
+    }
+
+    /// Кэш неподдерживаемых параметров (P11, спец B37): прокси срезает
+    /// известные поля до отправки и учит новые из `400 Unsupported parameter(s)`.
+    pub fn param_cache(&self) -> std::sync::Arc<crate::param_cache::ParamCapabilityCache> {
+        std::sync::Arc::clone(&self.inner.param_cache)
     }
 
     /// Живая память исполнения связок (дашборд: «кто сейчас работает»).

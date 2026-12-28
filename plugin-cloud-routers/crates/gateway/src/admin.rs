@@ -732,6 +732,7 @@ async fn add_provider(
         busy_error_codes: Vec::new(),
         health_url: None,
         max_concurrency: None,
+        unsupported_params: Vec::new(),
     };
 
     let key_count = provider.keys.len();

@@ -119,12 +119,26 @@ pub trait VendorProtocol: Send + Sync {
     ///
     /// Нужно «пробе» начала потока: пустые кадры, `: ping` и метаданные
     /// (одна `role`, пустая `delta`) не должны считаться «поток ожил» — иначе
-    /// ошибка, пришедшая сразу после них, уйдёт клиенту.
+    /// ошибка, пришедшая сразу после них, ушла бы клиенту.
     ///
     /// Дефолт `true`: протокол без разметки считается «любой кадр — контент»,
     /// то есть проба не ждёт лишнего.
     fn frame_has_content(&self, _frame: &[u8]) -> bool {
         true
+    }
+
+    /// Кадр — штатная метка конца потока (протокол сказал «ответ закончен»,
+    /// а не оборвался)?
+    ///
+    /// Нужно учёту входящих запросов ([`crate::client_track`]): клиент может
+    /// снять тело после метки конца (гипер отпускает задачу по `[DONE]`) —
+    /// такой запрос успешен, а раньше `TrackedBody::drop` безусловно писал
+    /// `failed`. Разбор — вендор-специфичная часть: OpenAI-совместимый поток
+    /// говорит `data: [DONE]`, Anthropic-совместимые релеи — `message_stop`,
+    /// Gemini-совместимые — `finishReason`. Дефолт `false`: Kiro (бинарный
+    /// EventStream) метки конца по SSE-правилам не знает (P10, спец B37).
+    fn frame_is_stream_end(&self, _frame: &[u8]) -> bool {
+        false
     }
 
     /// Нестримовое тело ответа пусто (нет сгенерированного контента/отказа).
@@ -405,6 +419,28 @@ impl VendorProtocol for OpenAiProtocol {
         matches!(signals.finish_reason.as_deref(), Some("content_filter"))
     }
 
+    /// Штатный конец потока (P10, спец B37): `data: [DONE]` — OpenAI-совместимый
+    /// кадр; `type == "message_stop"` — Anthropic-совместимые релеи;
+    /// `finishReason` (топ-уровень или `candidates[0]`) — Gemini-совместимые.
+    /// Ошибка посреди потока метку не отменяет: приоритет отказа решает
+    /// наблюдатель (`mark_failed` перебивает `mark_completed_ok`).
+    fn frame_is_stream_end(&self, frame: &[u8]) -> bool {
+        if sse_data_is_done(frame) {
+            return true;
+        }
+        let Some(payload) = sse_payload(frame) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            return false;
+        };
+        if value.get("type").and_then(|v| v.as_str()) == Some("message_stop") {
+            return true;
+        }
+        value.get("finishReason").is_some()
+            || value.pointer("/candidates/0/finishReason").is_some()
+    }
+
     /// Нестримовый ответ OpenAI без сгенерированного контента и без
     /// `content_filter` — пустой HTTP 200 (SandBase `completion_tokens: 0`,
     /// инцидент 12.12 `length`, `choices: []`).
@@ -555,6 +591,24 @@ pub(crate) fn sse_payload(frame: &[u8]) -> Option<String> {
         return None;
     }
     Some(data.to_string())
+}
+
+/// SSE-кадр содержит строку `data: [DONE]` — штатную метку конца
+/// OpenAI-совместимого потока (P10, спец B37).
+///
+/// Отдельно от [`sse_payload`]: тот намеренно отдаёт `None` для `[DONE]` —
+/// это не JSON-payload. Без этого различия `frame_is_stream_end` не мог бы
+/// отличить `[DONE]` от пустого/битого кадра.
+pub(crate) fn sse_data_is_done(frame: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.trim_end_matches('\r')
+            .strip_prefix("data:")
+            .map(|rest| rest.trim() == "[DONE]")
+            .unwrap_or(false)
+    })
 }
 
 /// Выбрать адаптер по протоколу провайдера.
@@ -852,6 +906,31 @@ mod tests {
         assert_eq!(err.status.as_deref(), Some("UNAVAILABLE"));
         // Пустой массив — не ошибка (нечего разбирать).
         assert_eq!(error_from_value(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn frame_is_stream_end_distinguishes_end_markers() {
+        let p = OpenAiProtocol;
+        // OpenAI-совместимая метка конца — сырой [DONE] (не JSON-payload).
+        assert!(p.frame_is_stream_end(b"data: [DONE]\n\n"));
+        assert!(p.frame_is_stream_end(b"data:[DONE]\r\n\r\n"));
+        // Anthropic-совместимый и Gemini-совместимый концы потока.
+        assert!(p.frame_is_stream_end(b"data: {\"type\":\"message_stop\"}\n\n"));
+        assert!(p.frame_is_stream_end(
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+        ));
+        assert!(p.frame_is_stream_end(b"data: {\"finishReason\":\"STOP\"}\n\n"));
+        // Контент, пинг, пустой кадр и мусор — не конец потока.
+        assert!(!p.frame_is_stream_end(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"
+        ));
+        assert!(!p.frame_is_stream_end(b": ping\n\n"));
+        assert!(!p.frame_is_stream_end(b""));
+        assert!(!p.frame_is_stream_end("data: {битый json".as_bytes()));
+        // Протокол без разметки (Kiro) метку конца не знает — дефолт false.
+        assert!(!crate::protocol_kiro::KiroProtocol.frame_is_stream_end(
+            b"data: [DONE]\n\n"
+        ));
     }
 
     #[test]

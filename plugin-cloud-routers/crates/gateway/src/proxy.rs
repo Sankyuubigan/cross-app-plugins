@@ -2876,6 +2876,9 @@ async fn route_provider_inner_impl(
     // снимаем их и повторяем; без этого sandbase просто выпадал из связки.
     let mut unsupported_param_retries: u32 = 0;
     let mut stripped_payload: Option<serde_json::Value> = None;
+    // P11: лог снятия известных неподдерживаемых полей — один раз за запрос,
+    // а не на каждой попытке/ключе.
+    let mut param_cache_strip_logged = false;
     // Ожидание, отсчитанное ПЕРЕД текущей попыткой. Попадает в запись метрики:
     // без него провайдер, пять раз поспавший по 60 с, выглядел бы быстрым —
     // ретраи сделали бы его скорость бесплатной.
@@ -3520,7 +3523,32 @@ async fn route_provider_inner_impl(
 
         // Payload этой попытки: обычно исходный, но после 400 «reasoning is
         // mandatory» уходит очищенный клон (см. `strip_disabling_thinking_fields`).
-        let attempt_payload = stripped_payload.as_ref().unwrap_or(&payload);
+        let base_payload = stripped_payload.as_ref().unwrap_or(&payload);
+        // P11 (спец B37, D2): поля, уже известные как неподдерживаемые для
+        // пары (провайдер, модель), снимаем ДО отправки — без лишнего
+        // 400-раунда. Источник: RAM-кэш + статический список провайдера.
+        let known_unsupported = state.param_cache().known_for(
+            &provider_id,
+            &upstream_model,
+            &provider.unsupported_params,
+        );
+        let cached_payload =
+            crate::param_cache::strip_known_unsupported(base_payload, &known_unsupported);
+        if let Some((_, removed)) = cached_payload.as_ref() {
+            if !param_cache_strip_logged {
+                param_cache_strip_logged = true;
+                state.events().info(format!(
+                    "ключ {} провайдера «{}»: сняты известные неподдерживаемые поля [{}] до отправки (кэш/конфиг)",
+                    key_id,
+                    provider_id,
+                    removed.join(", "),
+                ));
+            }
+        }
+        let attempt_payload = cached_payload
+            .as_ref()
+            .map(|(cleaned, _)| cleaned)
+            .unwrap_or(base_payload);
         // Размер тела (P0, R73): тяжёлый запрос при неоднозначной доставке
         // не повторяется — риск двойной оплаты/прогона.
         let payload_len = match serde_json::to_vec(attempt_payload) {
@@ -3633,6 +3661,14 @@ async fn route_provider_inner_impl(
             // реально ушёл клиенту (ниже, на точках сборки).
             client_flag: None,
         };
+        // P10–P11 (спец B37, D1b): флаг ИСХОДА ЭТОЙ ПОПЫТКИ. Буферизованный
+        // ответ читается целиком до отдачи клиенту, исход известен сразу, но
+        // попытка может быть промежуточной (ошибка/пустой 200 → перебор
+        // ключей и участников). Отмечаем локальный флаг и переносим его на
+        // флаг запроса только когда именно этот ответ возвращается клиенту
+        // (`Passthrough::Ready` с `body_hint` — буферизованный). Потоковый
+        // ответ уходит клиенту сам — его наблюдатель держит флаг запроса.
+        let attempt_flag = crate::client_track::ClientStreamFlag::new();
         let response = match run_with_deadline(
             attempt_deadline,
             "ожидание заголовков ответа",
@@ -3933,6 +3969,23 @@ async fn route_provider_inner_impl(
                         {
                             unsupported_param_retries += 1;
                             stripped_payload = Some(stripped);
+                            // P11 (D2): провайдер назвал поля — запоминаем их
+                            // за парой (провайдер, модель) на TTL, следующий
+                            // запрос срежет их ДО отправки.
+                            let learned = state.param_cache().learn_from_detail(
+                                &provider_id,
+                                &upstream_model,
+                                &detail,
+                            );
+                            if !learned.is_empty() {
+                                state.events().info(format!(
+                                    "провайдер «{}/{}»: неподдерживаемые поля [{}] внесены в кэш (TTL {} ч)",
+                                    provider_id,
+                                    upstream_model,
+                                    learned.join(", "),
+                                    crate::param_cache::TTL.as_secs() / 3600,
+                                ));
+                            }
                             state.events().warn(format!(
                                 "ключ {} провайдера «{}» ({}): HTTP 400 «Unsupported parameter(s)» — убрали поля [{}], повтор {}/{} (карантина участнику нет)",
                                 key_id,
@@ -5302,6 +5355,15 @@ async fn route_provider_inner_impl(
                         }
                     }
                 } else {
+                    // P10–P11 (D1b): буферизованный ответ получает ЛОКАЛЬНЫЙ
+                    // флаг попытки (исход переносится на флаг запроса только в
+                    // точке возврата готового ответа ниже), поток — флаг
+                    // запроса сразу: он уходит клиенту целиком.
+                    let body_flag = if adapter.is_stream_response(&content_type) {
+                        client_flag.clone()
+                    } else {
+                        attempt_flag.clone()
+                    };
                     build_passthrough_response(
                         response,
                         adapter.as_ref(),
@@ -5314,7 +5376,7 @@ async fn route_provider_inner_impl(
                             observed_attempt
                                 .clone()
                                 .with_inspectable(adapter.stream_frames_are_inspectable())
-                                .with_client_flag(client_flag.clone()),
+                                .with_client_flag(body_flag),
                         ),
                         attempt_deadline,
                         sole_deadline,
@@ -5325,7 +5387,19 @@ async fn route_provider_inner_impl(
                     Passthrough::Ready {
                         response,
                         body_hint,
-                    } => (response, body_hint),
+                    } => {
+                        // P10–P11 (D1b): перенос исхода ЛОКАЛЬНОЙ попытки на флаг
+                        // запроса — только здесь, когда ответ точно уходит
+                        // клиенту. `body_hint.is_some()` = ответ буферизованный
+                        // (у потокового `Ready` подсказки нет, и его наблюдатель
+                        // уже привязан к флагу запроса напрямую). Промежуточные
+                        // попытки (ошибка/пустой 200/перебор ключей) флаг запроса
+                        // не портили: ретрай с `200 error`, а затем успех — ok.
+                        if body_hint.is_some() && attempt_flag.is_failed() {
+                            client_flag.mark_failed();
+                        }
+                        (response, body_hint)
+                    }
                     Passthrough::Empty200 { body } => {
                         // Пустой HTTP 200: ни dump, ни record_buffered здесь
                         // уже не было — единая реакция ниже. В связке helper
@@ -6510,78 +6584,18 @@ fn strip_disabling_thinking_fields(payload: &serde_json::Value) -> Option<serde_
     changed.then(|| serde_json::Value::Object(cleaned))
 }
 
-/// Поля запроса, которые безопасно снять, если провайдер назвал их
-/// неподдерживаемыми в `400 Unsupported parameter(s): …`.
+/// Снять с копии payload поля, которые провайдер назвал неподдерживаемыми
+/// в `400 Unsupported parameter(s): …` (P11, спец B37).
 ///
-/// Список закрытый намеренно: текст ошибки — данные провайдера. Снять по нему
-/// `messages`, `tools` или `model` значило бы молча отправить другой запрос
-/// (например, без инструментов) и получить «успешный» ответ не на тот вопрос.
-const UNSUPPORTED_PARAM_WHITELIST: &[&str] = &[
-    "enable_thinking",
-    "reasoning",
-    "reasoning_effort",
-    "thinking",
-];
-
-/// Вытащить имена параметров из тела `400` вида
-/// `Validation: Unsupported parameter(s): `enable_thinking`, `reasoning``.
-///
-/// Возвращает только известные безопасные thinking-поля: порядок и набор
-/// задаёт провайдер, фильтр — мы. Если обратных кавычек нет (другой формат
-/// ошибки), разбираем список через запятую/точку с запятой.
-fn extract_unsupported_parameters(detail: &str) -> Vec<String> {
-    let lower = detail.to_ascii_lowercase();
-    let marker = "unsupported parameter(s):";
-    let Some(pos) = lower.find(marker) else {
-        return Vec::new();
-    };
-    let rest = &detail[pos + marker.len()..];
-    let rest = rest.split(['\n', '\r']).next().unwrap_or(rest);
-    let mut raw: Vec<String> = if rest.contains('`') {
-        rest.split('`')
-            .skip(1)
-            .step_by(2)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    } else {
-        rest.split([',', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
-    let mut seen = Vec::new();
-    for name in raw.drain(..) {
-        let name = name.to_ascii_lowercase();
-        if UNSUPPORTED_PARAM_WHITELIST.contains(&name.as_str()) && !seen.contains(&name) {
-            seen.push(name);
-        }
-    }
-    seen
-}
-
-/// Снять с копии payload поля, которые провайдер назвал неподдерживаемыми.
-///
+/// Разбор и whitelist — SSOT в [`crate::param_cache`]: тот же разбор учит кэш
+/// пары `(провайдер, модель)`, чтобы следующий запрос очистился ДО отправки.
 /// `None` — в теле нет `Unsupported parameter(s)` либо ни одно из названных
 /// полей не найдено в запросе/не входит в whitelist: повторять нечего.
 fn strip_unsupported_parameters(
     payload: &serde_json::Value,
     detail: &str,
 ) -> Option<(serde_json::Value, Vec<String>)> {
-    let names = extract_unsupported_parameters(detail);
-    if names.is_empty() {
-        return None;
-    }
-    let mut cleaned = payload.as_object()?.clone();
-    let mut removed = Vec::new();
-    for name in names {
-        if cleaned.remove(&name).is_some() {
-            removed.push(name);
-        }
-    }
-    (!removed.is_empty()).then(|| (serde_json::Value::Object(cleaned), removed))
+    crate::param_cache::strip_unsupported_parameters(payload, detail)
 }
 
 /// Идентификатор сессии клиента для журнала.

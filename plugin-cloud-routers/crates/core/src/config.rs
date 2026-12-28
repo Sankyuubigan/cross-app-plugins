@@ -510,6 +510,15 @@ pub struct ProviderConfig {
     /// `Some(0)` трактуется как «без ограничения».
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u32>,
+    /// Статический список top-level полей запроса, которые этот провайдер не
+    /// принимает (`400 Unsupported parameter(s): …`) — P11 (спец B37, D2).
+    ///
+    /// Срезаются ДО отправки запроса (вместе с выученным RAM-кэшем пар
+    /// «провайдер+модель»). Пусто — обычный случай и старые конфиги: поля
+    /// узнаются из живых `400`. Имена — как в JSON тела (`reasoning`,
+    /// `enable_thinking`, ...); фильтр безопасности (whitelist) общий.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_params: Vec<String>,
 }
 
 impl Default for ProviderConfig {
@@ -531,6 +540,7 @@ impl Default for ProviderConfig {
             busy_error_codes: Vec::new(),
             health_url: None,
             max_concurrency: None,
+            unsupported_params: Vec::new(),
         }
     }
 }

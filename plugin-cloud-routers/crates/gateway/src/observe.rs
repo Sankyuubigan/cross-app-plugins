@@ -125,6 +125,35 @@ pub struct Observed {
     pub error_frame: bool,
     /// Пришёл ли хоть один содержательный кадр.
     pub saw_content: bool,
+    /// Пришла ли штатная метка конца потока (адаптер:
+    /// [`VendorProtocol::frame_is_stream_end`](crate::protocol::VendorProtocol::frame_is_stream_end)).
+    /// Вместе с `saw_content` и без `error_frame` — поток завершён честно
+    /// (P10, спец B37).
+    pub saw_stream_end: bool,
+}
+
+/// Передать исход потока во флаг клиента по текущему состоянию разбора
+/// (P10, спец B37).
+///
+/// - `error_frame` — немедленно `failed` (не ждём `finish()`): ошибка сильнее
+///   последующего `[DONE]`, `mark_failed` sticky;
+/// - штатная метка конца пришла ПОСЛЕ контента и без ошибок — `completed_ok`
+///   (пустой `[DONE]` без контента успехом не считается).
+///
+/// Свободная функция (а не метод наблюдателя), чтобы тесты могли прогнать
+/// ровно тот же предикат без асинхронного потока.
+pub fn sync_client_flag(
+    state: &Observed,
+    client_flag: Option<&crate::client_track::ClientStreamFlag>,
+) {
+    let Some(flag) = client_flag else {
+        return;
+    };
+    if state.error_frame {
+        flag.mark_failed();
+    } else if state.saw_stream_end && state.saw_content {
+        flag.mark_completed_ok();
+    }
 }
 
 impl Observed {
@@ -156,6 +185,11 @@ pub fn inspect_frame(
     first_frame_at: &mut Option<Instant>,
     adapter: &dyn crate::protocol::VendorProtocol,
 ) {
+    // Метка конца потока (P10): у OpenAI это сырой `data: [DONE]` — не JSON,
+    // поэтому проверяется до `sse_payload`, который `[DONE]` отбрасывает.
+    if adapter.frame_is_stream_end(frame) {
+        state.saw_stream_end = true;
+    }
     let Some(payload) = crate::protocol::sse_payload(frame) else {
         return;
     };
@@ -336,6 +370,9 @@ impl<S> AttemptObserver<S> {
                 &mut self.first_frame_at,
                 self.ctx.adapter.as_ref(),
             );
+            // P10 (спец B37): error-кадр — сразу `failed`, метка конца с
+            // контентом и без ошибок — `completed_ok` (без ожидания `finish`).
+            sync_client_flag(&self.observed, self.ctx.client_flag.as_ref());
         }
         // Убираем разобранную часть, чтобы буфер не рос на длинном потоке.
         if self.scanned > 0 {
@@ -360,6 +397,7 @@ impl<S> AttemptObserver<S> {
                 &mut self.first_frame_at,
                 self.ctx.adapter.as_ref(),
             );
+            sync_client_flag(&self.observed, self.ctx.client_flag.as_ref());
         }
         let wall_ms = self.ctx.started.elapsed().as_millis() as u64;
         let ttft_ms = self.observed.ttft_ms.or_else(|| {
@@ -415,8 +453,12 @@ where
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(e))) => {
-                // Обрыв потока — отказ провайдера/канала.
+                // Обрыв потока — отказ провайдера/канала. Флаг клиента — сразу:
+                // обрыв сильнее любой ранее пришедшей метки конца (P10).
                 this.observed.error_frame = true;
+                if let Some(flag) = &this.ctx.client_flag {
+                    flag.mark_failed();
+                }
                 this.finish();
                 Poll::Ready(Some(Err(e)))
             }

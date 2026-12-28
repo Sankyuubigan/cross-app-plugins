@@ -119,7 +119,7 @@ function renderDayPanel(byDate) {
       (b.ct.failed || 0) - (a.ct.failed || 0));
   const clientRows = clients.map(({ uid, ct, meta }) =>
     `<div class="gw-day-row"><span class="gw-day-provider">${esc(clientName(uid, meta))}</span>` +
-    `<span class="gw-day-num">${esc(`${fmt(ct.ok || 0)} успешных · ${fmt(ct.failed || 0)} прочих`)}</span></div>`,
+    `<span class="gw-day-num">${esc(`${fmt(ct.ok || 0)} успешных · ${fmt(ct.failed || 0)} отказано`)}</span></div>`,
   ).join('');
 
   const providers = Object.entries(data.providers || {})
@@ -162,7 +162,9 @@ function renderClients() {
   box.innerHTML = rows.map((c) => {
     const ok = Number(c.ok || 0);
     const failed = Number(c.failed || 0);
-    const stats = `${fmt(ok)} успешных · ${fmt(failed)} прочих`;
+    // P10 (спец B37): «прочих» вводило в заблуждение — это именно отказы
+    // доставки (обрыв/отмена/ошибка), а не «прочие» запросы.
+    const stats = `${fmt(ok)} успешных · ${fmt(failed)} отказано`;
     if (!c.in_config) {
       return '<div class="gw-client-row gw-client-row--orphan">' +
         `<div class="gw-client-main"><span class="gw-client-name">${esc(c.name)}</span>` +

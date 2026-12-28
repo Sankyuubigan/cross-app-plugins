@@ -38,6 +38,7 @@ pub mod model_check;
 pub mod neterr;
 pub mod observe;
 pub mod openrouter_check;
+pub mod param_cache;
 pub mod protocol;
 pub mod protocol_kiro;
 pub mod provider_health;
@@ -61,6 +62,8 @@ pub mod usage_store;
 
 #[cfg(test)]
 mod ambiguous_budget_tests;
+#[cfg(test)]
+mod client_track_tests;
 #[cfg(test)]
 mod combo_dangling_tests;
 #[cfg(test)]

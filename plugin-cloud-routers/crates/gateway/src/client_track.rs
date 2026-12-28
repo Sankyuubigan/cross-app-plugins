@@ -11,7 +11,10 @@
 //! - буферизованный 200 — исход тела известен до возврата из обработчика
 //!   ([`ClientStreamFlag`] взводится наблюдателем при провальном теле);
 //! - поток SSE, уходящий клиенту после возврата из обработчика — `TrackedBody`
-//!   доводит исход до конца потока: EOF → `ok`, ошибка/обрыв/отмена → `failed`.
+//!   доводит исход до конца потока: EOF → `ok`, ошибка/обрыв/отмена → `failed`;
+//!   тело, снятое ПОСЛЕ штатной метки конца (`[DONE]` с контентом и без
+//!   ошибок), — тоже `ok` (P10, спец B37): раньше Drop безусловно писал
+//!   `failed` и портил счётчик источников.
 //!
 //! `ClientRequestGuard` — RAII: если обработчик отменили (клиент закрыл
 //! соединение), Drop без явной записи засчитывает `failed`. Так ни один
@@ -28,26 +31,55 @@ use http_body::Frame;
 
 use crate::usage_store::UsageStore;
 
-/// Флаг «доставленный клиенту поток/тело закончились провалом».
+/// Флаг исхода доставленного клиенту потока/тела (P10, спец B37).
 ///
 /// Создаётся на входе запроса, клонируется (дёшево, `Arc`) в цепочку
 /// маршрутизации и в наблюдатель только того ответа, который реально ушёл
-/// клиенту. Взводится наблюдателем при провальном исходе (`error_frame`,
-/// обрыв, отмена). Ретраи, не дошедшие до клиента, флаг НЕ трогают.
+/// клиенту. Два состояния:
+///
+/// - `failed` — провальный исход (`error_frame`, обрыв, отмена); **sticky**:
+///   побеждает `completed_ok` (ошибка после контента — всё равно отказ);
+/// - `completed_ok` — наблюдатель увидел штатную метку конца потока
+///   (`[DONE]`/`message_stop`/`finishReason`) после контента и без ошибок.
+///
+/// Ретраи, не дошедшие до клиента, флаг запроса НЕ трогают: у буферизованного
+/// пути своя копия на попытку, исход переносится только на ответе, который
+/// реально ушёл клиенту (`proxy.rs`, D1b).
 #[derive(Clone, Default)]
-pub struct ClientStreamFlag(Arc<AtomicBool>);
+pub struct ClientStreamFlag {
+    failed: Arc<AtomicBool>,
+    completed_ok: Arc<AtomicBool>,
+}
 
 impl ClientStreamFlag {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Отказ доставки. Sticky: после него `mark_completed_ok` не взводится.
     pub fn mark_failed(&self) {
-        self.0.store(true, Ordering::Release);
+        self.failed.store(true, Ordering::Release);
+    }
+
+    /// Штатный конец потока с контентом и без ошибок. Не взводится при уже
+    /// поставленном отказе: `mark_failed` сильнее (ошибка после контента —
+    /// отказ, даже если `[DONE]` успел прийти раньше).
+    pub fn mark_completed_ok(&self) {
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        self.completed_ok.store(true, Ordering::Release);
     }
 
     pub fn is_failed(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Брошенное до EOF тело было успешным? Только если наблюдатель отметил
+    /// штатный конец потока и отказа не было. Единственный предикат для
+    /// [`TrackedBody::drop`].
+    pub fn is_ok_on_drop(&self) -> bool {
+        self.completed_ok.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
     }
 }
 
@@ -151,8 +183,11 @@ impl http_body::Body for TrackedBody {
 impl Drop for TrackedBody {
     fn drop(&mut self) {
         // Тело выбросили до EOF: клиент оборвал соединение или гипер снял
-        // задачу. Незаписанный guard сам засчитает failed.
-        self.finish(false);
+        // задачу. Успех — только если наблюдатель уже увидел штатную метку
+        // конца потока с контентом и без ошибок (P10, спец B37): раньше Drop
+        // безусловно писал `failed` и честные ответы считались отказами.
+        let ok = self.flag.is_ok_on_drop();
+        self.finish(ok);
     }
 }
 
