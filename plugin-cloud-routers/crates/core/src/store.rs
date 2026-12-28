@@ -459,6 +459,7 @@ mod tests {
                 model_id: "gone-model".into(),
                 key_ids: None,
             }],
+            retry: None,
         });
         save(&d, &cfg).expect("повисший участник не мешает сохранить");
         let back = load(&d);

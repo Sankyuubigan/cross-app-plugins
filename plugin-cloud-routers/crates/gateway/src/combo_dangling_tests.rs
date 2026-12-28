@@ -77,6 +77,7 @@ fn chain_combo() -> ComboConfig {
                 key_ids: None,
             })
             .collect(),
+        retry: None,
     }
 }
 
@@ -89,6 +90,7 @@ fn pinned_combo() -> ComboConfig {
             model_id: "m1".into(),
             key_ids: Some(vec!["k2".into()]),
         }],
+        retry: None,
     }
 }
 
@@ -241,6 +243,7 @@ async fn refresh_reports_only_members_vanished_by_this_update() {
             model_id: "gone".into(),
             key_ids: None,
         }],
+        retry: None,
     };
     let combos = vec![chain_combo(), pinned_combo(), ghost];
     let (app, state, dir) = stand(&base, "refresh_delta", ALIVE, combos.clone());

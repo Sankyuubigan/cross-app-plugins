@@ -229,6 +229,7 @@ mod tests {
         ComboConfig {
             name: name.into(),
             members,
+            retry: None,
         }
     }
 

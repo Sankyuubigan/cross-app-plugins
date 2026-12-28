@@ -32,7 +32,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use cloud_routers_core::config::RetryConfig;
 use cloud_routers_core::config::{
-    trim_base_url, AccountKey, ComboConfig, GatewayConfig, ProviderConfig,
+    trim_base_url, AccountKey, AmbiguousRetryPolicy, ComboConfig, ComboRetryOverrides,
+    GatewayConfig, ProviderConfig,
 };
 use cloud_routers_core::keys::{
     backoff_delay_seeded, busy_kind_for_codes, classify_failure_with_body, extract_error_meta,
@@ -126,6 +127,10 @@ const ROUTE_DEGRADED_WAITS: u32 = 1;
 const COMBO_ATTEMPT_HARD_CAP: Duration = Duration::from_secs(60);
 /// Нижняя осмысленная граница попытки (всегда дополнительно режется по остатку бюджета).
 const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Порог «тяжёлого» тела запроса (P0, спец B37/R73): при неоднозначной
+/// доставке такой запрос не повторяется (риск двойной оплаты/прогона).
+/// Явный 0 в `ComboRetryOverrides` выключает порог.
+const DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES: usize = 200_000;
 
 /// Тело ошибки в формате OpenAI API.
 ///
@@ -386,6 +391,10 @@ enum RelaySwitch {
     /// Тело могло дойти до провайдера (таймаут заголовков, обрыв чтения 2xx):
     /// не дублировать тем же ключом при наличии другого пригодного ключа.
     AmbiguousDelivery,
+    /// Неоднозначная доставка, но повтор запрещён (P0, спец B37/R73):
+    /// политика `fail_fast`, тяжёлое тело >= порога или исчерпанный бюджет.
+    /// Клиент получает структурированный 504, новых обращений к апстриму нет.
+    AmbiguousFailFast,
 }
 
 /// Локальная (в рамках одного запроса клиента) память неоднозначных доставок.
@@ -702,8 +711,74 @@ impl AttemptOutcome {
 /// пути — `max_attempts` и отмена клиентом.
 ///
 /// `max_total_secs=0` по-прежнему означает «без лимита» (явная настройка).
+/// Эффективный бюджет повторов связки (P0, спец B37/R73): SSOT, собранный
+/// из глобального `retry` и per-combo `ComboRetryOverrides`. Живёт в
+/// `RouteBudget::ComboMember`, чтобы расчёт дедлайна попытки, пробы и политики
+/// неоднозначной доставки читал один источник правды.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveRetryBudget {
+    /// Бюджет фазы failover связки, секунды (0 — без лимита).
+    pub(crate) max_total_secs: u64,
+    /// Потолок одной попытки связки, секунды (заменяет константу 60 с).
+    pub(crate) attempt_hard_cap_secs: u64,
+    /// Явный потолок пробы первого кадра SSE для связки (None — проба по
+    /// провайдеру/модели, как раньше).
+    pub(crate) probe_hard_cap_secs: Option<u64>,
+    /// Был ли `attempt_hard_cap_secs` задан явно, а не дефолтными 60 с.
+    pub(crate) attempt_cap_explicit: bool,
+    /// Политика повторов после неоднозначной доставки.
+    pub(crate) ambiguous_retry: AmbiguousRetryPolicy,
+    /// Порог тяжёлого тела: >= N байт при неоднозначности — всегда fail_fast
+    /// (0 — выключено).
+    pub(crate) ambiguous_no_retry_above_bytes: usize,
+}
+
+impl EffectiveRetryBudget {
+    /// Дефолтный эффективный бюджет без per-combo переопределений.
+    fn from_global(global: &RetryConfig) -> Self {
+        Self {
+            max_total_secs: global.max_total_secs,
+            attempt_hard_cap_secs: COMBO_ATTEMPT_HARD_CAP.as_secs(),
+            probe_hard_cap_secs: None,
+            attempt_cap_explicit: false,
+            ambiguous_retry: AmbiguousRetryPolicy::AllowOtherKey,
+            ambiguous_no_retry_above_bytes: DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES,
+        }
+    }
+}
+
+/// Единый SSOT эффективного бюджета связки (P0, спец B37/R73): глобальные
+/// `retry.*` + опциональные per-combo переопределения. Глобальный
+/// `retry.max_total_secs` при этом не меняется.
+pub(crate) fn effective_combo_budget(
+    global: &RetryConfig,
+    combo: Option<&ComboRetryOverrides>,
+) -> EffectiveRetryBudget {
+    let mut budget = EffectiveRetryBudget::from_global(global);
+    let Some(combo) = combo else {
+        return budget;
+    };
+    if let Some(secs) = combo.max_total_secs {
+        budget.max_total_secs = secs;
+    }
+    if let Some(secs) = combo.attempt_hard_cap_secs {
+        budget.attempt_hard_cap_secs = secs;
+        budget.attempt_cap_explicit = true;
+    }
+    if let Some(secs) = combo.probe_hard_cap_secs {
+        budget.probe_hard_cap_secs = Some(secs);
+    }
+    if let Some(policy) = combo.ambiguous_retry {
+        budget.ambiguous_retry = policy;
+    }
+    if let Some(bytes) = combo.ambiguous_no_retry_above_bytes {
+        budget.ambiguous_no_retry_above_bytes = bytes;
+    }
+    budget
+}
+
 #[derive(Clone, Copy, Debug)]
-enum RouteBudget {
+pub(crate) enum RouteBudget {
     /// Запрос идёт **не** по связке: заменять исход нечем. Дедлайн есть только
     /// у фазы до первого содержательного байта (`sole_max_total_secs`), и он
     /// не обрывает уже начатую генерацию — проверяется только между попытками.
@@ -723,6 +798,10 @@ enum RouteBudget {
         /// Абсолютный дедлайн фазы failover. `None` — `max_total_secs=0`
         /// (явная настройка «без лимита»); генерацию он не ограничивает.
         deadline: Option<Instant>,
+        /// Эффективный бюджет повторов связки (глобальный `retry` +
+        /// per-combo переопределения) — SSOT для дедлайнов попытки/пробы и
+        /// политики неоднозначной доставки.
+        retry: EffectiveRetryBudget,
     },
 }
 
@@ -748,8 +827,21 @@ impl RouteBudget {
     ///
     /// Позиция не передаётся намеренно: все участники связки равны, а выбор
     /// «следующий участник или последняя ошибка» делает `route_user_combo`.
+    pub(crate) fn combo_member_with(
+        deadline: Option<Instant>,
+        retry: EffectiveRetryBudget,
+    ) -> Self {
+        Self::ComboMember { deadline, retry }
+    }
+
+    /// Бюджет участника связки с дефолтными настройками (для тестов чистых
+    /// функций бюджета). Боевой путь обязан звать `combo_member_with`.
+    #[cfg(test)]
     fn combo_member(deadline: Option<Instant>) -> Self {
-        Self::ComboMember { deadline }
+        Self::ComboMember {
+            deadline,
+            retry: EffectiveRetryBudget::from_global(&RetryConfig::default()),
+        }
     }
 
     /// Запрос обслуживает пользовательская связка (любой её участник).
@@ -762,7 +854,7 @@ impl RouteBudget {
     fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Sole { deadline } => *deadline,
-            Self::ComboMember { deadline } => *deadline,
+            Self::ComboMember { deadline, .. } => *deadline,
         }
     }
 
@@ -787,6 +879,7 @@ impl RouteBudget {
 ///
 /// Считается от входа в запрос: иначе каждый участник получал бы свой полный
 /// бюджет, и связка из трёх участников растягивалась бы на три раза дольше.
+#[cfg(test)]
 fn retry_deadline(retry: &RetryConfig) -> Option<Instant> {
     (retry.max_total_secs > 0).then(|| Instant::now() + Duration::from_secs(retry.max_total_secs))
 }
@@ -795,7 +888,7 @@ fn retry_deadline(retry: &RetryConfig) -> Option<Instant> {
 ///
 /// `remaining_relay_slots` — число пригодных (валидных и с ProbePermit::Allowed)
 /// слотов комбо релеев от текущей позиции до конца цепочки, включая текущий (>= 1).
-fn attempt_deadline_for(
+pub(crate) fn attempt_deadline_for(
     budget: RouteBudget,
     now: Instant,
     in_relay_chain: bool,
@@ -809,9 +902,13 @@ fn attempt_deadline_for(
     }
     let cap = match budget {
         // Поправка ТЗ №3: для ComboMember не дробим 120с на 30/24/10/6 —
-        // не обрываем медленно думающие модели (prefill 150–200K токенов).
-        // Потолок одной попытки — min(остаток, 60с) в обоих режимах stream.
-        RouteBudget::ComboMember { .. } => left.min(COMBO_ATTEMPT_HARD_CAP),
+        // не обрываем медленно думающие модели (prefill 150–200К токенов).
+        // Потолок одной попытки — min(остаток, attempt_hard_cap_secs связки)
+        // в обоих режимах stream (P0, R73: явный per-combo потолок без
+        // скрытого left/2).
+        RouteBudget::ComboMember { retry, .. } => {
+            left.min(Duration::from_secs(retry.attempt_hard_cap_secs))
+        }
         RouteBudget::Sole { .. } => {
             if !stream_requested {
                 left
@@ -888,6 +985,117 @@ fn sole_timeout(model: &str, secs: u64) -> Response {
         ),
         "request_timeout",
     )
+}
+
+/// Код фазы неоднозначной доставки для структурированного 504 (P0, R73).
+fn ambiguous_phase_code(phase: &str) -> &'static str {
+    if phase.contains("чтени") {
+        "reading_body"
+    } else if phase.contains("проб") || phase.contains("перв") {
+        "waiting_first_frame"
+    } else {
+        "waiting_headers"
+    }
+}
+
+/// Причина запрета повтора после неоднозначной доставки (P0, R73).
+///
+/// `None` — повтор разрешён (действует прежняя логика `AllowOtherKey`).
+fn ambiguous_fail_fast_reason(
+    budget: RouteBudget,
+    sole_budget_expired: bool,
+    payload_len: usize,
+    config: &GatewayConfig,
+) -> Option<String> {
+    match budget {
+        RouteBudget::ComboMember { deadline, retry } => {
+            if retry.ambiguous_retry == AmbiguousRetryPolicy::FailFast {
+                return Some("политика связки ambiguous_retry=fail_fast".to_string());
+            }
+            if retry.ambiguous_no_retry_above_bytes > 0
+                && payload_len >= retry.ambiguous_no_retry_above_bytes
+            {
+                return Some(format!(
+                    "тело запроса {} байт >= порога {} байт — повтор после неоднозначной доставки запрещён",
+                    payload_len, retry.ambiguous_no_retry_above_bytes
+                ));
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Some(format!("бюджет failover {} с исчерпан", retry.max_total_secs));
+            }
+            if let Some(left) = deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+                if left < MIN_ATTEMPT_TIMEOUT {
+                    return Some(format!(
+                        "остаток бюджета связки {} с < минимума {} с — повтор не отправляется",
+                        left.as_secs(),
+                        MIN_ATTEMPT_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+            None
+        }
+        RouteBudget::Sole { deadline } => {
+            if sole_budget_expired || deadline.is_some_and(|d| Instant::now() >= d) {
+                return Some(format!(
+                    "исчерпан лимит ожидания одиночного пути (`sole_max_total_secs` = {} с)",
+                    config.retry.sole_max_total_secs
+                ));
+            }
+            if DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES > 0
+                && payload_len >= DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES
+            {
+                return Some(format!(
+                    "тело запроса {} байт >= порога {} байт — повтор после неоднозначной доставки запрещён",
+                    payload_len, DEFAULT_AMBIGUOUS_NO_RETRY_ABOVE_BYTES
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// Структурированный 504 при неоднозначной доставке и запрете повтора
+/// (P0, спец B37/R73): клиент видит, что тело могло дойти до апстрима и
+/// что повтор не отправлялся.
+fn ambiguous_timeout_response(
+    provider_id: &str,
+    phase: &str,
+    waited: Duration,
+    budget: RouteBudget,
+    keys_tried: &[String],
+    reason: &str,
+) -> Response {
+    let waited_secs = (waited.as_secs_f64() * 10.0).round() / 10.0;
+    let attempt_cap_secs = match budget {
+        RouteBudget::ComboMember { retry, .. } => retry.attempt_hard_cap_secs,
+        RouteBudget::Sole { .. } => COMBO_ATTEMPT_HARD_CAP.as_secs(),
+    };
+    let budget_left_secs = budget.remaining().map(|left| left.as_secs()).unwrap_or(0);
+    let message = format!(
+        "Провайдер «{}» не ответил за {:.1} с (фаза «{}», потолок попытки {} с, остаток бюджета {} с): {}. Доставка запроса неоднозначна — повтор не отправляется, чтобы не выполнить запрос дважды.",
+        provider_id,
+        waited.as_secs_f64(),
+        phase,
+        attempt_cap_secs,
+        budget_left_secs,
+        reason
+    );
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": "timeout_error",
+            "param": serde_json::Value::Null,
+            "code": "request_timeout",
+            "delivery_status": "ambiguous",
+            "phase": ambiguous_phase_code(phase),
+            "waited_secs": waited_secs,
+            "attempt_cap_secs": attempt_cap_secs,
+            "budget_left_secs": budget_left_secs,
+            "retried_after_ambiguous": false,
+            "keys_tried": keys_tried,
+        }
+    });
+    (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
 }
 
 
@@ -1004,7 +1212,16 @@ async fn route_user_combo(
     // привилегии «переходить некуда — жду сколько угодно» нет. Если бюджет
     // исчерпан до последнего участника, он не вызывается — отдаём последнюю
     // ошибку, а не растягиваем запрос на десятки минут и drain при обновлении.
-    let deadline = retry_deadline(&config.retry);
+    let eff_retry = effective_combo_budget(&config.retry, combo.retry.as_ref());
+    let deadline = (eff_retry.max_total_secs > 0)
+        .then(|| Instant::now() + Duration::from_secs(eff_retry.max_total_secs));
+    state.events().info(format!(
+        "связка «{}»: эффективный бюджет failover {} с, потолок попытки {} с, политика неоднозначной доставки {:?}",
+        combo.name,
+        eff_retry.max_total_secs,
+        eff_retry.attempt_hard_cap_secs,
+        eff_retry.ambiguous_retry
+    ));
     // Первый проход цикла всегда выполняется и инициализирует значение.
     let mut last: Option<Response>;
     let mut aligned_waits = 0u32;
@@ -1391,7 +1608,7 @@ async fn route_user_combo(
                 state.events().warn(format!(
                     "связка «{}»: бюджет failover {} с исчерпан (осталось 0 с) — участники {}/{}–{}/{} не вызываются, отдаём ошибку предыдущей позиции",
                     combo.name,
-                    config.retry.max_total_secs,
+                    eff_retry.max_total_secs,
                     idx + 1,
                     total,
                     total,
@@ -1455,8 +1672,9 @@ async fn route_user_combo(
                     // отдаёт `200 keep-alive`: исход возвращается связке сразу,
                     // а она решает — идти дальше или отдать последнюю ошибку.
                     // Дедлайн одинаков для всех: позиции равны (ТЗ спеца Q1–Q7),
-                    // поэтому бюджет несёт только «это связка» + дедлайн.
-                    RouteBudget::combo_member(deadline)
+                    // поэтому бюджет несёт только «это связка» + дедлайн и
+                    // эффективный per-combo бюджет повторов (P0, R73).
+                    RouteBudget::combo_member_with(deadline, eff_retry)
                 },
                 probe_guard,
                 Some(ambiguous.clone()),
@@ -1525,7 +1743,35 @@ async fn route_user_combo(
             match outcome.kind {
                 // Гард переезжает в тело ответа: «сейчас работает» живёт
                 // до последнего байта стрима (или обрыва клиентом).
-                AttemptKind::Final => return combo_guard.attach_to(outcome.response),
+                AttemptKind::Final => {
+                    // P0, R73: fail-fast после неоднозначной доставки — финальный
+                    // структурированный 504. Если хвост связки остался, честно
+                    // перечисляем участников, которые не вызываются: обещаний
+                    // «переход к следующему» быть не должно.
+                    if outcome.relay_switch == RelaySwitch::AmbiguousFailFast && idx + 1 < total {
+                        let reason = if deadline.is_some_and(|d| Instant::now() >= d) {
+                            format!(
+                                "бюджет failover {} с исчерпан (осталось 0 с)",
+                                eff_retry.max_total_secs
+                            )
+                        } else {
+                            "повтор после неоднозначной доставки запрещён".to_string()
+                        };
+                        state.events().warn(format!(
+                            "связка «{}»: участник {}/{} («{}») — {}; участники {}/{}–{}/{} не вызываются",
+                            combo.name,
+                            idx + 1,
+                            total,
+                            member.provider_id,
+                            reason,
+                            idx + 2,
+                            total,
+                            total,
+                            total
+                        ));
+                    }
+                    return combo_guard.attach_to(outcome.response);
+                }
                 AttemptKind::Exhausted | AttemptKind::Broken | AttemptKind::MemberUnavailable => {
                     // Причина отказа участника — из вердикта попытки, а не из
                     // HTTP-кода: классификация сделана внутри цикла, и здесь она
@@ -1567,7 +1813,7 @@ async fn route_user_combo(
                                 total,
                                 member.provider_id,
                                 why,
-                                config.retry.max_total_secs,
+                                eff_retry.max_total_secs,
                                 idx + 2,
                                 total,
                                 total,
@@ -1730,6 +1976,8 @@ fn handle_pre_response_error(
     error: PreResponseError,
     read_failed: bool,
     requested_model: &str,
+    payload_len: usize,
+    keys_tried: &[String],
     budget: RouteBudget,
     in_relay_chain: bool,
     attempt_started: Instant,
@@ -1749,10 +1997,22 @@ fn handle_pre_response_error(
     let mut is_timeout = false;
     let mut relay_switch = RelaySwitch::SafeSameKey;
     let mut switch_reason: Option<&'static str> = None;
+    // Фаза/фактическое ожидание для структурированного 504 (P0, R73):
+    // честный ответ клиенту, если повтор после неоднозначной доставки
+    // запрещён политикой/бюджетом/размером тела. Обе ветки match ниже
+    // назначают значения — дефолта нет, чтобы забытая ветка не смолчала.
+    let failure_phase: &'static str;
+    let failure_waited: Duration;
 
     match &error {
         PreResponseError::Reqwest(e) => {
             route_transport = crate::neterr::is_route_transport_error(e);
+            failure_waited = attempt_started.elapsed();
+            failure_phase = if read_failed {
+                "чтение тела ответа 2xx"
+            } else {
+                "ожидание заголовков ответа"
+            };
             let timeout_not_connect = e.is_timeout() && !e.is_connect();
             if read_failed || timeout_not_connect {
                 relay_switch = RelaySwitch::AmbiguousDelivery;
@@ -1792,6 +2052,8 @@ fn handle_pre_response_error(
         } => {
             is_timeout = true;
             sole_budget_expired = *expired;
+            failure_phase = *phase;
+            failure_waited = *waited;
             relay_switch = RelaySwitch::AmbiguousDelivery;
             switch_reason = Some("таймаут заголовков (доставка неоднозначна)");
             if let Some(guard) = probe_guard.take() {
@@ -1821,6 +2083,15 @@ fn handle_pre_response_error(
         }
     }
 
+    // P0, спец B37/R73: при неоднозначной доставки повтор запрещён, если
+    // политика связки fail_fast, тело тяжёлое или бюджет уже не позволяет
+    // осмысленную попытку. Причина вычисляется один раз и объясняет 504.
+    let fail_fast_reason = if relay_switch == RelaySwitch::AmbiguousDelivery {
+        ambiguous_fail_fast_reason(budget, sole_budget_expired, payload_len, config)
+    } else {
+        None
+    };
+
     // Метрика: в комбо релеев откладываем до окончательного провала цепочки,
     // чтобы не записать Fail за промежуточный слот, если следующий слот ответит.
     if in_relay_chain {
@@ -1843,6 +2114,8 @@ fn handle_pre_response_error(
     *provider_transient_streak = provider_transient_streak.saturating_add(1);
     let suffix = if in_relay_chain {
         " — слот комбо релеев недоступен, решение о переходе принимает комбо релеев"
+    } else if relay_switch == RelaySwitch::AmbiguousDelivery && fail_fast_reason.is_some() {
+        " — доставка неоднозначна, повтор запрещён (структурированный 504)"
     } else if relay_switch == RelaySwitch::AmbiguousDelivery {
         " — доставка неоднозначна, ключ исключается локально в этом запросе (глобального кулдауна нет)"
     } else if budget.in_combo() {
@@ -1865,6 +2138,28 @@ fn handle_pre_response_error(
         log_reason,
         suffix
     ));
+
+    if let Some(reason) = fail_fast_reason {
+        state.events().warn(format!(
+            "провайдер «{}»: доставка неоднозначна — повтор не отправляется: {reason}",
+            provider_id
+        ));
+        let waited = attempt_started.elapsed().max(failure_waited);
+        return Some(
+            AttemptOutcome::settled(ambiguous_timeout_response(
+                provider_id,
+                failure_phase,
+                waited,
+                budget,
+                keys_tried,
+                &reason,
+            ))
+            .with_relay_switch(
+                RelaySwitch::AmbiguousFailFast,
+                Some("повтор после неоднозначной доставки запрещён"),
+            ),
+        );
+    }
 
     if sole_budget_expired && !in_relay_chain {
         return Some(AttemptOutcome::settled(sole_timeout(
@@ -2130,7 +2425,28 @@ fn route_provider<'a>(
                 client_flag.clone(),
             )
             .await;
-            if outcome.relay_switch == RelaySwitch::No {
+            if matches!(
+                outcome.relay_switch,
+                RelaySwitch::No | RelaySwitch::AmbiguousFailFast
+            ) {
+                if outcome.relay_switch == RelaySwitch::AmbiguousFailFast && i + 1 < total {
+                    // P0, R73: повтор запрещён (fail_fast/бюджет/тяжёлое тело) —
+                    // обещания «следующий слот возьмёт другой ключ» быть не
+                    // должно, честно пишем, какие слоты не вызываются.
+                    let skipped: Vec<String> = chain[i + 1..]
+                        .iter()
+                        .map(|(id, _)| format!("«{id}»"))
+                        .collect();
+                    let left = budget
+                        .deadline()
+                        .map(|d| human_duration(d.saturating_duration_since(Instant::now())))
+                        .unwrap_or_else(|| "без лимита".to_string());
+                    state.events().warn(format!(
+                        "комбо релеев «{combo_name}»: слот «{slot_id}» — неоднозначная доставка, повтор запрещён; слоты {} не вызываются (осталось бюджета {})",
+                        skipped.join(", "),
+                        left
+                    ));
+                }
                 // Финальный ответ этого слота: «последним ответил» пишем в той
                 // же воронке, что и у комбо моделей, а гард держим до последнего
                 // байта — иначе «сейчас работает» погасло бы на первом чанке.
@@ -2138,6 +2454,14 @@ fn route_provider<'a>(
                 // цепочкой, финальный ответ (успех или ошибка провайдера) не
                 // должен пачкать метрики модели чужими отказами канала.
                 if outcome.kind == AttemptKind::Final {
+                    // P0, R73: fail-fast 504 — это провал цепочки, а не ответ
+                    // слота: отложенная метрика обязана записаться здесь, иначе
+                    // отказ исчезнет из счётчиков (умолчание запрещено).
+                    if outcome.relay_switch == RelaySwitch::AmbiguousFailFast {
+                        if let Some(df) = deferred_failure {
+                            df.record();
+                        }
+                    }
                     if matches!(outcome.verdict, MemberVerdict::Served) {
                         state.relay_activity().note_served(
                             &combo_name,
@@ -3197,6 +3521,17 @@ async fn route_provider_inner_impl(
         // Payload этой попытки: обычно исходный, но после 400 «reasoning is
         // mandatory» уходит очищенный клон (см. `strip_disabling_thinking_fields`).
         let attempt_payload = stripped_payload.as_ref().unwrap_or(&payload);
+        // Размер тела (P0, R73): тяжёлый запрос при неоднозначной доставке
+        // не повторяется — риск двойной оплаты/прогона.
+        let payload_len = match serde_json::to_vec(attempt_payload) {
+            Ok(bytes) => bytes.len(),
+            Err(e) => {
+                state
+                    .events()
+                    .warn(format!("размер тела запроса не посчитан: {e}"));
+                0
+            }
+        };
         let up = match adapter.chat_request(
             &provider,
             &config,
@@ -3319,6 +3654,8 @@ async fn route_provider_inner_impl(
                     error,
                     false,
                     requested_model,
+                    payload_len,
+                    &attempted,
                     budget,
                     in_relay_chain,
                     attempt_started,
@@ -5028,6 +5365,8 @@ async fn route_provider_inner_impl(
                             error,
                             true,
                             requested_model,
+                            payload_len,
+                            &attempted,
                             budget,
                             in_relay_chain,
                             attempt_started,
@@ -6444,7 +6783,7 @@ fn probe_hard_cap(retry: &RetryConfig, provider_id: &str, upstream_model: &str) 
 ///   пробой другого;
 /// - **связка без дедлайна** (`max_total_secs=0`) остаётся связкой: потолок
 ///   всё равно 60 с, а не полный `probe_hard_cap`.
-fn probe_cap_for_budget(
+pub(crate) fn probe_cap_for_budget(
     retry: &RetryConfig,
     provider_id: &str,
     upstream_model: &str,
@@ -6462,14 +6801,28 @@ fn probe_cap_for_budget(
             }
             None => base,
         },
-        RouteBudget::ComboMember { deadline } => match deadline {
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                base.min(left / 2).min(COMBO_ATTEMPT_HARD_CAP)
+        RouteBudget::ComboMember { deadline, retry } => {
+            let attempt_cap = Duration::from_secs(retry.attempt_hard_cap_secs);
+            let probe_base = match retry.probe_hard_cap_secs {
+                Some(secs) => Duration::from_secs(secs),
+                None => base,
+            };
+            match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if retry.probe_hard_cap_secs.is_some() {
+                        // Явный потолок пробы связки (consult 300 с): не режем
+                        // скрытно половиной остатка — только остатком и
+                        // потолком попытки.
+                        probe_base.min(attempt_cap).min(left)
+                    } else {
+                        probe_base.min(left / 2).min(attempt_cap)
+                    }
+                }
+                // Связка без дедлайна: делить нечего, но и полного потолка нет.
+                None => probe_base.min(attempt_cap),
             }
-            // Связка без дедлайна: делить нечего, но и полного потолка нет.
-            None => base.min(COMBO_ATTEMPT_HARD_CAP),
-        },
+        }
     };
     // Нулевая проба не имеет смысла; единица — минимальное реальное окно.
     cap.max(Duration::from_secs(1))
@@ -6477,7 +6830,7 @@ fn probe_cap_for_budget(
 
 /// Потолок пробы с учётом уже вычисленного абсолютного срока попытки:
 /// `req.execute` и `probe_stream` делят один срок, а не складываются.
-fn probe_cap_for_attempt(
+pub(crate) fn probe_cap_for_attempt(
     retry: &RetryConfig,
     provider_id: &str,
     upstream_model: &str,
@@ -6486,9 +6839,15 @@ fn probe_cap_for_attempt(
 ) -> Duration {
     let base = probe_cap_for_budget(retry, provider_id, upstream_model, budget);
     match attempt_deadline {
-        Some(d) => base
-            .min(d.saturating_duration_since(Instant::now()))
-            .max(Duration::from_secs(1)),
+        Some(d) => {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Дедлайн попытки уже истёк: нулевое окно, вызывающий сразу
+                // получает Timeout — лишняя секунда ожидания не нужна.
+                return Duration::ZERO;
+            }
+            base.min(left).max(Duration::from_secs(1))
+        }
         None => base,
     }
 }

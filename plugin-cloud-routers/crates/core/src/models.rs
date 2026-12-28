@@ -463,6 +463,7 @@ mod tests {
                 model_id: "m1".into(),
                 key_ids: None,
             }],
+            retry: None,
         });
         let combos = list_all_combos(&cfg);
         assert_eq!(
@@ -492,6 +493,7 @@ mod tests {
                     key_ids: None,
                 },
             ],
+            retry: None,
         });
         let combos = list_all_combos(&cfg);
         assert_eq!(combos[0].name, "fast", "пользовательские связки первыми");
@@ -520,6 +522,7 @@ mod tests {
                 model_id: "m1".into(),
                 key_ids: None,
             }],
+            retry: None,
         });
         let combos = list_all_combos(&cfg);
         assert_eq!(
@@ -540,6 +543,7 @@ mod tests {
                 model_id: "m1".into(),
                 key_ids: None,
             }],
+            retry: None,
         });
         assert!(resolve_user_combo(&cfg, "fast").is_some());
         assert!(
@@ -564,6 +568,7 @@ mod tests {
                 model_id: "m1".into(),
                 key_ids: None,
             }],
+            retry: None,
         });
         let v = openai_models_list(&cfg, 1_700_000_000);
         let data = v["data"].as_array().expect("data array");

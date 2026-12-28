@@ -60,7 +60,7 @@ fn models_body_json() -> String {
 }
 
 /// Канонический успешный ответ чата.
-fn ok_chat_behavior() -> MockBehavior {
+pub(crate) fn ok_chat_behavior() -> MockBehavior {
     MockBehavior {
         chat_status: 200,
         chat_content_type: "application/json".into(),
@@ -79,7 +79,7 @@ pub(crate) struct MockBehavior {
     chat_content_type: String,
     chat_body: Vec<u8>,
     /// Задержка перед ответом на чат (мс).
-    chat_delay_ms: u64,
+    pub(crate) chat_delay_ms: u64,
     /// Задержка между кусками SSE-потока (мс).
     chat_chunk_delay_ms: u64,
     /// Пауза ПОСЛЕ отправки заголовков и ДО первого байта тела (мс).
@@ -210,7 +210,7 @@ impl MockState {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
-    fn chat_count(&self) -> usize {
+    pub(crate) fn chat_count(&self) -> usize {
         self.chat_calls.load(Ordering::SeqCst)
     }
     fn chat_bodies(&self) -> Vec<serde_json::Value> {
@@ -549,7 +549,7 @@ pub(crate) fn tmp_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
-fn key(id: &str, secret: &str, active: bool) -> AccountKey {
+pub(crate) fn key(id: &str, secret: &str, active: bool) -> AccountKey {
     AccountKey {
         uid: format!("uid-{id}"),
         id: id.to_string(),
@@ -653,7 +653,7 @@ fn state_keyless(base_url: &str) -> (AppState, std::path::PathBuf) {
     (state, dir)
 }
 
-async fn post_chat(state: AppState, body: serde_json::Value) -> Response {
+pub(crate) async fn post_chat(state: AppState, body: serde_json::Value) -> Response {
     // Тесты зовут обработчик напрямую, минуя роутер и его middleware:
     // повторяем ту же пару «гейт + счётчик до конца тела», что `drain_gate`.
     let Some(guard) = state.try_begin_proxy_request() else {
@@ -668,7 +668,7 @@ async fn post_chat(state: AppState, body: serde_json::Value) -> Response {
     proxy::attach_inflight(response, guard)
 }
 
-async fn body_string(resp: Response) -> String {
+pub(crate) async fn body_string(resp: Response) -> String {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("body");
@@ -1223,7 +1223,7 @@ async fn unknown_model_returns_404_without_touching_network() {
 /// Состояние с двумя провайдерами (a, b — каждый на своём моке) и пользовательской
 /// связкой `fast` из участников `a/m1` → `b/m1` (если `second` не задан — только `a/m1`).
 #[allow(clippy::too_many_arguments)]
-fn state_combo(
+pub(crate) fn state_combo(
     a_base: &str,
     a_keys: Vec<AccountKey>,
     b_base: Option<&str>,
@@ -1236,7 +1236,7 @@ fn state_combo(
 
 /// То же, но с явным `max_attempts` — для тестов повторов на одном участнике.
 #[allow(clippy::too_many_arguments)]
-fn state_combo_with_attempts(
+pub(crate) fn state_combo_with_attempts(
     a_base: &str,
     a_keys: Vec<AccountKey>,
     b_base: Option<&str>,
@@ -1300,6 +1300,7 @@ fn state_combo_with_attempts(
     cfg.combos.push(ComboConfig {
         name: "fast".into(),
         members,
+        retry: None,
     });
     std::fs::create_dir_all(&dir).expect("mkdir");
     cloud_routers_core::save_config(&dir, &cfg).expect("save config");
@@ -1370,6 +1371,7 @@ fn state_combo_with_supports(
     cfg.combos.push(ComboConfig {
         name: "fast".into(),
         members,
+        retry: None,
     });
     std::fs::create_dir_all(&dir).expect("mkdir");
     cloud_routers_core::save_config(&dir, &cfg).expect("save config");
@@ -9014,6 +9016,7 @@ async fn relay_combo_survives_single_degraded_slot_inside_provider_combo() {
                     model_id: "m1".into(),
                     key_ids: None,
                 }],
+                retry: None,
                 ..Default::default()
             });
             Ok(())
@@ -9142,7 +9145,7 @@ async fn relay_combo_expired_degraded_slot_gets_half_open_probe_and_recovers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn all_event_messages(state: &AppState) -> String {
+pub(crate) fn all_event_messages(state: &AppState) -> String {
     state
         .events()
         .since(0)
@@ -9163,6 +9166,7 @@ fn add_fast_combo_single_mock_with_budget(state: &AppState, max_total_secs: u64)
                     model_id: "m1".into(),
                     key_ids: None,
                 }],
+                retry: None,
                 ..Default::default()
             });
             Ok(())
@@ -10154,6 +10158,7 @@ fn state_combo_shape(
                 key_ids: None,
             })
             .collect(),
+        retry: None,
     });
     std::fs::create_dir_all(&dir).expect("mkdir");
     cloud_routers_core::save_config(&dir, &cfg).expect("save config");

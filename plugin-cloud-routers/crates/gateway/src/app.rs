@@ -38,6 +38,13 @@ use crate::logbuf::EventLog;
 
 /// Таймаут установки TCP-соединения с апстримом.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Таймаут установки соединения через сетевой прокси (P0, спец B37/R73).
+///
+/// Мёртвый SOCKS обязан отказывать быстро (2–4 с по ТЗ спеца), не съедая
+/// бюджет попытки, и классифицироваться как безопасный отказ того же ключа
+/// (`SafeSameKey`): таймаут фазы соединения — `is_timeout() && is_connect()`,
+/// тело запроса наружу не уходило, повтор дубля не создаёт.
+pub const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Таймаут **между** чтениями ответа апстрима.
 ///
 /// Именно «между», а не на весь запрос: ответ стримится минутами, и общий
@@ -730,7 +737,7 @@ pub(crate) fn build_proxy_client(
     }
     reqwest::Client::builder()
         .proxy(proxy)
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(PROXY_CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
@@ -1185,5 +1192,17 @@ mod tests {
         // Общего таймаута нет by design (см. build_http_client), поэтому любой
         // таймаут должен быть достаточно большим для потоков.
         assert!(READ_TIMEOUT >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn proxy_connect_timeout_is_within_specialist_bounds() {
+        // ТЗ спеца B37/R73 (P0): таймаут соединения прокси — 2–4 с, чтобы
+        // мёртвый SOCKS отказывал быстро и не съедал бюджет попытки.
+        assert!(
+            PROXY_CONNECT_TIMEOUT >= Duration::from_secs(2)
+                && PROXY_CONNECT_TIMEOUT <= Duration::from_secs(4),
+            "connect-таймаут прокси обязан быть в границах 2–4 с"
+        );
+        assert!(PROXY_CONNECT_TIMEOUT < READ_TIMEOUT);
     }
 }

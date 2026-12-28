@@ -54,8 +54,8 @@ pub mod stream_contract;
 pub mod usage;
 
 pub use config::{
-    new_client_key, new_client_uid, AccountKey, ClientConfig, ComboConfig, ComboMember,
-    DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,
+    new_client_key, new_client_uid, AccountKey, AmbiguousRetryPolicy, ClientConfig, ComboConfig,
+    ComboMember, ComboRetryOverrides, DiscoveredModel, GatewayConfig, KeyMode, ProviderConfig,
 };
 pub use dangling::{DanglingKind, DanglingMember};
 pub use keys::{FailureKind, KeyRotation, MemberKeysStatus};

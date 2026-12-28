@@ -60,6 +60,8 @@ pub mod upstream;
 pub mod usage_store;
 
 #[cfg(test)]
+mod ambiguous_budget_tests;
+#[cfg(test)]
 mod combo_dangling_tests;
 #[cfg(test)]
 mod integration_tests;

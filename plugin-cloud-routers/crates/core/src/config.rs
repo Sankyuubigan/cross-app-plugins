@@ -1004,6 +1004,48 @@ impl Default for DiscoveredModel {
     }
 }
 
+/// Политика повторов после **неоднозначной доставки** (P0, спец B37/R73):
+/// тело запроса могло дойти до апстрима, но ответа нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbiguousRetryPolicy {
+    /// Прежнее поведение: при наличии другого пригодного ключа повторить.
+    AllowOtherKey,
+    /// Не повторять вовсе: клиент получает структурированный 504.
+    FailFast,
+}
+
+impl Default for AmbiguousRetryPolicy {
+    fn default() -> Self {
+        Self::AllowOtherKey
+    }
+}
+
+/// Per-combo переопределения бюджета повторов (P0, спец B37/R73).
+///
+/// Все поля опциональны: `None` — взять значение из глобального `retry.*`.
+/// Глобальный `retry.max_total_secs` сам по себе не меняется.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComboRetryOverrides {
+    /// Бюджет фазы failover связки, секунды (`0` — без лимита).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_secs: Option<u64>,
+    /// Потолок одной попытки связки, секунды (по умолчанию 60 с).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_hard_cap_secs: Option<u64>,
+    /// Явный потолок пробы первого кадра SSE для связки, секунды.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_hard_cap_secs: Option<u64>,
+    /// Политика повтора после неоднозначной доставки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_retry: Option<AmbiguousRetryPolicy>,
+    /// Тяжёлое тело запроса, байт: при неоднозначности `>=` порога повтор
+    /// запрещается всегда (`0` — порог выключен).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_no_retry_above_bytes: Option<usize>,
+}
+
 /// Пользовательская комбо-связка: именованная цепочка участников с fallback.
 ///
 /// Имя — идентификатор, по которому клиент выбирает связку (`model=<имя>`).
@@ -1018,6 +1060,9 @@ pub struct ComboConfig {
     /// Участники цепочки в порядке приоритета: запрос идёт первому, при его
     /// отказе — второму и так далее.
     pub members: Vec<ComboMember>,
+    /// Per-combo переопределения бюджета повторов (P0, R73).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<ComboRetryOverrides>,
 }
 
 impl Default for ComboConfig {
@@ -1025,6 +1070,7 @@ impl Default for ComboConfig {
         Self {
             name: String::new(),
             members: Vec::new(),
+            retry: None,
         }
     }
 }
@@ -2110,6 +2156,7 @@ mod tests {
         c.combos.push(ComboConfig {
             name: "fast/llama".into(),
             members: vec![member("groq", "m")],
+            retry: None,
         });
         let p = c.validate();
         assert!(p.iter().any(|m| m.contains("разделитель")), "{:?}", p);
@@ -2121,6 +2168,7 @@ mod tests {
         c.combos.push(ComboConfig {
             name: "  ".into(),
             members: vec![member("groq", "m")],
+            retry: None,
         });
         assert!(
             c.validate().iter().any(|m| m.contains("пустым именем")),
@@ -2132,10 +2180,12 @@ mod tests {
         c.combos.push(ComboConfig {
             name: "fast".into(),
             members: vec![member("groq", "m")],
+            retry: None,
         });
         c.combos.push(ComboConfig {
             name: "fast".into(),
             members: vec![member("groq", "m")],
+            retry: None,
         });
         let p = c.validate();
         assert!(
@@ -2153,6 +2203,7 @@ mod tests {
         c.combos.push(ComboConfig {
             name: "fast".into(),
             members: Vec::new(),
+            retry: None,
         });
         let p = c.validate();
         assert!(p.iter().any(|m| m.contains("без участников")), "{:?}", p);
@@ -2166,6 +2217,7 @@ mod tests {
         c.combos.push(ComboConfig {
             name: "fast".into(),
             members: vec![member("ghost", "m"), member("groq", "m2")],
+            retry: None,
         });
         assert!(
             c.validate().is_empty(),
@@ -2204,6 +2256,7 @@ mod tests {
                 model_id: "m".into(),
                 key_ids: Some(vec!["k1".into(), "k1".into(), "ghost".into()]),
             }],
+            retry: None,
         });
         c.combos.push(ComboConfig {
             name: "empty_keys".into(),
@@ -2212,6 +2265,7 @@ mod tests {
                 model_id: "m".into(),
                 key_ids: Some(Vec::new()),
             }],
+            retry: None,
         });
         let p = c.validate();
         assert!(p.iter().any(|m| m.contains("дубликат ключа")), "{:?}", p);
@@ -2246,6 +2300,7 @@ mod tests {
                     key_ids: Some(vec!["k1".into()]),
                 },
             ],
+            retry: None,
         });
         assert!(c.validate().is_empty(), "{:?}", c.validate());
     }
@@ -2268,6 +2323,7 @@ mod tests {
                 model_id: "m".into(),
                 key_ids: Some(vec!["k1".into()]),
             }],
+            retry: None,
         });
         let back: GatewayConfig =
             serde_json::from_value(serde_json::to_value(&cfg2).expect("serialize"))

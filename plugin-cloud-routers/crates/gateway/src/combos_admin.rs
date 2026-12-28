@@ -97,6 +97,7 @@ async fn put_combo(
     let combo = ComboConfig {
         name: name.clone(),
         members: body.members,
+        retry: None,
     };
     // Быстрая проверка по снимку (ранний 400 без записи) — НО решающая проверка
     // ниже, ВНУТРИ update_config, по уже актуальному конфигу: иначе гонка
