@@ -1,7 +1,7 @@
 //! Жизненный цикл `trellis-server.exe` (паттерн `image_engine.rs`): спавн
 //! на случайном порту диапазона mesh-движка, ожидание `GET /health`,
 //! `Drop` → kill дерева + снятие PID. Kill — только PID/Job Object
-//! (SSOT `engine-proc-util`); убийство по имени образа запрещено (§0.3).
+//! (SSOT `process-guard`); убийство по имени образа запрещено (§0.3).
 //!
 //! Аутентификации у сервера нет (верифицировано по исходникам) — изоляция =
 //! bind 127.0.0.1 + случайный порт из диапазона, не пересекающегося с
@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use engine_proc_util::{
+use process_guard::{
     assign_child_to_kill_job, kill_process_tree, register_engine_pid, unregister_engine_pid,
 };
 

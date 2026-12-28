@@ -1,6 +1,6 @@
 //! Очередь генераций: submit → Running → Done/Failed/Cancelled, с event-hook
 //! (инъекция, ядро не знает tauri — паттерн speech-core::events) и отменой
-//! через engine-proc-util (kill дерева PID движка).
+//! через process-guard (kill дерева PID движка).
 //!
 //! Тяжёлая работа сериализуется одним RUN_LOCK (VRAM у модели один): очередь
 //! = фьючерсы, ждущие лок. Одновременно идёт максимум одна генерация.
@@ -351,13 +351,13 @@ fn finish(
     notify(id, status.as_str(), progress);
 }
 
-/// Отмена: флаг + kill дерева PID сервера (engine-proc-util, правило хостов —
+/// Отмена: флаг + kill дерева PID сервера (process-guard, правило хостов —
 /// убийство только по PID/дереву, не по имени образа).
 pub fn cancel(job_id: &str) -> bool {
     CANCEL_REQUESTED.store(true, Ordering::Relaxed);
     let pid = CURRENT_SERVER_PID.swap(0, Ordering::Relaxed);
     if pid != 0 {
-        engine_proc_util::kill_pid_tree(pid);
+        process_guard::kill_pid_tree(pid);
     }
     let exists = jobs().lock().unwrap().contains_key(job_id);
     if exists {

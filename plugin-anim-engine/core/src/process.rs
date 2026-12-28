@@ -1,7 +1,7 @@
 //! Пул процессов `kmd-generate`: лимит параллельности, таймаут на сид,
 //! отмена, ранняя остановка по `ControlFlow::Break`, kill дерева без зомби.
 //!
-//! Жизненный цикл каждого ребёнка: регистрация PID в `engine-proc-util`,
+//! Жизненный цикл каждого ребёнка: регистрация PID в `process-guard`,
 //! per-instance Windows Job Object (`JobGuard`), а при таймауте/отмене/ошибке —
 //! `kill_process_tree` (taskkill /F /T / PID).
 
@@ -13,7 +13,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use engine_proc_util::{
+use process_guard::{
     assign_child_to_kill_job, kill_process_tree, register_engine_pid, unregister_engine_pid,
     JobGuard,
 };

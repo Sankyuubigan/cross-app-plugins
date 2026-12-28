@@ -13,7 +13,7 @@ pub mod prompting;
 pub mod rigging;
 
 // Реэкспорт утилит процессов из SSOT-крейта (правка логики только там).
-pub use engine_proc_util::{
+pub use process_guard::{
     assign_child_to_kill_job, kill_active_engines, kill_pid_tree, kill_process_tree,
     register_engine_pid, unregister_engine_pid,
 };

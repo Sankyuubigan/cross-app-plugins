@@ -116,7 +116,7 @@ fn run_capture(
             Ok(None) if started.elapsed() >= timeout => {
                 timed_out = true;
                 #[cfg(windows)]
-                engine_proc_util::kill_pid_tree(child.id());
+                process_guard::kill_pid_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;

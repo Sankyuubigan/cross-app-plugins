@@ -22,7 +22,7 @@ src/       Tauri-фасад (init<R:Runtime>, null-safe Config, event-мост a
 core/      audio-gen-core — ЧИСТОЕ ядро без tauri (ССОТ):
            config.rs (audio_gen_settings.json через json-store)
            models.rs (вшитый реестр + детект установки .gguf)
-           engine.rs (спавн audiocpp_server через engine-proc-util, HTTP /v1/audio/speech)
+           engine.rs (спавн audiocpp_server через process-guard, HTTP /v1/audio/speech)
            wav.rs   (нормализация -1 dBFS, луп-кроссфейд, i16 PCM, hound)
            job.rs   (очередь, прогресс-хук, отмена по PID-дереву)
 guest-js/  TS API + <audio-gen-panel> (Shadow DOM) + shims window.__TAURI__

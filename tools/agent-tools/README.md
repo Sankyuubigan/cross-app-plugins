@@ -781,7 +781,7 @@ cargo test -p agent-tools --test cli_e2e -- --ignored --nocapture
   В крейте есть `[lib] agent_tools` (`Cargo.toml:8-10`), но он — внутренняя дверь для
   `main.rs` и unit-тестов, а не публичное API для линковки.
 - **Чем отличается от L1-крейтов `tools/`.** L1 (`code-tools`, `web-tools`, `excel-tools`,
-  `diag-tools`, `json-store`, `engine-proc-util`, …) — Tauri-free SSOT-ядра, которые
+  `diag-tools`, `json-store`, `process-guard`, …) — Tauri-free SSOT-ядра, которые
   линкуются **в хост** King Orch и **в agent-tools**. agent-tools — их **CLI/MCP-обёртка**,
   ничего не отдаёт хосту как библиотеку. Проверяемый факт: agent-tools **НЕ** в path-зависимостях
   `D:\Projects\king_orch_3\src-tauri\Cargo.toml` (в списке `cross-app-plugins`-зависимостей
@@ -848,7 +848,7 @@ cargo test -p agent-tools --test cli_e2e -- --ignored --nocapture
    `GPUI_TEST_PORT` (`src/tools/ui/gpui.rs:35`), vision-ключи (`src/tools/vision/engine.rs:88,100`),
    каталог данных websearch (`src/tools/websearch/store.rs:28`).
 5. **Убийство процессов.** `src/tools/ui/tauri_cdp.rs:401-411` (`stop` → `kill_pid_tree(pid)`),
-   реализация — `engine-proc-util/src/lib.rs:43` (Windows `taskkill /F /T /PID`). Убийство
+   реализация — `process-guard/src/lib.rs:43` (Windows `taskkill /F /T /PID`). Убийство
    **по PID**, не по имени — соответствует запрету «не убивать по имени», но PID берётся из
    `--pid`, то есть тул убивает произвольное дерево по указанному PID.
 6. **Расхождения старой доки с кодом** (код не правился, только зафиксировано):
@@ -857,7 +857,7 @@ cargo test -p agent-tools --test cli_e2e -- --ignored --nocapture
      у которых в README **нет** отдельного раздела (есть только в `src/tools/{webfetch,ui}/mod.rs`).
    - Строка README 8 («Единственный общий с остальным репозиторием примитив — `json-store`»)
      устарела: `Cargo.toml:20-64` объявляет path-зависимости ещё и на `code-tools`, `web-tools`,
-     `llama-engine-core`, `engine-proc-util`.
+     `llama-engine-core`, `process-guard`.
    - Число движков websearch: README (строка 15) и CLI-справка (`src/tools/websearch/cli.rs:49`)
      говорят «11», а `Tool::Websearch.about()` (`src/tools/mod.rs:83`) — «17 движков». По коду
      диспетчер `web-tools/src/engines/mod.rs:134-150` знает 17 имён (11 keyless-скрейперов из

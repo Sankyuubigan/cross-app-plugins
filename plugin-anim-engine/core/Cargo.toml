@@ -16,7 +16,7 @@ log = { workspace = true }
 thiserror = { workspace = true }
 
 # Убийство дерева процессов движка без зомби (SSOT воркспейса).
-engine-proc-util = { path = "../../engine-proc-util" }
+process-guard = { path = "../../process-guard" }
 
 # Атомарная запись конфига/меты (та же дверь, что у хостов и mesh-gen-core).
 json-store = { path = "../../json-store" }

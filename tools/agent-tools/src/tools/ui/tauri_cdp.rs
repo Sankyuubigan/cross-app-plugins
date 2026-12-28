@@ -404,9 +404,9 @@ fn stop(args: &Args) -> Result<Value, UiError> {
         .parse()
         .map_err(|e| UiError::input(format!("--pid: {e}")))?;
     #[cfg(windows)]
-    engine_proc_util::kill_pid_tree(pid);
+    process_guard::kill_pid_tree(pid);
     #[cfg(not(windows))]
-    engine_proc_util::kill_pid_tree(pid);
+    process_guard::kill_pid_tree(pid);
     Ok(ok("stop", json!({ "pid": pid })))
 }
 

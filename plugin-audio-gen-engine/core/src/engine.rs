@@ -12,7 +12,7 @@
 //! опций сверены с model_specs движка: moss_soundeffect (duration_sec/num_steps),
 //! stable_audio (duration_sec/num_inference_steps), ace_step (num_inference_steps).
 //!
-//! Процессы — через engine-proc-util: PID-реестр, taskkill /F /T по дереву,
+//! Процессы — через process-guard: PID-реестр, taskkill /F /T по дереву,
 //! Windows Job Object KILL_ON_JOB_CLOSE (сироты при падении хоста исключены).
 
 use std::net::TcpStream;
@@ -47,8 +47,8 @@ impl EngineHandle {
 
 impl Drop for EngineHandle {
     fn drop(&mut self) {
-        engine_proc_util::unregister_engine_pid(self.pid);
-        engine_proc_util::kill_process_tree(&mut self.child);
+        process_guard::unregister_engine_pid(self.pid);
+        process_guard::kill_process_tree(&mut self.child);
     }
 }
 
@@ -164,8 +164,8 @@ pub fn spawn_server(
         .spawn()
         .map_err(|e| format!("не удалось запустить {}: {e}", exe.display()))?;
     let pid = child.id();
-    engine_proc_util::register_engine_pid(pid);
-    engine_proc_util::assign_child_to_kill_job(&child);
+    process_guard::register_engine_pid(pid);
+    process_guard::assign_child_to_kill_job(&child);
     log::info!(
         "audio.cpp сервер запущен: {} (backend {backend}, pid {pid}, port {port})",
         exe.display()

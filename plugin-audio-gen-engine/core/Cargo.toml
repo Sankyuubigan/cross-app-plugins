@@ -18,7 +18,7 @@ reqwest = { workspace = true }
 
 # Процессы движка: SSOT PID-registry + taskkill /F /T + Windows kill-job.
 # (потребители media-gen-core / mesh-gen-core — тот же паттерн)
-engine-proc-util = { path = "../../engine-proc-util" }
+process-guard = { path = "../../process-guard" }
 
 # Скачивание движков/весов — ЕДИНЫЙ движок загрузок проекта (6 фолбэков).
 # plugin-downloader (tauri-фасад) ядру запрещён.

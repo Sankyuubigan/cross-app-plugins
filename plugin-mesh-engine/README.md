@@ -93,7 +93,7 @@ core/      mesh-gen-core — ЧИСТОЕ ядро без tauri (ССОТ):
                          engine_dir_early: конфиг → <exe>/trellis)
            installer.rs (установка: бандл GitHub + веса HF, staging + copy_tree_overwrite,
                          бекенд-детект по install.ps1, докачиваемость)
-           process.rs   (спавн trellis-server через engine-proc-util: --models --model
+           process.rs   (спавн trellis-server через process-guard: --models --model
                          --port; порты 21500–22999; health 300s; Drop/Exit kill)
            client.rs    (HTTP /generate multipart; GEN_TIMEOUT 1800s; GLB → model/gltf-binary)
            preflight.rs (check_engine_files: exe + *.gguf; ошибки-инструкции; VRAM-гейта
@@ -175,7 +175,7 @@ dist-js/, api-iife.js — коммитятся (два канала, PLUGIN_STAN
   path-only (без base64), маркеры `[MESH_SAVED id=artifact_N]` / `[RIGGED_SAVED id=…]`.
 - Граф `agents/3d-gen/transitions/mesh-gen-flow.yaml` (13-й production-граф):
   generate/edit + ветка риггинга (факт `needs_rigging`, приоритет 1).
-- Cleanup: `kill_active_engines` в `ExitRequested` + Windows Job Object (engine-proc-util).
+- Cleanup: `kill_active_engines` в `ExitRequested` + Windows Job Object (process-guard).
 
 ## Сборка
 

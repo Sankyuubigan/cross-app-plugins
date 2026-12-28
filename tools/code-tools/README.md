@@ -57,7 +57,7 @@
 - **Запреты `bash`**: git-мутации (`shell.rs:29`), разрушительные команды (`shell.rs:15`), Zero-Hijack системного ввода (`shell.rs:37`).
 - Поиск уважает `.gitignore` через крейт `ignore` (`search.rs:25-31`).
 
-**Зависимости:** `serde_json`, `regex`, `ignore`, `globset`, `log`, `engine-proc-util` (path — JobGuard + `kill_process_tree`). Внешних программ нет по умолчанию: `bash`/`run_tests` запускают команды, которые резолвятся по `PATH` (`shell.rs:319`).
+**Зависимости:** `serde_json`, `regex`, `ignore`, `globset`, `log`, `process-guard` (path — JobGuard + `kill_process_tree`). Внешних программ нет по умолчанию: `bash`/`run_tests` запускают команды, которые резолвятся по `PATH` (`shell.rs:319`).
 
 **Тесты:** 78 тестов (`#[test]`) на синтетических фикстурах (sandbox-папки через `contract.rs:292`), без персональных данных. Покрывают чтение/гарды, запись, правки (exact/строки/fuzzy), lint-откат, grep/glob/list, `bash`/`run_tests` и таймаут-убийство дерева процессов, обрезку и EOL. Команда: `cargo test -p code-tools`.
 
@@ -67,7 +67,7 @@
 - Не подключает lint-гейт сам: без `with_lint_gate` проверки качества нет (хост и CLI подключают его по-разному).
 
 **Места для ревьюера:**
-- `shell.rs:352` — `Command::new(&resolved)` + `shell.rs:362` `spawn()`; `shell.rs:360` `creation_flags(0x08000000)`; `shell.rs:367` `JobGuard::assign`, `shell.rs:378` `engine_proc_util::kill_process_tree` при таймауте (гасят всё дерево — cmd→npm→node/godot).
+- `shell.rs:352` — `Command::new(&resolved)` + `shell.rs:362` `spawn()`; `shell.rs:360` `creation_flags(0x08000000)`; `shell.rs:367` `JobGuard::assign`, `shell.rs:378` `process_guard::kill_process_tree` при таймауте (гасят всё дерево — cmd→npm→node/godot).
 - `shell.rs:15/29/37` — запреты реализованы подстрокой/парсингом команды (best-effort эвристика: обход возможен через нестандартные обёртки).
 - `contract.rs:240-252` — `is_within_root` через `canonicalize` с фолбэком на исходный путь: если `canonicalize` падает (несуществующий путь/другая буква диска), сравнение идёт по неканонизированному пути — теоретическая щель в проверке «внутри корня» для записи.
 - `contract.rs:266-279` — `take_utf8_start` режет по `char_indices` (граница UTF-8 соблюдена — паники нет).

@@ -1,5 +1,5 @@
 //! (реэкспорт-шим) Утилиты жизненного цикла процессов движков вынесены в
-//! общий крейт `engine-proc-util` (SSOT, PRP 261128_0153 A3.3): деревобезопасный
+//! общий крейт `process-guard` (SSOT, PRP 261128_0153 A3.3): деревобезопасный
 //! `kill_process_tree` (+wait) и per-instance `JobGuard` — все символы доступны
 //! по прежнему пути `crate::process_util::*` (dialog/stt/tts импортируют
 //! `use crate::process_util::{kill_process_tree, JobGuard}` без изменений).
@@ -12,7 +12,7 @@
 //! (проверено rg 28.11.26); убийство по имени образа — антипаттерн правил
 //! хоста (AGENTS.md §0.3), PID-путь SSOT покрывает живые сценарии.
 
-pub use engine_proc_util::{kill_process_tree, JobGuard};
+pub use process_guard::{kill_process_tree, JobGuard};
 
 /// Проверяет, запущен ли в системе хотя бы один процесс движка (по имени образа).
 /// Нужна для внятной ошибки при установке поверх работающего движка.

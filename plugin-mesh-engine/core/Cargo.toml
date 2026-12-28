@@ -16,7 +16,7 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots", "st
 
 # Жизненный цикл процессов движков (SSOT): PID-реестр + Windows Job Object
 # + kill дерева. Потребители — media-gen-core и mesh-gen-core.
-engine-proc-util = { path = "../../engine-proc-util" }
+process-guard = { path = "../../process-guard" }
 
 # Скачивание движка/весов (SSOT хоста): multi-chunk + прогресс `downloader:progress`.
 # tauri-фасад plugin-downloader ядру запрещён — события идут через emit-хук.

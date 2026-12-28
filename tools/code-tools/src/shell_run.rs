@@ -447,7 +447,7 @@ fn run_command_impl(
         .map_err(|e| ToolError::Io(format!("не удалось запустить {}: {}", resolved, e)))?;
     // Job Object: таймаут/отмена гасят ВСЁ дерево (cmd → npm → node, godot),
     // а не только прямого ребёнка. Best-effort: без job остаётся kill_process_tree.
-    let job = engine_proc_util::JobGuard::assign(&child);
+    let job = process_guard::JobGuard::assign(&child);
 
     // Потоки чтения — СРАЗУ (C1): иначе процесс, пишущий больше буфера трубы
     // (~64 КБ), блокируется на записи и никогда не завершается → таймаут.
@@ -464,7 +464,7 @@ fn run_command_impl(
                     if let Some(job) = &job {
                         job.terminate();
                     }
-                    engine_proc_util::kill_process_tree(&mut child);
+                    process_guard::kill_process_tree(&mut child);
                     // Забрать доступный частичный вывод (≤500 мс): диагностика
                     // зависшей команды важнее пустого сообщения о таймауте.
                     let partial_deadline = Instant::now() + Duration::from_millis(500);

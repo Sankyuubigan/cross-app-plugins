@@ -1,5 +1,5 @@
 [package]
-name = "engine-proc-util"
+name = "process-guard"
 version = "0.1.0"
 edition = "2021"
 description = "Shared child-process lifecycle utilities for engine plugins (PID registry, kill tree, Windows kill-job) — no tauri"
@@ -9,5 +9,5 @@ license = "MIT"
 log = { workspace = true }
 
 [lib]
-name = "engine_proc_util"
+name = "process_guard"
 path = "src/lib.rs"

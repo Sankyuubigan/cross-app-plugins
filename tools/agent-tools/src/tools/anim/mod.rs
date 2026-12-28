@@ -330,13 +330,13 @@ fn run_gate_command(template: &str, candidate: &Path, timeout_secs: u64) -> Resu
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    engine_proc_util::kill_process_tree(&mut child);
+                    process_guard::kill_process_tree(&mut child);
                     return Err(format!("таймаут гейта {} с", timeout_secs));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                engine_proc_util::kill_process_tree(&mut child);
+                process_guard::kill_process_tree(&mut child);
                 return Err(format!("wait гейта: {}", e));
             }
         }

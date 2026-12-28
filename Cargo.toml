@@ -22,7 +22,7 @@ members = [
     "plugin-media-gen-engine/core",
     # SSOT утилит процессов движков (PID-реестр + kill-job): потребители
     # media-gen-core и mesh-gen-core (вынесено 17.11.26 из media-gen-core).
-    "engine-proc-util",
+    "process-guard",
     "plugin-mesh-engine",
     "plugin-mesh-engine/core",
     # Анимации (kimodo.cpp, SOMA30): ядро без фасада (стадия core-only,

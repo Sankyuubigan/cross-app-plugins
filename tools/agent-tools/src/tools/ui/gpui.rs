@@ -211,7 +211,7 @@ fn stop(args: &Args) -> Result<Value, UiError> {
         .require("pid")?
         .parse()
         .map_err(|e| UiError::input(format!("--pid: {e}")))?;
-    engine_proc_util::kill_pid_tree(pid);
+    process_guard::kill_pid_tree(pid);
     Ok(ok("stop", json!({ "pid": pid })))
 }
 

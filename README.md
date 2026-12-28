@@ -46,7 +46,7 @@
 | `tauri-plugin-system1` | `system1` | Рантайм быстрых решений System-1: жизненный цикл ONNX-сессии, провижининг моделей, типизированный инференс с permutation averaging | да |
 | `json-store` | — | Атомарные записи JSON (tmp → sync → rename) + `update_json` под sidecar-блокировкой | — |
 | `platform-contract` | — | L1-контракт платформенного слоя: `Capability` / `ReasonCode` / `MemoryBudget` / `PathLayout`, без тяжёлых зависимостей | — |
-| `engine-proc-util` | — | Общий жизненный цикл дочерних процессов движков: PID-реестр, kill-tree, Windows kill-job | — |
+| `process-guard` | — | Общий жизненный цикл дочерних процессов движков: PID-реестр, kill-tree, Windows kill-job | — |
 | `profile-transfer-core` | — | L1-ядро переноса профиля ПК↔Android: Argon2id + ChaCha20Poly1305, одноразовая выдача по QR/LAN | — |
 | `updater-cli` | — | Тонкий CLI-сайдкар обновлений (`--check` / `--apply`) поверх about-updates-core для не-Tauri хостов | — |
 | `gpui-kit` | — | SSOT GPUI-UI владельца: 4-слойная тема, `AppShell`, `AppCard`, доменные панели. Отдельный workspace (свой `Cargo.lock`), не член корневого | — |

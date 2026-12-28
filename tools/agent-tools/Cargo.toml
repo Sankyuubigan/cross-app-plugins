@@ -75,7 +75,7 @@ ctrlc = "3"
 # Тул `ui`: CDP для Tauri/WebView2 по WebSocket (тот же клиент, что у STT-плагина).
 tungstenite = { workspace = true }
 # Убийство дерева процессов драйверов (Android/Tauri/GPUI/Godot) без зомби.
-engine-proc-util = { path = "../../engine-proc-util" }
+process-guard = { path = "../../process-guard" }
 
 # Zero-Hijack драйверы: увести окно под другие без активации/сворачивания.
 [target.'cfg(windows)'.dependencies]
