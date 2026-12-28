@@ -30,12 +30,35 @@ function syncDir(src, dest) {
     }
 }
 
+// Профили, в которые sync пишет ресурсы (B23, ответ спеца): только собираемый
+// профиль (по умолчанию release — тулкит делает release-билд) плюс те, где уже
+// лежит собранный exe (ресурсы рядом с живым бинарем обязаны обновиться).
+// Папку debug в общем target-dir НЕ создаём: именно безусловный mkdir debug
+// в sync выращивал пустой debug-склад на сотни ГБ.
+function syncProfiles(cfg) {
+    const raw = String(cfg.syncProfile || process.env.FLEET_SYNC_PROFILE || 'release').trim();
+    const primary = raw || 'release';
+    const profiles = new Set([primary]);
+    const targetDir = resolveTargetDir(cfg);
+    const exeName = cfg.appExe ? `${cfg.appExe}.exe` : null;
+    for (const p of ['debug', 'release']) {
+        if (profiles.has(p) || !exeName) continue;
+        const exe = path.join(targetDir, p, exeName);
+        if (fs.existsSync(exe)) {
+            console.log(`[sync-resources] профиль ${p}: найден ${exeName} — обновляю ресурсы рядом с бинарем`);
+            profiles.add(p);
+        }
+    }
+    return [...profiles];
+}
+
 function syncConfiguredResources(cfg) {
     const entries = cfg.syncDirs;
     if (!entries || entries.length === 0) {
         console.log('syncDirs: not configured, skip resource sync.');
         return;
     }
+    const profiles = syncProfiles(cfg);
     const targetDir = resolveTargetDir(cfg);
     for (const rel of entries) {
         const src = path.join(cfg.projectRoot, rel);
@@ -44,12 +67,12 @@ function syncConfiguredResources(cfg) {
             continue;
         }
         const relName = path.basename(rel);
-        for (const profile of ['debug', 'release']) {
+        for (const profile of profiles) {
             const dest = path.join(targetDir, profile, relName);
-            // Каталог назначения создаём: в свежем общем target-dir папки
-            // release/debug до первой сборки нет, но ресурсы обязаны попасть
-            // в бинарь (раньше был тихий skip — в общем target-dir это
-            // безвозвратно теряло ресурсы первой сборки).
+            // Каталог назначения создаём только для выбранных профилей: в свежем
+            // общем target-dir папки профиля до первой сборки нет, но ресурсы
+            // обязаны попасть в бинарь (раньше был тихий skip — в общем
+            // target-dir это безвозвратно теряло ресурсы первой сборки).
             fs.mkdirSync(path.dirname(dest), { recursive: true });
             syncDir(src, dest);
             console.log(`[sync-resources] ${relName}/ -> ${dest}`);
@@ -81,4 +104,4 @@ function copySyncDirsTo(cfg, destDir) {
     return count;
 }
 
-module.exports = { syncConfiguredResources, syncDir, copySyncDirsTo };
+module.exports = { syncConfiguredResources, syncProfiles, syncDir, copySyncDirsTo };
