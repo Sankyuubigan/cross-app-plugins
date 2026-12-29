@@ -36,7 +36,15 @@ members = [
     "plugin-ffmpeg-wrapper",
     "plugin-ffmpeg-wrapper/core",
     # Первый таури-СПЕЦИФИЧНЫЙ плагин репы (все прочие универсальны по фронтендам):
-    # обход пробела tauri/tao — taskbar ICON_BIG не выставляется (tao
+    # Таури-СПЕЦИФИЧНЫЕ плагины репы (прочие универсальны по фронтендам).
+    # plugin-app-icon (28.12.26): выбор иконки приложения из пресетов на
+    # Windows (WM_SETICON + ярлыки .lnk) и Android (activity-alias); поглотил
+    # window-icon-core (SSOT слоёв exe/окно/трей). plugin-tauri-window-icon —
+    # временный deprecated-шим на него (миграция хостов king_orch_3/gpui-kit/
+    # fleet-ui/quant-bot отдельными шагами).
+    "plugin-app-icon",
+    "plugin-app-icon/core",
+    # Обход пробела tauri/tao — taskbar ICON_BIG не выставляется (tao
     # set_window_icon захардкожен на IconType::Small). GPUI-хосту не нужен.
     "plugin-tauri-window-icon",
     "plugin-tauri-window-icon/core",

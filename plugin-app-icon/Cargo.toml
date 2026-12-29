@@ -1,0 +1,26 @@
+[package]
+name = "plugin-app-icon"
+version = "0.1.0"
+edition = "2021"
+links = "tauri-plugin-app-icon"
+description = "Tauri facade for choosing the application icon from presets: Windows window/taskbar icon (WM_SETICON), .lnk shortcut patching (IShellLinkW) and Android launcher icon switching (activity-alias via JNI). Neutral: catalog comes from the host config."
+license = "MIT"
+
+[lib]
+name = "plugin_app_icon"
+path = "src/lib.rs"
+
+[dependencies]
+tauri = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+json-store = { path = "../json-store" }
+app-icon-core = { path = "core", features = ["shortcuts"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

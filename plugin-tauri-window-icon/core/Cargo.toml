@@ -2,21 +2,18 @@
 name = "window-icon-core"
 version = "0.2.0"
 edition = "2021"
-description = "Framework-independent SSOT for Windows window/taskbar/tray icons: embedding resource 1 ICON into the exe at build time, runtime WM_SETICON (SMALL+BIG) from exe resources, and a tray HICON helper. No Tauri, no GPUI."
+description = "DEPRECATED: поглощён app-icon-core (plugin-app-icon/core). Шим-реэкспорт для прежних потребителей (king_orch_3, gpui-kit, fleet-ui, quant-bot) до их миграции на app-icon-core."
 license = "MIT"
 
 [features]
 default = []
-# Только для build.rs хоста: встраивание ресурса `1 ICON` через winresource.
-# Опционально, чтобы runtime-потребители (Tauri/GPUI) не тянули build-утилиту.
-embed = ["dep:winresource"]
+# Проксируется в app-icon-core/embed (winresource для build.rs хоста).
+embed = ["app-icon-core/embed"]
+# Проксируется в app-icon-core/shortcuts (COM/windows crate для патча .lnk).
+shortcuts = ["app-icon-core/shortcuts"]
 
 [dependencies]
-log = { workspace = true }
-winresource = { version = "0.1", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+app-icon-core = { path = "../../plugin-app-icon/core" }
 
 [lib]
 name = "window_icon_core"

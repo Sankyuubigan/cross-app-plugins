@@ -1,0 +1,36 @@
+[package]
+name = "app-icon-core"
+version = "0.1.0"
+edition = "2021"
+description = "Framework-independent SSOT for application icon presets: catalog/validation model, build-time 1 ICON embed, runtime WM_SETICON from .ico bytes or exe resources, Windows shortcut (.lnk) patching, tray HICON. No Tauri, no GPUI, no platform-contract."
+license = "MIT"
+
+[features]
+default = []
+# Только для build.rs хоста: встраивание ресурса `1 ICON` через winresource.
+# Опционально, чтобы runtime-потребители (Tauri/GPUI) не тянули build-утилиту.
+embed = ["dep:winresource"]
+# Патч ярлыков .lnk (IShellLinkW + IPersistFile): тянет COM-часть windows crate.
+shortcuts = ["dep:windows"]
+
+[dependencies]
+log = { workspace = true }
+serde = { workspace = true }
+winresource = { version = "0.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lib]
+name = "app_icon_core"
+path = "src/lib.rs"

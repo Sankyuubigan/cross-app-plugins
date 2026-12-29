@@ -32,7 +32,8 @@
 |-----------------|---------------|------------|---------------|
 | `plugin-log-collector` | `logs` | Единый `log::Log`: файл лога + `test/last_logs.txt` + UI-вкладка + опц. аналитика | `<logs-panel>` |
 | `plugin-about-updates` | `about-updates` | Версия, проверка обновлений, история релизов GitHub, откат | `<about-updates-panel>` |
-| `plugin-tauri-window-icon` | `window-icon` | Обход пробела tauri/tao: ICON_SMALL+ICON_BIG из ресурсов exe на окно до показа — кнопка панели задач без фолбэка на протухший кэш Explorer. Первый таури-специфичный плагин репы (GPUI-хосту не нужен — у GPUI бага нет) | — |
+| `plugin-app-icon` | `app-icon` | Выбор иконки приложения из пресетов хоста: Windows — `WM_SETICON` (окно/панель задач) байтами `.ico` + патч ярлыков `.lnk` (`IShellLinkW`), Android — переключение `activity-alias` через JNI (`org.appicon.AppIconHelper`). Ядро `app-icon-core` (без Tauri), команды `app_icon_list/get/set` + событие `app-icon:changed`. Таури-фасад (GPUI-ядро `app-icon-core` переиспользуемо) | — |
+| `plugin-tauri-window-icon` | `window-icon` | **DEPRECATED (28.12.26)** — поглощён `plugin-app-icon`: `init()` = `plugin_app_icon::init_window_icon_only()` (прежний фикс `ICON_BIG` из ресурсов exe), `window-icon-core` = реэкспорт `app-icon-core`; шимы для потребителей (king_orch_3, gpui-kit, fleet-ui, quant-bot) до миграции | — |
 | `plugin-speech-gen-engine` | `speech` | TTS/STT на движке CrispASR (CosyVoice3 + Parakeet): prebuilt `crispasr.exe`, модели, клонирование голосов, синтез и распознавание | да |
 | `plugin-llama-engine` | `llama-engine` | Движок llama.cpp: установка/обновление `llama-server.exe`, каталог GGUF, выбор модели, параметры сэмплинга, предупреждения о VRAM | да |
 | `plugin-media-gen-engine` | `image-engine` | Движок stable-diffusion.cpp: установка/обновление `sd-server.exe`, наборы моделей изображений, VRAM-preflight, генерация/редактирование по HTTP | да |

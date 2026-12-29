@@ -1,0 +1,24 @@
+"$schema" = "../gen/schemas/acl.json"
+
+[[permission]]
+identifier = "allow-app-icon-list"
+description = "Allow listing the configured application icon presets (platform, supported flag, notes)."
+commands.allow = ["app_icon_list"]
+
+[[permission]]
+identifier = "allow-app-icon-get"
+description = "Allow reading the active application icon preset and per-surface apply report."
+commands.allow = ["app_icon_get"]
+
+[[permission]]
+identifier = "allow-app-icon-set"
+description = "Allow choosing the active application icon preset (window, shortcuts, launcher)."
+commands.allow = ["app_icon_set"]
+
+[default]
+description = "Default permissions for the app-icon plugin."
+permissions = [
+  "allow-app-icon-list",
+  "allow-app-icon-get",
+  "allow-app-icon-set",
+]

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Библиотека плагина НЕ объявляет компонентов: activity-alias с иконками
+     пресетов и стилями хоста объявляет САМ ХОСТ в своём манифесте. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

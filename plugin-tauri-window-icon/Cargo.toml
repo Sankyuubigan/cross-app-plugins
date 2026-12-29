@@ -1,17 +1,14 @@
 [package]
 name = "plugin-tauri-window-icon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 links = "tauri-plugin-window-icon"
-description = "Tauri-specific facade over the framework-independent window-icon-core SSOT: the tao set_window_icon gap (hardcoded to IconType::Small) is fixed by applying ICON_SMALL+ICON_BIG from the exe resources via on_window_ready BEFORE the window is shown. GPUI hosts use my-gpui-kit::window_icon instead; both share the same core."
+description = "DEPRECATED: поглощён plugin-app-icon. Шим: init() перепроксирует в plugin_app_icon::init_window_icon_only() (прежнее поведение) до миграции потребителей."
 license = "MIT"
 
 [dependencies]
 tauri = { workspace = true }
-log = { workspace = true }
-
-# Чистое win32-ядро (SSOT, без tauri): вся иконковая логика живёт здесь.
-window-icon-core = { path = "core" }
+plugin-app-icon = { path = "../plugin-app-icon" }
 
 [lib]
 name = "plugin_tauri_window_icon"

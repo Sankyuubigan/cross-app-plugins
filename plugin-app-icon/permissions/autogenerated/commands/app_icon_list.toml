@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-app-icon-list"
+description = "Enables the app_icon_list command without any pre-configured scope."
+commands.allow = ["app_icon_list"]
+
+[[permission]]
+identifier = "deny-app-icon-list"
+description = "Denies the app_icon_list command without any pre-configured scope."
+commands.deny = ["app_icon_list"]

@@ -1,14 +1,12 @@
 //! Иконка ТРЕЯ — отдельный слой, НЕ панель задач.
 //!
-//! ⚠️ Это НЕ замена [`crate::apply_window_icons`] и НЕ замена
-//! [`crate::embed::embed_exe_icon`]. Трей — другой Win32-объект: иконка
-//! живёт в `NOTIFYICONDATAW` и ставится через `Shell_NotifyIconW`, а не через
-//! WM_SETICON окна. `--taskbar icon` и `--tray icon` — разные вещи; путаница
-//! между ними и приводит к «иконка появилась только с 7 попытки».
+//! ⚠️ Это НЕ замена `apply_window_icons`/`apply_window_icon_from_ico` и НЕ
+//! замена `embed::embed_exe_icon`. Трей — другой Win32-объект: иконка живёт в
+//! `NOTIFYICONDATAW` и ставится через `Shell_NotifyIconW`, а не через
+//! WM_SETICON окна.
 //!
-//! Здесь даём только корректный HICON и его время жизни. Сам цикл трея
-//! (меню, клики, message loop, `Shell_NotifyIconW`) остаётся ответственностью
-//! хоста или dedicated-крейта (`tray-icon`); ядро не тащит тяжёлые deps.
+//! Здесь только корректный HICON и его время жизни. Сам цикл трея (меню, клики,
+//! message loop, `Shell_NotifyIconW`) остаётся ответственностью хоста.
 
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
@@ -26,15 +24,15 @@ impl TrayIconHandle {
         #[cfg(windows)]
         {
             if size <= 0 {
-                return Err("window-icon-core: размер иконки трея должен быть > 0".into());
+                return Err("app-icon-core: размер иконки трея должен быть > 0".into());
             }
             let exe = std::env::current_exe()
                 .map_err(|e| format!("current_exe не удался: {e}"))?
                 .display()
                 .to_string();
             let exe_w = crate::to_wide(&exe);
-            let hicon = crate::extract_icon(&exe_w, size)?;
-            log::info!("[WINDOW_ICON] HICON для ТРЕЯ {size}x{size} извлечён из exe: {hicon:p}");
+            let hicon = crate::windows::window::extract_icon(&exe_w, size)?;
+            log::info!("[APP_ICON] HICON для ТРЕЯ {size}x{size} извлечён из exe: {hicon:p}");
             Ok(Self {
                 hicon: hicon as isize,
             })
@@ -42,7 +40,7 @@ impl TrayIconHandle {
         #[cfg(not(windows))]
         {
             let _ = size;
-            Err("window-icon-core: иконка трея доступна только на Windows".into())
+            Err("app-icon-core: иконка трея доступна только на Windows".into())
         }
     }
 
@@ -72,7 +70,6 @@ mod tests {
 
     #[test]
     fn invalid_size_rejected() {
-        // На non-Windows тоже Err (другая причина), но Err — гарантирован.
         assert!(TrayIconHandle::from_exe(0).is_err());
     }
 }
